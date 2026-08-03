@@ -31,6 +31,38 @@ Describe "alpha.86 reconfigureAction.persisted semisync gates"
   CMPD_GALERA="${ADDON_ROOT}/templates/cmpd-galera.yaml"
   SEMISYNC_CFG="${ADDON_ROOT}/config/mariadb-semisync.tpl"
   EFFECT_SCOPE="${ADDON_ROOT}/config/mariadb-config-effect-scope.yaml"
+  CHART="${ADDON_ROOT}/Chart.yaml"
+
+  Describe "ComponentDefinition names"
+    rendered_cmpd_names() {
+      helm template mariadb "$1" | awk '
+        /^---$/ { cmpd = 0 }
+        /^kind: ComponentDefinition$/ { cmpd = 1 }
+        cmpd && /^  name:/ { print $2; cmpd = 0 }
+      ' | LC_ALL=C sort
+    }
+
+    Parameters
+      "current"
+      "repackaged"
+    End
+
+    It "uses the $1 chart version for all three topologies"
+      chart="${ADDON_ROOT}"
+      version=$(awk '$1 == "version:" { print $2; exit }' "${CHART}")
+      if [ "$1" = "repackaged" ]; then
+        version="${version}-test"
+        helm package "${chart}" --version "${version}" --destination "${SHELLSPEC_TMPBASE}" >/dev/null
+        chart="${SHELLSPEC_TMPBASE}/mariadb-${version}.tgz"
+      fi
+
+      When call rendered_cmpd_names "${chart}"
+      The status should be success
+      The output should equal "mariadb-${version}
+mariadb-galera-${version}
+mariadb-replication-merged-${version}"
+    End
+  End
 
   extract_persisted_helper_body() {
     awk '
