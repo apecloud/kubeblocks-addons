@@ -20,17 +20,39 @@ mysql_error() {
 	exit 1
 }
 
+mysql_session_sql_mode() {
+  mysql "$@" --batch --skip-column-names -e 'SELECT @@SESSION.sql_mode'
+}
+
+# Assign the literal content to the caller's local variable, preserving trailing newlines.
+mysql_escape_string_literal() {
+  local value=$2
+  if [[ ,$3, != *,NO_BACKSLASH_ESCAPES,* ]]; then
+    value=${value//\\/\\\\}
+  fi
+  value=${value//\'/\'\'}
+  printf -v "$1" '%s' "$value"
+}
+
 # create orchestrator user in mysql
 create_mysql_user() {
   mysql_note "Create MySQL User and Grant Permissions..."
 
-  mysql -P 3306 -u "$MYSQL_ROOT_USER" -p"$MYSQL_ROOT_PASSWORD" << EOF
+  local mysql_args=(-P 3306 -u "$MYSQL_ROOT_USER" -p"$MYSQL_ROOT_PASSWORD")
+  local sql_mode='' topology_user topology_password
+  if [[ $ORC_TOPOLOGY_USER == *\\* || $ORC_TOPOLOGY_PASSWORD == *\\* ]]; then
+    sql_mode=$(mysql_session_sql_mode "${mysql_args[@]}") || exit $?
+  fi
+  mysql_escape_string_literal topology_user "$ORC_TOPOLOGY_USER" "$sql_mode"
+  mysql_escape_string_literal topology_password "$ORC_TOPOLOGY_PASSWORD" "$sql_mode"
+
+  mysql "${mysql_args[@]}" << EOF
 set SQL_LOG_BIN=off;
-CREATE USER IF NOT EXISTS '$ORC_TOPOLOGY_USER'@'%' IDENTIFIED BY '$ORC_TOPOLOGY_PASSWORD';
-ALTER USER '$ORC_TOPOLOGY_USER'@'%' IDENTIFIED BY '$ORC_TOPOLOGY_PASSWORD';
-GRANT SUPER, PROCESS, REPLICATION SLAVE, REPLICATION CLIENT, RELOAD ON *.* TO '$ORC_TOPOLOGY_USER'@'%';
-GRANT SELECT ON mysql.slave_master_info TO '$ORC_TOPOLOGY_USER'@'%';
-GRANT DROP ON _pseudo_gtid_.* to '$ORC_TOPOLOGY_USER'@'%';
+CREATE USER IF NOT EXISTS '$topology_user'@'%' IDENTIFIED BY '$topology_password';
+ALTER USER '$topology_user'@'%' IDENTIFIED BY '$topology_password';
+GRANT SUPER, PROCESS, REPLICATION SLAVE, REPLICATION CLIENT, RELOAD ON *.* TO '$topology_user'@'%';
+GRANT SELECT ON mysql.slave_master_info TO '$topology_user'@'%';
+GRANT DROP ON _pseudo_gtid_.* to '$topology_user'@'%';
 FLUSH PRIVILEGES;
 set SQL_LOG_BIN=on;
 EOF
@@ -158,10 +180,19 @@ change_master() {
   local master_host=$1
   local master_port=3306
 
+  local mysql_args=(-u "$MYSQL_ROOT_USER" -p"$MYSQL_ROOT_PASSWORD")
+  local sql_mode='' escaped_host escaped_user escaped_password
+  if [[ $master_host == *\\* || $MYSQL_ROOT_USER == *\\* || $MYSQL_ROOT_PASSWORD == *\\* ]]; then
+    sql_mode=$(mysql_session_sql_mode "${mysql_args[@]}") || exit $?
+  fi
+  mysql_escape_string_literal escaped_host "$master_host" "$sql_mode"
+  mysql_escape_string_literal escaped_user "$MYSQL_ROOT_USER" "$sql_mode"
+  mysql_escape_string_literal escaped_password "$MYSQL_ROOT_PASSWORD" "$sql_mode"
+
   mysql_note "Change master"
 
   if [[ "${MYSQL_MAJOR}" == "5.7" ]]; then
-    mysql -u "$MYSQL_ROOT_USER" -p"$MYSQL_ROOT_PASSWORD" << EOF
+    mysql "${mysql_args[@]}" << EOF
 SET GLOBAL READ_ONLY=1;
 SET GLOBAL SUPER_READ_ONLY=1;
 STOP SLAVE;
@@ -169,14 +200,14 @@ CHANGE MASTER TO
 MASTER_AUTO_POSITION=1,
 MASTER_CONNECT_RETRY=1,
 MASTER_RETRY_COUNT=86400,
-MASTER_HOST='$master_host',
+MASTER_HOST='$escaped_host',
 MASTER_PORT=$master_port,
-MASTER_USER='$MYSQL_ROOT_USER',
-MASTER_PASSWORD='$MYSQL_ROOT_PASSWORD';
+MASTER_USER='$escaped_user',
+MASTER_PASSWORD='$escaped_password';
 START SLAVE;
 EOF
   else
-    mysql -u "$MYSQL_ROOT_USER" -p"$MYSQL_ROOT_PASSWORD" << EOF
+    mysql "${mysql_args[@]}" << EOF
 SET GLOBAL READ_ONLY=1;
 SET GLOBAL SUPER_READ_ONLY=1;
 STOP SLAVE;
@@ -185,10 +216,10 @@ SOURCE_AUTO_POSITION=1,
 SOURCE_SSL=1,
 MASTER_CONNECT_RETRY=1,
 MASTER_RETRY_COUNT=86400,
-MASTER_HOST='$master_host',
+MASTER_HOST='$escaped_host',
 MASTER_PORT=$master_port,
-MASTER_USER='$MYSQL_ROOT_USER',
-MASTER_PASSWORD='$MYSQL_ROOT_PASSWORD';
+MASTER_USER='$escaped_user',
+MASTER_PASSWORD='$escaped_password';
 START SLAVE;
 EOF
   fi
