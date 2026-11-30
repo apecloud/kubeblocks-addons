@@ -58,7 +58,21 @@ spec:
         volumeMounts:
           - name: data
             mountPath: /var/lib/influxdb
+    - name: export
+      snapshotVolumes: false
+      actionSetName: influxdb-export
+      targetVolumes:
+        volumeMounts:
+          - name: data
+            mountPath: /var/lib/influxdb
     - name: selective
+      snapshotVolumes: false
+      actionSetName: influxdb-export-selective
+      targetVolumes:
+        volumeMounts:
+          - name: data
+            mountPath: /var/lib/influxdb
+    - name: export-selective
       snapshotVolumes: false
       actionSetName: influxdb-export-selective
       targetVolumes:
