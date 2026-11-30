@@ -1,21 +1,60 @@
 # shellcheck shell=bash
 
-Describe "InfluxDB cluster export deduplication and restore"
+Describe "InfluxDB cluster export deduplication, schema fidelity, and restore"
   setup() {
     test_dir=$(mktemp -d)
     scripts="${SHELLSPEC_CWD:?}/addons/influxdb/dataprotection"
+    mkdir -p "$test_dir/mock_meta" "$test_dir/repo"
 
-    # Mock influx CLI
+    # Default mock cluster state (target initially empty)
+    printf '0\n' > "$test_dir/mock_meta/fail_export"
+    printf '0\n' > "$test_dir/mock_meta/fail_import"
+    printf '0\n' > "$test_dir/mock_meta/fail_push"
+    printf '2\n' > "$test_dir/mock_meta/target_nodes"
+
+    # Provide GNU-compatible cp -al wrapper on macOS BSD hosts using hardlinks
+    cat > "$test_dir/cp" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+if [[ "${1:-}" == "-al" ]]; then
+  src="${2%/}"
+  dst="${3%/}"
+  if /bin/cp -al "$src" "$dst" 2>/dev/null; then
+    exit 0
+  fi
+  base=$(basename "$src")
+  target_root="$dst/$base"
+  mkdir -p "$target_root"
+  (
+    cd "$src"
+    find . -type d | while IFS= read -r d; do
+      mkdir -p "$target_root/${d#./}"
+    done
+    find . -type f | while IFS= read -r f; do
+      ln "$src/${f#./}" "$target_root/${f#./}"
+    done
+  )
+  exit 0
+fi
+exec /bin/cp "$@"
+MOCK
+
+    # Stateful mock influx CLI
     cat > "$test_dir/influx" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
+meta_dir="${MOCK_META_DIR:?}"
 query=""
+database=""
+format=""
 is_import=0
 import_path=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -execute) query="$2"; shift 2 ;;
+    -database) database="$2"; shift 2 ;;
+    -format) format="$2"; shift 2 ;;
     -import) is_import=1; shift ;;
     -path=*) import_path="${1#-path=}"; shift ;;
     *) shift ;;
@@ -23,17 +62,31 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ $is_import -eq 1 ]]; then
+  fail_mode=$(cat "$meta_dir/fail_import")
+  if [[ "$fail_mode" == "1" ]] || [[ "$fail_mode" == "on_db_b" && "$(gzip -dc "$import_path")" == *"CONTEXT-DATABASE:db_b"* ]]; then
+    echo "error writing batch: cache-max-memory-size exceeded" >&2
+    echo "Failed 5000 inserts"
+    exit 0
+  fi
+  gzip -dc "$import_path" > "$meta_dir/last_imported_content"
   printf '%s\n' "$import_path" >> "$DP_BACKUP_BASE_PATH/imported"
   exit 0
 fi
 
+printf '%s\n' "$query" >> "$meta_dir/queries.log"
+
 case "$query" in
   "SHOW SERVERS")
-    cat <<'EOF'
-name,id,http_addr,tcp_addr
-data_nodes,4,influxdb-cluster-data-0.local:8086,influxdb-cluster-data-0.local:8088
-data_nodes,5,influxdb-cluster-data-1.local:8086,influxdb-cluster-data-1.local:8088
-EOF
+    n=$(cat "$meta_dir/target_nodes")
+    echo "name,id,http_addr,tcp_addr"
+    if [[ "$n" == "2" ]]; then
+      echo "data_nodes,4,influxdb-cluster-data-0.local:8086,influxdb-cluster-data-0.local:8088"
+      echo "data_nodes,5,influxdb-cluster-data-1.local:8086,influxdb-cluster-data-1.local:8088"
+    else
+      for ((idx=1; idx<=n; idx++)); do
+        echo "data_nodes,$((idx + 3)),influxdb-cluster-data-$((idx - 1)).local:8086,influxdb-cluster-data-$((idx - 1)).local:8088"
+      done
+    fi
     ;;
   "SHOW SHARDS")
     cat <<'EOF'
@@ -41,22 +94,63 @@ name,id,database,retention_policy,shard_group,start_time,end_time,expiry_time,ow
 _internal,8,_internal,monitor,5,2026-11-14T00:00:00Z,2026-11-15T00:00:00Z,2026-11-22T00:00:00Z,4
 _internal,9,_internal,monitor,5,2026-11-14T00:00:00Z,2026-11-15T00:00:00Z,2026-11-22T00:00:00Z,5
 db_a,27,db_a,autogen,17,2026-11-16T00:00:00Z,2026-11-23T00:00:00Z,2026-11-23T00:00:00Z,"5,4"
+db_b,28,db_b,rp_30d,18,2026-11-16T00:00:00Z,2026-11-23T00:00:00Z,2026-12-16T00:00:00Z,"5,4"
 EOF
     ;;
   "SHOW DATABASES")
-    cat <<'EOF'
-name: databases
-name
-----
-_internal
-db_a
-EOF
+    echo "name: databases"
+    echo "name"
+    echo "----"
+    echo "_internal"
+    if [[ -f "$meta_dir/dbs" ]]; then
+      cat "$meta_dir/dbs"
+    else
+      echo "db_a"
+      echo "db_b"
+    fi
     ;;
   "SHOW RETENTION POLICIES")
-    cat <<'EOF'
+    if [[ -f "$meta_dir/rps_${database}" ]]; then
+      cat "$meta_dir/rps_${database}"
+    elif [[ "$database" == "db_b" ]]; then
+      cat <<'EOF'
+name,duration,shardGroupDuration,replicaN,default
+autogen,0s,168h0m0s,2,true
+rp_30d,720h0m0s,24h0m0s,2,false
+EOF
+    else
+      cat <<'EOF'
 name,duration,shardGroupDuration,replicaN,default
 autogen,0s,168h0m0s,2,true
 EOF
+    fi
+    ;;
+  "CREATE DATABASE "*)
+    if [[ "$query" =~ ^CREATE\ DATABASE\ \"([^\"]+)\"\ WITH\ DURATION\ ([^ ]+)\ REPLICATION\ ([0-9]+)((\ SHARD\ DURATION\ )([^ ]+))?\ NAME\ \"([^\"]+)\"$ ]]; then
+      db="${BASH_REMATCH[1]}"
+      dur="${BASH_REMATCH[2]}"
+      rep="${BASH_REMATCH[3]}"
+      sdur="${BASH_REMATCH[6]:-168h0m0s}"
+      rp="${BASH_REMATCH[7]}"
+      echo "$db" >> "$meta_dir/dbs"
+      printf 'name,duration,shardGroupDuration,replicaN,default\n%s,%s,%s,%s,true\n' "$rp" "$dur" "$sdur" "$rep" > "$meta_dir/rps_${db}"
+    else
+      echo "ERR: unexpected CREATE DATABASE syntax: $query" >&2
+      exit 1
+    fi
+    ;;
+  "CREATE RETENTION POLICY "*)
+    if [[ "$query" =~ ^CREATE\ RETENTION\ POLICY\ \"([^\"]+)\"\ ON\ \"([^\"]+)\"\ DURATION\ ([^ ]+)\ REPLICATION\ ([0-9]+)((\ SHARD\ DURATION\ )([^ ]+))?$ ]]; then
+      rp="${BASH_REMATCH[1]}"
+      db="${BASH_REMATCH[2]}"
+      dur="${BASH_REMATCH[3]}"
+      rep="${BASH_REMATCH[4]}"
+      sdur="${BASH_REMATCH[7]:-24h0m0s}"
+      printf '%s,%s,%s,%s,false\n' "$rp" "$dur" "$sdur" "$rep" >> "$meta_dir/rps_${db}"
+    else
+      echo "ERR: unexpected CREATE RETENTION POLICY syntax: $query" >&2
+      exit 1
+    fi
     ;;
   *)
     exit 0
@@ -64,28 +158,50 @@ EOF
 esac
 MOCK
 
-    # Mock influx_inspect
+    # Mock influx_inspect (writes standard header + DDL + DML to stdout '-out -')
     cat > "$test_dir/influx_inspect" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
+meta_dir="${MOCK_META_DIR:?}"
+if [[ "$(cat "$meta_dir/fail_export")" == "1" ]]; then
+  echo "simulated influx_inspect failure" >&2
+  exit 2
+fi
+
 out_file=""
 data_dir=""
 database=""
+retention=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -out) out_file="$2"; shift 2 ;;
     -datadir) data_dir="$2"; shift 2 ;;
     -database) database="$2"; shift 2 ;;
+    -retention) retention="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
 
-mkdir -p "$(dirname "$out_file")"
-# If data_dir has shard directories for this database, export data; otherwise export empty header
-if [[ -d "$data_dir/$database" && -n $(find "$data_dir/$database" -type d -name "27" 2>/dev/null) ]]; then
-  printf 'DATA_POINTS_FOR_%s\n' "$database" | gzip > "$out_file"
+rp_label="${retention:-autogen}"
+emit_stream() {
+  cat <<EOF
+# INFLUXDB EXPORT: 1677-09-21T00:12:43Z - 2262-04-11T23:47:16Z
+# DDL
+CREATE DATABASE "${database}" WITH NAME ${rp_label}
+# DML
+# CONTEXT-DATABASE:${database}
+# CONTEXT-RETENTION-POLICY:${rp_label}
+EOF
+  if [[ -d "$data_dir/$database" ]] && find "$data_dir/$database" -type f -name "*.tsm" 2>/dev/null | grep -q .; then
+    printf 'cpu,host=n1 val=1i 1700000000000000000\n'
+  fi
+}
+
+if [[ "$out_file" == "-" ]]; then
+  emit_stream
 else
-  printf '# INFLUXDB EXPORT\n# DDL\n# DML\n' | gzip > "$out_file"
+  mkdir -p "$(dirname "$out_file")"
+  emit_stream > "$out_file"
 fi
 MOCK
 
@@ -93,12 +209,17 @@ MOCK
     cat > "$test_dir/datasafed" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
+meta_dir="${MOCK_META_DIR:-}"
 case "$1" in
   push)
+    if [[ -n "$meta_dir" && -f "$meta_dir/fail_push" && "$(cat "$meta_dir/fail_push")" == "1" ]]; then
+      echo "simulated datasafed push failure" >&2
+      exit 3
+    fi
     dest="$DATASAFED_BACKEND_BASE_PATH/$3"
     mkdir -p "$(dirname "$dest")"
     if [[ -f "$2" ]]; then
-      cp "$2" "$dest"
+      /bin/cp "$2" "$dest"
     else
       cat > "$dest"
     fi
@@ -107,7 +228,7 @@ case "$1" in
     src="$DATASAFED_BACKEND_BASE_PATH/${2#/}"
     if [[ $# -ge 3 ]]; then
       mkdir -p "$(dirname "$3")"
-      cp "$src" "$3"
+      /bin/cp "$src" "$3"
     else
       cat "$src"
     fi
@@ -116,19 +237,23 @@ case "$1" in
     printf 'TotalSize: 2048\n'
     ;;
   list)
-    find "$DATASAFED_BACKEND_BASE_PATH" -type f | sed "s|^$DATASAFED_BACKEND_BASE_PATH/||"
+    find "$DATASAFED_BACKEND_BASE_PATH" -type f | sed "s|^$DATASAFED_BACKEND_BASE_PATH/||" | sort
     ;;
 esac
 MOCK
-    chmod +x "$test_dir/influx" "$test_dir/influx_inspect" "$test_dir/datasafed"
+    chmod +x "$test_dir/cp" "$test_dir/influx" "$test_dir/influx_inspect" "$test_dir/datasafed"
 
     # Prepare mock local shard data for both nodes
     data_dir_0="$test_dir/data_node_0"
     data_dir_1="$test_dir/data_node_1"
     mkdir -p "$data_dir_0/data/db_a/autogen/27" "$data_dir_0/wal/db_a/autogen/27"
     mkdir -p "$data_dir_1/data/db_a/autogen/27" "$data_dir_1/wal/db_a/autogen/27"
+    mkdir -p "$data_dir_0/data/db_b/rp_30d/28" "$data_dir_0/wal/db_b/rp_30d/28"
+    mkdir -p "$data_dir_1/data/db_b/rp_30d/28" "$data_dir_1/wal/db_b/rp_30d/28"
     echo "tsm_data_0" > "$data_dir_0/data/db_a/autogen/27/00001.tsm"
     echo "tsm_data_1" > "$data_dir_1/data/db_a/autogen/27/00001.tsm"
+    echo "tsm_data_b0" > "$data_dir_0/data/db_b/rp_30d/28/00001.tsm"
+    echo "tsm_data_b1" > "$data_dir_1/data/db_b/rp_30d/28/00001.tsm"
   }
 
   cleanup() {
@@ -138,101 +263,288 @@ MOCK
   BeforeEach 'setup'
   AfterEach 'cleanup'
 
-  It "deduplicates replica shards by exporting from min-owner node only"
-    # Run backup on Node 0 (target pod: influxdb-cluster-data-0 -> Node ID 4)
+  It "deduplicates shards, strips DDL streamingly, skips empty replica exports, and writes schema.tsv"
     cat "$scripts/cluster-common.sh" "$scripts/selection.sh" "$scripts/cluster-backup.sh" | env \
-      PATH="$test_dir:$PATH" DP_DATASAFED_BIN_PATH="$test_dir" \
+      PATH="$test_dir:$PATH" DP_DATASAFED_BIN_PATH="$test_dir" MOCK_META_DIR="$test_dir/mock_meta" \
       DATA_DIR="$data_dir_0" DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
       DP_BACKUP_BASE_PATH="$test_dir/repo/influxdb-cluster-data-0" \
       DP_BACKUP_INFO_FILE="$test_dir/info_0" \
       DP_TARGET_POD_NAME="influxdb-cluster-data-0" \
       bash
 
-    # Run backup on Node 1 (target pod: influxdb-cluster-data-1 -> Node ID 5)
     cat "$scripts/cluster-common.sh" "$scripts/selection.sh" "$scripts/cluster-backup.sh" | env \
-      PATH="$test_dir:$PATH" DP_DATASAFED_BIN_PATH="$test_dir" \
+      PATH="$test_dir:$PATH" DP_DATASAFED_BIN_PATH="$test_dir" MOCK_META_DIR="$test_dir/mock_meta" \
       DATA_DIR="$data_dir_1" DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
       DP_BACKUP_BASE_PATH="$test_dir/repo/influxdb-cluster-data-1" \
       DP_BACKUP_INFO_FILE="$test_dir/info_1" \
       DP_TARGET_POD_NAME="influxdb-cluster-data-1" \
       bash
 
-    # Node 0 (primary min-owner=4) should export actual data
+    # Node 0 exports pure-DML archive starting with '# DML'
     node0_out="$test_dir/repo/influxdb-cluster-data-0/db_a/db.lp.gz"
     The file "$node0_out" should be exist
-    The contents of file <(gzip -dc "$node0_out") should eq "DATA_POINTS_FOR_db_a"
+    The line 1 of contents of file <(gzip -dc "$node0_out") should eq "# DML"
+    The contents of file <(gzip -dc "$node0_out") should include "# CONTEXT-DATABASE:db_a"
+    The contents of file <(gzip -dc "$node0_out") should not include "# DDL"
+    The contents of file <(gzip -dc "$node0_out") should not include "CREATE DATABASE"
 
-    # Node 1 (replica owner=5) should skip data export and generate empty header archive
-    node1_out="$test_dir/repo/influxdb-cluster-data-1/db_a/db.lp.gz"
-    The file "$node1_out" should be exist
-    The contents of file <(gzip -dc "$node1_out") should eq "$(printf '# INFLUXDB EXPORT\n# DDL\n# DML')"
+    # Both nodes upload schema.tsv with real RP metadata
+    The file "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv" should be exist
+    The contents of file "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv" should include "$(printf 'db_b\trp_30d\t720h0m0s\t24h0m0s\t2\tfalse')"
 
-    # Staging directories should be completely cleaned up on both nodes
-    # shellcheck disable=SC2034
+    # Node 1 owns no primary shards so skips db_a/db.lp.gz and uploads export_empty.lp.gz
+    The file "$test_dir/repo/influxdb-cluster-data-1/db_a/db.lp.gz" should not be exist
+    The file "$test_dir/repo/influxdb-cluster-data-1/export_empty.lp.gz" should be exist
+
+    # Staging directories cleaned up
     staging_0=$(find "$data_dir_0" -maxdepth 1 -name ".stage_export_*" 2>/dev/null)
-    # shellcheck disable=SC2034
     staging_1=$(find "$data_dir_1" -maxdepth 1 -name ".stage_export_*" 2>/dev/null)
     The variable staging_0 should be blank
     The variable staging_1 should be blank
   End
 
-  It "restores across multi-pod cluster backup directory layout"
-    # Pre-populate multi-pod backup directory
-    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_a" "$test_dir/repo/influxdb-cluster-data-1/db_a"
-    printf 'CREATE DATABASE db_a\nDATA_FROM_POD_0\n' | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_a/db.lp.gz"
-    printf '# INFLUXDB EXPORT\n# DDL\n# DML\n' | gzip > "$test_dir/repo/influxdb-cluster-data-1/db_a/db.lp.gz"
-
-    # Run cluster restore
-    cat "$scripts/cluster-common.sh" "$scripts/selection.sh" "$scripts/cluster-restore.sh" | env \
-      PATH="$test_dir:$PATH" DP_DATASAFED_BIN_PATH="$test_dir" \
-      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
-      DP_BACKUP_BASE_PATH="$test_dir/repo/influxdb-cluster-data-0" \
-      DP_TARGET_RELATIVE_PATH="influxdb-cluster-data-0" \
-      bash
-
-    The file "$test_dir/repo/influxdb-cluster-data-0/imported" should be exist
-    The lines of contents of file "$test_dir/repo/influxdb-cluster-data-0/imported" should eq 2
+  It "propagates influx_inspect failure through export pipe"
+    printf '1\n' > "$test_dir/mock_meta/fail_export"
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-backup.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DATA_DIR='$data_dir_0' DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_BACKUP_INFO_FILE='$test_dir/info_0' \
+      DP_TARGET_POD_NAME='influxdb-cluster-data-0' \
+      bash"
+    The status should be failure
+    The output should include "Checking cluster shard distribution"
+    The stderr should include "simulated influx_inspect failure"
+    The file "$test_dir/info_0.exit" should be exist
   End
 
-  It "exports and restores selective retention policies with deduplication"
-    # Run selective backup on Node 0 (primary min-owner=4)
-    cat "$scripts/cluster-common.sh" "$scripts/selection.sh" "$scripts/cluster-backup.sh" | env \
-      PATH="$test_dir:$PATH" DP_DATASAFED_BIN_PATH="$test_dir" \
-      DATA_DIR="$data_dir_0" DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
-      DP_BACKUP_BASE_PATH="$test_dir/repo/influxdb-cluster-data-0" \
-      DP_BACKUP_INFO_FILE="$test_dir/info_0" \
-      DP_TARGET_POD_NAME="influxdb-cluster-data-0" \
-      selection='"db_a"/"autogen"' \
-      bash
+  It "propagates datasafed push failure during streaming backup"
+    printf '1\n' > "$test_dir/mock_meta/fail_push"
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-backup.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DATA_DIR='$data_dir_0' DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_BACKUP_INFO_FILE='$test_dir/info_0' \
+      DP_TARGET_POD_NAME='influxdb-cluster-data-0' \
+      bash"
+    The status should be failure
+    The output should include "Streaming export to"
+    The stderr should include "simulated datasafed push failure"
+    The file "$test_dir/info_0.exit" should be exist
+  End
 
-    # Run selective backup on Node 1 (replica owner=5)
-    cat "$scripts/cluster-common.sh" "$scripts/selection.sh" "$scripts/cluster-backup.sh" | env \
-      PATH="$test_dir:$PATH" DP_DATASAFED_BIN_PATH="$test_dir" \
-      DATA_DIR="$data_dir_1" DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
-      DP_BACKUP_BASE_PATH="$test_dir/repo/influxdb-cluster-data-1" \
-      DP_BACKUP_INFO_FILE="$test_dir/info_1" \
-      DP_TARGET_POD_NAME="influxdb-cluster-data-1" \
-      selection='"db_a"/"autogen"' \
-      bash
+  It "pre-creates schema (default RP first, then secondary RPs) and clamps replicaN to target nodeN"
+    # Prepare multi-pod backup with replicaN=3 while target has only 2 data_nodes
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d" "$test_dir/repo/influxdb-cluster-data-1/db_b"
+    printf 'db_b\tautogen\t0s\t168h0m0s\t3\ttrue\ndb_b\trp_30d\t720h0m0s\t24h0m0s\t3\tfalse\n' \
+      > "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv"
+    cp "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv" "$test_dir/repo/influxdb-cluster-data-1/db_b/schema.tsv"
+    printf '# DML\n# CONTEXT-DATABASE:db_b\n# CONTEXT-RETENTION-POLICY:rp_30d\ncpu val=1i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d/data.lp.gz"
 
-    # Verify selective archive layout and deduplication
-    node0_sel="$test_dir/repo/influxdb-cluster-data-0/db_a/rp/autogen/data.lp.gz"
-    node1_sel="$test_dir/repo/influxdb-cluster-data-1/db_a/rp/autogen/data.lp.gz"
-    The file "$node0_sel" should be exist
-    The file "$node1_sel" should be exist
-    The contents of file <(gzip -dc "$node0_sel") should eq "DATA_POINTS_FOR_db_a"
-    The contents of file <(gzip -dc "$node1_sel") should eq "$(printf '# INFLUXDB EXPORT\n# DDL\n# DML')"
+    # Empty target databases initially
+    : > "$test_dir/mock_meta/dbs"
 
-    # Run selective restore
     cat "$scripts/cluster-common.sh" "$scripts/selection.sh" "$scripts/cluster-restore.sh" | env \
-      PATH="$test_dir:$PATH" DP_DATASAFED_BIN_PATH="$test_dir" \
+      PATH="$test_dir:$PATH" DP_DATASAFED_BIN_PATH="$test_dir" MOCK_META_DIR="$test_dir/mock_meta" \
       DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
       DP_BACKUP_BASE_PATH="$test_dir/repo/influxdb-cluster-data-0" \
       DP_TARGET_RELATIVE_PATH="influxdb-cluster-data-0" \
-      selection='"db_a"/"autogen"' \
-      bash
+      selection='"db_b"/"rp_30d"' \
+      bash 2>"$test_dir/restore.err"
 
+    # Clamped replicaN=2 (not 3), created default RP autogen first, then rp_30d
+    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE DATABASE "db_b" WITH DURATION 0s REPLICATION 2 SHARD DURATION 168h0m0s NAME "autogen"'
+    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE RETENTION POLICY "rp_30d" ON "db_b" DURATION 720h0m0s REPLICATION 2 SHARD DURATION 24h0m0s'
+    The contents of file "$test_dir/restore.err" should include "Clamping replication factor for db_b.rp_30d from 3 to target node count 2"
+    The contents of file "$test_dir/repo/influxdb-cluster-data-0/imported" should include "/downloads/0.lp.gz"
+    The line 1 of contents of file "$test_dir/mock_meta/last_imported_content" should eq "# DML"
+  End
+
+  It "aborts restore when existing target database has conflicting retention policy attributes"
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d"
+    printf 'db_b\tautogen\t0s\t168h0m0s\t2\ttrue\ndb_b\trp_30d\t720h0m0s\t24h0m0s\t2\tfalse\n' \
+      > "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv"
+    printf '# DML\n# CONTEXT-DATABASE:db_b\n# CONTEXT-RETENTION-POLICY:rp_30d\ncpu val=1i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d/data.lp.gz"
+
+    # Target already has db_b with conflicting rp_30d duration (24h0m0s instead of 720h0m0s)
+    printf 'db_b\n' > "$test_dir/mock_meta/dbs"
+    cat <<'EOF' > "$test_dir/mock_meta/rps_db_b"
+name,duration,shardGroupDuration,replicaN,default
+autogen,0s,168h0m0s,2,true
+rp_30d,24h0m0s,24h0m0s,2,false
+EOF
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      bash"
+    The status should be failure
+    The output should include "Checking retention policies"
+    The stderr should include "Retention policy conflict on existing database"
+    The file "$test_dir/repo/influxdb-cluster-data-0/imported" should not be exist
+  End
+
+  It "fails loudly when influx -import reports Failed inserts even with zero exit"
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_a"
+    printf 'db_a\tautogen\t0s\t168h0m0s\t2\ttrue\n' > "$test_dir/repo/influxdb-cluster-data-0/db_a/schema.tsv"
+    printf '# DML\n# CONTEXT-DATABASE:db_a\n# CONTEXT-RETENTION-POLICY:autogen\ncpu val=1i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_a/db.lp.gz"
+    : > "$test_dir/mock_meta/dbs"
+    printf '1\n' > "$test_dir/mock_meta/fail_import"
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      bash"
+    The status should be failure
+    The output should include "Failed 5000 inserts"
+    The stderr should include "ERROR: Import failed"
+  End
+
+  It "fails fast when schema.tsv metadata is missing"
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_a"
+    printf '# DML\ncpu val=1i 1700000000000000000\n' | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_a/db.lp.gz"
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      bash"
+    The status should be failure
+    The output should include "Starting InfluxDB cluster restore"
+    The stderr should include "No schema.tsv metadata found in backup"
+  End
+
+  It "prints structured succeeded, failed, and pending summary on partial import failure"
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_a" \
+             "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d" \
+             "$test_dir/repo/influxdb-cluster-data-0/db_c"
+    printf 'db_a\tautogen\t0s\t168h0m0s\t2\ttrue\n' > "$test_dir/repo/influxdb-cluster-data-0/db_a/schema.tsv"
+    printf 'db_b\tautogen\t0s\t168h0m0s\t2\ttrue\ndb_b\trp_30d\t720h0m0s\t24h0m0s\t2\tfalse\n' > "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv"
+    printf 'db_c\tautogen\t0s\t168h0m0s\t2\ttrue\n' > "$test_dir/repo/influxdb-cluster-data-0/db_c/schema.tsv"
+
+    printf '# DML\n# CONTEXT-DATABASE:db_a\n# CONTEXT-RETENTION-POLICY:autogen\ncpu val=1i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_a/db.lp.gz"
+    printf '# DML\n# CONTEXT-DATABASE:db_b\n# CONTEXT-RETENTION-POLICY:rp_30d\ncpu val=2i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d/data.lp.gz"
+    printf '# DML\n# CONTEXT-DATABASE:db_c\n# CONTEXT-RETENTION-POLICY:autogen\ncpu val=3i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_c/db.lp.gz"
+
+    : > "$test_dir/mock_meta/dbs"
+    printf 'on_db_b\n' > "$test_dir/mock_meta/fail_import"
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      bash"
+    The status should be failure
+    The output should include "Failed 5000 inserts"
+    The stderr should include "=== RESTORE SUMMARY (STATUS=FAILED) ==="
+    The stderr should include "SUCCEEDED_COUNT=1 FAILED_COUNT=1 PENDING_COUNT=1"
+    The stderr should include 'SUCCEEDED: influxdb-cluster-data-0/db_a/db.lp.gz [db="db_a"]'
+    The stderr should include 'FAILED: influxdb-cluster-data-0/db_b/rp/rp_30d/data.lp.gz [db="db_b" rp="rp_30d"]'
+    The stderr should include 'PENDING: influxdb-cluster-data-0/db_c/db.lp.gz [db="db_c"]'
+    The stderr should include 'RETRY_SELECTION="db_b"/"rp_30d","db_c"'
+  End
+
+  It "preserves existing target retention policies when existing_db_policy is keep"
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d"
+    printf 'db_b\tautogen\t0s\t168h0m0s\t2\ttrue\ndb_b\trp_30d\t720h0m0s\t24h0m0s\t2\tfalse\n' \
+      > "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv"
+    printf '# DML\n# CONTEXT-DATABASE:db_b\n# CONTEXT-RETENTION-POLICY:rp_30d\ncpu val=1i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d/data.lp.gz"
+
+    printf 'db_b\n' > "$test_dir/mock_meta/dbs"
+    cat <<'EOF' > "$test_dir/mock_meta/rps_db_b"
+name,duration,shardGroupDuration,replicaN,default
+autogen,0s,168h0m0s,2,true
+rp_30d,24h0m0s,24h0m0s,1,false
+EOF
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      existing_db_policy=keep \
+      bash"
+    The status should be success
+    The output should include "Keeping existing retention policy"
+    The output should include "=== RESTORE SUMMARY (STATUS=COMPLETED) ==="
     The file "$test_dir/repo/influxdb-cluster-data-0/imported" should be exist
-    The lines of contents of file "$test_dir/repo/influxdb-cluster-data-0/imported" should eq 2
+  End
+
+  It "rejects unsupported existing_db_policy values"
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      existing_db_policy=replace \
+      bash"
+    The status should be failure
+    The output should include "Starting InfluxDB cluster restore"
+    The stderr should include "Invalid existing_db_policy value"
+  End
+
+  It "continues importing remaining databases when continue_on_error is true"
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_a" \
+             "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d" \
+             "$test_dir/repo/influxdb-cluster-data-0/db_c"
+    printf 'db_a\tautogen\t0s\t168h0m0s\t2\ttrue\n' > "$test_dir/repo/influxdb-cluster-data-0/db_a/schema.tsv"
+    printf 'db_b\tautogen\t0s\t168h0m0s\t2\ttrue\ndb_b\trp_30d\t720h0m0s\t24h0m0s\t2\tfalse\n' > "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv"
+    printf 'db_c\tautogen\t0s\t168h0m0s\t2\ttrue\n' > "$test_dir/repo/influxdb-cluster-data-0/db_c/schema.tsv"
+
+    printf '# DML\n# CONTEXT-DATABASE:db_a\n# CONTEXT-RETENTION-POLICY:autogen\ncpu val=1i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_a/db.lp.gz"
+    printf '# DML\n# CONTEXT-DATABASE:db_b\n# CONTEXT-RETENTION-POLICY:rp_30d\ncpu val=2i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d/data.lp.gz"
+    printf '# DML\n# CONTEXT-DATABASE:db_c\n# CONTEXT-RETENTION-POLICY:autogen\ncpu val=3i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_c/db.lp.gz"
+
+    : > "$test_dir/mock_meta/dbs"
+    printf 'on_db_b\n' > "$test_dir/mock_meta/fail_import"
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      continue_on_error=true \
+      bash"
+    The status should be failure
+    The output should include "Failed 5000 inserts"
+    The stderr should include "SUCCEEDED_COUNT=2 FAILED_COUNT=1 PENDING_COUNT=0"
+    The stderr should include 'SUCCEEDED: influxdb-cluster-data-0/db_a/db.lp.gz [db="db_a"]'
+    The stderr should include 'SUCCEEDED: influxdb-cluster-data-0/db_c/db.lp.gz [db="db_c"]'
+    The stderr should include 'FAILED: influxdb-cluster-data-0/db_b/rp/rp_30d/data.lp.gz [db="db_b" rp="rp_30d"]'
+    The stderr should include 'RETRY_SELECTION="db_b"/"rp_30d"'
+  End
+
+  It "overrides replication factor when replication parameter is set"
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_a"
+    printf 'db_a\tautogen\t0s\t168h0m0s\t2\ttrue\n' > "$test_dir/repo/influxdb-cluster-data-0/db_a/schema.tsv"
+    printf '# DML\n# CONTEXT-DATABASE:db_a\n# CONTEXT-RETENTION-POLICY:autogen\ncpu val=1i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_a/db.lp.gz"
+    : > "$test_dir/mock_meta/dbs"
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      replication=1 \
+      bash"
+    The status should be success
+    The output should include "replication=1"
+    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE DATABASE "db_a" WITH DURATION 0s REPLICATION 1 SHARD DURATION 168h0m0s NAME "autogen"'
   End
 End

@@ -13,6 +13,7 @@ NAMESPACE="${NAMESPACE:-kubeblocks-cloud-ns}"
 TIMEOUT="${TIMEOUT:-300}"
 STANDALONE_CLUSTER="${STANDALONE_CLUSTER:-e2e-influxdb-standalone}"
 CLUSTER_CLUSTER="${CLUSTER_CLUSTER:-e2e-influxdb-cluster}"
+CHART_VERSION="${CHART_VERSION:-1.0.4}"
 CLEANUP="${CLEANUP:-true}"
 
 echo "=========================================================="
@@ -134,7 +135,7 @@ spec:
   terminationPolicy: WipeOut
   componentSpecs:
     - name: influxdb
-      componentDef: influxdb-1.0.7
+      componentDef: influxdb-${CHART_VERSION}
       serviceVersion: 2.7.11
       replicas: 1
       resources:
@@ -165,7 +166,7 @@ spec:
   terminationPolicy: WipeOut
   componentSpecs:
     - name: influxdb-meta
-      componentDef: influxdb-meta-1.0.7
+      componentDef: influxdb-meta-${CHART_VERSION}
       serviceVersion: 1.8.10
       replicas: 3
       resources:
@@ -177,7 +178,7 @@ spec:
             accessModes: [ReadWriteOnce]
             resources: { requests: { storage: 2Gi } }
     - name: influxdb-data
-      componentDef: influxdb-data-1.0.7
+      componentDef: influxdb-data-${CHART_VERSION}
       serviceVersion: 1.8.10
       replicas: 2
       resources:
@@ -444,12 +445,19 @@ EOF
   count_alpha=$(k exec "${pod}" -c influxdb-data -- influx -username admin -password "${pass}" -database e2e_alpha -format csv -execute "SELECT count(val) FROM sensor" | tail -n 1 | cut -d',' -f3)
   local count_beta
   count_beta=$(k exec "${pod}" -c influxdb-data -- influx -username admin -password "${pass}" -database e2e_beta -format csv -execute 'SELECT count(bytes) FROM "two_hours".network' | tail -n 1 | cut -d',' -f3)
+  local beta_rps
+  beta_rps=$(k exec "${pod}" -c influxdb-data -- influx -username admin -password "${pass}" -database e2e_beta -format csv -execute 'SHOW RETENTION POLICIES')
 
   if [[ "$count_alpha" != "20" || "$count_beta" != "20" ]]; then
     echo "ERROR: Auto-discovery restore mismatch! alpha=$count_alpha, beta=$count_beta" >&2
     return 1
   fi
-  echo "  Auto-discovery restore passed (e2e_alpha=20, e2e_beta=20)."
+  if ! echo "$beta_rps" | grep -q '^autogen,0s,168h0m0s,.*,true$' || ! echo "$beta_rps" | grep -q '^two_hours,2h0m0s,1h0m0s,2,false$'; then
+    echo "ERROR: Restored retention policies mismatch on e2e_beta! Got:" >&2
+    echo "$beta_rps" >&2
+    return 1
+  fi
+  echo "  Auto-discovery restore passed (e2e_alpha=20, e2e_beta=20, RP metadata preserved)."
 
   echo "5. Testing legacy compatibility aliases (export & export-selective)..."
   local legacy_exp="e2e-cluster-legacy-exp-$(date +%s)"
