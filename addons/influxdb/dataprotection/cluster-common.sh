@@ -110,8 +110,3 @@ write_schema_tsv_from_csv() {
   done < <(parse_rp_csv_records < "$csv_file")
   [[ $count -gt 0 ]]
 }
-
-# Portable filesystem device ID for same-mount hardlink checks (Linux stat -c, macOS stat -f).
-get_fs_device_id() {
-  stat -c '%d' "$1" 2>/dev/null || stat -f '%d' "$1" 2>/dev/null || echo "unknown"
-}

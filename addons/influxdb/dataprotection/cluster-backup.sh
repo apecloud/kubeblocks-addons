@@ -14,10 +14,7 @@ mkdir -p "${export_dir}" "${uploaded_dir}"
 
 cleanup_stage_dirs() {
   local status=$?
-  local d
-  for d in "${data_dir}" "$(dirname "${source_data_root}")" "$(dirname "${source_wal_root}")"; do
-    rm -rf "${d}"/.stage_export_* 2>/dev/null || true
-  done
+  rm -rf "${data_dir}"/.stage_export_* 2>/dev/null || true
   cleanup "$status"
 }
 trap cleanup_stage_dirs EXIT INT TERM
@@ -169,7 +166,6 @@ else
 fi
 
 if (( ${#jobs[@]} )); then
-  export -f get_fs_device_id
   # Keep all trailing args nonempty, even for a whole-database export.
   # shellcheck disable=SC2016
   printf '%s\0' "${jobs[@]}" | xargs -0 -r -n 4 -P "$parallel_jobs" bash -c '
@@ -185,9 +181,8 @@ if (( ${#jobs[@]} )); then
     marker_file="$9"
 
     stage_data_base=""
-    stage_wal_base=""
     cleanup_worker() {
-      rm -rf "${stage_data_base:-}" "${stage_wal_base:-}" 2>/dev/null || true
+      rm -rf "${stage_data_base:-}" 2>/dev/null || true
     }
     trap cleanup_worker EXIT INT TERM
 
@@ -226,26 +221,9 @@ if (( ${#jobs[@]} )); then
     }
 
     if [[ "$dedup_enabled" == "true" && -f "$assigned_file" ]]; then
-      data_dev=$(get_fs_device_id "$source_data_root")
-      wal_dev=$(get_fs_device_id "$source_wal_root")
-
-      if [[ "$data_dev" == "$wal_dev" && -d "$data_dir" && "$(get_fs_device_id "$data_dir")" == "$data_dev" ]]; then
-        stage_data_base=$(mktemp -d "${data_dir}/.stage_export_XXXXXX")
-        stage_data_dir="${stage_data_base}/data"
-        stage_wal_dir="${stage_data_base}/wal"
-      else
-        data_stage_parent=$(dirname "${source_data_root}")
-        wal_stage_parent=$(dirname "${source_wal_root}")
-        if [[ "$(get_fs_device_id "$data_stage_parent")" != "$data_dev" || "$(get_fs_device_id "$wal_stage_parent")" != "$wal_dev" ]]; then
-          printf "Stage parent directory must reside on the same filesystem as source data/wal dirs (%s, %s)\n" \
-            "$source_data_root" "$source_wal_root" >&2
-          exit 1
-        fi
-        stage_data_base=$(mktemp -d "${data_stage_parent}/.stage_export_data_XXXXXX")
-        stage_wal_base=$(mktemp -d "${wal_stage_parent}/.stage_export_wal_XXXXXX")
-        stage_data_dir="${stage_data_base}"
-        stage_wal_dir="${stage_wal_base}"
-      fi
+      stage_data_base=$(mktemp -d "${data_dir}/.stage_export_XXXXXX")
+      stage_data_dir="${stage_data_base}/data"
+      stage_wal_dir="${stage_data_base}/wal"
       mkdir -p "${stage_data_dir}/${database}" "${stage_wal_dir}/${database}"
 
       matched_shards=0
