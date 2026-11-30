@@ -60,7 +60,17 @@ if [[ "${INFLUX_EXPORT_DEDUP:-true}" != "false" ]]; then
     servers_csv=$(influx_query -format csv -execute "SHOW SERVERS" 2>/dev/null || true)
     if [[ "$servers_csv" =~ "data_nodes" ]]; then
       my_node_id=$(echo "$servers_csv" | awk -F',' -v p="$target_pod" '
-        $1 == "data_nodes" && ($3 ~ p || $4 ~ p) {
+        function addr_matches_pod(addr, pod,    host, first_label) {
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", addr)
+          sub(/\r$/, "", addr)
+          sub(/^[a-zA-Z0-9+.-]+:\/\//, "", addr)
+          host = addr
+          sub(/:[0-9]+$/, "", host)
+          first_label = host
+          sub(/\..*$/, "", first_label)
+          return (host == pod || first_label == pod)
+        }
+        $1 == "data_nodes" && (addr_matches_pod($3, p) || addr_matches_pod($4, p)) {
           if ($2 ~ /^[0-9]+$/) {
             print $2
             exit
