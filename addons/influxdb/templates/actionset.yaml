@@ -38,6 +38,29 @@ metadata:
     {{- include "influxdb.labels" . | nindent 4 }}
 spec:
   backupType: Full
+  parametersSchema:
+    openAPIV3Schema:
+      type: object
+      properties:
+        selection:
+          type: string
+          minLength: 1
+          description: 'Optional comma-separated database or retention policy paths for restore, e.g. "db1","db2"/"30d". Defaults to restoring all entries in the backup.'
+        replication:
+          type: integer
+          minimum: 1
+          description: 'Optional target replication factor override for restore (clamped to target data node count).'
+        existing_db_policy:
+          type: string
+          enum:
+            - merge_strict
+            - keep
+          default: merge_strict
+          description: 'Policy when a target database already exists during restore: "merge_strict" requires matching retention policy attributes; "keep" preserves existing target retention policies and creates only missing ones.'
+        continue_on_error:
+          type: boolean
+          default: false
+          description: 'Whether to continue restoring remaining archives when one archive import fails before failing the restore job.'
   backup:
     backupData:
       image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.influxdbData.repository }}:{{ .Values.image.influxdbData.tag | default "1.8.10-c1.1.2-data" }}
@@ -54,6 +77,11 @@ spec:
           {{- .Files.Get "dataprotection/selection.sh" | nindent 10 }}
           {{- .Files.Get "dataprotection/cluster-backup.sh" | nindent 10 }}
   restore:
+    withParameters:
+      - selection
+      - replication
+      - existing_db_policy
+      - continue_on_error
     postReady:
       - job:
           image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.influxdbData.repository }}:{{ .Values.image.influxdbData.tag | default "1.8.10-c1.1.2-data" }}
