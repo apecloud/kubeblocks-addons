@@ -2,21 +2,43 @@
 
 : "${DP_BACKUP_INFO_FILE:?}"
 data_dir="${DATA_DIR:-/var/lib/influxdb}"
+source_data_root="${SOURCE_DATA_DIR:-${data_dir}/data}"
+source_wal_root="${SOURCE_WAL_DIR:-${data_dir}/wal}"
 export_dir="${work_dir}/exports"
+uploaded_dir="${work_dir}/uploaded"
 parallel_jobs="${BACKUP_CONCURRENCY:-${DP_BACKUP_PARALLELISM:-4}}"
 dedup_enabled=false
 assigned_shards_file="${work_dir}/assigned_shards.txt"
 
-mkdir -p "${export_dir}"
+mkdir -p "${export_dir}" "${uploaded_dir}"
 
 cleanup_stage_dirs() {
-  rm -rf "${data_dir}"/.stage_export_* 2>/dev/null || true
-  cleanup
+  local status=$?
+  local d
+  for d in "${data_dir}" "$(dirname "${source_data_root}")" "$(dirname "${source_wal_root}")"; do
+    rm -rf "${d}"/.stage_export_* 2>/dev/null || true
+  done
+  cleanup "$status"
 }
-trap cleanup_stage_dirs EXIT
+trap cleanup_stage_dirs EXIT INT TERM
 
-influx_query() {
-  influx -host "$INFLUX_HOST" -port "$INFLUX_PORT" -username "$INFLUX_USER" -password "$INFLUX_PASSWORD" "$@"
+collect_db_schema() {
+  local database=$1
+  local database_key=$2
+  local policy_cache_file="${work_dir}/policy_${database_key}"
+  local schema_dir="${export_dir}/${database_key}"
+  local schema_file="${schema_dir}/schema.tsv"
+
+  if [[ ! -f "$policy_cache_file" ]]; then
+    influx_query -database "$database" -format csv -execute 'SHOW RETENTION POLICIES' > "$policy_cache_file"
+  fi
+  if [[ ! -f "$schema_file" ]]; then
+    mkdir -p "$schema_dir"
+    if ! write_schema_tsv_from_csv "$database" "$policy_cache_file" "$schema_file"; then
+      printf 'Failed to collect retention policies for database %q\n' "$database" >&2
+      exit 1
+    fi
+  fi
 }
 
 echo "Starting InfluxDB cluster data export on $(hostname)..."
@@ -82,6 +104,7 @@ if [[ "${INFLUX_EXPORT_DEDUP:-true}" != "false" ]]; then
 fi
 
 jobs=()
+job_idx=0
 if [[ -n "${selection:-}" ]]; then
   parse_selection "${selection:-}" 1 || { echo "Invalid or empty InfluxDB DB/RP selection" >&2; exit 1; }
   declare -A whole_databases=()
@@ -107,13 +130,10 @@ if [[ -n "${selection:-}" ]]; then
     if [[ -n "${exported[$key]:-}" ]]; then
       continue
     fi
-    # Check the metadata once per DB. An existing RP can have no local shards.
-    policy_cache_file="${work_dir}/policy_${database_key}"
-    if [[ ! -f "$policy_cache_file" ]]; then
-      influx_query -database "$database" -format csv -execute 'SHOW RETENTION POLICIES' > "$policy_cache_file"
-    fi
+    # Check and collect metadata once per DB. An existing RP can have no local shards.
+    collect_db_schema "$database" "$database_key"
     if [[ -n "$retention" ]]; then
-      policies=$(cat "$policy_cache_file")
+      policies=$(cat "${work_dir}/policy_${database_key}")
       # The RP name is the first CSV field, quoted when it contains a comma or newline.
       if [[ "$policies" != *$'\n'"\"$retention\","* ]] &&
         [[ "$retention" == *[,$'\r\n']* || "$policies" != *$'\n'"$retention,"* ]]; then
@@ -122,126 +142,194 @@ if [[ -n "${selection:-}" ]]; then
       fi
     fi
     exported["$key"]=1
-    mkdir -p "$export_dir/${key%/*}"
-    jobs+=("$database" "rp:$retention" "$export_dir/$key")
+    jobs+=("$database" "rp:$retention" "$key" "${uploaded_dir}/${job_idx}")
+    job_idx=$((job_idx + 1))
   done
 else
   db_source=$(influx_query -execute 'SHOW DATABASES' | tail -n +4)
   while IFS= read -r database; do
     if [[ -n "$database" && "$database" != _internal ]]; then
+      database_key=$(encode_archive_name "$database")
+      collect_db_schema "$database" "$database_key"
       key=$(cluster_archive_path "$database")
-      mkdir -p "$export_dir/${key%/*}"
-      jobs+=("$database" "rp:" "$export_dir/$key")
+      jobs+=("$database" "rp:" "$key" "${uploaded_dir}/${job_idx}")
+      job_idx=$((job_idx + 1))
     fi
   done <<< "$db_source"
 fi
 
 if (( ${#jobs[@]} )); then
-  # Keep all three xargs fields nonempty, even for a whole-database export.
+  export -f get_fs_device_id
+  # Keep all trailing args nonempty, even for a whole-database export.
   # shellcheck disable=SC2016
-  printf '%s\0' "${jobs[@]}" | xargs -0 -r -n 3 -P "$parallel_jobs" bash -c '
+  printf '%s\0' "${jobs[@]}" | xargs -0 -r -n 4 -P "$parallel_jobs" bash -c '
+    set -euo pipefail
     data_dir="$1"
-    assigned_file="$2"
-    dedup_enabled="$3"
-    database="$4"
-    retention="${5#rp:}"
-    out_file="$6"
+    source_data_root="$2"
+    source_wal_root="$3"
+    assigned_file="$4"
+    dedup_enabled="$5"
+    database="$6"
+    retention="${7#rp:}"
+    remote_key="$8"
+    marker_file="$9"
 
-    source_data_dir="${data_dir}/data"
-    source_wal_dir="${data_dir}/wal"
-    stage_dir=""
+    stage_data_base=""
+    stage_wal_base=""
+    cleanup_worker() {
+      rm -rf "${stage_data_base:-}" "${stage_wal_base:-}" 2>/dev/null || true
+    }
+    trap cleanup_worker EXIT INT TERM
+
+    source_data_dir="$source_data_root"
+    source_wal_dir="$source_wal_root"
+
+    link_shard() {
+      local rp_name="$1"
+      local s_dir="$2"
+      local s_id
+      s_id=$(basename "$s_dir")
+      if grep -qFx "${database}/${rp_name}/${s_id}" "$assigned_file"; then
+        mkdir -p "${stage_data_dir}/${database}/${rp_name}"
+        cp -al "${s_dir}" "${stage_data_dir}/${database}/${rp_name}/"
+        if [[ -d "${source_wal_root}/${database}/${rp_name}/${s_id}" ]]; then
+          mkdir -p "${stage_wal_dir}/${database}/${rp_name}"
+          cp -al "${source_wal_root}/${database}/${rp_name}/${s_id}" "${stage_wal_dir}/${database}/${rp_name}/"
+        fi
+        return 0
+      fi
+      return 1
+    }
+
+    maybe_push_stream() {
+      local target_key="$1"
+      local done_marker="$2"
+      local first_line=""
+      if IFS= read -r first_line; then
+        printf "Streaming export to %s...\n" "$target_key"
+        {
+          printf "%s\n" "$first_line"
+          cat
+        } | gzip -c | datasafed push - "$target_key"
+        touch "$done_marker"
+      fi
+    }
 
     if [[ "$dedup_enabled" == "true" && -f "$assigned_file" ]]; then
-      stage_dir=$(mktemp -d -p "${data_dir}" ".stage_export_XXXXXX")
-      mkdir -p "${stage_dir}/data/${database}"
-      mkdir -p "${stage_dir}/wal/${database}"
+      data_dev=$(get_fs_device_id "$source_data_root")
+      wal_dev=$(get_fs_device_id "$source_wal_root")
 
+      if [[ "$data_dev" == "$wal_dev" && -d "$data_dir" && "$(get_fs_device_id "$data_dir")" == "$data_dev" ]]; then
+        stage_data_base=$(mktemp -d "${data_dir}/.stage_export_XXXXXX")
+        stage_data_dir="${stage_data_base}/data"
+        stage_wal_dir="${stage_data_base}/wal"
+      else
+        data_stage_parent=$(dirname "${source_data_root}")
+        wal_stage_parent=$(dirname "${source_wal_root}")
+        if [[ "$(get_fs_device_id "$data_stage_parent")" != "$data_dev" || "$(get_fs_device_id "$wal_stage_parent")" != "$wal_dev" ]]; then
+          printf "Stage parent directory must reside on the same filesystem as source data/wal dirs (%s, %s)\n" \
+            "$source_data_root" "$source_wal_root" >&2
+          exit 1
+        fi
+        stage_data_base=$(mktemp -d "${data_stage_parent}/.stage_export_data_XXXXXX")
+        stage_wal_base=$(mktemp -d "${wal_stage_parent}/.stage_export_wal_XXXXXX")
+        stage_data_dir="${stage_data_base}"
+        stage_wal_dir="${stage_wal_base}"
+      fi
+      mkdir -p "${stage_data_dir}/${database}" "${stage_wal_dir}/${database}"
+
+      matched_shards=0
       if [[ -n "$retention" ]]; then
-        if [[ -d "${data_dir}/data/${database}/${retention}" ]]; then
-          for s_dir in "${data_dir}/data/${database}/${retention}"/*; do
+        if [[ -d "${source_data_root}/${database}/${retention}" ]]; then
+          for s_dir in "${source_data_root}/${database}/${retention}"/*; do
             [[ -d "$s_dir" ]] || continue
-            s_id=$(basename "$s_dir")
-            if grep -qFx "${database}/${retention}/${s_id}" "$assigned_file"; then
-              mkdir -p "${stage_dir}/data/${database}/${retention}"
-              cp -al "${s_dir}" "${stage_dir}/data/${database}/${retention}/"
-              if [[ -d "${data_dir}/wal/${database}/${retention}/${s_id}" ]]; then
-                mkdir -p "${stage_dir}/wal/${database}/${retention}"
-                cp -al "${data_dir}/wal/${database}/${retention}/${s_id}" "${stage_dir}/wal/${database}/${retention}/"
-              fi
+            if link_shard "$retention" "$s_dir"; then
+              matched_shards=$((matched_shards + 1))
             fi
           done
         fi
       else
-        if [[ -d "${data_dir}/data/${database}" ]]; then
-          for rp_dir in "${data_dir}/data/${database}"/*; do
+        if [[ -d "${source_data_root}/${database}" ]]; then
+          for rp_dir in "${source_data_root}/${database}"/*; do
             [[ -d "$rp_dir" ]] || continue
             rp=$(basename "$rp_dir")
             for s_dir in "${rp_dir}"/*; do
               [[ -d "$s_dir" ]] || continue
-              s_id=$(basename "$s_dir")
-              if grep -qFx "${database}/${rp}/${s_id}" "$assigned_file"; then
-                mkdir -p "${stage_dir}/data/${database}/${rp}"
-                cp -al "${s_dir}" "${stage_dir}/data/${database}/${rp}/"
-                if [[ -d "${data_dir}/wal/${database}/${rp}/${s_id}" ]]; then
-                  mkdir -p "${stage_dir}/wal/${database}/${rp}"
-                  cp -al "${data_dir}/wal/${database}/${rp}/${s_id}" "${stage_dir}/wal/${database}/${rp}/"
-                fi
+              if link_shard "$rp" "$s_dir"; then
+                matched_shards=$((matched_shards + 1))
               fi
             done
           done
         fi
       fi
 
-      source_data_dir="${stage_dir}/data"
-      source_wal_dir="${stage_dir}/wal"
+      if [[ $matched_shards -eq 0 ]]; then
+        exit 0
+      fi
+      source_data_dir="$stage_data_dir"
+      source_wal_dir="$stage_wal_dir"
     fi
 
-    args=(-compress -datadir "$source_data_dir" -waldir "$source_wal_dir" -database "$database" -out "$out_file")
+    args=(-datadir "$source_data_dir" -waldir "$source_wal_dir" -database "$database" -out -)
     if [[ -n "$retention" ]]; then
       args+=(-retention "$retention")
     fi
 
-    influx_inspect export "${args[@]}"
-    status=$?
+    set +e
+    influx_inspect export "${args[@]}" \
+      | awk '\''
+          BEGIN { emit = 0; has_data = 0; buf = "" }
+          /^# DML$/ { emit = 1 }
+          emit {
+            if (has_data) {
+              print
+            } else if ($0 ~ /^#/ || $0 ~ /^[[:space:]]*$/) {
+              buf = buf $0 "\n"
+            } else {
+              has_data = 1
+              printf "%s%s\n", buf, $0
+              buf = ""
+            }
+          }
+        '\'' \
+      | maybe_push_stream "$remote_key" "$marker_file"
+    pipe_rc=("${PIPESTATUS[@]}")
+    set -e
 
-    if [[ -n "$stage_dir" && -d "$stage_dir" ]]; then
-      rm -rf "$stage_dir"
+    if [[ "${pipe_rc[0]}" -ne 0 || "${pipe_rc[1]}" -ne 0 || "${pipe_rc[2]}" -ne 0 ]]; then
+      exit 1
     fi
-
-    exit $status
-  ' _ "$data_dir" "$assigned_shards_file" "$dedup_enabled"
+  ' _ "$data_dir" "$source_data_root" "$source_wal_root" "$assigned_shards_file" "$dedup_enabled"
 fi
 
-echo "Export completed. Uploading export file(s) to backup repository..."
-exported_count=0
-files=("$export_dir"/*.lp.gz "$export_dir"/*/db.lp.gz "$export_dir"/*/rp/*/data.lp.gz)
-for f in "${files[@]}"; do
+echo "Streaming data exports completed. Uploading schema metadata..."
+uploaded_files=()
+for f in "$export_dir"/*/schema.tsv; do
   [ -f "${f}" ] || continue
   file_name=${f#"$export_dir/"}
   echo "Uploading ${file_name}..."
   datasafed push "${f}" "${file_name}"
-  exported_count=$((exported_count + 1))
+  uploaded_files+=("${f}")
 done
 
-if [ ${exported_count} -eq 0 ]; then
-  echo "No business databases found to export. Uploading empty marker."
-  empty_file="${export_dir}/export_empty.lp.gz"
-  echo "" | gzip > "${empty_file}"
-  datasafed push "${empty_file}" "export_empty.lp.gz"
-  files+=("$empty_file")
+exported_count=$(find "$uploaded_dir" -type f | wc -l | tr -d ' ')
+
+if [ "${exported_count}" -eq 0 ]; then
+  echo "No data points exported on this node. Streaming empty marker."
+  printf '# DML\n' | gzip -c | datasafed push - "export_empty.lp.gz"
 fi
 
 # Calculate total size across all uploaded files for this pod
 total_size=$(datasafed stat / | awk '$1 == "TotalSize:" {print $2}')
 if [[ -z "$total_size" || ! "$total_size" =~ ^[0-9]+$ ]]; then
   total_size=0
-  for f in "${files[@]}"; do
+  for f in "${uploaded_files[@]}"; do
     [ -f "${f}" ] || continue
-    sz=$(stat -c%s "${f}")
+    sz=$(stat -c%s "${f}" 2>/dev/null || stat -f%z "${f}")
     total_size=$((total_size + sz))
   done
 fi
 
 [[ "$total_size" =~ ^[0-9]+$ ]] || { echo "Invalid backup size" >&2; exit 1; }
 printf '{"totalSize":"%s"}' "$total_size" > "${DP_BACKUP_INFO_FILE}"
-echo "Backup export finished. Total size: ${total_size} bytes across ${exported_count} export(s)."
+echo "Backup export finished. Total size: ${total_size} bytes across ${exported_count} data export(s)."
