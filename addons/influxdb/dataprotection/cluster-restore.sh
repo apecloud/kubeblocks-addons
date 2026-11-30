@@ -1,5 +1,18 @@
 # shellcheck shell=bash
 
+target_pod="${DP_TARGET_POD_NAME:-${DP_DB_HOST%%.*}}"
+target_pod="${target_pod%%:*}"
+if [[ -n "${POD_FQDN_LIST:-}" ]]; then
+  if pod_ordinal=$(get_pod_ordinal "$target_pod"); then
+    if [[ "$pod_ordinal" -ne 0 ]]; then
+      echo "Target pod ${target_pod} has ordinal ${pod_ordinal} in POD_FQDN_LIST (non-zero); skipping cluster restore."
+      exit 0
+    fi
+  else
+    echo "WARNING: Target pod ${target_pod} not found in POD_FQDN_LIST (${POD_FQDN_LIST}); proceeding with cluster restore." >&2
+  fi
+fi
+
 echo "Starting InfluxDB cluster restore (import)..."
 
 restore_replication="${replication:-${RESTORE_REPLICATION:-}}"

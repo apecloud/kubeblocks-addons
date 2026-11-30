@@ -623,4 +623,41 @@ MOCK_PREFIX_INSPECT
     The contents of file "$test_dir/mock_meta/staged_shards.log" should not include "101"
   End
 
+  It "skips restore cleanly when target pod ordinal in POD_FQDN_LIST is non-zero"
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_a"
+    printf 'db_a\tautogen\t0s\t168h0m0s\t2\ttrue\n' > "$test_dir/repo/influxdb-cluster-data-0/db_a/schema.tsv"
+    printf '# DML\n# CONTEXT-DATABASE:db_a\n# CONTEXT-RETENTION-POLICY:autogen\ncpu val=1i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_a/db.lp.gz"
+    : > "$test_dir/mock_meta/dbs"
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      POD_FQDN_LIST='cress-influxdb-data-0.cress-influxdb-data-headless.ns.svc.cluster.local,cress-influxdb-data-1.cress-influxdb-data-headless.ns.svc.cluster.local' \
+      DP_DB_HOST='cress-influxdb-data-1.cress-influxdb-data-headless' DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      bash"
+    The status should be success
+    The output should include "Target pod cress-influxdb-data-1 has ordinal 1 in POD_FQDN_LIST (non-zero); skipping cluster restore."
+    The path "$test_dir/mock_meta/queries.log" should not be exist
+  End
+
+  It "executes restore when target pod matches first entry in POD_FQDN_LIST"
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_a"
+    printf 'db_a\tautogen\t0s\t168h0m0s\t1\ttrue\n' > "$test_dir/repo/influxdb-cluster-data-0/db_a/schema.tsv"
+    printf '# DML\n# CONTEXT-DATABASE:db_a\n# CONTEXT-RETENTION-POLICY:autogen\ncpu val=1i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_a/db.lp.gz"
+    : > "$test_dir/mock_meta/dbs"
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      POD_FQDN_LIST='cress-influxdb-data-2.cress-influxdb-data-headless.ns.svc.cluster.local,cress-influxdb-data-3.cress-influxdb-data-headless.ns.svc.cluster.local' \
+      DP_DB_HOST='cress-influxdb-data-2.cress-influxdb-data-headless' DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      bash"
+    The status should be success
+    The output should include "Starting InfluxDB cluster restore (import)"
+    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE DATABASE "db_a"'
+  End
 End

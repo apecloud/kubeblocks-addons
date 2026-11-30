@@ -110,3 +110,25 @@ write_schema_tsv_from_csv() {
   done < <(parse_rp_csv_records < "$csv_file")
   [[ $count -gt 0 ]]
 }
+
+# Resolve 0-based ordinal of target_pod within comma-separated POD_FQDN_LIST.
+get_pod_ordinal() {
+  local target_pod=$1
+  local ordinal=-1
+  local fqdn pod_name
+  local -a fqdns=()
+
+  [[ -n "$target_pod" && -n "${POD_FQDN_LIST:-}" ]] || return 1
+  IFS=',' read -r -a fqdns <<< "${POD_FQDN_LIST}"
+  for fqdn in "${fqdns[@]}"; do
+    fqdn="${fqdn//[[:space:]]/}"
+    [[ -n "$fqdn" ]] || continue
+    ordinal=$((ordinal + 1))
+    pod_name="${fqdn%%.*}"
+    if [[ "$pod_name" == "$target_pod" ]]; then
+      echo "$ordinal"
+      return 0
+    fi
+  done
+  return 1
+}
