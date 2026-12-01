@@ -53,14 +53,14 @@ spec:
         duration:
           type: string
           minLength: 1
-          description: 'Optional retention policy duration override for all restored retention policies (e.g. "0s", "INF", "720h", "30d").'
-        existing_db_policy:
+          description: 'Optional retention policy duration override passed directly to InfluxDB DDL for newly created databases/retention policies (e.g. "0s", "INF", "720h", "30d").'
+        idempotency_policy:
           type: string
           enum:
-            - merge_strict
-            - keep
-          default: merge_strict
-          description: 'Policy when a target database already exists during restore: "merge_strict" requires matching retention policy attributes; "keep" preserves existing target retention policies and creates only missing ones.'
+            - skip
+            - import
+          default: skip
+          description: 'Idempotency policy when target retention policy already exists (checked by existence only): "skip" skips importing archives for existing retention policies; "import" re-imports data into existing retention policies.'
         continue_on_error:
           type: boolean
           default: false
@@ -85,7 +85,7 @@ spec:
       - selection
       - replication
       - duration
-      - existing_db_policy
+      - idempotency_policy
       - continue_on_error
     postReady:
       - job:

@@ -361,19 +361,19 @@ MOCK
     The line 1 of contents of file "$test_dir/mock_meta/last_imported_content" should eq "# DML"
   End
 
-  It "aborts restore when existing target database has conflicting retention policy attributes"
+  It "skips importing when target retention policy already exists under default idempotency_policy=skip"
     mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d"
     printf 'db_b\tautogen\t0s\t168h0m0s\t2\ttrue\ndb_b\trp_30d\t720h0m0s\t24h0m0s\t2\tfalse\n' \
       > "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv"
     printf '# DML\n# CONTEXT-DATABASE:db_b\n# CONTEXT-RETENTION-POLICY:rp_30d\ncpu val=1i 1700000000000000000\n' \
       | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d/data.lp.gz"
 
-    # Target already has db_b with conflicting rp_30d duration (24h0m0s instead of 720h0m0s)
+    # Target already has db_b with rp_30d (even with different specs); default skip ignores spec diff and skips import
     printf 'db_b\n' > "$test_dir/mock_meta/dbs"
     cat <<'EOF' > "$test_dir/mock_meta/rps_db_b"
 name,duration,shardGroupDuration,replicaN,default
 autogen,0s,168h0m0s,2,true
-rp_30d,24h0m0s,24h0m0s,2,false
+rp_30d,24h0m0s,24h0m0s,1,false
 EOF
 
     When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
@@ -382,9 +382,10 @@ EOF
       DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
       DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
       bash"
-    The status should be failure
-    The output should include "Checking retention policies"
-    The stderr should include "Retention policy conflict on existing database"
+    The status should be success
+    The output should include "skipping import (idempotency_policy=skip)"
+    The output should include "SKIPPED_COUNT=1"
+    The output should include "=== RESTORE SUMMARY (STATUS=COMPLETED) ==="
     The file "$test_dir/repo/influxdb-cluster-data-0/imported" should not be exist
   End
 
@@ -456,7 +457,7 @@ EOF
     The stderr should include 'RETRY_SELECTION="db_b"/"rp_30d","db_c"'
   End
 
-  It "preserves existing target retention policies when existing_db_policy is keep"
+  It "re-imports data into existing retention policies when idempotency_policy is import"
     mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_30d"
     printf 'db_b\tautogen\t0s\t168h0m0s\t2\ttrue\ndb_b\trp_30d\t720h0m0s\t24h0m0s\t2\tfalse\n' \
       > "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv"
@@ -475,24 +476,24 @@ EOF
       DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
       DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
       DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
-      existing_db_policy=keep \
+      idempotency_policy=import \
       bash"
     The status should be success
-    The output should include "Keeping existing retention policy"
+    The output should include "re-importing data (idempotency_policy=import)"
     The output should include "=== RESTORE SUMMARY (STATUS=COMPLETED) ==="
     The file "$test_dir/repo/influxdb-cluster-data-0/imported" should be exist
   End
 
-  It "rejects unsupported existing_db_policy values"
+  It "rejects unsupported idempotency_policy values"
     When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
       PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
       DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
       DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
-      existing_db_policy=replace \
+      idempotency_policy=replace \
       bash"
     The status should be failure
     The output should include "Starting InfluxDB cluster restore"
-    The stderr should include "Invalid existing_db_policy value"
+    The stderr should include "Invalid idempotency_policy value"
   End
 
   It "continues importing remaining databases when continue_on_error is true"
@@ -661,7 +662,7 @@ MOCK_PREFIX_INSPECT
     The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE DATABASE "db_a"'
   End
 
-  It "overrides retention duration for all restored RPs when duration parameter is set"
+  It "passes duration parameter directly through to InfluxDB DDL for all restored RPs"
     mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_7d"
     printf 'db_b\tautogen\t0s\t168h0m0s\t2\ttrue\ndb_b\trp_7d\t168h0m0s\t24h0m0s\t2\tfalse\n' \
       > "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv"
@@ -677,12 +678,12 @@ MOCK_PREFIX_INSPECT
       duration=30d \
       bash"
     The status should be success
-    The output should include "duration=720h0m0s"
-    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE DATABASE "db_b" WITH DURATION 720h0m0s REPLICATION 2 SHARD DURATION 168h0m0s NAME "autogen"'
-    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE RETENTION POLICY "rp_7d" ON "db_b" DURATION 720h0m0s REPLICATION 2 SHARD DURATION 24h0m0s'
+    The output should include "duration=30d"
+    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE DATABASE "db_b" WITH DURATION 30d REPLICATION 2 SHARD DURATION 168h0m0s NAME "autogen"'
+    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE RETENTION POLICY "rp_7d" ON "db_b" DURATION 30d REPLICATION 2 SHARD DURATION 24h0m0s'
   End
 
-  It "normalizes duration=INF to 0s and rejects invalid duration values"
+  It "passes duration=INF directly through to InfluxDB DDL"
     mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_a"
     printf 'db_a\tautogen\t168h0m0s\t24h0m0s\t1\ttrue\n' > "$test_dir/repo/influxdb-cluster-data-0/db_a/schema.tsv"
     printf '# DML\n# CONTEXT-DATABASE:db_a\n# CONTEXT-RETENTION-POLICY:autogen\ncpu val=1i 1700000000000000000\n' \
@@ -697,17 +698,17 @@ MOCK_PREFIX_INSPECT
       duration=INF \
       bash"
     The status should be success
-    The output should include "duration=0s"
-    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE DATABASE "db_a" WITH DURATION 0s REPLICATION 1 SHARD DURATION 24h0m0s NAME "autogen"'
+    The output should include "duration=INF"
+    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE DATABASE "db_a" WITH DURATION INF REPLICATION 1 SHARD DURATION 24h0m0s NAME "autogen"'
   End
 
-  It "rejects invalid duration value cleanly"
+  It "rejects duration values with whitespace or statement separators"
     When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
       PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
       DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
       DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
       DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
-      duration=bad_dur \
+      duration='30d;DROP' \
       bash"
     The status should be failure
     The output should include "Starting InfluxDB cluster restore (import)"

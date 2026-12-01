@@ -17,57 +17,13 @@ echo "Starting InfluxDB cluster restore (import)..."
 
 restore_replication="${replication:-${RESTORE_REPLICATION:-}}"
 restore_duration="${duration:-${RESTORE_DURATION:-}}"
-existing_db_policy="${existing_db_policy:-${RESTORE_EXISTING_DB_POLICY:-merge_strict}}"
+idempotency_policy="${idempotency_policy:-${RESTORE_IDEMPOTENCY_POLICY:-skip}}"
 continue_on_error="${continue_on_error:-${RESTORE_CONTINUE_ON_ERROR:-false}}"
 
-normalize_influx_duration() {
-  local raw=$1
-  local rest total=0 num unit mult h m s
-  case "${raw,,}" in
-    inf|0)
-      printf '0s'
-      return 0
-      ;;
-  esac
-  rest="$raw"
-  [[ -n "$rest" ]] || return 1
-  while [[ -n "$rest" ]]; do
-    if [[ "$rest" =~ ^([0-9]+)([wdhms])(.*)$ ]]; then
-      num=$((10#${BASH_REMATCH[1]}))
-      unit="${BASH_REMATCH[2]}"
-      rest="${BASH_REMATCH[3]}"
-      case "$unit" in
-        w) mult=604800 ;;
-        d) mult=86400 ;;
-        h) mult=3600 ;;
-        m) mult=60 ;;
-        s) mult=1 ;;
-      esac
-      total=$((total + num * mult))
-    else
-      return 1
-    fi
-  done
-  if (( total == 0 )); then
-    printf '0s'
-    return 0
-  fi
-  h=$((total / 3600))
-  m=$(((total % 3600) / 60))
-  s=$((total % 60))
-  if (( h > 0 )); then
-    printf '%dh%dm%ds' "$h" "$m" "$s"
-  elif (( m > 0 )); then
-    printf '%dm%ds' "$m" "$s"
-  else
-    printf '%ds' "$s"
-  fi
-}
-
-case "$existing_db_policy" in
-  merge_strict|keep) ;;
+case "$idempotency_policy" in
+  skip|import) ;;
   *)
-    printf 'Invalid existing_db_policy value: %q (supported: merge_strict, keep)\n' "$existing_db_policy" >&2
+    printf 'Invalid idempotency_policy value: %q (supported: skip, import)\n' "$idempotency_policy" >&2
     exit 1
     ;;
 esac
@@ -85,14 +41,12 @@ if [[ -n "$restore_replication" ]] && [[ ! "$restore_replication" =~ ^[0-9]+$ ||
   exit 1
 fi
 
-if [[ -n "$restore_duration" ]]; then
-  if ! restore_duration=$(normalize_influx_duration "$restore_duration"); then
-    printf 'Invalid duration value: %q (e.g. 0s, INF, 24h, 30d, 720h0m0s)\n' "$restore_duration" >&2
-    exit 1
-  fi
+if [[ -n "$restore_duration" ]] && [[ "$restore_duration" =~ [[:space:]\;] ]]; then
+  printf 'Invalid duration value: %q\n' "$restore_duration" >&2
+  exit 1
 fi
 
-echo "Restore parameters: existing_db_policy=${existing_db_policy}, continue_on_error=${continue_on_error}, replication=${restore_replication:-<source>}, duration=${restore_duration:-<source>}"
+echo "Restore parameters: idempotency_policy=${idempotency_policy}, continue_on_error=${continue_on_error}, replication=${restore_replication:-<source>}, duration=${restore_duration:-<source>}"
 
 mkdir -p "${work_dir}/downloads" "${work_dir}/logs" "${work_dir}/schemas"
 
@@ -388,7 +342,9 @@ while IFS= read -r db_line; do
 done < <(influx_query -execute 'SHOW DATABASES' | tail -n +4)
 
 declare -A expected_rp_specs=()
-declare -A pre_existing_db=()
+declare -A pre_existing_rp=()
+declare -A skip_rp_keys=()
+declare -A skip_whole_db=()
 for encoded_db in "${target_dbs[@]}"; do
   decode_archive_name "$encoded_db"
   db_name="$decoded_name"
@@ -443,46 +399,42 @@ for encoded_db in "${target_dbs[@]}"; do
       influx_query -execute "$stmt"
     done
   else
-    pre_existing_db["$encoded_db"]=1
-    echo "Database ${db_name} already exists on target (policy=${existing_db_policy}). Checking retention policies..."
+    echo "Database ${db_name} already exists on target (idempotency_policy=${idempotency_policy}). Checking retention policies..."
     target_rp_tsv="${work_dir}/schemas/target_${encoded_db}.tsv"
     dump_target_rp_tsv "$db_name" "$target_rp_tsv"
+    all_rps_existed=1
 
     for row_rp in "${ordered_scope_rps[@]}"; do
       decode_archive_name "$row_rp"
       rp_name="$decoded_name"
       exp_spec="${expected_rp_specs["${encoded_db}/${row_rp}"]}"
-      cur_spec=$(awk -F'\t' -v rp="$row_rp" '$1 == rp { print $2 "\t" $3 "\t" $4 "\t" $5; exit }' "$target_rp_tsv")
-      if [[ -n "$cur_spec" ]]; then
-        if [[ "$cur_spec" != "$exp_spec" ]]; then
-          if [[ "$existing_db_policy" == "keep" ]]; then
-            printf 'INFO: Keeping existing retention policy %q.%q (%s) instead of source (%s)\n' \
-              "$db_name" "$rp_name" "${cur_spec//$'\t'/, }" "${exp_spec//$'\t'/, }"
-          else
-            printf 'Retention policy conflict on existing database %q, policy %q: expected (%s), got (%s)\n' \
-              "$db_name" "$rp_name" "${exp_spec//$'\t'/, }" "${cur_spec//$'\t'/, }" >&2
-            exit 1
-          fi
+      if awk -F'\t' -v rp="$row_rp" '$1 == rp { found=1; exit } END { exit (found ? 0 : 1) }' "$target_rp_tsv"; then
+        pre_existing_rp["${encoded_db}/${row_rp}"]=1
+        if [[ "$idempotency_policy" == "skip" ]]; then
+          skip_rp_keys["${encoded_db}/${row_rp}"]=1
+          echo "Retention policy ${db_name}.${rp_name} already exists; skipping import (idempotency_policy=skip)."
+        else
+          echo "Retention policy ${db_name}.${rp_name} already exists; re-importing data (idempotency_policy=import)."
         fi
       else
-        IFS=$'\t' read -r dur shard_dur t_rep is_def <<< "$exp_spec"
-        if [[ "$is_def" == "true" && "$existing_db_policy" != "keep" ]]; then
-          printf 'Default retention policy %q missing on existing database %q; refusing to overwrite existing default RP\n' \
-            "$rp_name" "$db_name" >&2
-          exit 1
-        fi
+        all_rps_existed=0
+        IFS=$'\t' read -r dur shard_dur t_rep _is_def <<< "$exp_spec"
         echo "Creating missing retention policy ${db_name}.${rp_name} (duration=${dur}, shardDuration=${shard_dur}, replication=${t_rep})..."
         stmt=$(build_create_rp_stmt rp "$q_db" "$(quote_influx_ident "$rp_name")" "$dur" "$shard_dur" "$t_rep")
         influx_query -execute "$stmt"
       fi
     done
+
+    if [[ "$idempotency_policy" == "skip" && "$all_rps_existed" -eq 1 && ${#ordered_scope_rps[@]} -gt 0 ]]; then
+      skip_whole_db["$encoded_db"]=1
+    fi
   fi
   unset scope_rp_order
 done
 
 _emit_restore_summary() {
   local overall=$1
-  local succeeded_cnt=0 failed_cnt=0 pending_cnt=0
+  local succeeded_cnt=0 failed_cnt=0 skipped_cnt=0 pending_cnt=0
   local idx sel_token retry_sel=""
   declare -A retry_seen=()
 
@@ -490,12 +442,13 @@ _emit_restore_summary() {
     case "${file_status[idx]}" in
       succeeded) succeeded_cnt=$((succeeded_cnt + 1)) ;;
       failed) failed_cnt=$((failed_cnt + 1)) ;;
+      skipped) skipped_cnt=$((skipped_cnt + 1)) ;;
       *) pending_cnt=$((pending_cnt + 1)) ;;
     esac
   done
 
   printf '=== RESTORE SUMMARY (STATUS=%s) ===\n' "$overall"
-  printf 'SUCCEEDED_COUNT=%d FAILED_COUNT=%d PENDING_COUNT=%d\n' "$succeeded_cnt" "$failed_cnt" "$pending_cnt"
+  printf 'SUCCEEDED_COUNT=%d FAILED_COUNT=%d PENDING_COUNT=%d SKIPPED_COUNT=%d\n' "$succeeded_cnt" "$failed_cnt" "$pending_cnt" "$skipped_cnt"
   for idx in "${!file_list[@]}"; do
     decode_archive_name "${file_db_list[idx]}"
     local db_n="$decoded_name"
@@ -513,6 +466,9 @@ _emit_restore_summary() {
     case "${file_status[idx]}" in
       succeeded)
         printf 'SUCCEEDED: %s [%s]\n' "${file_list[idx]}" "$target_label"
+        ;;
+      skipped)
+        printf 'SKIPPED: %s [%s] (%s)\n' "${file_list[idx]}" "$target_label" "${file_reason[idx]}"
         ;;
       failed)
         printf 'FAILED: %s [%s] (%s)\n' "${file_list[idx]}" "$target_label" "${file_reason[idx]}"
@@ -548,6 +504,14 @@ print_restore_summary() {
 had_import_failure=0
 for i in "${!file_list[@]}"; do
   relpath=${file_list[i]}
+  f_db=${file_db_list[i]}
+  f_rp=${file_rp_list[i]}
+  if [[ -n "$f_rp" && -n "${skip_rp_keys["${f_db}/${f_rp}"]:-}" ]] || [[ -z "$f_rp" && -n "${skip_whole_db["${f_db}"]:-}" ]]; then
+    echo "Skipping ${relpath} (target retention policy already exists, idempotency_policy=skip)."
+    file_status[i]="skipped"
+    file_reason[i]="rp already exists"
+    continue
+  fi
   target_file="${work_dir}/downloads/${i}.lp.gz"
   import_log="${work_dir}/logs/${i}.log"
 
@@ -599,7 +563,17 @@ for encoded_db in "${target_dbs[@]}"; do
     row_rp=${key#"${encoded_db}/"}
     exp_spec="${expected_rp_specs[$key]}"
     got_spec=$(awk -F'\t' -v rp="$row_rp" '$1 == rp { print $2 "\t" $3 "\t" $4 "\t" $5; exit }' "$verify_tsv")
-    if [[ -z "$got_spec" ]] || [[ ( "$existing_db_policy" != "keep" || -z "${pre_existing_db[$encoded_db]:-}" ) && "$got_spec" != "$exp_spec" ]]; then
+    schema_mismatch=0
+    if [[ -z "$got_spec" ]]; then
+      schema_mismatch=1
+    elif [[ -z "${pre_existing_rp[$key]:-}" ]]; then
+      if [[ -n "$restore_duration" ]]; then
+        [[ "${got_spec#*$'\t'}" == "${exp_spec#*$'\t'}" ]] || schema_mismatch=1
+      else
+        [[ "$got_spec" == "$exp_spec" ]] || schema_mismatch=1
+      fi
+    fi
+    if [[ "$schema_mismatch" -ne 0 ]]; then
       decode_archive_name "$row_rp"
       printf 'Post-restore schema verification failed for %q.%q: expected (%s), got (%s)\n' \
         "$db_name" "$decoded_name" "${exp_spec//$'\t'/, }" "${got_spec//$'\t'/, }" >&2
