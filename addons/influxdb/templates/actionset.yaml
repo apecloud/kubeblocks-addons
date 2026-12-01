@@ -50,6 +50,10 @@ spec:
           type: integer
           minimum: 1
           description: 'Optional target replication factor override for restore (clamped to target data node count).'
+        duration:
+          type: string
+          minLength: 1
+          description: 'Optional retention policy duration override for all restored retention policies (e.g. "0s", "INF", "720h", "30d").'
         existing_db_policy:
           type: string
           enum:
@@ -80,6 +84,7 @@ spec:
     withParameters:
       - selection
       - replication
+      - duration
       - existing_db_policy
       - continue_on_error
     postReady:

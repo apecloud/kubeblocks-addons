@@ -16,8 +16,53 @@ fi
 echo "Starting InfluxDB cluster restore (import)..."
 
 restore_replication="${replication:-${RESTORE_REPLICATION:-}}"
+restore_duration="${duration:-${RESTORE_DURATION:-}}"
 existing_db_policy="${existing_db_policy:-${RESTORE_EXISTING_DB_POLICY:-merge_strict}}"
 continue_on_error="${continue_on_error:-${RESTORE_CONTINUE_ON_ERROR:-false}}"
+
+normalize_influx_duration() {
+  local raw=$1
+  local rest total=0 num unit mult h m s
+  case "${raw,,}" in
+    inf|0)
+      printf '0s'
+      return 0
+      ;;
+  esac
+  rest="$raw"
+  [[ -n "$rest" ]] || return 1
+  while [[ -n "$rest" ]]; do
+    if [[ "$rest" =~ ^([0-9]+)([wdhms])(.*)$ ]]; then
+      num=$((10#${BASH_REMATCH[1]}))
+      unit="${BASH_REMATCH[2]}"
+      rest="${BASH_REMATCH[3]}"
+      case "$unit" in
+        w) mult=604800 ;;
+        d) mult=86400 ;;
+        h) mult=3600 ;;
+        m) mult=60 ;;
+        s) mult=1 ;;
+      esac
+      total=$((total + num * mult))
+    else
+      return 1
+    fi
+  done
+  if (( total == 0 )); then
+    printf '0s'
+    return 0
+  fi
+  h=$((total / 3600))
+  m=$(((total % 3600) / 60))
+  s=$((total % 60))
+  if (( h > 0 )); then
+    printf '%dh%dm%ds' "$h" "$m" "$s"
+  elif (( m > 0 )); then
+    printf '%dm%ds' "$m" "$s"
+  else
+    printf '%ds' "$s"
+  fi
+}
 
 case "$existing_db_policy" in
   merge_strict|keep) ;;
@@ -40,7 +85,14 @@ if [[ -n "$restore_replication" ]] && [[ ! "$restore_replication" =~ ^[0-9]+$ ||
   exit 1
 fi
 
-echo "Restore parameters: existing_db_policy=${existing_db_policy}, continue_on_error=${continue_on_error}, replication=${restore_replication:-<source>}"
+if [[ -n "$restore_duration" ]]; then
+  if ! restore_duration=$(normalize_influx_duration "$restore_duration"); then
+    printf 'Invalid duration value: %q (e.g. 0s, INF, 24h, 30d, 720h0m0s)\n' "$restore_duration" >&2
+    exit 1
+  fi
+fi
+
+echo "Restore parameters: existing_db_policy=${existing_db_policy}, continue_on_error=${continue_on_error}, replication=${restore_replication:-<source>}, duration=${restore_duration:-<source>}"
 
 mkdir -p "${work_dir}/downloads" "${work_dir}/logs" "${work_dir}/schemas"
 
@@ -350,11 +402,15 @@ for encoded_db in "${target_dbs[@]}"; do
   while IFS=$'\t' read -r _row_db row_rp dur shard_dur src_rep is_def; do
     decode_archive_name "$row_rp"
     rp_name="$decoded_name"
+    t_dur="$dur"
+    if [[ -n "$restore_duration" ]]; then
+      t_dur="$restore_duration"
+    fi
     t_rep=$(compute_target_replica_n "$src_rep" "$db_name" "$rp_name")
-    spec="${dur}"$'\t'"${shard_dur}"$'\t'"${t_rep}"$'\t'"${is_def}"
+    spec="${t_dur}"$'\t'"${shard_dur}"$'\t'"${t_rep}"$'\t'"${is_def}"
     if [[ "$is_def" == "true" ]]; then
       def_rp="$rp_name"
-      def_dur="$dur"
+      def_dur="$t_dur"
       def_shard_dur="$shard_dur"
       def_rep="$t_rep"
     fi

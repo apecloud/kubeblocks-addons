@@ -660,4 +660,57 @@ MOCK_PREFIX_INSPECT
     The output should include "Starting InfluxDB cluster restore (import)"
     The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE DATABASE "db_a"'
   End
+
+  It "overrides retention duration for all restored RPs when duration parameter is set"
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_7d"
+    printf 'db_b\tautogen\t0s\t168h0m0s\t2\ttrue\ndb_b\trp_7d\t168h0m0s\t24h0m0s\t2\tfalse\n' \
+      > "$test_dir/repo/influxdb-cluster-data-0/db_b/schema.tsv"
+    printf '# DML\n# CONTEXT-DATABASE:db_b\n# CONTEXT-RETENTION-POLICY:rp_7d\ncpu val=1i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_b/rp/rp_7d/data.lp.gz"
+    : > "$test_dir/mock_meta/dbs"
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      duration=30d \
+      bash"
+    The status should be success
+    The output should include "duration=720h0m0s"
+    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE DATABASE "db_b" WITH DURATION 720h0m0s REPLICATION 2 SHARD DURATION 168h0m0s NAME "autogen"'
+    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE RETENTION POLICY "rp_7d" ON "db_b" DURATION 720h0m0s REPLICATION 2 SHARD DURATION 24h0m0s'
+  End
+
+  It "normalizes duration=INF to 0s and rejects invalid duration values"
+    mkdir -p "$test_dir/repo/influxdb-cluster-data-0/db_a"
+    printf 'db_a\tautogen\t168h0m0s\t24h0m0s\t1\ttrue\n' > "$test_dir/repo/influxdb-cluster-data-0/db_a/schema.tsv"
+    printf '# DML\n# CONTEXT-DATABASE:db_a\n# CONTEXT-RETENTION-POLICY:autogen\ncpu val=1i 1700000000000000000\n' \
+      | gzip > "$test_dir/repo/influxdb-cluster-data-0/db_a/db.lp.gz"
+    : > "$test_dir/mock_meta/dbs"
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      duration=INF \
+      bash"
+    The status should be success
+    The output should include "duration=0s"
+    The contents of file "$test_dir/mock_meta/queries.log" should include 'CREATE DATABASE "db_a" WITH DURATION 0s REPLICATION 1 SHARD DURATION 24h0m0s NAME "autogen"'
+  End
+
+  It "rejects invalid duration value cleanly"
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      duration=bad_dur \
+      bash"
+    The status should be failure
+    The output should include "Starting InfluxDB cluster restore (import)"
+    The stderr should include "Invalid duration value"
+  End
 End
