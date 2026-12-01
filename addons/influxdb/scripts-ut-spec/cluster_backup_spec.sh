@@ -714,4 +714,79 @@ MOCK_PREFIX_INSPECT
     The output should include "Starting InfluxDB cluster restore (import)"
     The stderr should include "Invalid duration value"
   End
+
+  It "passes -ssl -unsafeSsl to influx CLI in cluster backup and restore when TLS_ENABLED=true"
+    cat > "$test_dir/influx" <<'MOCK_TLS_INFLUX'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$MOCK_META_DIR/influx_args.log"
+has_ssl=0
+has_unsafe=0
+query=""
+import_mode=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -ssl) has_ssl=1; shift ;;
+    -unsafeSsl) has_unsafe=1; shift ;;
+    -execute) query="$2"; shift 2 ;;
+    -import) import_mode=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [[ "$has_ssl" -ne 1 || "$has_unsafe" -ne 1 ]]; then
+  echo "Client sent an HTTP request to an HTTPS server" >&2
+  exit 1
+fi
+if [[ "$import_mode" -eq 1 ]]; then
+  exit 0
+fi
+case "$query" in
+  "SHOW SERVERS")
+    printf 'name,id,http_addr,tcp_addr\ndata_nodes,4,influxdb-cluster-data-0.local:8086,influxdb-cluster-data-0.local:8088\n'
+    ;;
+  "SHOW DATABASES")
+    if [[ -f "$MOCK_META_DIR/dbs" ]]; then
+      printf 'name: databases\nname\n----\n%s\n' "$(cat "$MOCK_META_DIR/dbs")"
+    else
+      printf 'name: databases\nname\n----\ndb_a\n'
+    fi
+    ;;
+  "SHOW RETENTION POLICIES"*)
+    printf 'name,duration,shardGroupDuration,replicaN,default\nautogen,0s,168h0m0s,1,true\n'
+    ;;
+  "SHOW SHARDS")
+    printf 'name,id,database,retention_policy,shard_group,start_time,end_time,expiry_time,owners\ndb_a,101,db_a,autogen,1,2026-01-01T00:00:00Z,2026-01-08T00:00:00Z,2026-01-08T00:00:00Z,4\n'
+    ;;
+  CREATE*)
+    printf 'db_a\n' > "$MOCK_META_DIR/dbs"
+    ;;
+  *) exit 1 ;;
+esac
+MOCK_TLS_INFLUX
+    chmod +x "$test_dir/influx"
+
+    mkdir -p "$data_dir_0/data/db_a/autogen/101" "$data_dir_0/wal/db_a/autogen/101"
+    echo "tsm_tls" > "$data_dir_0/data/db_a/autogen/101/00001.tsm"
+
+    cat "$scripts/cluster-common.sh" "$scripts/selection.sh" "$scripts/cluster-backup.sh" | env \
+      PATH="$test_dir:$PATH" DP_DATASAFED_BIN_PATH="$test_dir" MOCK_META_DIR="$test_dir/mock_meta" \
+      DATA_DIR="$data_dir_0" DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      TLS_ENABLED=true \
+      DP_BACKUP_BASE_PATH="$test_dir/repo/influxdb-cluster-data-0" \
+      DP_TARGET_POD_NAME="influxdb-cluster-data-0" \
+      DP_BACKUP_INFO_FILE="$test_dir/backup_tls.info" \
+      bash >/dev/null
+
+    : > "$test_dir/mock_meta/dbs"
+
+    When run bash -c "cat '$scripts/cluster-common.sh' '$scripts/selection.sh' '$scripts/cluster-restore.sh' | env \
+      PATH='$test_dir:$PATH' DP_DATASAFED_BIN_PATH='$test_dir' MOCK_META_DIR='$test_dir/mock_meta' \
+      DP_DB_HOST=127.0.0.1 DP_DB_PASSWORD=pwd \
+      TLS_ENABLED=true \
+      DP_BACKUP_BASE_PATH='$test_dir/repo/influxdb-cluster-data-0' \
+      DP_TARGET_RELATIVE_PATH='influxdb-cluster-data-0' \
+      bash"
+    The status should be success
+    The output should include "InfluxDB cluster import and schema verification completed successfully."
+    The contents of file "$test_dir/mock_meta/influx_args.log" should include "-ssl -unsafeSsl"
+  End
 End

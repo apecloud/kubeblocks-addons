@@ -23,7 +23,11 @@ cleanup() {
 trap cleanup EXIT
 
 influx_query() {
-  influx -host "$INFLUX_HOST" -port "$INFLUX_PORT" -username "$INFLUX_USER" -password "$INFLUX_PASSWORD" "$@"
+  local -a tls_args=()
+  if [[ "${TLS_ENABLED:-}" == "true" ]]; then
+    tls_args=(-ssl -unsafeSsl)
+  fi
+  influx -host "$INFLUX_HOST" -port "$INFLUX_PORT" -username "$INFLUX_USER" -password "$INFLUX_PASSWORD" "${tls_args[@]}" "$@"
 }
 
 quote_influx_ident() {

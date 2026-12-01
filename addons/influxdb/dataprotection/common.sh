@@ -6,7 +6,14 @@ INFLUX_TOKEN="${DP_DB_PASSWORD:-${INFLUXDB_ADMIN_USER_TOKEN:-${INFLUXDB_ADMIN_PA
 : "${DP_DB_HOST:?}" "${INFLUX_TOKEN:?}" "${DP_BACKUP_BASE_PATH:?}"
 export PATH="${PATH}:${DP_DATASAFED_BIN_PATH:?}"
 export DATASAFED_BACKEND_BASE_PATH="${DP_BACKUP_BASE_PATH}"
-export INFLUX_HOST="http://${DP_DB_HOST}:${DP_DB_PORT:-8086}"
+influx_protocol="http"
+if [[ "${TLS_ENABLED:-}" == "true" ]]; then
+  influx_protocol="https"
+  influx() {
+    command influx "$@" --skip-verify
+  }
+fi
+export INFLUX_HOST="${influx_protocol}://${DP_DB_HOST}:${DP_DB_PORT:-8086}"
 export INFLUX_TOKEN
 umask 077
 work_dir=$(mktemp -d)
