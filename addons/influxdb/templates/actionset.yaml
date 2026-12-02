@@ -38,6 +38,33 @@ metadata:
     {{- include "influxdb.labels" . | nindent 4 }}
 spec:
   backupType: Full
+  parametersSchema:
+    openAPIV3Schema:
+      type: object
+      properties:
+        selection:
+          type: string
+          minLength: 1
+          description: 'Optional comma-separated database or retention policy paths for restore, e.g. "db1","db2"/"30d". Defaults to restoring all entries in the backup.'
+        replication:
+          type: integer
+          minimum: 1
+          description: 'Optional target replication factor override for restore (clamped to target data node count).'
+        duration:
+          type: string
+          minLength: 1
+          description: 'Optional retention policy duration override passed directly to InfluxDB DDL for newly created databases/retention policies (e.g. "0s", "INF", "720h", "30d").'
+        idempotency_policy:
+          type: string
+          enum:
+            - skip
+            - import
+          default: skip
+          description: 'Idempotency policy when target retention policy already exists (checked by existence only): "skip" skips importing archives for existing retention policies; "import" re-imports data into existing retention policies.'
+        continue_on_error:
+          type: boolean
+          default: false
+          description: 'Whether to continue restoring remaining archives when one archive import fails before failing the restore job.'
   backup:
     backupData:
       image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.influxdbData.repository }}:{{ .Values.image.influxdbData.tag | default "1.8.10-c1.1.2-data" }}
@@ -54,6 +81,12 @@ spec:
           {{- .Files.Get "dataprotection/selection.sh" | nindent 10 }}
           {{- .Files.Get "dataprotection/cluster-backup.sh" | nindent 10 }}
   restore:
+    withParameters:
+      - selection
+      - replication
+      - duration
+      - idempotency_policy
+      - continue_on_error
     postReady:
       - job:
           image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.influxdbData.repository }}:{{ .Values.image.influxdbData.tag | default "1.8.10-c1.1.2-data" }}
