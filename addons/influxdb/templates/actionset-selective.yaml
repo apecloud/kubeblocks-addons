@@ -71,6 +71,25 @@ spec:
           type: string
           minLength: 1
           description: 'Comma-separated database or retention policy paths, e.g. "db1","db2"/"30d". A database path selects all its retention policies. Required for backup. Restore defaults to all entries in the backup.'
+        replication:
+          type: integer
+          minimum: 1
+          description: 'Optional target replication factor override for restore (clamped to target data node count).'
+        duration:
+          type: string
+          minLength: 1
+          description: 'Optional retention policy duration override passed directly to InfluxDB DDL for newly created databases/retention policies (e.g. "0s", "INF", "720h", "30d").'
+        idempotency_policy:
+          type: string
+          enum:
+            - skip
+            - import
+          default: skip
+          description: 'Idempotency policy when target retention policy already exists (checked by existence only): "skip" skips importing archives for existing retention policies; "import" re-imports data into existing retention policies.'
+        continue_on_error:
+          type: boolean
+          default: false
+          description: 'Whether to continue restoring remaining archives when one archive import fails before failing the restore job.'
   backup:
     withParameters:
       - selection
@@ -91,6 +110,10 @@ spec:
   restore:
     withParameters:
       - selection
+      - replication
+      - duration
+      - idempotency_policy
+      - continue_on_error
     postReady:
       - job:
           image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.influxdbData.repository }}:{{ .Values.image.influxdbData.tag | default "1.8.10-c1.1.2-data" }}
