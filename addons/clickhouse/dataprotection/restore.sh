@@ -2,7 +2,8 @@
 set -eo pipefail
 
 # Supports: standalone (single node) and cluster (multi-shard) topologies
-# Strategy: first shard restores schema with ON CLUSTER, others wait for sync
+# Strategy: first shard restores schema with ON CLUSTER, others wait for sync,
+# then every shard restores its own schema locally before restoring its data.
 
 trap handle_exit EXIT
 generate_backup_config
