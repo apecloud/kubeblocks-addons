@@ -44,7 +44,7 @@ Describe 'MySQL logical backup and restore arguments'
 
   check_restore_arguments() {
     run_script myloader || return 1
-    printf '%s\n' --stream -h "$DP_DB_HOST" -u "$MYSQL_ADMIN_USER" -p "$MYSQL_ADMIN_PASSWORD" \
+    printf '%s\n' --stream -h "$DP_DB_HOST" -u "$DP_DB_USER" -p "$DP_DB_PASSWORD" \
       -P "$DP_DB_PORT" --regex '^(?!(kubeblocks\.kb_health_check$))' \
       --threads=0 -T "$tables" -o "$drop_table" | cmp -s - "$scratch/myloader.args"
   }
