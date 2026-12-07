@@ -164,6 +164,11 @@ vars:
       componentVarRef:
         optional: false
         componentName: Required
+  - name: MYSQL_PITR_POD_FQDNS
+    valueFrom:
+      componentVarRef:
+        optional: false
+        podFQDNs: Required
   - name: MYSQL_ROOT_USER
     valueFrom:
       credentialVarRef:
