@@ -163,7 +163,7 @@ fi
 
 
 log "INFO" "backend user=$MYSQL_ROOT_USER server=$BACKEND_SERVER port=$MYSQL_PORT"
-wait_for_mysql $MYSQL_ROOT_USER $MYSQL_ROOT_PASSWORD $BACKEND_SERVER $MYSQL_PORT
+wait_for_mysql "$MYSQL_ROOT_USER" "$MYSQL_ROOT_PASSWORD" "$BACKEND_SERVER" "$MYSQL_PORT"
 
 writable_mysql_server=$(get_writable_mysql_server)
 mysql_version=$(mysql_exec $MYSQL_ROOT_USER $MYSQL_ROOT_PASSWORD $writable_mysql_server $MYSQL_PORT  'select @@version')
@@ -184,7 +184,7 @@ fi
 mysql_exec $MYSQL_ROOT_USER $MYSQL_ROOT_PASSWORD $writable_mysql_server $MYSQL_PORT "$additional_sys_query" $opt
 
 # wait for proxysql process to run
-wait_for_mysql admin ${PROXYSQL_ADMIN_PASSWORD} 127.0.0.1 6032
+wait_for_mysql admin "${PROXYSQL_ADMIN_PASSWORD}" 127.0.0.1 6032
 
 log "INFO" "CURRENT CONFIGURATION"
 
