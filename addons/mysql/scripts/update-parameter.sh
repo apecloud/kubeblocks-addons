@@ -8,10 +8,16 @@ function mysql_exec() {
 paramName="${1:?missing param name}"
 paramValue="${2:?missing value}"
 
-if echo "${paramName}" | grep -q "^loose_"; then
-    paramName=${paramName//"loose_"/}
+paramName=${paramName//-/_}
+is_loose=false
+if [[ ${paramName} == loose_* ]]; then
+    is_loose=true
+    paramName=${paramName#loose_}
 fi
-paramName=$(echo "${paramName}" | tr '-' '_')
+if [[ ! ${paramName} =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    echo "Invalid parameter name: $1" >&2
+    exit 1
+fi
 
 var_int=-1
 if [[ "${paramValue}" =~ ^[0-9]+$ ]]; then
@@ -34,16 +40,24 @@ if [ "${var_int}" -ge 0 ]; then
     ret=$(mysql_exec "SET GLOBAL ${paramName} = ${var_int};" 2>&1)
     status=$?
 else
-    ret=$(mysql_exec "SET GLOBAL ${paramName} = '${paramValue}';" 2>&1)
+    escaped_value=${paramValue//\\/\\\\}
+    escaped_value=${escaped_value//\'/\'\'}
+    ret=$(mysql_exec "SET GLOBAL ${paramName} = '${escaped_value}';" 2>&1)
     status=$?
 fi
 
 if [ $status -ne 0 ]; then
-    if echo "${ret}" | grep -q "ERROR 1045 (28000)"; then
-        echo "Failed to set parameter ${paramName} to value ${paramValue}, result: ${ret}"
-        exit 1
+    error_line=$(grep -m 1 '^ERROR ' <<< "${ret}")
+    if [[ ${error_line} == 'ERROR 1238 '* ]]; then
+        echo "Parameter ${paramName} is read-only; a restart is required to apply it."
+        exit 0
     fi
-    # Ignore other errors
+    if [[ ${is_loose} == true && ${error_line} == 'ERROR 1193 '* ]]; then
+        echo "Optional parameter ${paramName} is unknown on this instance; skipped."
+        exit 0
+    fi
+    echo "Failed to set parameter ${paramName} to value ${paramValue}, result: ${ret}" >&2
+    exit 1
 else
     echo "Set parameter ${paramName} to value ${paramValue}, result: ${ret}"
 fi
