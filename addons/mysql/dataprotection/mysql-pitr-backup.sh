@@ -15,9 +15,9 @@ export MYSQL_PWD=${DP_DB_PASSWORD}
 export KB_BACKUP_WORKDIR=${VOLUME_DATA_DIR}/kb-backup
 
 # get binlog basename
-MYSQL_CMD="mysql -u ${DP_DB_USER} -h ${DP_DB_HOST} -N"
-MYSQL_CMD_WITH_COL="mysql -u ${DP_DB_USER} -h ${DP_DB_HOST}"
-log_bin_basename=$(${MYSQL_CMD} -e "SHOW VARIABLES LIKE 'log_bin_basename';" | awk -F'\t' '{print $2}')
+MYSQL_CMD_WITH_COL=(mysql "--user=$DP_DB_USER" "--host=$DP_DB_HOST" "--port=$DP_DB_PORT")
+MYSQL_CMD=("${MYSQL_CMD_WITH_COL[@]}" --skip-column-names)
+log_bin_basename=$("${MYSQL_CMD[@]}" --execute="SHOW VARIABLES LIKE 'log_bin_basename';" | awk -F'\t' '{print $2}')
 if [ -z "${log_bin_basename}" ]; then
    echo "ERROR: pod/${DP_TARGET_POD_NAME} connect failed."
    exit 1
@@ -52,7 +52,7 @@ function check_mysql_process() {
        slave_note="Replica_IO_Running: Yes"
     fi
     for ((i=1;i<4;i++));do
-      is_secondary=$(${MYSQL_CMD_WITH_COL} -e "${sql}" 2>/dev/null | grep "${slave_note}" &>/dev/null && echo "t" || echo "f")
+      is_secondary=$("${MYSQL_CMD_WITH_COL[@]}" --execute="${sql}" 2>/dev/null | grep "${slave_note}" &>/dev/null && echo "t" || echo "f")
       if [[ $? -eq 0  && (-z ${TARGET_POD_ROLE} || "${global_backup_in_secondary}" == "${is_secondary}") ]]; then
         is_ok=true
         break
@@ -89,7 +89,7 @@ function flush_binlogs() {
   # if size greater than FLUSH_BINLOG_AFTER_SIZE, will flush binary logs.
   if [ $(stat -c%s ${LOG_DIR}/${binlog}) -gt "${FLUSH_BINLOG_AFTER_SIZE}" ]; then
      DP_log "flush binary logs"
-     ${MYSQL_CMD} -e "flush binary logs";
+     "${MYSQL_CMD[@]}" --execute="flush binary logs"
      global_last_flush_logs_time=${curr_time}
      return
   fi
@@ -101,7 +101,7 @@ function flush_binlogs() {
   # only flush bin logs when Xid exists
   if [[ -n "${LATEST_TRANS}" ]]; then
     DP_log "flush binary logs"
-    ${MYSQL_CMD} -e "flush binary logs";
+    "${MYSQL_CMD[@]}" --execute="flush binary logs"
   fi
   global_last_flush_logs_time=${curr_time}
 }
@@ -155,162 +155,141 @@ function save_backup_status() {
   DP_save_backup_status_info "${TOTAL_SIZE}" "${START_TIME}" "${STOP_TIME}"
 }
 
+# getent ahosts emits a row per socket type for each address.
+resolve_ips() (
+  set -o pipefail
+  getent ahosts "$1." |
+    awk '$2 == "STREAM" { print $1; found=1 } END { if (!found) exit 1 }' |
+    LC_ALL=C sort -u
+)
+
+roster_matches_dns() {
+  local headless=${1#*.} host expected published
+  expected=$(
+    for host in "$@"; do
+      [[ ${host#*.} == "$headless" ]] || return 1
+      resolve_ips "$host" || return 1
+    done
+  ) || return 1
+  # Keep duplicates across Pods so two names sharing an IP cannot count as two members.
+  expected=$(LC_ALL=C sort <<< "$expected") || return 1
+  published=$(resolve_ips "$headless") || return 1
+  [[ $expected == "$published" ]]
+}
+
+# List the primary logs that precede every replica's applied source file.
+get_synced_binlogs() {
+  local roster=${MYSQL_PITR_POD_FQDNS:-} host pod status_output current_file binlog
+  local index=0 min_index=$#
+  local -A binlog_index=() member_hosts=()
+  local -a replica_cmd members
+  [[ -n $DP_TARGET_POD_NAME && -n $roster && $roster != *, && $roster != *$'\n'* ]] || return 1
+  IFS=, read -r -a members <<< "$roster"
+  for host in "${members[@]}"; do
+    # KubeBlocks prefixes each member FQDN with the Pod name.
+    pod=${host%%.*}
+    [[ -n $pod && $host == "$pod".?* && -z ${member_hosts[$pod]+found} ]] || return 1
+    member_hosts["$pod"]=$host
+  done
+  [[ -n ${member_hosts[$DP_TARGET_POD_NAME]+found} ]] || return 1
+  unset 'member_hosts[$DP_TARGET_POD_NAME]'
+  (( ${#member_hosts[@]} > 0 )) || return 1
+
+  for binlog in "$@"; do
+    binlog_index["$binlog"]=$index
+    index=$((index + 1))
+  done
+  for host in "${member_hosts[@]}"; do
+    # Vertical output needs column names to distinguish applied and read-ahead positions.
+    replica_cmd=(mysql "--user=$DP_DB_USER" "--host=$host" "--port=$DP_DB_PORT" --column-names)
+    if ! status_output=$("${replica_cmd[@]}" --execute='SHOW REPLICA STATUS\G' 2>/dev/null) &&
+       ! status_output=$("${replica_cmd[@]}" --execute='SHOW SLAVE STATUS\G'); then
+      return 1
+    fi
+    current_file=$(awk '
+      /^[[:space:]]*(Replica|Slave)_IO_Running: Yes$/ { connected++ }
+      match($0, /^[[:space:]]*Relay_(Source|Master)_Log_File: /) { file = substr($0, RLENGTH+1); count++ }
+      END { if (connected != 1 || count != 1 || file == "") exit 1; print file }
+    ' <<< "$status_output") || return 1
+    # Exact membership also verifies the live prefix and numeric suffix.
+    [[ -n ${binlog_index[$current_file]+found} ]] || return 1
+    index=${binlog_index[$current_file]}
+    if (( index < min_index )); then min_index=$index; fi
+  done
+  # The backup Pod's environment predates any scale-out. Recheck it before purging.
+  roster_matches_dns "${members[@]}" || return 1
+  printf '%s\n' "${@:1:min_index}"
+}
+
+get_uploaded_binlogs() {
+  export DATASAFED_BACKEND_BASE_PATH="$DP_BACKUP_BASE_PATH"
+  # WAL-G binlog-replay lists the direct objects in this folder.
+  local archive_dir=binlog_005/ listing
+  listing=$(datasafed list -f "/$archive_dir" -o json) || return 1
+  jq -r --arg dir "$archive_dir" --arg prefix "$LOG_PREFIX." '
+    .[].path | ltrimstr("/") | select(startswith($dir)) | ltrimstr($dir)
+    | select(startswith($prefix) and (ltrimstr($prefix) | test("^[0-9]+\\.zst\\z")))
+    | rtrimstr(".zst")
+  ' <<< "$listing" || return 1
+}
+
+purge_master_binlogs() {
+  local inventory row binlog synced_binlogs
+  local -a binlogs=()
+  if ! inventory=$("${MYSQL_CMD[@]}" --execute='SHOW BINARY LOGS') || [[ -z $inventory ]]; then
+    echo "Cannot read the primary binlog inventory, skipping cleanup"
+    return 0
+  fi
+  # A PURGE target is a SQL string literal. Skip names that require mode-dependent escaping.
+  if [[ $LOG_PREFIX == *"'"* || $LOG_PREFIX == *'\'* || $LOG_PREFIX == *[[:cntrl:]]* ]]; then
+    echo "Cannot safely quote the binlog prefix, skipping cleanup"
+    return 0
+  fi
+  while IFS= read -r row; do
+    binlog=${row%%$'\t'*}
+    if [[ $binlog == "$row" || $binlog != "$LOG_PREFIX."* || ! ${binlog#"$LOG_PREFIX."} =~ ^[0-9]+$ ]]; then
+      echo "Unexpected primary binlog inventory, skipping cleanup"
+      return 0
+    fi
+    binlogs+=("$binlog")
+  done <<< "$inventory"
+  local keep_tail_start=$((${#binlogs[@]} - 5))
+  (( keep_tail_start > 0 )) || return 0
+
+  if ! synced_binlogs=$(get_synced_binlogs "${binlogs[@]}") || [[ -z $synced_binlogs ]]; then
+    echo "No confirmed synced binlog prefix, skipping cleanup"
+    return 0
+  fi
+  local -A uploaded=()
+  while IFS= read -r binlog; do
+    uploaded["$binlog"]=1
+  done <<< "$1"
+
+  # PURGE TO removes everything before its argument. Stop at the first gap.
+  local first_kept=0
+  while IFS= read -r binlog; do
+    (( first_kept < keep_tail_start )) || break
+    [[ ${binlogs[first_kept]} == "$binlog" && -n ${uploaded[$binlog]} ]] || break
+    first_kept=$((first_kept + 1))
+  done <<< "$synced_binlogs"
+  (( first_kept > 0 )) || return 0
+
+  binlog=${binlogs[first_kept]}
+  if "${MYSQL_CMD[@]}" --execute="PURGE BINARY LOGS TO '$binlog'"; then
+    echo "Purged primary binlogs before $binlog"
+  else
+    echo "Failed to purge primary binlogs before $binlog"
+  fi
+}
+
 cleanup_mysql_binlogs() {
-
-    # Get synced binlog files from all replicas
-    function get_synced_binlogs() {
-
-        readarray -t all_binlogs < <(ls -1 "$LOG_DIR"/*-bin.[0-9]* | sort -V)
-
-        # TODO: KB_ITS_.*_HOSTNAME will be removed in kb1.0 and needs to be modified accordingly
-        local REPLICA_HOSTS=($(env | grep "KB_ITS_.*_HOSTNAME" | cut -d= -f2 | grep -v "^${DP_DB_HOST}$"))
-
-        # Check synchronization status of each replica
-        for host in "${REPLICA_HOSTS[@]}"; do
-            local status_output=$(
-                mysql -u"${DP_DB_USER}" -h"$host" -p"${DP_DB_PASSWORD}" -N -e "SHOW REPLICA STATUS\G" 2>/dev/null ||
-                mysql -u"${DP_DB_USER}" -h"$host" -p"${DP_DB_PASSWORD}" -N -e "SHOW SLAVE STATUS\G"
-            )
-            local current_file=$(echo "$status_output" | grep -o "${DP_TARGET_POD_NAME}-bin\.[0-9]*" | tail -n1)
-
-            if [[ -z "$current_file" ]]; then
-                return 1
-            fi
-
-            if [[ -z "$min_synced_file" ]] || [[ "$current_file" < "$min_synced_file" ]]; then
-                min_synced_file="$current_file"
-            fi
-        done
-
-        if [[ -z "$min_synced_file" ]]; then
-            return 1
-        fi
-
-        local result_files=""
-        for binlog in "${all_binlogs[@]}"; do
-            local basename_binlog=$(basename "$binlog")
-            if [[ "$basename_binlog" > "$min_synced_file" || "$basename_binlog" == "$min_synced_file" ]]; then
-                break
-            fi
-            result_files="$result_files $basename_binlog"
-        done
-
-        echo "${result_files# }"
-    }
-
-    # Get the list of binlog files that have been uploaded to backup storage
-    function get_uploaded_binlogs() {
-        datasafed list -f --recursive / -o json \
-            | jq -s -r ".[] | sort_by(.mtime) | .[] | .path" \
-            | grep "\.zst$" \
-            | grep "${DP_TARGET_POD_NAME}" \
-            | xargs -I {} basename {} .zst \
-            | paste -sd ' ' -
-    }
-
-    # Clean up old binlog files at master node that have been both synced and uploaded
-    function purge_master_binlogs() {
-      local synced_files="$1"
-      local uploaded_files="$2"
-
-      # Get all binlog files sorted by sequence number
-      local all_binlogs=($(ls -1 "$LOG_DIR"/*[!.index] | sort -V))
-      local total_files=${#all_binlogs[@]}
-
-      # If total files <= 5, no need to purge
-      if [[ $total_files -le 5 ]]; then
-          echo "Only $total_files binlog files, no need to purge"
-          return
-      fi
-
-      # Get the latest 5 binlog files
-      local latest_binlogs=$(printf "%s\n" "${all_binlogs[@]: -4}" | xargs -n1 basename)
-
-      for binlog_file in "${all_binlogs[@]}"; do
-          if [ ! -f "$binlog_file" ]; then
-              continue
-          fi
-
-          local base_name=$(basename "$binlog_file")
-
-          # Skip if it's one of the latest 5 files
-          if echo "$latest_binlogs" | grep -q "$base_name"; then
-              echo "Keeping $base_name (one of latest 5 binlog files)"
-              continue
-          fi
-
-          # Original logic: check if synced and uploaded
-          if echo "$synced_files" | grep -q "$base_name" && echo "$uploaded_files" | grep -q "$base_name"; then
-              echo "Purging binary log: $base_name from master host"
-
-              if mysql -u"${DP_DB_USER}" -h"${DP_DB_HOST}" -p"${DP_DB_PASSWORD}" -N -e \
-                  "PURGE BINARY LOGS TO '$base_name'" &>/dev/null; then
-                  echo "Successfully purged binary log: $base_name on master host ${DP_DB_HOST}"
-              else
-                  echo "Failed to connect or purge binary log: $base_name on master host ${DP_DB_HOST}"
-              fi
-          else
-              echo "Keeping $base_name (not yet synced or uploaded)"
-          fi
-      done
-    }
-
-    # Purge all binlog files on replica except for the latest 5 files
-    function purge_replica_binlogs() {
-        local REPLICA_HOSTS=($(env | grep "KB_ITS_.*_HOSTNAME" | cut -d= -f2 | grep -v "^${DP_DB_HOST}$"))
-
-        for host in "${REPLICA_HOSTS[@]}"; do
-            echo "Processing replica host: $host"
-
-            # Get all binlog files on this replica, sorted by sequence number
-            local binlog_files=$(mysql -u"${DP_DB_USER}" -h"$host" -p"${DP_DB_PASSWORD}" -N -e \
-                "SHOW BINARY LOGS" 2>/dev/null | awk '{print $1}' | sort -V)
-
-            if [[ -z "$binlog_files" ]]; then
-                echo "Failed to get binary logs from replica host $host, skipping..."
-                continue
-            fi
-
-            # Count total number of binlog files
-            local total_files=$(echo "$binlog_files" | wc -l)
-
-            # If total files <= 5, no need to purge
-            if [[ $total_files -le 5 ]]; then
-                echo "Only $total_files binlog files on $host, no need to purge"
-                continue
-            fi
-
-            # Get the target binlog (files to keep are after this one)
-            local files_to_delete=$((total_files - 4))
-            local target_binlog=$(echo "$binlog_files" | head -n $files_to_delete | tail -n 1)
-
-            # Execute PURGE BINARY LOGS command
-            if mysql -u"${DP_DB_USER}" -h"$host" -p"${DP_DB_PASSWORD}" -N -e \
-                "PURGE BINARY LOGS TO '$target_binlog'" &>/dev/null; then
-                echo "Successfully purged binary logs up to $target_binlog on replica host $host"
-            else
-                echo "Failed to connect or purge binary logs on replica host $host"
-            fi
-        done
-    }
-
-    # Get list of synced binlogs
-    local synced_binlogs=$(get_synced_binlogs)
-    if [ $? -ne 0 ] || [ -z "$synced_binlogs" ]; then
-        echo "No synced binlog files found"
-        return 0
-    fi
-
-    # Get list of uploaded binlogs
-    local uploaded_binlogs=$(get_uploaded_binlogs)
-    if [ -z "$uploaded_binlogs" ]; then
-        echo "No uploaded binlog files found"
-        return 0
-    fi
-
-    # Execute cleanup process
-    purge_master_binlogs "$synced_binlogs" "$uploaded_binlogs"
-    purge_replica_binlogs
+  local uploaded_binlogs
+  if ! uploaded_binlogs=$(get_uploaded_binlogs) || [[ -z $uploaded_binlogs ]]; then
+    echo "No confirmed uploaded binlogs, skipping cleanup"
+    return 0
+  fi
+  # The archive policy uploads only the primary's binlogs.
+  purge_master_binlogs "$uploaded_binlogs"
 }
 
 # trap term signal
