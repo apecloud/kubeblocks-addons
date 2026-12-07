@@ -184,36 +184,19 @@ accountProvision:
     targetPodSelector: Role
     matchingKey: primary
 roleProbe:
-  periodSeconds: {{ .Values.roleProbe.periodSeconds }}
-  timeoutSeconds: {{ .Values.roleProbe.timeoutSeconds }}
+  periodSeconds: {{ .Values.roleProbe.orc.periodSeconds }}
+  timeoutSeconds: {{ .Values.roleProbe.orc.timeoutSeconds }}
   exec:
     env:
       - name: PATH
         value: /kubeblocks/:/kubeblocks-tools/:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      - name: ORC_ROLE_PROBE_CLIENT_TIMEOUT_SECONDS
+        value: {{ .Values.roleProbe.orc.clientTimeoutSeconds | quote }}
     command:
       - /bin/bash
       - -c
       - |
-        master_info=$(/kubeblocks/orchestrator-client -c which-cluster-master -i "${KB_AGENT_POD_NAME}") || true
-        if [[ -z "$master_info" ]]; then
-          echo -n ""
-          exit 0
-        fi
-        master_from_orc="${master_info%%:*}"
-        if [ "$master_from_orc" == "${KB_AGENT_POD_NAME}" ]; then
-          echo -n "primary"
-        else
-          # get list of replicas
-          replicas=$(/kubeblocks/orchestrator-client -c which-cluster-instances -i "${master_from_orc}")
-          # for each replica, check if it is a secondary
-          for replica in $replicas; do
-            if [ "${replica%%:*}" == "${KB_AGENT_POD_NAME}" ]; then
-              echo -n "secondary"
-            else
-              echo -n ""
-            fi
-          done
-        fi
+        exec /orc-scripts/role-probe.sh
 memberLeave:
   exec:
     command:
