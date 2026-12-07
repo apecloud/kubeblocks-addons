@@ -1261,6 +1261,7 @@ You can choose the appropriate method based on your needs and operational prefer
 
 - Backups are created per shard.
 - Schema and RBAC restore runs once on the first shard and uses `ON CLUSTER INIT_CLUSTER_NAME` to apply DDL across all shards.
+- Every shard additionally restores its own schema locally before restoring its data, so shards with different schemas (for example tables created without `ON CLUSTER`) are restored correctly.
 - Data is restored from each shard's backup.
 - **Important**: Standalone and cluster backups are NOT interchangeable. A backup from standalone can only be restored to standalone, and a cluster backup can only be restored to a cluster with compatible topology.
 
