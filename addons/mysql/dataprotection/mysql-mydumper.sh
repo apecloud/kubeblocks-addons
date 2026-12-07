@@ -18,24 +18,34 @@ trap handle_exit EXIT
 if [ -z "$threads" ]; then
   threads=4
 fi
-params="--threads=$threads --triggers --routines"
+normalize_boolean() {
+  case "$2" in
+    1|t|T|true|True|TRUE) echo true ;;
+    0|f|F|false|False|FALSE|'') echo false ;;
+    *) echo "invalid boolean value for $1" >&2; return 1 ;;
+  esac
+}
+trx_tables=$(normalize_boolean trx_tables "$trx_tables")
+no_data=$(normalize_boolean no_data "$no_data")
+
+set -- "--threads=$threads" --triggers --routines
 if [ -n "$tables" ]; then
-  params="$params -T $tables"
+  set -- "$@" -T "$tables"
 fi
-if [ "$trx_tables" == "true" ]; then
-  params="$params --trx-tables"
+if [ "$trx_tables" = true ]; then
+  set -- "$@" --trx-tables
 fi
-if [ "${no_data}" == "true" ]; then
-  params="${params} --no-data"
+if [ "$no_data" = true ]; then
+  set -- "$@" --no-data
 fi
 if [ -n "$databases" ]; then
-  params="${params} -B $databases"
+  set -- "$@" -B "$databases"
 fi
 
-echo "parameters: $params"
+echo "parameters: $*"
 
-mydumper -h ${DP_DB_HOST} -u ${DP_DB_USER} -p ${DP_DB_PASSWORD} -P ${DP_DB_PORT}  \
-  --stream --build-empty-files --chunk-filesize 256 ${params} \
+mydumper -h "$DP_DB_HOST" -u "$DP_DB_USER" -p "$DP_DB_PASSWORD" -P "$DP_DB_PORT" \
+  --stream --build-empty-files --chunk-filesize 256 "$@" \
   2> >(tee /tmp/mydumper.log >&2) | datasafed push -z zstd-fastest - "/${DP_BACKUP_NAME}.mydumper.zst"
 
 TOTAL_SIZE=$(datasafed stat / | grep TotalSize | awk '{print $2}')
