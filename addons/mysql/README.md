@@ -31,6 +31,35 @@ For existing deployments, the MGR 8.0 default remains 8.0.45. MySQL 8.4.9 and 8.
 available for MGR. Other MySQL 8.0.46 topologies remain supported, including standalone,
 replication, and Orchestrator deployments.
 
+### Known limitations
+
+#### MySQL 5.7 member address length
+
+For MySQL 5.7.x, the replication member address used by this addon must be at most 60 characters.
+The generated short address has this form, where `<component>` is the component spec name and
+`<ordinal>` is the zero-based Pod ordinal:
+
+```text
+<cluster>-<component>-<ordinal>.<cluster>-<component>-headless
+```
+
+Its length is:
+
+```text
+2 * (len(<cluster>) + len(<component>)) + <ordinal digits> + 13
+```
+
+Use the largest expected ordinal in this calculation. With the default component name `mysql`,
+a one-digit ordinal requires `len(<cluster>) + len(<component>) <= 23`, so the cluster name
+must be at most 18 characters. For two-digit ordinals, the sum must be at most 22, so the
+cluster name must be at most 17 characters.
+
+If the address is too long, the Pod may never become ready. For Orchestrator-based deployments,
+the startup script validates the host name passed to `--report-host` and logs `Error: The length
+of the variable exceeds 60 characters`. For semi-synchronous replication managed by Syncer, the
+Syncer log can report `The length of the member address must be less than or equal to 60`.
+Shorten the cluster name and/or component name before creating the cluster.
+
 ## Prerequisites
 
 - Kubernetes cluster >= v1.21
