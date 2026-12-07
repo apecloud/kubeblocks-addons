@@ -19,7 +19,7 @@ function log() {
 log "" "From $script_name"
 
 # Configs
-opt=" -vvv -f "
+exec_options=(-vvv -f)
 TIMEOUT="10" # 10 sec timeout to wait for server
 
 # Functions
@@ -30,14 +30,21 @@ function mysql_exec() {
     local server="$3"
     local port="$4"
     local query="$5"
-    local exec_opt="$6"
-    pass_ssl=""
-    if [ "$BACKEND_TLS_ENABLED" == "true" ]; then
-        if [ $port == 3306 ]; then
-            pass_ssl="--ssl-ca=/var/lib/certs/ca.crt"
-        fi
+    local -a mysql_args=("${@:6}")
+    if [[ "$BACKEND_TLS_ENABLED" == "true" && "$port" == 3306 ]]; then
+        mysql_args+=("--ssl-ca=/var/lib/certs/ca.crt")
     fi
-    mysql $exec_opt ${pass_ssl} --user=${user} --password=${pass} --host=${server} -P${port} -NBe "${query}"
+    mysql_args+=("--user=${user}" "--password=${pass}" "--host=${server}" "-P${port}" -NBe "${query}")
+    mysql "${mysql_args[@]}"
+}
+
+function proxysql_admin_exec() {
+    mysql -uadmin "-p$PROXYSQL_ADMIN_PASSWORD" -h127.0.0.1 -P6032 "$@"
+}
+
+function sql_literal() {
+    local quote="'"
+    printf "'%s'" "${1//$quote/$quote$quote}"
 }
 
 function wait_for_mysql() {
@@ -48,7 +55,7 @@ function wait_for_mysql() {
 
     log "INFO" "Waiting for host $server to be online ..."
     for i in {900..0}; do
-        out=$(mysql_exec ${user} ${pass} ${server} ${port} "select 1;")
+        out=$(mysql_exec "$user" "$pass" "$server" "$port" "select 1;")
         if [[ "$out" == "1" ]]; then
             break
         fi
@@ -69,7 +76,7 @@ function get_writable_mysql_server() {
 
     IFS=',' read -ra servers <<< "$MYSQL_FQDNS"
     for server in "${servers[@]}"; do
-        super_read_only=$(mysql_exec ${MYSQL_ROOT_USER} ${MYSQL_ROOT_PASSWORD} ${server} ${MYSQL_PORT} "select @@global.super_read_only;" 2>/dev/null || true)
+        super_read_only=$(mysql_exec "$MYSQL_ROOT_USER" "$MYSQL_ROOT_PASSWORD" "$server" "$MYSQL_PORT" "select @@global.super_read_only;" 2>/dev/null || true)
         if [[ "$super_read_only" == "0" || "$super_read_only" == "OFF" ]]; then
             echo "$server"
             return 0
@@ -83,7 +90,7 @@ function is_group_replication_backend() {
     local server="$1"
     local group_name
 
-    group_name=$(mysql_exec ${MYSQL_ROOT_USER} ${MYSQL_ROOT_PASSWORD} ${server} ${MYSQL_PORT} "select @@global.group_replication_group_name;" 2>/dev/null || true)
+    group_name=$(mysql_exec "$MYSQL_ROOT_USER" "$MYSQL_ROOT_PASSWORD" "$server" "$MYSQL_PORT" "select @@global.group_replication_group_name;" 2>/dev/null || true)
     [[ -n "$group_name" && "$group_name" != "NULL" ]]
 }
 
@@ -153,7 +160,7 @@ SQL
 )
 
     log "INFO" "Initializing ProxySQL Group Replication monitor objects on $server"
-    mysql_exec ${MYSQL_ROOT_USER} ${MYSQL_ROOT_PASSWORD} ${server} ${MYSQL_PORT} "$query" $opt
+    mysql_exec "$MYSQL_ROOT_USER" "$MYSQL_ROOT_PASSWORD" "$server" "$MYSQL_PORT" "$query" "${exec_options[@]}"
 }
 
 # if test by shellspec include, just return 0
@@ -166,7 +173,7 @@ log "INFO" "backend user=$MYSQL_ROOT_USER server=$BACKEND_SERVER port=$MYSQL_POR
 wait_for_mysql "$MYSQL_ROOT_USER" "$MYSQL_ROOT_PASSWORD" "$BACKEND_SERVER" "$MYSQL_PORT"
 
 writable_mysql_server=$(get_writable_mysql_server)
-mysql_version=$(mysql_exec $MYSQL_ROOT_USER $MYSQL_ROOT_PASSWORD $writable_mysql_server $MYSQL_PORT  'select @@version')
+mysql_version=$(mysql_exec "$MYSQL_ROOT_USER" "$MYSQL_ROOT_PASSWORD" "$writable_mysql_server" "$MYSQL_PORT" 'select @@version')
 
 # echo "mysql version $mysql_version"
 # if [[ $mysql_version == *"8"* ]]; then
@@ -181,7 +188,7 @@ log "INFO" "connecting to mysql user=$MYSQL_ROOT_USER server=$writable_mysql_ser
 if is_group_replication_backend "$writable_mysql_server"; then
     init_group_replication_monitor_view "$writable_mysql_server"
 fi
-mysql_exec $MYSQL_ROOT_USER $MYSQL_ROOT_PASSWORD $writable_mysql_server $MYSQL_PORT "$additional_sys_query" $opt
+mysql_exec "$MYSQL_ROOT_USER" "$MYSQL_ROOT_PASSWORD" "$writable_mysql_server" "$MYSQL_PORT" "$additional_sys_query" "${exec_options[@]}"
 
 # wait for proxysql process to run
 wait_for_mysql admin "${PROXYSQL_ADMIN_PASSWORD}" 127.0.0.1 6032
@@ -199,15 +206,17 @@ select * from runtime_proxysql_servers;
 
 "
 
-mysql -uadmin -p${PROXYSQL_ADMIN_PASSWORD} -h127.0.0.1 -P6032 -vvve "$configuration_sql"
+proxysql_admin_exec -vvve "$configuration_sql"
 
-mysql -uadmin -p${PROXYSQL_ADMIN_PASSWORD} -h127.0.0.1 -P6032 -vvve "delete from mysql_query_rules;insert into mysql_query_rules (rule_id,active,match_digest,destination_hostgroup,apply,re_modifiers) values (1,1,'^SELECT.*FOR UPDATE$',1,1,'CASELESS'),(2,1,'^SELECT',2,1,'CASELESS');LOAD MYSQL QUERY RULES TO RUNTIME;SAVE MYSQL QUERY RULES TO DISK;"
+proxysql_admin_exec -vvve "delete from mysql_query_rules;insert into mysql_query_rules (rule_id,active,match_digest,destination_hostgroup,apply,re_modifiers) values (1,1,'^SELECT.*FOR UPDATE$',1,1,'CASELESS'),(2,1,'^SELECT',2,1,'CASELESS');LOAD MYSQL QUERY RULES TO RUNTIME;SAVE MYSQL QUERY RULES TO DISK;"
+mysql_root_user_sql=$(sql_literal "$MYSQL_ROOT_USER")
+mysql_root_password_sql=$(sql_literal "$MYSQL_ROOT_PASSWORD")
 # no -vvv here: the statement carries the MySQL root password and must not be echoed to stdout
-mysql -uadmin -p${PROXYSQL_ADMIN_PASSWORD} -h127.0.0.1 -P6032 -e "insert or replace into mysql_users (username,password,default_hostgroup) values ('$MYSQL_ROOT_USER','$MYSQL_ROOT_PASSWORD',1);LOAD MYSQL USERS TO RUNTIME;SAVE MYSQL USERS TO DISK;"
+proxysql_admin_exec -e "insert or replace into mysql_users (username,password,default_hostgroup) values ($mysql_root_user_sql,$mysql_root_password_sql,1);LOAD MYSQL USERS TO RUNTIME;SAVE MYSQL USERS TO DISK;"
 if is_group_replication_backend "$writable_mysql_server"; then
-    mysql -uadmin -p${PROXYSQL_ADMIN_PASSWORD} -h127.0.0.1 -P6032 -vvve "insert or replace into mysql_group_replication_hostgroups (writer_hostgroup,backup_writer_hostgroup,reader_hostgroup,offline_hostgroup,active,max_writers,writer_is_also_reader,max_transactions_behind,comment) values (1,4,2,3,1,1,0,100,'proxy');LOAD MYSQL SERVERS TO RUNTIME;SAVE MYSQL SERVERS TO DISK;"
-    mysql -uadmin -p${PROXYSQL_ADMIN_PASSWORD} -h127.0.0.1 -P6032 -vvve "select * from runtime_mysql_group_replication_hostgroups; select * from mysql_group_replication_hostgroups;"
+    proxysql_admin_exec -vvve "insert or replace into mysql_group_replication_hostgroups (writer_hostgroup,backup_writer_hostgroup,reader_hostgroup,offline_hostgroup,active,max_writers,writer_is_also_reader,max_transactions_behind,comment) values (1,4,2,3,1,1,0,100,'proxy');LOAD MYSQL SERVERS TO RUNTIME;SAVE MYSQL SERVERS TO DISK;"
+    proxysql_admin_exec -vvve "select * from runtime_mysql_group_replication_hostgroups; select * from mysql_group_replication_hostgroups;"
 else
-    mysql -uadmin -p${PROXYSQL_ADMIN_PASSWORD} -h127.0.0.1 -P6032 -vvve "insert or replace into mysql_replication_hostgroups (writer_hostgroup,reader_hostgroup,comment) values (1,2,'proxy');LOAD MYSQL SERVERS TO RUNTIME;SAVE MYSQL SERVERS TO DISK;"
-    mysql -uadmin -p${PROXYSQL_ADMIN_PASSWORD} -h127.0.0.1 -P6032 -vvve "select * from main.runtime_mysql_replication_hostgroups; select * from main.mysql_replication_hostgroups; select * from mysql_replication_hostgroups;"
+    proxysql_admin_exec -vvve "insert or replace into mysql_replication_hostgroups (writer_hostgroup,reader_hostgroup,comment) values (1,2,'proxy');LOAD MYSQL SERVERS TO RUNTIME;SAVE MYSQL SERVERS TO DISK;"
+    proxysql_admin_exec -vvve "select * from main.runtime_mysql_replication_hostgroups; select * from main.mysql_replication_hostgroups; select * from mysql_replication_hostgroups;"
 fi
