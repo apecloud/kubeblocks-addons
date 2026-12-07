@@ -16,27 +16,109 @@ mysql_error() {
   exit 1
 }
 
-# Forget cluster
-if /kubeblocks/orchestrator-client -c forget-cluster -i "${KB_AGENT_POD_NAME}" 2>&1; then
-  mysql_note "Forget cluster command executed"
-else
-  mysql_note "Forget cluster command failed, continuing anyway"
-fi
-
-if /kubeblocks/orchestrator-client -c forget-cluster -alias "${CLUSTER_NAME}" 2>&1; then
-  mysql_note "Forget cluster command executed"
-else
-  mysql_note "Forget cluster command failed, continuing anyway"
-fi
-
-
-sleep 3
-
-# Check if cluster still exists
-cluster_name=$(/kubeblocks/orchestrator-client -c which-cluster -i "${KB_AGENT_POD_NAME}" 2>/dev/null || echo "")
-if [ -z "$cluster_name" ]; then
-  mysql_note "Cluster successfully forgotten from Orchestrator"
+cleanup_unconfirmed() {
+  mysql_warn "Warning: Orchestrator cleanup for ${CLUSTER_NAME} could not be confirmed; continuing deletion"
   exit 0
-fi
+}
 
-mysql_error "Cluster still exists in Orchestrator: ${cluster_name}"
+run_orchestrator_client() {
+  local remaining=$((deadline - SECONDS)) rc last_error
+  (( remaining > 0 )) || cleanup_unconfirmed
+  if response=$(/scripts/orchestrator-client "$@" 2>"$client_err"); then
+    return 0
+  else
+    rc=$?
+  fi
+
+  # The client uses exit 1 for both transport and server errors.
+  # Raw API commands preserve a business error object on stdout.
+  if jq -e 'objects | .Code == "ERROR"' <<< "$response" >/dev/null 2>&1; then
+    mysql_error "Orchestrator rejected $* for ${CLUSTER_NAME}"
+  fi
+  # Earlier curl retries can precede a final business rejection.
+  last_error=$(tail -n 1 "$client_err")
+  if [[ $rc == 124 || $rc == 137 ]] || { [[ -z "$last_error" ]] && (( SECONDS >= deadline )); } ||
+      grep -Eq '^([^[:space:]]+\[[0-9]+\]: )?Cannot access orchestrator([ .(]|$)|^curl: \((5|6|7|18|28|35|52|55|56)\)' <<< "$last_error"; then
+    cleanup_unconfirmed
+  fi
+  if [[ $2 == which-cluster && ( "$last_error" == "Unable to determine cluster name. clusterHint=$4" ||
+                                 "$last_error" == "No cluster info found for "* ) ]]; then
+    response=''
+    return 0
+  fi
+  mysql_error "Orchestrator command failed for ${CLUSTER_NAME}: $* (rc=$rc)"
+}
+
+read_cluster_presence() {
+  run_orchestrator_client -c api -path clusters-info
+  present=$(jq -sr --arg name "$CLUSTER_NAME" --arg target "${instance_cluster:-$CLUSTER_NAME}" '
+    if length == 1 and (.[0] | type == "array" and all(.[];
+        type == "object" and (.ClusterName | type == "string" and length > 0) and
+        (.ClusterAlias | type == "string")))
+    then any(.[0][]; .ClusterName == $name or .ClusterAlias == $name or .ClusterName == $target or .ClusterAlias == $target)
+    else error("invalid cluster list") end
+  ' <<< "$response") || mysql_error "Invalid Orchestrator cluster list"
+  # A cluster without its business alias can still be identified by this Pod.
+  if [[ "$present" == false && -n "${KB_AGENT_POD_NAME:-}" ]]; then
+    run_orchestrator_client -c which-cluster -i "$KB_AGENT_POD_NAME"
+    if [[ -n "$response" && "$response" != null ]]; then
+      [[ "$response" != *[[:space:]]* ]] || mysql_error "Invalid Orchestrator cluster identity"
+      instance_cluster=$response
+      present=true
+    fi
+  fi
+}
+
+forget_cluster() {
+  local remaining response present instance_cluster=''
+  read_cluster_presence
+  if [[ "$present" == false ]]; then
+    mysql_note "Cluster ${CLUSTER_NAME} already absent from Orchestrator"
+    return 0
+  fi
+  if [[ -n "$instance_cluster" ]]; then
+    run_orchestrator_client -c forget-cluster -i "$instance_cluster"
+  else
+    run_orchestrator_client -c forget-cluster -alias "$CLUSTER_NAME"
+  fi
+
+  remaining=$((deadline - SECONDS))
+  (( remaining > 0 )) || cleanup_unconfirmed
+  sleep "$((remaining < 3 ? remaining : 3))"
+  read_cluster_presence
+  if [[ "$present" == true ]]; then
+    mysql_error "Cluster ${CLUSTER_NAME} still exists in Orchestrator"
+  fi
+  mysql_note "Cluster ${CLUSTER_NAME} successfully removed from Orchestrator"
+}
+
+[[ -n "${CLUSTER_NAME//[[:space:]]/}" ]] || mysql_error "CLUSTER_NAME is required"
+budget="${ORC_PRETERMINATE_CLIENT_TIMEOUT_SECONDS:-8}"
+[[ "$budget" =~ ^(0|[1-9][0-9]*)$ ]] || mysql_error "Invalid preTerminate timeout"
+[[ "$budget" != 0 ]] || cleanup_unconfirmed
+# Leave time to reap the worker before the default 30-second action timeout.
+if (( ${#budget} > 2 )) || (( budget > 29 )); then budget=29; fi
+deadline=$((SECONDS + budget))
+client_err=$(mktemp) || mysql_error "Cannot capture Orchestrator diagnostics"
+trap 'rm -f "$client_err"' EXIT
+
+# One process group owns all cleanup commands and their output pipes.
+set -m
+( set +m; forget_cluster ) &
+worker=$!
+(
+  set +m
+  command -p sleep "$budget"
+  kill -KILL -- "-$worker"
+) >/dev/null 2>&1 &
+timer=$!
+set +m
+rc=0
+wait "$worker" 2>/dev/null || rc=$?
+kill -KILL -- "-$timer" 2>/dev/null || :
+wait "$timer" 2>/dev/null || :
+if [[ $rc == 137 || $rc == 124 ]]; then
+  kill -KILL -- "-$worker" 2>/dev/null || :
+  cleanup_unconfirmed
+fi
+exit "$rc"
