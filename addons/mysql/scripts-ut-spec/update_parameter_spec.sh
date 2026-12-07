@@ -22,6 +22,7 @@ Describe "MySQL online parameter updates"
       'max-connections' '500' 'SET GLOBAL max_connections = 500;'
       'innodb_buffer_pool_size' '128M' 'SET GLOBAL innodb_buffer_pool_size = 134217728;'
       'init_connect' "O'Reilly" "SET GLOBAL init_connect = 'O''Reilly';"
+      'general_log_file' "/var/log/mysql/O'Reilly\reports.log" "SET GLOBAL general_log_file = '/var/log/mysql/O''Reilly\\\\reports.log';"
       'loose-loose-plugin' 'ON' "SET GLOBAL loose_plugin = 'ON';"
     End
     It "applies $1 online in one query"

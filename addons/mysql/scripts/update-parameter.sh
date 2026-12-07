@@ -40,7 +40,8 @@ if [ "${var_int}" -ge 0 ]; then
     ret=$(mysql_exec "SET GLOBAL ${paramName} = ${var_int};" 2>&1)
     status=$?
 else
-    escaped_value=${paramValue//\'/\'\'}
+    escaped_value=${paramValue//\\/\\\\}
+    escaped_value=${escaped_value//\'/\'\'}
     ret=$(mysql_exec "SET GLOBAL ${paramName} = '${escaped_value}';" 2>&1)
     status=$?
 fi
