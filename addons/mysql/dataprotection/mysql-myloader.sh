@@ -16,6 +16,17 @@ function handle_exit() {
 }
 trap handle_exit EXIT
 
+if [ -n "${DP_DB_USER:-}" ] && [ -n "${DP_DB_PASSWORD:-}" ]; then
+  restore_user=$DP_DB_USER
+  restore_password=$DP_DB_PASSWORD
+elif [ -n "${MYSQL_ADMIN_USER:-}" ] && [ -n "${MYSQL_ADMIN_PASSWORD:-}" ]; then
+  restore_user=$MYSQL_ADMIN_USER
+  restore_password=$MYSQL_ADMIN_PASSWORD
+else
+  echo "Missing complete restore credentials for myloader" >&2
+  exit 1
+fi
+
 if [ -z "$threads" ]; then
   threads=4
 fi
@@ -37,5 +48,5 @@ fi
 echo "parameters: $params"
 
 datasafed pull -d zstd-fastest "${DP_BACKUP_NAME}.mydumper.zst" - | myloader --stream  \
-  -h ${DP_DB_HOST} -u ${MYSQL_ADMIN_USER} -p ${MYSQL_ADMIN_PASSWORD} -P ${DP_DB_PORT} --regex '^(?!(kubeblocks\.kb_health_check$))' \
+  -h ${DP_DB_HOST} -u "$restore_user" -p "$restore_password" -P ${DP_DB_PORT} --regex '^(?!(kubeblocks\.kb_health_check$))' \
   ${params}
