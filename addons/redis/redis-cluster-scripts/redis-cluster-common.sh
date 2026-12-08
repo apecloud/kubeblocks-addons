@@ -259,6 +259,12 @@ get_cluster_info() {
   return 0
 }
 
+post_provision_note() {
+  if [[ -n ${post_provision_call:-} ]]; then
+    printf '%s\n' "$1" >&3 || :
+  fi
+}
+
 get_cluster_nodes_info() {
   local cluster_node="$1"
   local cluster_node_port="$2"
@@ -274,6 +280,8 @@ get_cluster_nodes_info() {
     echo "Failed to execute the get cluster nodes info command" >&2
     return 1
   fi
+  post_provision_note "CLUSTER NODES caller=${FUNCNAME[1]} endpoint=$cluster_node:$cluster_node_port
+$cluster_nodes_info"
   echo "$cluster_nodes_info"
   return 0
 }
@@ -481,6 +489,8 @@ check_slots_covered() {
     check=$(redis-cli $REDIS_CLI_TLS_CMD --cluster check "$node_endpoint_wth_port" -p "$cluster_service_port" -a "$REDIS_DEFAULT_PASSWORD")
   fi
   set_xtrace_when_ut_mode_false
+  post_provision_note "cluster check endpoint=$node_endpoint_wth_port
+$check"
   if contains "$check" "All 16384 slots covered"; then
     if contains "$check" "[ERR]" || \
        contains "$check" "[WARNING] The following slots are open" || \
@@ -721,8 +731,10 @@ secondary_replicated_to_primary() {
   local mapping_primary_endpoint_with_port="$2"
   local mapping_primary_cluster_id="$3"
   replicated_command=$(build_secondary_replicated_command "$secondary_endpoint_with_port" "$mapping_primary_endpoint_with_port" "$mapping_primary_cluster_id")
+  post_provision_note "secondary add-node begin secondary=$secondary_endpoint_with_port primary=$mapping_primary_endpoint_with_port"
   replicated_output=$($replicated_command 2>&1)
   replicated_exit_code=$?
+  post_provision_note "secondary add-node end secondary=$secondary_endpoint_with_port rc=$replicated_exit_code"
   if [ $replicated_exit_code -ne 0 ]; then
     if [ $replicated_exit_code -eq 124 ]; then
       echo "Timed out after ${cluster_operation_timeout}s while adding the secondary node $secondary_endpoint_with_port to the cluster, the cluster likely still contains an unreachable failed node (${replicated_output})" >&2
