@@ -46,4 +46,5 @@ reload_redis_parameter() {
 # This is magic for shellspec ut framework.
 ${__SOURCED__:+false} : || return 0
 
+. /scripts/redis-cli-tls.sh
 reload_redis_parameter "$@"
