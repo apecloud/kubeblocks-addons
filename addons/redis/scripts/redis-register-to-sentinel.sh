@@ -172,7 +172,6 @@ sentinel_cli() {
   redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "${auth[@]}" "$@"
 }
 
-# The register-to-sentinel Ops job does not inherit SERVICE_VERSION.
 get_sentinel_version() {
   local info
   info=$(sentinel_cli "$1" "$2" INFO server) || return 1
@@ -251,7 +250,7 @@ register_to_sentinel() {
   call_func_with_retry 3 5 check_connectivity "$redis_primary_host" "$redis_primary_port" "$REDIS_DEFAULT_PASSWORD" || exit 1
 
   # Check if Sentinel is already monitoring the Redis primary
-  local master_addr version=${SERVICE_VERSION:-}
+  local master_addr sentinel_version
   local -a sentinel_cli_cmd
   if ! master_addr=$(call_func_with_retry 3 5 get_master_addr_by_name "$sentinel_host" "$sentinel_port" "$master_name"); then
     echo "Failed to get master address after maximum retries." >&2
@@ -259,11 +258,7 @@ register_to_sentinel() {
   fi
   if is_empty "$master_addr"; then
     echo "Sentinel is not monitoring $master_name. Registering it..."
-    if [[ "$IS_REDIS5" == "true" ]]; then
-      version=5.0
-    elif [[ -z $version ]]; then
-      version=$(call_func_with_retry 3 5 get_sentinel_version "$sentinel_host" "$sentinel_port") || exit 1
-    fi
+    sentinel_version=$(call_func_with_retry 3 5 get_sentinel_version "$sentinel_host" "$sentinel_port") || exit 1
     # Register the Redis primary with Sentinel
     construct_sentinel_sub_command monitor "$master_name" "$redis_primary_host" "$redis_primary_port" || exit 1
     call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "${sentinel_cli_cmd[@]}" || exit 1
@@ -283,7 +278,7 @@ register_to_sentinel() {
     fi
   done
   # Before Redis 7, SET auth-* leaves the original command connection open.
-  if [[ -z $master_addr && $version == [56].* ]]; then
+  if [[ -z $master_addr && $sentinel_version == [56].* ]]; then
     call_func_with_retry 3 5 reset_sentinel_master "$sentinel_host" "$sentinel_port" "$master_name" || exit 1
   fi
   set_xtrace_when_ut_mode_false

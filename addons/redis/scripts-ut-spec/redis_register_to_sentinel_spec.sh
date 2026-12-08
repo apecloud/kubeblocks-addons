@@ -166,7 +166,7 @@ Describe 'register_to_sentinel.sh'
 
   Describe 'register_to_sentinel()'
     It 'registers the redis primary to sentinel'
-      SERVICE_VERSION=7.0.0
+      get_sentinel_version() { echo 7.0.0; }
       sentinel_host="redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local"
       sentinel_port="26379"
       master_name="redis-redis"
@@ -207,6 +207,7 @@ Describe 'register_to_sentinel.sh'
       setup_registration() {
         calls=$(mktemp)
         SERVICE_VERSION=6.2.17
+        remote_version=6.2.17
         IS_REDIS5=false
         REDIS_SENTINEL_USER=sentinel_user
         REDIS_SENTINEL_PASSWORD=test_pass
@@ -220,7 +221,7 @@ Describe 'register_to_sentinel.sh'
         echo "$cmd" >> "$calls"
         case "$cmd" in
           *' PING') echo PONG ;;
-          *' INFO server') printf '# Server\r\nredis_version:%s\r\n' "$ops_version" ;;
+          *' INFO server') printf '# Server\r\nredis_version:%s\r\n' "$remote_version" ;;
           *' get-master-addr-by-name '*) echo "$monitored_addr" ;;
           *' SENTINEL RESET '*) echo "${reset_count:-1}" ;;
           *) echo OK ;;
@@ -247,20 +248,44 @@ Describe 'register_to_sentinel.sh'
         The contents of file "$calls" should include 'SENTINEL RESET primary\*'
       End
 
-      It 'uses the Redis 5 flag when the Ops job has no service version'
+      It 'resets a Sentinel 5 master after auth-pass when the Ops job has no service version'
         unset SERVICE_VERSION
+        remote_version=5.0.12
         IS_REDIS5=true
         When run register
         The status should be success
         The output should include 'succeeded!'
         The contents of file "$calls" should include 'SENTINEL set primary auth-pass test_pass
 -h sentinel -p 26379 SENTINEL RESET primary'
-        The contents of file "$calls" should not include 'INFO server'
+        The contents of file "$calls" should include '-h sentinel -p 26379 INFO server'
+      End
+
+      It 'skips RESET for Redis 5 with Sentinel 7.4'
+        IS_REDIS5=true
+        SERVICE_VERSION=5.0.12
+        remote_version=7.4.12
+        When run register
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include '-h sentinel -p 26379 INFO server'
+        The contents of file "$calls" should include 'SENTINEL monitor primary'
+        The contents of file "$calls" should not include 'SENTINEL RESET'
+      End
+
+      It 'resets after authentication for Redis 7.2 with Sentinel 6.2'
+        SERVICE_VERSION=7.2.4
+        remote_version=6.2.17
+        When run register
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include '-h sentinel -p 26379 INFO server'
+        The contents of file "$calls" should include 'SENTINEL set primary auth-user sentinel_user
+-h sentinel -p 26379 SENTINEL RESET primary'
       End
 
       It 'uses the remote Sentinel version in a 6.0 Ops job'
         unset SERVICE_VERSION
-        ops_version=6.0.20
+        remote_version=6.0.20
         When run register
         The status should be success
         The output should include 'succeeded!'
@@ -273,6 +298,7 @@ Describe 'register_to_sentinel.sh'
         When run register
         The status should be success
         The output should include 'already monitoring'
+        The contents of file "$calls" should not include 'INFO server'
         The contents of file "$calls" should not include 'SENTINEL monitor'
         The contents of file "$calls" should not include 'SENTINEL RESET'
       End
@@ -285,9 +311,9 @@ Describe 'register_to_sentinel.sh'
         The stderr should include "SENTINEL RESET did not reset master primary: 0"
         The output should not include 'succeeded!'
       End
-      It 'fails before monitoring when the Ops job cannot determine the version'
-        unset SERVICE_VERSION
-        ops_version=unknown
+
+      It 'fails before monitoring when the target Sentinel version is unknown'
+        remote_version=unknown
         When run register
         The status should eq 1
         The stderr should include 'Cannot determine Sentinel version'
@@ -299,8 +325,8 @@ Describe 'register_to_sentinel.sh'
         7.0.0
         8.0.0
       End
-      It "leaves the new command connection alone on Redis $1"
-        SERVICE_VERSION=$1
+      It "leaves the new command connection alone on Sentinel $1"
+        remote_version=$1
         When run register
         The status should be success
         The output should include 'succeeded!'
