@@ -128,44 +128,45 @@ Describe 'register_to_sentinel.sh'
     It 'constructs the sentinel monitor sub command correctly'
       When call construct_sentinel_sub_command "monitor" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
       The status should be success
-      The output should eq "SENTINEL monitor redis-redis redis-redis-0.redis-redis.default.svc.cluster.local 6379 2"
+      The variable "sentinel_cli_cmd[*]" should eq "SENTINEL monitor redis-redis redis-redis-0.redis-redis.default.svc.cluster.local 6379 2"
     End
 
     It 'constructs the sentinel down-after-milliseconds sub command correctly'
       When call construct_sentinel_sub_command "down-after-milliseconds" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
       The status should be success
-      The output should eq "SENTINEL set redis-redis down-after-milliseconds 20000"
+      The variable "sentinel_cli_cmd[*]" should eq "SENTINEL set redis-redis down-after-milliseconds 20000"
     End
 
     It 'constructs the sentinel failover-timeout sub command correctly'
       When call construct_sentinel_sub_command "failover-timeout" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
       The status should be success
-      The output should eq "SENTINEL set redis-redis failover-timeout 60000"
+      The variable "sentinel_cli_cmd[*]" should eq "SENTINEL set redis-redis failover-timeout 60000"
     End
 
     It 'constructs the sentinel parallel-syncs sub command correctly'
       When call construct_sentinel_sub_command "parallel-syncs" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
       The status should be success
-      The output should eq "SENTINEL set redis-redis parallel-syncs 1"
+      The variable "sentinel_cli_cmd[*]" should eq "SENTINEL set redis-redis parallel-syncs 1"
     End
 
     It 'constructs the sentinel auth-user sub command correctly'
       REDIS_SENTINEL_USER="default"
       When call construct_sentinel_sub_command "auth-user" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
       The status should be success
-      The output should eq "SENTINEL set redis-redis auth-user $REDIS_SENTINEL_USER"
+      The variable "sentinel_cli_cmd[*]" should eq "SENTINEL set redis-redis auth-user $REDIS_SENTINEL_USER"
     End
 
     It 'constructs the sentinel auth-pass sub command correctly'
       REDIS_SENTINEL_PASSWORD="sentinel_password"
       When call construct_sentinel_sub_command "auth-pass" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
       The status should be success
-      The output should eq "SENTINEL set redis-redis auth-pass $REDIS_SENTINEL_PASSWORD"
+      The variable "sentinel_cli_cmd[*]" should eq "SENTINEL set redis-redis auth-pass $REDIS_SENTINEL_PASSWORD"
     End
   End
 
   Describe 'register_to_sentinel()'
     It 'registers the redis primary to sentinel'
+      SERVICE_VERSION=7.0.0
       sentinel_host="redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local"
       sentinel_port="26379"
       master_name="redis-redis"
@@ -179,7 +180,9 @@ Describe 'register_to_sentinel.sh'
       }
 
       execute_sentinel_sub_command() {
-        echo "host:$1, port:$2 Command:$3 executed successfully."
+        local host=$1 port=$2
+        shift 2
+        echo "host:$host, port:$port Command:$* executed successfully."
         return 0
       }
 
@@ -200,6 +203,111 @@ Describe 'register_to_sentinel.sh'
       The output should include "redis sentinel register to redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local succeeded!"
     End
 
+    Context 'reconnecting the Sentinel command connection'
+      setup_registration() {
+        calls=$(mktemp)
+        SERVICE_VERSION=6.2.17
+        IS_REDIS5=false
+        REDIS_SENTINEL_USER=sentinel_user
+        REDIS_SENTINEL_PASSWORD=test_pass
+      }
+      Before 'setup_registration'
+      After 'rm -f "$calls"'
+
+      sleep() { :; }
+      redis-cli() {
+        local cmd="$*"
+        echo "$cmd" >> "$calls"
+        case "$cmd" in
+          *' PING') echo PONG ;;
+          *' INFO server') printf '# Server\r\nredis_version:%s\r\n' "$ops_version" ;;
+          *' get-master-addr-by-name '*) echo "$monitored_addr" ;;
+          *' SENTINEL RESET '*) echo "${reset_count:-1}" ;;
+          *) echo OK ;;
+        esac
+      }
+
+      register() { register_to_sentinel sentinel "${1:-primary}" redis 6379; }
+
+      It 'resets the new Redis 6 master after both credentials have been set'
+        reset_count=2
+        When run register
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include 'SENTINEL set primary auth-pass test_pass'
+        The contents of file "$calls" should include 'SENTINEL set primary auth-user sentinel_user
+-h sentinel -p 26379 SENTINEL RESET primary'
+      End
+
+      It 'targets a literal custom master name when resetting'
+        When run register 'primary*'
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include 'SENTINEL monitor primary* redis'
+        The contents of file "$calls" should include 'SENTINEL RESET primary\*'
+      End
+
+      It 'uses the Redis 5 flag when the Ops job has no service version'
+        unset SERVICE_VERSION
+        IS_REDIS5=true
+        When run register
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include 'SENTINEL set primary auth-pass test_pass
+-h sentinel -p 26379 SENTINEL RESET primary'
+        The contents of file "$calls" should not include 'INFO server'
+      End
+
+      It 'uses the remote Sentinel version in a 6.0 Ops job'
+        unset SERVICE_VERSION
+        ops_version=6.0.20
+        When run register
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include 'INFO server'
+        The contents of file "$calls" should include 'SENTINEL RESET primary'
+      End
+
+      It 'keeps existing Redis 6 monitoring state'
+        monitored_addr=10.0.0.1
+        When run register
+        The status should be success
+        The output should include 'already monitoring'
+        The contents of file "$calls" should not include 'SENTINEL monitor'
+        The contents of file "$calls" should not include 'SENTINEL RESET'
+      End
+
+      It 'fails registration when RESET matches zero masters on every attempt'
+        reset_count=0
+        When run register
+        The status should eq 1
+        The stderr should include "failed after 3 retries"
+        The stderr should include "SENTINEL RESET did not reset master primary: 0"
+        The output should not include 'succeeded!'
+      End
+      It 'fails before monitoring when the Ops job cannot determine the version'
+        unset SERVICE_VERSION
+        ops_version=unknown
+        When run register
+        The status should eq 1
+        The stderr should include 'Cannot determine Sentinel version'
+        The output should not include 'succeeded!'
+        The contents of file "$calls" should not include 'SENTINEL monitor'
+      End
+
+      Parameters
+        7.0.0
+        8.0.0
+      End
+      It "leaves the new command connection alone on Redis $1"
+        SERVICE_VERSION=$1
+        When run register
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include 'SENTINEL monitor primary'
+        The contents of file "$calls" should not include 'SENTINEL RESET'
+      End
+    End
 #    It 'fails when connectivity to sentinel host fails'
 #      sentinel_host="redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local"
 #      sentinel_port="26379"
