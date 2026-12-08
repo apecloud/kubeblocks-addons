@@ -754,11 +754,13 @@ verify_secondary_in_all_primaries() {
     local primary_host primary_port
     primary_host=$(echo "$primary_node" | cut -d':' -f1)
     primary_port=$(echo "$primary_node" | cut -d':' -f2)
+    post_provision_note "secondary wait begin primary=$primary_node secondary=$secondary_pod_ip"
     retry_count=0
     while ! check_node_in_cluster "$primary_host" "$primary_port" "$secondary_pod_ip" && [ $retry_count -lt 30 ]; do
       sleep_when_ut_mode_false 3
       ((retry_count++))
     done
+    post_provision_note "secondary wait end primary=$primary_node secondary=$secondary_pod_ip retries=$retry_count"
     # shellcheck disable=SC2086
     if [ $retry_count -eq 30 ]; then
       echo "Secondary node $secondary_pod_ip not found in primary $primary_node after retry" >&2
@@ -818,6 +820,8 @@ scale_out_redis_cluster_shard() {
       current_primary_joined=true
     fi
   fi
+
+  post_provision_note "primary joined=$current_primary_joined endpoint=$primary_node_with_port id=$mapping_primary_cluster_id"
 
   # add the primary node for the current shard
   if [ "$current_primary_joined" = "false" ]; then
@@ -884,6 +888,7 @@ scale_out_redis_cluster_shard() {
     return 1
   fi
   remaining_slots=$((slots_per_shard - current_slots))
+  post_provision_note "slot decision endpoint=$primary_node_with_port id=$mapping_primary_cluster_id current=$current_slots target=$slots_per_shard"
   if [ "$remaining_slots" -le 0 ]; then
     if check_slots_covered "$primary_node_with_port" "$SERVICE_PORT"; then
       echo "Redis cluster scale out shard already owns $current_slots slots and cluster is stable"
@@ -892,9 +897,12 @@ scale_out_redis_cluster_shard() {
     fix_unstable_cluster_and_defer "$primary_node_with_port" || return 1
   fi
 
+  post_provision_note "reshard begin endpoint=$primary_node_with_port id=$mapping_primary_cluster_id slots=$remaining_slots"
   if scale_out_shard_reshard "$primary_node_with_port" "$mapping_primary_cluster_id" "$remaining_slots"; then
+    post_provision_note "reshard end rc=0"
     echo "Redis cluster scale out shard reshard successfully"
   else
+    post_provision_note "reshard end rc=$?"
     echo "Failed to scale out shard reshard" >&2
     return 1
   fi
@@ -1048,6 +1056,9 @@ initialize_or_scale_out_redis_cluster() {
 ${__SOURCED__:+false} : || return 0
 
 # main
+if [[ ${1:-} == --post-provision ]]; then
+  source /scripts/redis-cluster-post-provision-log.sh
+fi
 if [ $# -eq 1 ]; then
   load_redis_cluster_common_utils
   init_environment
