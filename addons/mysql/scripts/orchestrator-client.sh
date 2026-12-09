@@ -227,7 +227,8 @@ function detect_leader_api {
   local curl_auth_params="$(get_curl_auth_params)"
 
   if [ "${curl_auth_params}" == "$unauthorized_401" ] ; then
-    fail "Orchestrator HTTP request failed: $unauthorized_401"
+    santised_api=$(echo "${orchestrator_api}" | sed -e 's|:[^:^@^ ]*@|:<REMOVED>@|g')
+    fail "Cannot access orchestrator at ${santised_api}.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
   fi
 
   leader_api=
@@ -271,38 +272,40 @@ function api {
   # echo $uri
   set -o pipefail
 
-  local body api_call_result sleep_time
-  if [[ ${curl_auth_params} == "$unauthorized_401" ]]; then
-    fail "Orchestrator HTTP request failed: $unauthorized_401"
+  api_call_result=0
+  if [[ ${curl_auth_params} != "401 Unauthorized" ]]; then
+    for sleep_time in 0.1 0.2 0.5 1 2 2.5 5 0 ; do
+      api_response=$(curl ${curl_auth_params} -s "$uri" | jq '.')
+      api_call_result=$?
+      [ $api_call_result -eq 0 ] && break
+      sleep $sleep_time
+    done
+  else
+    api_call_result=1
   fi
-  for sleep_time in 0.1 0.2 0.5 1 2 2.5 5 0 ; do
-    body=$(curl ${curl_auth_params} -sS --fail-with-body "$uri")
-    api_call_result=$?
-    case $api_call_result in
-      0|22) break ;; # A completed HTTP request must not be replayed.
-    esac
-    sleep "$sleep_time"
-  done
-  if [[ $api_call_result != 0 && $api_call_result != 22 ]]; then
-    fail "Cannot access orchestrator (curl exit $api_call_result)"
+  if [ $api_call_result -ne 0 ] ; then
+    fail "Cannot access orchestrator at ${leader_api}.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
   fi
 
-  # Validate one response, keeping the error body for the existing CLI contract.
-  if ! api_response=$(jq -cs 'if length == 1 and .[0] != null then .[0] else error("invalid response") end' <<< "$body"); then
-    [[ $api_call_result != 22 ]] || fail "Orchestrator HTTP request failed"
-    fail "Invalid Orchestrator response"
+  if [ "$(echo $api_response | jq -r 'type')" == "array" ] ; then
+    return
   fi
-  api_details=$(jq 'objects | select(has("Code")) | .Details' <<< "$api_response")
-  if jq -e 'objects | .Code == "ERROR"' <<< "$api_response" >/dev/null; then
-    if [ -n "$raw_output" ]; then
-      printf '%s\n' "$api_response"
+  if [ "$(echo $api_response | jq -r 'type')" == "string" ] ; then
+    return
+  fi
+  if [ "$(echo $api_response | jq -r 'has("Code")')" == "false" ] ; then
+    return
+  fi
+  api_details=$(echo $api_response | jq '.Details')
+  if echo $api_response | jq -r '.Code' | grep -q "ERROR" ; then
+    if [ -n "$raw_output" ] ; then
+      echo $api_response
     else
-      jq -r '.Message' <<< "$api_response" >&2
-      [ "$api_details" != "null" ] && printf '%s\n' "$api_details"
+      echo $api_response | jq -r '.Message' | tr -d "'" | xargs >&2 echo
+      [ "$api_details" != "null" ] && echo $api_details
     fi
     exit 1
   fi
-  [[ $api_call_result != 22 ]] || fail "Orchestrator HTTP request failed"
 }
 
 function print_response {
