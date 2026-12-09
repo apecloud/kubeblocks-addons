@@ -123,6 +123,10 @@ spec:
       template: {{ include "zookeeper.dynamicConfigTplName" . }}
       volumeName: dynamic-config
       externalManaged: true
+      reconfigure:
+        exec:
+          container: zookeeper
+          command: ["/bin/sh", "-c", "exit 0"]
   lifecycleActions:
     roleProbe:
       exec:
