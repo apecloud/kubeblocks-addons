@@ -94,10 +94,19 @@ Describe "PgBouncer readiness recovery"
     The contents of file "$TEST_COMMAND_LOG" should be blank
   End
 
+  is_timeout_status() {
+    read -r status
+    # uutils reports a timeout as 124. GNU reports SIGKILL as 137.
+    case "$status" in
+      124|137) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+
   It "kills a queued backend query within the probe budget"
     TEST_BLOCK_QUERY=1
     When run sh ../scripts/pgbouncer-readiness.sh
-    The status should equal 137
+    The status should satisfy is_timeout_status
     The stderr should be defined
     The contents of file "$TEST_COMMAND_LOG" should be blank
   End
