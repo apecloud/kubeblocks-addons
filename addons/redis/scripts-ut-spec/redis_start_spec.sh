@@ -22,6 +22,7 @@ generate_common_library $common_library_file
 Describe "Redis Start Bash Script Tests"
   # load the scripts to be tested and dependencies
   Include ../scripts/redis-start.sh
+  Include ../scripts/redis6-role-probe.sh
   Include $common_library_file
 
   init() {
@@ -98,6 +99,123 @@ Describe "Redis Start Bash Script Tests"
         The contents of file "$redis_real_conf" should not include "loadmodule /opt/redis-stack/lib/redisearch.so"
         The contents of file "$redis_real_conf" should not include "loadmodule /opt/redis-stack/lib/redistimeseries.so"
         The contents of file "$redis_real_conf" should include "include $redis_template_conf"
+      End
+    End
+  End
+
+  Describe "build_replicaof_config() with a Sentinel master"
+    setup_replication() {
+      : > "$redis_real_conf"
+      SERVICE_VERSION="6.0.20"
+      SENTINEL_COMPONENT_NAME="sentinel"
+      SENTINEL_POD_FQDN_LIST="sentinel-0"
+      CURRENT_POD_NAME="redis-0"
+      CURRENT_POD_IP="10.0.0.35"
+      REDIS_COMPONENT_NAME="redis"
+      REDIS_POD_NAME_LIST="redis-0,redis-1"
+      REDIS_POD_FQDN_LIST="redis-0.redis-headless,redis-1.redis-headless"
+      polls=0
+    }
+    Before 'setup_replication'
+    sleep() { SECONDS=$((SECONDS + $1)); }
+
+    It "re-queries Sentinel after an unreachable address and a replica, then follows the new master"
+      REDIS_CLI_TLS_CMD="--tls --cacert /tls/ca.crt"
+      REDIS_DEFAULT_PASSWORD='test password with $ and *'
+      read_redis60_sentinel_master() {
+        polls=$((polls + 1))
+        REDIS_SENTINEL_PRIMARY_INFO=("10.0.0.$polls" 6380)
+      }
+      timeout() {
+        [[ "$REDISCLI_AUTH" == "$REDIS_DEFAULT_PASSWORD" ]] || return 1
+        case "$*" in
+          "3 redis-cli --tls --cacert /tls/ca.crt --raw -h 10.0.0.1 -p 6380 ROLE") return 124 ;;
+          "3 redis-cli --tls --cacert /tls/ca.crt --raw -h 10.0.0.2 -p 6380 ROLE") echo slave ;;
+          "3 redis-cli --tls --cacert /tls/ca.crt --raw -h 10.0.0.3 -p 6380 ROLE") printf 'master\n0\n' ;;
+          *) return 1 ;;
+        esac
+      }
+      build_with_xtrace() { set -ex; build_replicaof_config; }
+      When run build_with_xtrace
+      The status should be success
+      The contents of file "$redis_real_conf" should eq "replicaof 10.0.0.3 6380"
+      The stdout should include "Waiting for Sentinel"
+      The stdout should not include "$REDIS_DEFAULT_PASSWORD"
+      The stderr should not include "$REDIS_DEFAULT_PASSWORD"
+    End
+
+    It "times out without writing replicaof or bootstrapping when a stale address disappears from Sentinel"
+      read_redis60_sentinel_master() {
+        polls=$((polls + 1))
+        REDIS_SENTINEL_PRIMARY_INFO=()
+        if [[ "$polls" == 1 ]]; then REDIS_SENTINEL_PRIMARY_INFO=("10.0.0.3" 6379); fi
+      }
+      timeout() { return 124; }
+      When run build_replicaof_config
+      The status should be failure
+      The stderr should include "Timed out waiting for a reachable Redis master"
+      The stdout should not include "use default primary node"
+      The contents of file "$redis_real_conf" should eq ""
+    End
+
+    It "recognizes its current IP without probing a server that has not started"
+      redis6_sentinel_master() { printf '%s\n6379\n' "$CURRENT_POD_IP"; }
+      redis_reports_master() { echo "unexpected ROLE probe" >&2; return 1; }
+      When call build_replicaof_config
+      The status should be success
+      The contents of file "$redis_real_conf" should eq ""
+      The stdout should include "current pod is primary with pod ip mapping"
+      The stderr should eq ""
+    End
+
+    It "bootstraps the initial pod only after all Sentinels explicitly report no registration"
+      redis6_sentinel_master() { return 0; }
+      When call build_replicaof_config
+      The status should be success
+      The stdout should include "as default primary node"
+      The contents of file "$redis_real_conf" should eq ""
+    End
+
+    It "does not start as master on a single Sentinel's vote out of three"
+      SENTINEL_POD_FQDN_LIST="s1,s2,s3"
+      redis6_sentinel_master() {
+        [[ "$2" == s1 ]] || return 1
+        printf '%s\n6379\n' "$CURRENT_POD_IP"
+      }
+      When run build_replicaof_config
+      The status should be failure
+      The stderr should include "Timed out waiting for a reachable Redis master"
+      The stdout should not include "as default primary node"
+      The contents of file "$redis_real_conf" should eq ""
+    End
+
+    It "does not bootstrap on an authentication error from Sentinel with a zero CLI exit"
+      redis6_sentinel_master() { echo 'NOAUTH Authentication required.'; }
+      When run build_replicaof_config
+      The status should be failure
+      The stderr should include "Timed out waiting for a reachable Redis master"
+      The stdout should not include "as default primary node"
+      The contents of file "$redis_real_conf" should eq ""
+    End
+
+    Context "outside Redis 6.0 default IP mode"
+      Parameters
+        "6.2.17" "" "" ""
+        "6.0.20" true "" ""
+        "6.0.20" "" "10.0.10.1" "31000"
+      End
+      It "preserves the existing follow decision for version=$1 fixed=$2 advertised=$3"
+        SERVICE_VERSION="$1"
+        FIXED_POD_IP_ENABLED="$2"
+        redis_announce_host_value="$3"
+        redis_announce_port_value="$4"
+        retry_get_master_addr_by_name_from_sentinel() { REDIS_SENTINEL_PRIMARY_INFO=("redis-1.redis-headless" 6379); }
+        redis_reports_master() { echo "unexpected ROLE probe" >&2; return 1; }
+        When call build_replicaof_config
+        The status should be success
+        The contents of file "$redis_real_conf" should eq "replicaof redis-1.redis-headless 6379"
+        The stdout should not include "Waiting for Sentinel"
+        The stderr should eq ""
       End
     End
   End
