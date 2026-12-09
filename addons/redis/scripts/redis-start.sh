@@ -35,6 +35,9 @@ load_common_library() {
   common_library_file="/scripts/common.sh"
   # shellcheck disable=SC1090
   source "${common_library_file}"
+  if [[ "$SERVICE_VERSION" == 6.0* ]]; then
+    source /scripts/redis6-role-probe.sh
+  fi
 }
 
 load_redis_template_conf() {
@@ -171,14 +174,35 @@ init_or_get_primary_from_redis_sentinel() {
     exit 1
   fi
 
+  if [[ "$SERVICE_VERSION" == 6.0* && "$FIXED_POD_IP_ENABLED" != true &&
+          -z "$redis_announce_host_value" && -z "$redis_announce_port_value" ]]; then
+    wait_for_reachable_primary
+  elif ! get_primary_from_sentinels; then
+    echo "no primary node found from all redis sentinels, use default primary node."
+    get_default_initialize_primary_node
+  fi
+}
+
+get_primary_from_sentinels() {
+  local deadline=${1:-0} unregistered=0
+  local query=(retry_get_master_addr_by_name_from_sentinel "$retry_times" "$retry_delay_second")
+  if (( deadline )); then
+    query=(read_redis60_sentinel_master)
+  fi
   declare -A master_count_map
   local first_redis_primary_host=""
   local first_redis_primary_port=""
   sentinel_pod_fqdn_list=($(split "$SENTINEL_POD_FQDN_LIST" ","))
   for sentinel_pod_fqdn in "${sentinel_pod_fqdn_list[@]}"; do
+    if (( deadline && SECONDS >= deadline )); then
+      return 1
+    fi
     # get primary info from sentinel
-    if retry_get_master_addr_by_name_from_sentinel $retry_times $retry_delay_second "$sentinel_pod_fqdn"; then
+    if "${query[@]}" "$sentinel_pod_fqdn"; then
       echo "sentinel:$sentinel_pod_fqdn has master info: ${REDIS_SENTINEL_PRIMARY_INFO[*]}"
+      if [[ ${#REDIS_SENTINEL_PRIMARY_INFO[@]} -eq 0 ]]; then
+        ((++unregistered))
+      fi
       if [ "${#REDIS_SENTINEL_PRIMARY_INFO[@]}" -ne 2 ] || [ -z "${REDIS_SENTINEL_PRIMARY_INFO[0]}" ] || [ -z "${REDIS_SENTINEL_PRIMARY_INFO[1]}" ]; then
         echo "Empty primary info retrieved from sentinel: $sentinel_pod_fqdn. Skipping this sentinel."
         continue
@@ -203,11 +227,11 @@ init_or_get_primary_from_redis_sentinel() {
     fi
   done
 
-  # if there is no primary node found, use the default primary node
   echo "get all primary info from redis sentinel master_count_map: ${master_count_map[*]}"
   if [ ${#master_count_map[@]} -eq 0 ]; then
-    echo "no primary node found from all redis sentinels, use default primary node."
-    get_default_initialize_primary_node
+    primary=""
+    # Only successful nil replies from every 6.0 Sentinel permit initial bootstrap.
+    (( deadline && unregistered > 0 && unregistered == ${#sentinel_pod_fqdn_list[@]} ))
     return
   fi
 
@@ -220,6 +244,59 @@ init_or_get_primary_from_redis_sentinel() {
       primary_port=$(echo $host_port | cut -d: -f2)
     fi
   done
+}
+
+read_redis60_sentinel_master() {
+  local reply
+  reply=$(redis6_sentinel_master 3 "$1") || return 1
+  REDIS_SENTINEL_PRIMARY_INFO=()
+  if [[ -n "$reply" ]]; then
+    mapfile -t REDIS_SENTINEL_PRIMARY_INFO <<< "$reply"
+    [[ ${#REDIS_SENTINEL_PRIMARY_INFO[@]} -eq 2 && ${REDIS_SENTINEL_PRIMARY_INFO[1]} =~ ^[0-9]+$ ]]
+  fi
+}
+
+redis_reports_master() (
+  set +x
+  local reply diagnostics
+  # redis-cli 6.0 can warn about failed AUTH on stderr and still return master on stdout.
+  if ! diagnostics=$(
+    exec 2>&1
+    reply=$(redis6_probe_cli 3 REDIS_DEFAULT_PASSWORD -h "$primary" -p "$primary_port" ROLE) &&
+      [[ "${reply%%$'\n'*}" == master ]]
+  ); then
+    echo "Redis at $primary:$primary_port did not report role master." >&2
+    return 1
+  fi
+  if [[ -n "${REDIS_DEFAULT_PASSWORD:-}" && "$diagnostics" =~ (AUTH\ failed|WRONGPASS|NOAUTH) ]]; then
+    echo "Redis authentication failed at $primary:$primary_port." >&2
+    return 1
+  fi
+  return 0
+)
+
+wait_for_reachable_primary() {
+  local deadline=$((SECONDS + 90)) master_seen=false
+  while (( SECONDS < deadline )); do
+    if get_primary_from_sentinels "$deadline"; then
+      if [[ -n "$primary" ]]; then
+        master_seen=true
+        if check_current_pod_is_primary; then
+          # This server has not started, so only Sentinel can confirm its role.
+          if (( max_count > ${#sentinel_pod_fqdn_list[@]} / 2 )); then return 0; fi
+        elif redis_reports_master; then
+          return 0
+        fi
+      elif [[ "$master_seen" == false ]]; then
+        get_default_initialize_primary_node
+        return
+      fi
+    fi
+    echo "Waiting for Sentinel to report a reachable Redis master (last address: ${primary:-none}:$primary_port)."
+    sleep 3
+  done
+  echo "Timed out waiting for a reachable Redis master confirmed by ROLE and Sentinel." >&2
+  exit 1
 }
 
 build_sentinel_get_master_addr_by_name_command() {

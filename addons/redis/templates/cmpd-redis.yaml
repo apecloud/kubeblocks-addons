@@ -334,6 +334,12 @@ spec:
       timeoutSeconds: 3
       exec:
         env:
+          {{- if eq .major "6" }}
+          - name: CURRENT_POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          {{- end }}
           - name: CURRENT_POD_NAME
             valueFrom:
               fieldRef:
@@ -352,9 +358,13 @@ spec:
             value: "$(SERVICE_PORT)"
         container: redis
         command:
+          {{- if eq .major "6" }}
+          - /scripts/redis6-role-probe.sh
+          {{- else }}
           - /tools/dbctl
           - redis
           - getrole
+          {{- end }}
     postProvision:
       exec:
         container: redis
