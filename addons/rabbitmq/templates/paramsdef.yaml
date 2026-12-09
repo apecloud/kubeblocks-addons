@@ -9,7 +9,7 @@ metadata:
   annotations:
     {{- include "rabbitmq.annotations" . | nindent 4 }}
 spec:
-  componentDef: {{ include "rabbitmq.cmpdName" . }}
+  componentDef: {{ printf "^%s[0-9]+\\.[0-9]+\\.[0-9]+(-[a-z0-9.-]+)?$" (include "rabbitmq.cmpdNamePrefix" . | regexQuoteMeta) | quote }}
   templateName: config
   fileName: rabbitmq.conf
   fileFormatConfig:

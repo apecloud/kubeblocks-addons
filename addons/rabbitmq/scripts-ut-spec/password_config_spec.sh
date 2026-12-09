@@ -126,6 +126,31 @@ YAML
     The status should be success
   End
 
+  Describe "rabbitmq.conf parameter definitions after addon upgrade"
+    matching_parameter_definitions() (
+      set -o pipefail
+      helm template rabbitmq "$(chart_path)" --is-upgrade |
+        CMPD_NAME="$1" yq eval-all -o=json -I=0 '[
+          select(.kind == "ParametersDefinition" and .spec.fileName == "rabbitmq.conf") |
+          .spec.componentDef as $pattern |
+          select(strenv(CMPD_NAME) | test($pattern)) |
+          .metadata.name
+        ]' -
+    )
+
+    Parameters
+      rabbitmq-1.2.0-alpha.1 '["rabbitmq-pd"]'
+      rabbitmq-1.2.0-alpha.2 '["rabbitmq-pd"]'
+      rabbitmqx-1.2.0 '[]'
+      foo-rabbitmq-1.2.0 '[]'
+    End
+    It "selects the expected parameter definitions for $1"
+      When call matching_parameter_definitions "$1"
+      The status should be success
+      The output should equal "$2"
+    End
+  End
+
   It "limits supported stable KubeBlocks versions to 1.2 or later"
     When call check_supported_kubeblocks_versions
     The status should be success
