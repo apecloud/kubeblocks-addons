@@ -18,6 +18,8 @@ spec:
             versionMapping:
               - serviceVersions:
                   - "6"
+                mappedValue: "v6.5.12"
+              - serviceVersions:
                   - "7"
                 mappedValue: "v7.5.2"
               - serviceVersions:
@@ -32,6 +34,8 @@ spec:
             versionMapping:
               - serviceVersions:
                   - "6"
+                mappedValue: "v6.5.12"
+              - serviceVersions:
                   - "7"
                 mappedValue: "v7.5.2"
               - serviceVersions:
