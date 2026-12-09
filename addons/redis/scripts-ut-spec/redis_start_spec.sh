@@ -118,6 +118,7 @@ Describe "Redis Start Bash Script Tests"
     }
     Before 'setup_replication'
     sleep() { SECONDS=$((SECONDS + $1)); }
+    build_with_xtrace() { set -ex; build_replicaof_config; }
 
     It "re-queries Sentinel after an unreachable address and a replica, then follows the new master"
       REDIS_CLI_TLS_CMD="--tls --cacert /tls/ca.crt"
@@ -135,11 +136,28 @@ Describe "Redis Start Bash Script Tests"
           *) return 1 ;;
         esac
       }
-      build_with_xtrace() { set -ex; build_replicaof_config; }
       When run build_with_xtrace
       The status should be success
       The contents of file "$redis_real_conf" should eq "replicaof 10.0.0.3 6380"
       The stdout should include "Waiting for Sentinel"
+      The stdout should not include "$REDIS_DEFAULT_PASSWORD"
+      The stderr should not include "$REDIS_DEFAULT_PASSWORD"
+    End
+
+    It "re-queries Sentinel without writing replicaof when ROLE returns master despite failed AUTH"
+      REDIS_DEFAULT_PASSWORD='redis test password'
+      read_redis60_sentinel_master() { REDIS_SENTINEL_PRIMARY_INFO=("10.0.0.3" 6379); }
+      timeout() {
+        [[ "$REDISCLI_AUTH" == "$REDIS_DEFAULT_PASSWORD" ]] || return 1
+        printf 'master\n0\n'
+        echo 'Warning: AUTH failed' >&2
+      }
+      When run build_with_xtrace
+      The status should be failure
+      The stdout should include "Waiting for Sentinel"
+      The stderr should include "Redis authentication failed at 10.0.0.3:6379."
+      The stderr should include "Timed out waiting for a reachable Redis master"
+      The contents of file "$redis_real_conf" should eq ""
       The stdout should not include "$REDIS_DEFAULT_PASSWORD"
       The stderr should not include "$REDIS_DEFAULT_PASSWORD"
     End

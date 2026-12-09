@@ -51,12 +51,16 @@ Describe "Redis 6 role probe"
   Context "local ROLE and votes from the configured Sentinels"
     Parameters
       master self down self primary
+      master self self other primary
       master other other self secondary
       master wrong_port self wrong_port secondary
       slave self self self secondary
-      master self empty down secondary
+      master self empty empty primary
+      master self empty other secondary
+      master self empty down primary
       master empty empty empty primary
-      master empty empty down secondary
+      master empty empty down primary
+      master down down down primary
     End
     It "reports $5 for local $1 and Sentinel replies $2/$3/$4"
       local_role=$1 first=$2 second=$3 third=$4

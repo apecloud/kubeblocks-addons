@@ -256,14 +256,24 @@ read_redis60_sentinel_master() {
   fi
 }
 
-redis_reports_master() {
-  local reply
-  if reply=$(redis6_probe_cli 3 REDIS_DEFAULT_PASSWORD -h "$primary" -p "$primary_port" ROLE); then
-    if [[ "${reply%%$'\n'*}" == master ]]; then return 0; fi
+redis_reports_master() (
+  set +x
+  local reply diagnostics
+  # redis-cli 6.0 can warn about failed AUTH on stderr and still return master on stdout.
+  if ! diagnostics=$(
+    exec 2>&1
+    reply=$(redis6_probe_cli 3 REDIS_DEFAULT_PASSWORD -h "$primary" -p "$primary_port" ROLE) &&
+      [[ "${reply%%$'\n'*}" == master ]]
+  ); then
     echo "Redis at $primary:$primary_port did not report role master." >&2
+    return 1
   fi
-  return 1
-}
+  if [[ -n "${REDIS_DEFAULT_PASSWORD:-}" && "$diagnostics" =~ (AUTH\ failed|WRONGPASS|NOAUTH) ]]; then
+    echo "Redis authentication failed at $primary:$primary_port." >&2
+    return 1
+  fi
+  return 0
+)
 
 wait_for_reachable_primary() {
   local deadline=$((SECONDS + 90)) master_seen=false

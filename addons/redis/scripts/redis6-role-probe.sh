@@ -23,15 +23,15 @@ sentinel_vote() {
   if reply=$(redis6_sentinel_master 1 "$1"); then
     if [[ "$reply" == "${CURRENT_POD_IP:?}"$'\n'"${SERVICE_PORT:-6379}" ]]; then
       echo self
-    elif [[ -z "$reply" ]]; then
-      echo unregistered
+    elif [[ -n "$reply" ]]; then
+      echo other
     fi
   fi
 }
 
 probe_redis_60_role() {
   local reply sentinel
-  local votes=0 unregistered=0
+  local votes=0 other_votes=0
   local -a sentinels
   reply=$(redis6_probe_cli 1 REDIS_DEFAULT_PASSWORD -p "${SERVICE_PORT:-6379}" ROLE) || return 1
   case "${reply%%$'\n'*}" in
@@ -45,16 +45,16 @@ probe_redis_60_role() {
   while read -r reply; do
     case "$reply" in
       self) ((++votes)) ;;
-      unregistered) ((++unregistered)) ;;
+      other) ((++other_votes)) ;;
     esac
   done < <(
     for sentinel in "${sentinels[@]}"; do sentinel_vote "$sentinel" & done
     wait
   )
-  # postProvision targets the initial primary before the first SENTINEL MONITOR.
+  # Keep the initial primary selectable by postProvision while Sentinel registration is incomplete.
   if (( votes > ${#sentinels[@]} / 2 )); then
     printf primary
-  elif (( unregistered == ${#sentinels[@]} )) &&
+  elif (( other_votes == 0 )) &&
        [[ "$CURRENT_POD_NAME" == "$(min_lexicographical_order_pod "${REDIS_POD_NAME_LIST:?}")" ]]; then
     printf primary
   else
