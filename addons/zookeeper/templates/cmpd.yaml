@@ -133,18 +133,20 @@ spec:
           - |
             /kubeblocks/scripts/roleprobe.sh
     memberJoin:
-      preCondition: RuntimeReady
       exec:
         container: zookeeper
+        targetPodSelector: Role
+        matchingKey: leader
         command:
           - /bin/bash
           - -c
           - |
             /kubeblocks/scripts/member_join.sh
     memberLeave:
-      preCondition: RuntimeReady
       exec:
         container: zookeeper
+        targetPodSelector: Role
+        matchingKey: leader
         command:
           - /bin/bash
           - -c
