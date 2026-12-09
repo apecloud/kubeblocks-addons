@@ -77,6 +77,8 @@ Describe "Redis Sentinel Member Join Script Tests"
         unset REDIS_LB_ADVERTISED_PORT
         unset REDIS_LB_ADVERTISED_HOST
         unset CURRENT_POD_HOST_IP
+        unset FIXED_POD_IP_ENABLED
+        unset -f getent
         redis_announce_host_value=""
         redis_announce_port_value=""
       }
@@ -134,6 +136,54 @@ Describe "Redis Sentinel Member Join Script Tests"
         The stdout should include "succeeded!"
       End
 
+      It "prefers the advertised address before DNS resolution on Redis 6.0"
+        SERVICE_VERSION="6.0.20"
+        REDIS_ADVERTISED_PORT="redis-redis-advertised-0:32024,redis-redis-advertised-1:31318"
+        CURRENT_POD_HOST_IP="10.13.25.17"
+        When call recover_registered_redis_servers
+        The status should be success
+        The contents of file "$calls" should include "SENTINEL MONITOR redis-redis 10.13.25.17 32024 2"
+        The stdout should include "succeeded!"
+      End
+
+      Context "when choosing the primary address"
+        register_master_to_sentinel() { echo "register $*"; }
+
+        It "resolves the primary pod FQDN on Redis 6.0"
+          SERVICE_VERSION="6.0.20"
+          getent() {
+            [[ "$*" == "hosts redis-redis-0.redis-redis-headless.test.svc" ]] && echo "10.42.0.8 redis-redis-0"
+          }
+          When call recover_registered_redis_servers
+          The status should be success
+          The stdout should include "register redis-redis 10.42.0.8 6379"
+        End
+
+        It "keeps the primary pod FQDN on Redis 6.2"
+          SERVICE_VERSION="6.2.14"
+          When call recover_registered_redis_servers
+          The status should be success
+          The stdout should include "register redis-redis redis-redis-0.redis-redis-headless.test.svc 6379"
+        End
+
+        It "keeps the configured address selection in fixed IP mode on Redis 6.0"
+          SERVICE_VERSION="6.0.20"
+          FIXED_POD_IP_ENABLED=true
+          When call recover_registered_redis_servers
+          The status should be success
+          The stdout should include "register redis-redis redis-redis-0.redis-redis-headless.test.svc 6379"
+        End
+
+        It "fails before registration when DNS returns no address on Redis 6.0"
+          SERVICE_VERSION="6.0.20"
+          getent() { return 0; }
+          When call recover_registered_redis_servers
+          The status should be failure
+          The stderr should include "Failed to resolve pod ip for redis-redis-0.redis-redis-headless.test.svc"
+          The stdout should not include "register redis-redis"
+        End
+      End
+
       It "preserves existing monitoring state on Redis 6"
         SERVICE_VERSION=6.2.17
         monitored_addr=10.0.0.1
@@ -152,6 +202,9 @@ Describe "Redis Sentinel Member Join Script Tests"
       It "resets a newly registered master after setting credentials on Redis $1"
         SERVICE_VERSION=$1
         reset_count=2
+        getent() {
+          [[ "$*" == "hosts redis-redis-0.redis-redis-headless.test.svc" ]] && echo "10.42.0.8 redis-redis-0"
+        }
         When call recover_registered_redis_servers
         The status should be success
         The stdout should include "succeeded!"
@@ -185,6 +238,8 @@ SENTINEL RESET redis-redis"
         unset REDIS_LB_ADVERTISED_PORT
         unset REDIS_LB_ADVERTISED_HOST
         unset CURRENT_POD_HOST_IP
+        unset FIXED_POD_IP_ENABLED
+        unset -f getent
         redis_announce_host_value=""
         redis_announce_port_value=""
       }

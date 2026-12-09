@@ -53,6 +53,7 @@ Describe "Redis Start Sentinel Bash Script Tests"
       After 'un_setup'
 
     It "build redis sentinel conf when sentinel_password are set"
+      SERVICE_VERSION="6.2.14"
       When call build_redis_sentinel_conf
       The status should be success
       The stdout should include "build redis sentinel conf succeeded!"
@@ -66,16 +67,39 @@ Describe "Redis Start Sentinel Bash Script Tests"
 
     It "build redis sentinel conf on redis 6.0 (skip sentinel sentinel-user/pass and ignore-warnings)"
       export SERVICE_VERSION="6.0.20"
+      CURRENT_POD_IP="10.42.0.7"
       When call build_redis_sentinel_conf
       The status should be success
       The stdout should include "build redis sentinel conf succeeded!"
       The contents of file "$redis_sentinel_real_conf" should include "port $sentinel_port"
-      The contents of file "$redis_sentinel_real_conf" should include "sentinel announce-ip $CURRENT_POD_NAME.redis-redis-sentinel-headless.default.svc.cluster.local"
+      The contents of file "$redis_sentinel_real_conf" should include "sentinel announce-ip $CURRENT_POD_IP"
       The contents of file "$redis_sentinel_real_conf" should not include "sentinel sentinel-user"
       The contents of file "$redis_sentinel_real_conf" should not include "sentinel sentinel-pass"
       The contents of file "$redis_sentinel_real_conf" should not include "ignore-warnings"
       The contents of file "$redis_sentinel_real_conf" should not include "resolve-hostnames"
       The contents of file "$redis_sentinel_real_conf" should not include "announce-hostnames"
+    End
+
+    It "uses the advertised address and port on Redis 6.0"
+      SERVICE_VERSION="6.0.20"
+      redis_sentinel_announce_host_value="10.13.25.17"
+      redis_sentinel_announce_port_value="32024"
+      When call build_redis_sentinel_conf
+      The status should be success
+      The stdout should include "build redis sentinel conf succeeded!"
+      The contents of file "$redis_sentinel_real_conf" should include "sentinel announce-ip 10.13.25.17"
+      The contents of file "$redis_sentinel_real_conf" should include "sentinel announce-port 32024"
+    End
+
+    It "announces the fixed pod IP and port on Redis 6.0"
+      SERVICE_VERSION="6.0.20"
+      FIXED_POD_IP_ENABLED="true"
+      CURRENT_POD_IP="10.42.0.7"
+      When call build_redis_sentinel_conf
+      The status should be success
+      The stdout should include "build redis sentinel conf succeeded!"
+      The contents of file "$redis_sentinel_real_conf" should include "sentinel announce-ip 10.42.0.7"
+      The contents of file "$redis_sentinel_real_conf" should include "sentinel announce-port 26379"
     End
   End
 End

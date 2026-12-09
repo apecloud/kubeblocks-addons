@@ -101,6 +101,9 @@ build_announce_ip_and_port() {
       echo "" > /data/.fixed_pod_ip_enabled
       echo "redis use immutable pod ip $CURRENT_POD_IP to announce"
       echo "replica-announce-ip $CURRENT_POD_IP" >> /etc/redis/redis.conf
+  elif [[ "$SERVICE_VERSION" == 6.0* ]]; then
+    echo "redis use pod ip ${CURRENT_POD_IP:?} to announce"
+    echo "replica-announce-ip $CURRENT_POD_IP" >> $redis_real_conf
   else
     current_pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$REDIS_POD_FQDN_LIST" "$CURRENT_POD_NAME")
     if is_empty "$current_pod_fqdn"; then

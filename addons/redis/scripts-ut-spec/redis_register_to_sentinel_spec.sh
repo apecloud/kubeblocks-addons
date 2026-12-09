@@ -83,6 +83,7 @@ Describe 'register_to_sentinel.sh'
     }
 
     It 'registers with headless service when REDIS_ADVERTISED_PORT is not set'
+      SERVICE_VERSION='6.2.14'
       SENTINEL_POD_FQDN_LIST="redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local,redis-redis-sentinel-1.redis-redis-sentinel-headless.default.svc.cluster.local"
       REDIS_POD_NAME_LIST='redis-redis-0,redis-redis-1'
       REDIS_POD_FQDN_LIST="redis-redis-0.redis-redis.default.svc.cluster.local,redis-redis-1.redis-redis.default.svc.cluster.local"
@@ -95,6 +96,7 @@ Describe 'register_to_sentinel.sh'
     End
 
     It 'registers with advertised service when REDIS_ADVERTISED_PORT is set'
+      SERVICE_VERSION='6.0.20'
       SENTINEL_POD_FQDN_LIST="redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local,redis-redis-sentinel-1.redis-redis-sentinel-headless.default.svc.cluster.local"
       REDIS_POD_NAME_LIST='redis-redis-0,redis-redis-1'
       REDIS_ADVERTISED_PORT="redis-redis-redis-advertised-0:31001,redis-redis-redis-advertised-1:32002"
@@ -105,6 +107,43 @@ Describe 'register_to_sentinel.sh'
       The status should be success
       The stdout should include "register to sentinel:redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local with announce addr: redis_announce_host_value=10.0.0.1, redis_announce_port_value=31001"
       The stdout should include "register to sentinel:redis-redis-sentinel-1.redis-redis-sentinel-headless.default.svc.cluster.local with announce addr: redis_announce_host_value=10.0.0.1, redis_announce_port_value=31001"
+    End
+
+    Context 'on Redis 6.0'
+      setup() {
+        SERVICE_VERSION='6.0.20'
+        SENTINEL_POD_FQDN_LIST='sentinel-0.headless,sentinel-1.headless'
+        REDIS_POD_NAME_LIST='redis-1,redis-0'
+        REDIS_POD_FQDN_LIST='redis-1.headless,redis-0.headless'
+        REDIS_COMPONENT_NAME='redis'
+      }
+      Before 'setup'
+
+      It 'registers the IP of the default primary with each Sentinel'
+        getent() {
+          [[ "$*" == "hosts redis-0.headless" ]] && echo "10.42.0.8 redis-0.headless"
+        }
+        When call register_to_sentinel_wrapper
+        The status should be success
+        The stdout should include "mocked register_to_sentinel sentinel-0.headless redis 10.42.0.8 6379"
+        The stdout should include "mocked register_to_sentinel sentinel-1.headless redis 10.42.0.8 6379"
+      End
+
+      It 'uses the fixed primary pod IP without DNS'
+        FIXED_POD_IP_ENABLED=true
+        CURRENT_POD_IP='10.42.0.9'
+        When call register_to_sentinel_wrapper
+        The status should be success
+        The stdout should include "mocked register_to_sentinel sentinel-0.headless redis 10.42.0.9 6379"
+      End
+
+      It 'exits before registration when DNS fails'
+        getent() { return 2; }
+        When run register_to_sentinel_wrapper
+        The status should be failure
+        The stderr should include "Failed to resolve pod ip for redis-0.headless"
+        The stdout should not include "mocked register_to_sentinel"
+      End
     End
 
     It 'fails if required env vars SENTINEL_POD_FQDN_LIST are not set'
