@@ -114,6 +114,10 @@ kubectl apply -f examples/zookeeper/cluster.yaml
 
 ### Horizontal scaling
 
+Pods whose ordinal is `0`, `1`, or `2` are rendered and joined as voting
+`participant` members; ordinals `3` and above are rendered and joined as
+non-voting `observer` members.
+
 #### Scale-out
 
 Horizontal scaling out cluster by adding ONE more `OBSERVER` replica:
