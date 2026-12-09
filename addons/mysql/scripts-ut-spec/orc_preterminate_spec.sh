@@ -4,6 +4,7 @@ Describe 'Orchestrator preTerminate'
   setup() {
     fixture=$(mktemp -d)
     export CALLS="$fixture/calls" PATH="$fixture:$PATH" CLUSTER_NAME=business KB_AGENT_POD_NAME=business-mysql-0
+    export RESOLVE_ERROR="2026-12-09 08:15:02 ERROR Unable to determine cluster name. clusterHint=$KB_AGENT_POD_NAME"
     export INSTANCE_BEFORE='' INSTANCE_AFTER=''
     export BEFORE='[{"ClusterName":"mysql-0:3306","ClusterAlias":"business"}]' AFTER='[]'
     export FAULT='' STAGE='' ORC_PRETERMINATE_CLIENT_TIMEOUT_SECONDS=8
@@ -39,7 +40,7 @@ case "$step" in
     identity=$INSTANCE_BEFORE
     if grep -q '^-c forget-cluster ' "$CALLS"; then identity=$INSTANCE_AFTER; fi
     if [[ -z "$identity" ]]; then
-      echo "Unable to determine cluster name. clusterHint=$4" >&2
+      echo "$RESOLVE_ERROR" >&2
       exit 1
     fi
     echo "$identity" ;;
@@ -57,7 +58,23 @@ CLIENT
     The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -alias business\n-c api -path clusters-info\n-c which-cluster -i business-mysql-0'
   End
 
+  It 'confirms removal when Orchestrator reports no cluster info with a log prefix'
+    RESOLVE_ERROR="2026-12-09 08:15:02 ERROR No cluster info found for $KB_AGENT_POD_NAME"
+    When run bash "$fixture/action"
+    The status should be success
+    The stdout should include 'successfully removed'
+  End
+
+  It 'fails when the prefixed unknown-instance error names a different pod'
+    RESOLVE_ERROR="2026-12-09 08:15:02 ERROR Unable to determine cluster name. clusterHint=business-mysql-1"
+    When run bash "$fixture/action"
+    The status should equal 1
+    The stderr should include 'which-cluster'
+    The stdout should not include 'successfully removed'
+  End
+
   It 'skips the delete when the cluster is already absent'
+    RESOLVE_ERROR="Unable to determine cluster name. clusterHint=$KB_AGENT_POD_NAME"
     BEFORE='[]'
     When run bash "$fixture/action"
     The status should be success

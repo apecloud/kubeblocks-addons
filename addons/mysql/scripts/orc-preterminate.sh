@@ -41,6 +41,10 @@ run_orchestrator_client() {
       grep -Eq '^([^[:space:]]+\[[0-9]+\]: )?Cannot access orchestrator([ .(]|$)|^curl: \((5|6|7|18|28|35|52|55|56)\)' <<< "$last_error"; then
     cleanup_unconfirmed
   fi
+  local golib_error_prefix='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} ERROR '
+  if [[ $last_error =~ $golib_error_prefix ]]; then
+    last_error=${last_error#"${BASH_REMATCH[0]}"}
+  fi
   if [[ $2 == which-cluster && ( "$last_error" == "Unable to determine cluster name. clusterHint=$4" ||
                                  "$last_error" == "No cluster info found for "* ) ]]; then
     response=''
