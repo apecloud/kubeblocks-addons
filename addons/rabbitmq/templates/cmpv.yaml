@@ -26,6 +26,7 @@ spec:
     images:
       rabbitmq: {{ $imageRegistry }}/{{ $.Values.image.repository }}:{{ index . 2 }}
       memberLeave: {{ $imageRegistry }}/{{ $.Values.image.repository }}:{{ index . 2 }}
+      accountProvision: {{ $imageRegistry }}/{{ $.Values.image.repository }}:{{ index . 2 }}
 {{- end }}
 {{- end }}
 {{- end }}

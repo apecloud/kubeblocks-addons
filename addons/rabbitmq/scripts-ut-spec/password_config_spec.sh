@@ -25,16 +25,35 @@ Describe "RabbitMQ password configuration compatibility"
       abort "definition must be retained" unless definition.dig("metadata", "annotations", "helm.sh/resource-policy") == "keep"
 
       accounts = definition.fetch("spec").fetch("systemAccounts")
-      expected = [{"name" => "root", "initAccount" => true, "passwordConfig" => {
-        "length" => 16, "numDigits" => 8, "numSymbols" => 0, "letterCase" => "MixedCases"
-      }}]
-      abort "root password generation policy changed or uses deprecated field" unless accounts == expected
+      expected = [{
+        "name" => "root", "initAccount" => true,
+        "passwordConfig" => {"length" => 16, "numDigits" => 8, "numSymbols" => 0, "letterCase" => "MixedCases"},
+        "statement" => {"update" => "rabbitmqctl change_password ${KB_ACCOUNT_NAME} ${KB_ACCOUNT_PASSWORD}"}
+      }]
+      abort "unexpected root account configuration" unless accounts == expected
+
+      actions = definition.fetch("spec").fetch("lifecycleActions")
+      exec = actions.fetch("accountProvision").fetch("exec")
+      script = "account-provision.sh"
+      abort "account action must target a RabbitMQ pod" unless exec.values_at("container", "targetPodSelector") == ["rabbitmq", "Any"]
+      abort "unexpected account command" unless exec.fetch("command") == ["/bin/sh", "/scripts/#{script}"]
+      abort "account action needs the broker node environment" unless exec.fetch("env") == actions.fetch("memberLeave").fetch("exec").fetch("env")
+
+      spec = definition.fetch("spec")
+      broker = spec.fetch("runtime").fetch("containers").find { |c| c.fetch("name") == "rabbitmq" }
+      volume = spec.fetch("scripts").find { |s| s.fetch("volumeName") == "scripts" }
+      mount = {"name" => "scripts", "subPath" => script, "mountPath" => "/scripts/#{script}"}
+      abort "account script is not mounted" unless broker.fetch("volumeMounts").include?(mount)
+      scripts = docs.find { |d| d["kind"] == "ConfigMap" && d.dig("metadata", "name") == volume.fetch("template") }
+      abort "account script is missing from ConfigMap" if scripts.fetch("data").fetch(script).empty?
 
       version = docs.find { |doc| doc["kind"] == "ComponentVersion" && doc.dig("metadata", "name") == "rabbitmq" }
       rules = version.fetch("spec").fetch("compatibilityRules")
       releases = version.fetch("spec").fetch("releases")
       abort "expected supported RabbitMQ releases" if releases.empty?
       releases.each do |release|
+        images = release.fetch("images")
+        abort "wrong account action image for #{release.fetch("name")}" unless images.fetch("accountProvision") == images.fetch("rabbitmq")
         patterns = rules.select { |rule| rule.fetch("releases").include?(release.fetch("name")) }
                         .flat_map { |rule| rule.fetch("compDefs") }
         abort "release #{release.fetch("name")} excludes #{name}" unless patterns.any? { |pattern| Regexp.new(pattern).match?(name) }
@@ -87,12 +106,12 @@ YAML
     '
   )
 
-  It "renders the root password policy on installation"
+  It "renders the root account and its rotation action on installation"
     When call check_rendered_accounts
     The status should be success
   End
 
-  It "renders the root password policy on addon upgrade"
+  It "renders the root account and its rotation action on addon upgrade"
     When call check_rendered_accounts --is-upgrade
     The status should be success
   End

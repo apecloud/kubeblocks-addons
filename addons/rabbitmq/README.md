@@ -40,23 +40,37 @@ RabbitMQ is an open-source and lightweight message broker which supports multipl
 
 ## Addon compatibility and upgrades
 
-Chart 1.2.0-alpha.1 targets KubeBlocks 1.2 and later, as declared by its
-`addon.kubeblocks.io/kubeblocks-version: ">=1.2.0"` annotation. This constraint
-describes support for the whole addon, not just the availability of a password
-field. The addon controller also admits KubeBlocks 1.2 prereleases under this
-constraint. Upgrade KubeBlocks before installing this chart on older clusters.
+Chart 1.2.0-alpha.2 targets KubeBlocks 1.2 and later, as declared by its
+`addon.kubeblocks.io/kubeblocks-version: ">=1.2.0"` annotation. The addon
+controller also admits KubeBlocks 1.2 prereleases under this constraint.
+Upgrade KubeBlocks before installing this chart on older clusters.
 
 The root account uses `passwordConfig` to generate a 16-character password with
 8 digits, no symbols, and mixed-case letters. The deprecated
 `passwordGenerationPolicy` field is no longer emitted.
 
-This field correction keeps both chart versions at 1.2.0-alpha.1 and retains the
-`rabbitmq-1.2.0-alpha.1` ComponentDefinition name. It does not create a new
-definition for migrating existing Components. If that definition already exists
-with the old account schema, this correction does not provide an in-place
-upgrade path for its immutable system accounts. The definition retains its
-`helm.sh/resource-policy: keep` annotation; existing account Secrets are not
-repaired and running RabbitMQ credentials are not rotated by this change.
+### Rotate the root password
+
+Rotation requires a KubeBlocks version that supports `secretRefRevision` and a
+cluster created with an external `secretRef` for the `root` system account.
+
+For an existing cluster, upgrade the addon and switch the RabbitMQ component to
+`rabbitmq-1.2.0-alpha.2` first. Wait for **all Pods to finish rolling**.
+During rollout, KubeBlocks can select an older Pod and record the update as
+successful while the old password is still active. If a previous rotation left
+the Secret and broker out of sync, rotate again after the upgrade using a fresh
+password and revision.
+
+1. Wait for the Component to reach `Running` and its `SystemAccountProvision`
+   condition to be `True` so KubeBlocks has recorded the current credential.
+   Update the password in the referenced Secret, keeping the username unchanged.
+2. Set `secretRefRevision` to a new value on the `root` entry in the Cluster's
+   `spec.componentSpecs[].systemAccounts`. KubeBlocks applies the change to the
+   running broker without a restart.
+3. Verify that the new password authenticates and the old password is rejected.
+   Check the RabbitMQ Component's `status.conditions` for `SystemAccountProvision`.
+   On failure this condition is `False` and KubeBlocks retries after 10 seconds.
+   The Component can still be `Running` and a Restart operation can succeed.
 
 ## Examples
 
