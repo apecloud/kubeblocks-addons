@@ -602,21 +602,22 @@ Describe "Redis Cluster Common Bash Script Tests"
     After "un_setup"
 
     It "fans the forget command out to every node of the cluster"
-      redis-cli() {
-        # $1..$n: -p 6379 --cluster call <endpoint> cluster forget <id>
+      # External timeout runs a command from PATH.
+      Mock redis-cli
         echo "OK"
-      }
+      End
 
       When call forget_cluster_node "172.0.0.1:6379" "oldid1"
       The status should be success
       The output should include "forget node command: timeout 120 redis-cli  -p 6379 --cluster call 172.0.0.1:6379 cluster forget oldid1"
+      The output should include "OK"
     End
 
     It "reports a failure when redis rejects the node id"
-      redis-cli() {
+      Mock redis-cli
         echo "ERR wrong number of arguments for 'cluster|forget' command" >&2
-        return 1
-      }
+        exit 1
+      End
 
       When call forget_cluster_node "172.0.0.1:6379" "oldid1 oldid2"
       The status should be failure
