@@ -48,6 +48,8 @@ EOF
 
   local instance="${POD_NAME}"
   local cluster_alias="${CLUSTER_NAME}"
+  local orchestrator_url="${ORC_ENDPOINTS}" # for example, http://orchestrator:3000
+
   mysql_note "Registering cluster in Orchestrator"
   mysql_note "  Instance: $instance"
   mysql_note "  Alias: $cluster_alias"
@@ -88,8 +90,7 @@ EOF
   fi
 
   # Set alias via API
-  /scripts/orchestrator-client -c set-cluster-alias -i "$instance" -alias "$cluster_alias" ||
-    mysql_error "Failed to set cluster alias"
+  curl --silent -X GET "http://${orchestrator_url}/api/set-cluster-alias/${cluster_info}?alias=${cluster_alias}"
   sleep 5
   result=""
   attempt=0
@@ -101,6 +102,7 @@ EOF
     fi
     mysql_note "Cluster alias not set yet, waiting... (attempt $((attempt + 1))/$max_attempts)"
     attempt=$((attempt + 1))
+    curl --silent -X GET "http://${orchestrator_url}/api/set-cluster-alias/${cluster_info}?alias=${cluster_alias}"
     sleep 5
   done
   if [ $attempt -eq $max_attempts ]; then
