@@ -170,7 +170,7 @@ spec:
         command:
           - /bin/bash
           - -c
-          - /scripts/member-join.sh > /tmp/member-join.log 2>&1
+          - 'ts_ms() { local now=${EPOCHREALTIME:-0.000000} frac base; frac=${now#*.}000; TZ=UTC0 printf -v base "%(%Y-%m-%dT%H:%M:%S)T" "${now%.*}"; printf "%s.%sZ" "$base" "${frac:0:3}"; }; start_ts=$(ts_ms); printf "\n===== memberJoin start utc=%s pid=%s member=%s =====\n" "$start_ts" "$$" "${KB_JOIN_MEMBER_POD_NAME:-}" >> /tmp/member-join.log; /scripts/member-join.sh >> /tmp/member-join.log 2>&1; rc=$?; end_ts=$(ts_ms); printf "===== memberJoin end utc=%s pid=%s member=%s exit_code=%s =====\n" "$end_ts" "$$" "${KB_JOIN_MEMBER_POD_NAME:-}" "$rc" >> /tmp/member-join.log; exit "$rc"'
     memberLeave:
       exec:
         command:
