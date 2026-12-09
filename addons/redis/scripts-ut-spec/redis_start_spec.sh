@@ -216,6 +216,7 @@ Describe "Redis Start Bash Script Tests"
 
   Describe "build_announce_ip_and_port()"
     It "builds announce ip and port correctly when advertised svc is enabled"
+      SERVICE_VERSION="6.0.20"
       redis_announce_host_value="172.0.0.1"
       redis_announce_port_value="31000"
       When call build_announce_ip_and_port
@@ -225,6 +226,7 @@ Describe "Redis Start Bash Script Tests"
     End
 
     It "builds announce ip and port correctly when advertised svc is not enabled"
+      SERVICE_VERSION="6.2.14"
       unset redis_announce_host_value
       unset redis_announce_port_value
       export CURRENT_POD_NAME="redis-redis-0"
@@ -232,6 +234,15 @@ Describe "Redis Start Bash Script Tests"
       When call build_announce_ip_and_port
       The contents of file "$redis_real_conf" should include "replica-announce-ip redis-redis-0.redis-redis.default.svc.cluster.local"
       The stdout should include "redis use kb pod fqdn redis-redis-0.redis-redis.default.svc.cluster.local to announce"
+    End
+
+    It "announces the pod IP on Redis 6.0"
+      SERVICE_VERSION="6.0.20"
+      CURRENT_POD_IP="10.42.0.8"
+      When call build_announce_ip_and_port
+      The status should be success
+      The contents of file "$redis_real_conf" should include "replica-announce-ip 10.42.0.8"
+      The stdout should include "redis use pod ip 10.42.0.8 to announce"
     End
 
     It "exits with error when failed to get current pod fqdn"

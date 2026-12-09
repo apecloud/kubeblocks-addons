@@ -162,6 +162,13 @@ recover_registered_redis_servers() {
   if ! is_empty "$redis_announce_host_value" && ! is_empty "$redis_announce_port_value"; then
     master_ip="$redis_announce_host_value"
     master_port="$redis_announce_port_value"
+  elif [[ "$SERVICE_VERSION" == 6.0* && "$FIXED_POD_IP_ENABLED" != "true" ]]; then
+    local primary_hosts
+    if ! primary_hosts=$(getent hosts "$redis_default_primary_pod_fqdn") || [ -z "$primary_hosts" ]; then
+      echo "Error: Failed to resolve pod ip for $redis_default_primary_pod_fqdn." >&2
+      return 1
+    fi
+    read -r master_ip _ <<< "$primary_hosts"
   fi
 
   if ! register_master_to_sentinel "$master_name" "$master_ip" "$master_port" "2" "20000" "60000" "1"; then

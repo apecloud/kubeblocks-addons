@@ -282,6 +282,14 @@ function register_to_sentinel_for_redis() {
     # the post provision action is executed in the primary pod, so we can get the primary pod ip from the env defined in the action context.
     echo "register to sentinel:$sentinel_pod_fqdn with fixed primary pod ip: fixed_pod_ip=$CURRENT_POD_IP, redis_default_service_port=$redis_default_service_port"
     register_to_sentinel "$sentinel_pod_fqdn" "$master_name" "$CURRENT_POD_IP" "$redis_default_service_port"
+  elif [[ "$SERVICE_VERSION" == 6.0* ]]; then
+    local primary_hosts primary_ip
+    if ! primary_hosts=$(getent hosts "$redis_default_primary_pod_fqdn") || [ -z "$primary_hosts" ]; then
+      echo "Error: Failed to resolve pod ip for $redis_default_primary_pod_fqdn." >&2
+      exit 1
+    fi
+    read -r primary_ip _ <<< "$primary_hosts"
+    register_to_sentinel "$sentinel_pod_fqdn" "$master_name" "$primary_ip" "$redis_default_service_port"
   else
     echo "register to sentinel:$sentinel_pod_fqdn with pod fqdn: redis_default_primary_pod_fqdn=$redis_default_primary_pod_fqdn, redis_default_service_port=$redis_default_service_port"
     register_to_sentinel "$sentinel_pod_fqdn" "$master_name" "$redis_default_primary_pod_fqdn" "$redis_default_service_port"

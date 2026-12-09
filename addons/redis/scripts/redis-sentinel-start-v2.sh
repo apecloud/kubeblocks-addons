@@ -171,6 +171,9 @@ build_redis_sentinel_conf() {
       echo "sentinel announce-ip $CURRENT_POD_IP"
       echo "sentinel announce-port $sentinel_port"
     } >> $redis_sentinel_real_conf
+  elif is_redis_version_6_0; then
+    echo "redis sentinel use pod ip ${CURRENT_POD_IP:?} to announce"
+    echo "sentinel announce-ip $CURRENT_POD_IP" >> $redis_sentinel_real_conf
   else
     # shellcheck disable=SC2153
     current_pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$SENTINEL_POD_FQDN_LIST" "$CURRENT_POD_NAME")
