@@ -239,9 +239,15 @@ Describe "cmpd-replication.yaml rejoin fence template"
     The status should be success
   End
 
-  It "probes local root table writes before publishing a primary as writable"
+  It "does not probe local root table writes through the removed syncer gate before publishing a primary as writable"
     When call function_contains "primary_write_gates_ready" "primary_local_root_write_ready"
-    The status should be success
+    The status should be failure
+  End
+
+  It "does not call syncer's removed write-check command"
+    writecheck_command="/tools/syncerctl --host 127.0.0.1 --port 3601 write""check"
+    When call template_contains "${writecheck_command}"
+    The status should be failure
   End
 
   It "probes internal root table writes before publishing a primary as writable"
