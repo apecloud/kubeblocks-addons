@@ -114,17 +114,15 @@ kubectl apply -f examples/zookeeper/cluster.yaml
 
 ### Horizontal scaling
 
-The Zookeeper component supports 1 to 6 replicas. Pods whose ordinal is `0`,
-`1`, or `2` are rendered and joined as voting `participant` members; ordinals
-`3` and above are rendered and joined as non-voting `observer` members.
+Pods whose ordinal is `0`, `1`, or `2` are rendered and joined as voting
+`participant` members; ordinals `3` and above are rendered and joined as
+non-voting `observer` members.
 
-> [!NOTE]
-> For clusters created with older chart revisions that marked
-> `zookeeper-dynamic-config` as externally managed, verify the live Component
-> no longer carries a Component-level external config override before relying on
-> this chart's generated dynamic config during horizontal scaling. If such an
-> override remains, remove that stale override or recreate the Component through
-> the upgraded chart before treating horizontal scaling as validated.
+Horizontal scaling manages the `server.N` membership entries in `zoo.cfg.dynamic` through
+`memberJoin` and `memberLeave`. Direct `Reconfigure` requests for `server.0` through
+`server.5` are rejected because these entries are declared in `immutableParameters`.
+Avoid using `Reconfigure` for `server.6` and above as well. Changing an unlisted entry
+triggers a restart without running ZooKeeper’s dynamic `reconfig`.
 
 #### Scale-out
 

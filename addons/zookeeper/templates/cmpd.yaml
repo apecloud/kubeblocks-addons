@@ -10,9 +10,6 @@ spec:
   provider: ApeCloud
   description: {{ .Chart.Description }}
   serviceKind: {{ .Chart.Name }}
-  replicasLimit:
-    minReplicas: 1
-    maxReplicas: 6
   services:
     - name: default
       spec:
@@ -125,6 +122,11 @@ spec:
       namespace: {{ .Release.Namespace }}
       template: {{ include "zookeeper.dynamicConfigTplName" . }}
       volumeName: dynamic-config
+      externalManaged: true
+      reconfigure:
+        exec:
+          container: zookeeper
+          command: ["/bin/sh", "-c", "exit 0"]
   lifecycleActions:
     roleProbe:
       exec:

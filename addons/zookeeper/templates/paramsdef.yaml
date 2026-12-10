@@ -10,11 +10,14 @@ spec:
   fileName: zoo.cfg.dynamic
   fileFormatConfig:
     format: props-plus
-  reloadAction:
-    autoTrigger:
-      processName: zookeeper
-
   dynamicParameters:
+    - server.1
+    - server.2
+    - server.3
+    - server.4
+    - server.5
+  immutableParameters:
+    - server.0
     - server.1
     - server.2
     - server.3
