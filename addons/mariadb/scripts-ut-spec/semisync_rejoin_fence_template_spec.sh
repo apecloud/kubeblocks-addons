@@ -245,8 +245,8 @@ Describe "cmpd-replication.yaml rejoin fence template"
   End
 
   It "does not call syncer's removed write-check command"
-    writecheck_command="/tools/syncerctl --host 127.0.0.1 --port 3601 write""check"
-    When call template_contains "${writecheck_command}"
+    writecheck_pattern='/tools/syncer'"ctl.*write"'check'
+    When call grep -E "${writecheck_pattern}" "$(template_file)"
     The status should be failure
   End
 
