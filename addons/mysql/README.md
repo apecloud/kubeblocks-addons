@@ -31,6 +31,10 @@ For existing deployments, the MGR 8.0 default remains 8.0.45. MySQL 8.4.9 and 8.
 available for MGR. Other MySQL 8.0.46 topologies remain supported, including standalone,
 replication, and Orchestrator deployments.
 
+### Known limitations
+
+- **MySQL 5.7 member address length (<= 60 characters)**: MySQL 5.7 limits member host addresses (`<cluster>-<component>-<ordinal>.<cluster>-<component>-headless`) to 60 characters across all 5.7 deployments (standalone, Syncer replication, and Orchestrator). With the default component name `mysql`, keep `<cluster>` at **18 characters or fewer** (`17` for two-digit Pod ordinals; in general, `2 * (len(<cluster>) + len(<component>)) + <ordinal digits> + 13 <= 60`), otherwise Pods fail address validation and cannot become ready.
+
 ## Prerequisites
 
 - Kubernetes cluster >= v1.21

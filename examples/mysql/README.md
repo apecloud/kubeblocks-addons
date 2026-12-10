@@ -24,6 +24,10 @@ MySQL is a widely used, open-source relational database management system (RDBMS
 | 8.0 | \[8.0.33 ~ 8.0.44\] |
 | 8.4 | 8.4.0 ~ 8.4.8 |
 
+### Known limitations
+
+- **MySQL 5.7 member address length (<= 60 characters)**: MySQL 5.7 limits member host addresses (`<cluster>-<component>-<ordinal>.<cluster>-<component>-headless`) to 60 characters across all 5.7 deployments (standalone, Syncer replication, and Orchestrator). With the default component name `mysql`, keep `<cluster>` at **18 characters or fewer** (`17` for two-digit Pod ordinals; in general, `2 * (len(<cluster>) + len(<component>)) + <ordinal digits> + 13 <= 60`), otherwise Pods fail address validation and cannot become ready.
+
 ## Prerequisites
 
 - Kubernetes cluster >= v1.21
