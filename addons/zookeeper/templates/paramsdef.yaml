@@ -10,16 +10,16 @@ spec:
   fileName: zoo.cfg.dynamic
   fileFormatConfig:
     format: props-plus
-  dynamicParameters:
-    - server.1
-    - server.2
-    - server.3
-    - server.4
-    - server.5
-  immutableParameters:
-    - server.0
-    - server.1
-    - server.2
-    - server.3
-    - server.4
-    - server.5
+  # The open CUE struct accepts template-rendered server.N entries at any replica count.
+  # It declares no named properties, so KubeBlocks rejects direct user Reconfigure
+  # requests for any key before merging the configuration.
+  parametersSchema:
+    topLevelKey: ZooKeeperDynamicParameter
+    cue: |-
+      #ZooKeeperDynamicParameter: {
+        ...
+      }
+      configuration: #ZooKeeperDynamicParameter & {
+      }
+  staticParameters:
+    - none

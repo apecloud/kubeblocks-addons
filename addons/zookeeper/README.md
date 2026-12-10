@@ -114,15 +114,20 @@ kubectl apply -f examples/zookeeper/cluster.yaml
 
 ### Horizontal scaling
 
-Pods whose ordinal is `0`, `1`, or `2` are rendered and joined as voting
-`participant` members; ordinals `3` and above are rendered and joined as
-non-voting `observer` members.
+Only the horizontal scaling lifecycle actions `memberJoin` and `memberLeave` manage
+the `server.N` membership entries in `zoo.cfg.dynamic`. They update membership
+without restarting existing pods. At any replica count, `server.0` through
+`server.2` are voting participants, and `server.3` and higher are non-voting observers.
 
-Horizontal scaling manages the `server.N` membership entries in `zoo.cfg.dynamic` through
-`memberJoin` and `memberLeave`. Direct `Reconfigure` requests for `server.0` through
-`server.5` are rejected because these entries are declared in `immutableParameters`.
-Avoid using `Reconfigure` for `server.6` and above as well. Changing an unlisted entry
-triggers a restart without running ZooKeeper’s dynamic `reconfig`.
+The `parametersSchema` rejects direct `Reconfigure` changes to any `server.N`,
+including `server.6` and higher. The `ComponentParameter` reports `MergeFailed`
+and the `OpsRequest` reports `Failed`.
+
+If the rejected key remains in `ComponentParameter.spec.desired.assignments`,
+submit a new `Reconfiguring` OpsRequest for the same file and key and omit
+`value` (equivalent to `value: null`). For example, `parameters: [{key: "server.6"}]`
+clears the desired entry so subsequent horizontal scaling operations can render
+the configuration again.
 
 #### Scale-out
 
