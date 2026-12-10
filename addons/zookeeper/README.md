@@ -114,17 +114,24 @@ kubectl apply -f examples/zookeeper/cluster.yaml
 
 ### Horizontal scaling
 
-Only the horizontal scaling lifecycle actions `memberJoin` and `memberLeave` manage
-the `server.N` membership entries in `zoo.cfg.dynamic`. They update membership
-without restarting existing pods. At any replica count, `server.0` through
+During horizontal scaling, the `memberJoin` and `memberLeave` lifecycle actions update
+the `server.N` membership entries in `zoo.cfg.dynamic` without restarting existing pods.
+At any replica count, `server.0` through
 `server.2` are voting participants, and `server.3` and higher are non-voting observers.
 
-The `parametersSchema` rejects direct `Reconfigure` changes to any `server.N`,
-including `server.6` and higher. The `ComponentParameter` reports `MergeFailed`
-and the `OpsRequest` reports `Failed`.
+The `parametersSchema` rejects direct changes to any `server.N`, including
+`server.6` and higher, through either an `OpsRequest` of type `Reconfiguring`
+or a `ParameterView`. The `ComponentParameter` reports `MergeFailed`. For an
+`OpsRequest`, the request reports `Failed`.
+
+Avoid editing `server.N` entries through the advanced
+`ComponentParameter.spec.desired.unmanagedUpdates` field or by changing raw `content`
+in `zoo.cfg.dynamic`. Both bypass `parametersSchema`. KubeBlocks writes the ConfigMap
+and runs a no-op reload (`exit 0`) without invoking ZooKeeper's dynamic `reconfig`.
+The ConfigMap then differs from the live membership in `/zookeeper/config`.
 
 If the rejected key remains in `ComponentParameter.spec.desired.assignments`,
-submit a new `Reconfiguring` OpsRequest for the same file and key and omit
+submit a new `Reconfiguring` OpsRequest for the same component and key and omit
 `value` (equivalent to `value: null`). For example, `parameters: [{key: "server.6"}]`
 clears the desired entry so subsequent horizontal scaling operations can render
 the configuration again.
@@ -166,10 +173,7 @@ And you can check the progress of the scaling operation with following command:
 kubectl describe -n demo ops zk-scale-out
 ```
 
-> [!WARNING]
-> As defined, Zookeeper Cluster will be restarted on horizontal scaling. To make sure all config are loaded properly.
-
-After scaling, cluster server list in Zookeeper configuration file `zoo.cfg` will be updated :
+After scaling, `zoo.cfg.dynamic` contains the updated server list.
 
 ```text
 # cluster server list
