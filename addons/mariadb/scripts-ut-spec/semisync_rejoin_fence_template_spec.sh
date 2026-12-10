@@ -245,9 +245,11 @@ Describe "cmpd-replication.yaml rejoin fence template"
   End
 
   It "does not call syncer's removed write-check command"
-    writecheck_pattern='/tools/syncer'"ctl.*write"'check'
-    When call grep -E "${writecheck_pattern}" "$(template_file)"
-    The status should be failure
+    writecheck_pattern='syncer'"ctl.*write"'check'
+    scripts_dir="$(template_file)"
+    scripts_dir="${scripts_dir%/*}"
+    When call grep -R -E "${writecheck_pattern}" "${scripts_dir}"
+    The status should equal 1
   End
 
   It "probes internal root table writes before publishing a primary as writable"
