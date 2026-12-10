@@ -118,6 +118,12 @@ Pods whose ordinal is `0`, `1`, or `2` are rendered and joined as voting
 `participant` members; ordinals `3` and above are rendered and joined as
 non-voting `observer` members.
 
+Horizontal scaling manages the `server.N` membership entries in `zoo.cfg.dynamic` through
+`memberJoin` and `memberLeave`. Direct `Reconfigure` requests for `server.0` through
+`server.5` are rejected because these entries are declared in `immutableParameters`.
+Avoid using `Reconfigure` for `server.6` and above as well. Changing an unlisted entry
+triggers a restart without running ZooKeeper’s dynamic `reconfig`.
+
 #### Scale-out
 
 Horizontal scaling out cluster by adding ONE more `OBSERVER` replica:
