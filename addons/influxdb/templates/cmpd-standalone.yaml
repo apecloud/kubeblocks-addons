@@ -1,3 +1,4 @@
+{{- $tlsMountPath := .Values.tlsMountPath | default "/etc/pki/tls" -}}
 apiVersion: apps.kubeblocks.io/v1
 kind: ComponentDefinition
 metadata:
@@ -54,7 +55,7 @@ spec:
       expression: {{ `{{if eq (index . "TLS_ENABLED") "true"}}true{{else}}false{{end}}` | toYaml }}
   tls:
     volumeName: tls
-    mountPath: {{ .Values.tlsMountPath | default "/etc/pki/tls" }}
+    mountPath: {{ $tlsMountPath | quote }}
     caFile: ca.crt
     certFile: tls.crt
     keyFile: tls.key
@@ -91,8 +92,9 @@ spec:
           - -ec
           - |
             if [[ "${TLS_ENABLED:-}" == "true" ]]; then
-              export INFLUXD_TLS_CERT="${TLS_MOUNT_PATH:?}/tls.crt"
-              export INFLUXD_TLS_KEY="${TLS_MOUNT_PATH:?}/tls.key"
+              tls_mount_path={{ $tlsMountPath | replace "'" "'\"'\"'" | squote }}
+              export INFLUXD_TLS_CERT="${tls_mount_path}/tls.crt"
+              export INFLUXD_TLS_KEY="${tls_mount_path}/tls.key"
             else
               set -- --tls-cert= --tls-key=
             fi
