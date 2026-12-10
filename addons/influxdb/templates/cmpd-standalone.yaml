@@ -47,6 +47,8 @@ spec:
         tlsVarRef:
           enabled: Optional
           optional: true
+    - name: TLS_MOUNT_PATH
+      value: {{ $tlsMountPath | quote }}
     - name: INFLUX_HOST
       value: "http://127.0.0.1:8086"
       expression: {{ `{{if eq (index . "TLS_ENABLED") "true"}}https://127.0.0.1:8086{{else}}http://127.0.0.1:8086{{end}}` | toYaml }}
@@ -92,9 +94,8 @@ spec:
           - -ec
           - |
             if [[ "${TLS_ENABLED:-}" == "true" ]]; then
-              tls_mount_path={{ $tlsMountPath | replace "'" "'\"'\"'" | squote }}
-              export INFLUXD_TLS_CERT="${tls_mount_path}/tls.crt"
-              export INFLUXD_TLS_KEY="${tls_mount_path}/tls.key"
+              export INFLUXD_TLS_CERT="${TLS_MOUNT_PATH:?}/tls.crt"
+              export INFLUXD_TLS_KEY="${TLS_MOUNT_PATH:?}/tls.key"
             else
               set -- --tls-cert= --tls-key=
             fi
