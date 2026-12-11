@@ -28,6 +28,11 @@ spec:
           valueFrom:
             envRef:
               envName: SENTINEL_POD_NAME_LIST
+        - name: SENTINEL_SERVICE_PORT
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_SERVICE_PORT
         - name: REDIS_CLI_TLS_CMD
           valueFrom:
             envRef:
