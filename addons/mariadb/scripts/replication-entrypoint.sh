@@ -319,87 +319,6 @@ set_replica_read_only() {
     return 1
   fi
 }
-primary_local_root_write_ready() {
-  # alpha.70 v1: replace shell SQL probe with syncerctl writecheck.
-  # alpha.71 v1: bounded retry around syncerctl writecheck so a
-  # syncer-internal startup race (dbManager not yet connected to
-  # mariadbd at chart bootstrap T+15s) self-recovers within budget.
-  #
-  # Before alpha.70, this function ran the kb_health_check INSERT
-  # through ROOT_LOCAL (the cluster's user-facing root). ROOT_LOCAL
-  # is intentionally locked to the read-replication-admin-only-no-
-  # bypass priv set (no BINLOG ADMIN). The probe started its first
-  # statement with `SET SESSION sql_log_bin=0;` which requires
-  # BINLOG ADMIN -> always failed with ERROR 1227 (42000), causing
-  # the chart watchdog to never write `.sql-listener-ready` and
-  # roleProbe to stay in `initializing` indefinitely. Evidence in
-  # alpha.69 v1 5.D-r2 RED: every line of
-  # /var/lib/mysql/log/sql-listener-fence.log was the same 1227.
-  #
-  # alpha.70 v1 replaced the shell SQL probe with `syncerctl
-  # writecheck`, which delegates the probe to syncer engine's
-  # Manager.WriteCheck (operations/replica/writecheck.go calling
-  # engines/mariadb/manager.go). The syncer holds its own DB
-  # connection (built from MARIADB_INTERNAL_ROOT credentials,
-  # which retain full bypass priv), so the probe succeeds without
-  # asking ROOT_LOCAL to do anything beyond its locked-down priv
-  # set. /tools/syncerctl is already installed by the init-syncer
-  # initContainer (see template line 92, also used by
-  # syncerctl_pause and syncerctl_getrole below).
-  #
-  # alpha.70 v1 5.D-r3 N=1 RED surfaced the next-layer race: the
-  # chart bootstrap calls this function ~15s after mariadbd start,
-  # but syncer's engine `dbManager.IsDBStartupReady()` (called by
-  # the WriteCheck.PreCheck path) returns false until syncer's own
-  # *sql.DB has connected to mariadbd and completed its startup
-  # readiness ping. A single attempt fails with
-  # `ERR_PRECHECK_FAILED: database is not ready` and the chart
-  # marks `sql-listener-primary-expose-failed` permanently.
-  # Direct evidence: pod-0
-  # /var/lib/mysql/log/sql-listener-fence.log was 116 bytes (one
-  # error), HA loop continued spinning 8+ minutes but chart
-  # bootstrap never re-invoked the function.
-  #
-  # alpha.71 v1 fix: bounded retry, max_attempts attempts with
-  # sleep_seconds between each. rc-only contract - syncerctl exit
-  # code is the only control-flow signal; stdout/stderr (including
-  # ERR_PRECHECK_FAILED text and any 503 / curl / JSON errors)
-  # are appended to sql-listener-fence.log for postmortem only,
-  # never parsed. Marker files (.replication-ready /
-  # .sql-listener-ready / .primary-read-write-ready) are NOT
-  # touched here; they remain caller-managed in set_primary_read_
-  # write() after ALL gates pass. Each attempt checks
-  # .prestop-fence-started first so termination interrupts the
-  # retry budget immediately; total budget is
-  # max_attempts * sleep_seconds = 30s, well under
-  # terminationGracePeriodSeconds=120.
-  local label="${1:-primary-local-root-write-ready}"
-  if [ ! -x /tools/syncerctl ]; then
-    prestop_watchdog_log "primary-local-root-write-ready label=${label} rc=1 reason=syncerctl-not-available"
-    return 1
-  fi
-  local max_attempts=30
-  local sleep_seconds=1
-  local attempt=1
-  while [ "${attempt}" -le "${max_attempts}" ]; do
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-      prestop_watchdog_log "primary-local-root-write-ready label=${label} rc=1 via=syncerctl-writecheck reason=prestop-fence-started attempt=${attempt}"
-      return 1
-    fi
-    if /tools/syncerctl --host 127.0.0.1 --port 3601 writecheck \
-      >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
-      prestop_watchdog_log "primary-local-root-write-ready label=${label} rc=0 via=syncerctl-writecheck attempt=${attempt}"
-      return 0
-    fi
-    prestop_watchdog_log "primary-local-root-write-ready label=${label} rc=1 via=syncerctl-writecheck attempt=${attempt}/${max_attempts}"
-    if [ "${attempt}" -lt "${max_attempts}" ]; then
-      sleep "${sleep_seconds}"
-    fi
-    attempt=$((attempt + 1))
-  done
-  prestop_watchdog_log "primary-local-root-write-ready label=${label} rc=1 via=syncerctl-writecheck reason=budget-exhausted attempts=${max_attempts}"
-  return 1
-}
 primary_internal_root_write_ready() {
   # alpha.99 (Helen 2026-05-25): write probe uses addon-owned
   # kubeblocks.kb_addon_write_probe scratch table, NOT
@@ -410,8 +329,8 @@ primary_internal_root_write_ready() {
   # (cluster mdb-repro-1032 2026-05-25 08:03Z). Probe upserts a
   # single row keyed on a fixed probe_id; no DELETE, because the
   # next probe just overwrites via ON DUPLICATE KEY UPDATE.
-  # sql_log_bin=0 keeps the probe local-only (the syncerctl
-  # writecheck path is the cluster-wide write verification).
+  # sql_log_bin=0 keeps the probe local-only; syncer owns the
+  # replicated heartbeat/binlog write verification during and after promotion.
   local label="${1:-primary-internal-root-write-ready}"
   if "${INTERNAL_LOCAL[@]}" -e "
     SET SESSION sql_log_bin=0;
@@ -429,41 +348,11 @@ primary_internal_root_write_ready() {
   return 1
 }
 primary_write_gates_ready() {
-  # alpha.110 P0a URGENT Direction E (Jack 15:26 + Helen TL 15:34 sealed +
-  # Edward 15:51 + Rocco 15:53 + Lily 15:54 4-cosign LGTM):
-  # Skip primary_local_root_write_ready syncerctl-writecheck step on
-  # reconcile-repair-begin path. Root cause: chart-side
-  # reconcile_sql_listener_for_syncer_primary_once fires
-  # `runtime-primary-listener-reconcile-repair-begin` every ~3s while
-  # syncer-role=primary but chart markers OUT-OF-SYNC; each iteration's
-  # writecheck INSERTs into kb_health_check generating 1 binlog event
-  # per fire → cumulative orphan events on local domain → post-
-  # reconfigure switchover GTID divergence → alpha.60 fail-closed →
-  # HA permanent refuse follow → cluster stuck Updating. Round 1c-G
-  # 2nd mdb-async-10271 saw 18 events accumulate in 2.5min loop fire
-  # window.
-  #
-  # alpha.110 P0a URGENT Direction E preserves alpha.99 Helen
-  # 2026-05-25 design intent (syncer's WriteCheck deliberately writes
-  # to binlog for replication health verification): happy-path
-  # writecheck still runs on normal primary promotion paths (line
-  # 1942/2134/2218/2383 callers use labels without "-no-writecheck"
-  # suffix). Only the reconcile-repair-begin path passes label with
-  # "-no-writecheck" suffix (per Rocco 15:53 stricter suffix-anchored
-  # pattern), triggering this case to skip the writecheck step while
-  # preserving primary_internal_root_write_ready (kb_addon_write_probe
-  # addon-owned + explicit SET sql_log_bin=0 per line 596-602 — NOT
-  # orphan event source) + marker emit + role probe + read_only +
-  # role transition logic in set_primary_read_write happy path.
+  # Keep only the addon-owned local write probe as the chart-side
+  # gate. Syncer owns replicated heartbeat/binlog write verification
+  # after promotion; current syncer images do not provide the former
+  # write-check CLI, so the repair-path skip branch is obsolete.
   local label="${1:-primary-write-gates-ready}"
-  case "${label}" in
-    *-no-writecheck)
-      prestop_watchdog_log "primary-write-gates-ready label=${label} reason=skip-writecheck-repair-path"
-      primary_internal_root_write_ready "${label}" || return 1
-      return 0
-      ;;
-  esac
-  primary_local_root_write_ready "${label}" || return 1
   primary_internal_root_write_ready "${label}" || return 1
 }
 fail_primary_read_write_gate() {
@@ -480,10 +369,8 @@ fail_primary_read_write_gate() {
   prestop_watchdog_log "primary-read-write ${reason} rc=1"
 }
 set_primary_read_write() {
-  # alpha.110 P0a URGENT Direction E (Jack 15:26 + 4-cosign sealed):
-  # accept label parameter so callers can pass "-no-writecheck" suffix
-  # through to primary_write_gates_ready for repair-path skip.
-  # Default label preserves alpha.109 and earlier behavior.
+  # accept label parameter for caller context and pass it through to
+  # primary_write_gates_ready. Default label preserves prior behavior.
   local label="${1:-primary-read-write}"
   if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
     prestop_watchdog_log "skip-primary-read-write reason=prestop-fence-started"
@@ -1934,18 +1821,11 @@ reconcile_sql_listener_for_syncer_primary_once() {
       return 0
     fi
     prestop_watchdog_log "runtime-primary-listener-reconcile-repair-begin reason=primary-role-state-drift role=${role}"
-    # alpha.110 P0a URGENT Direction E: pass "-no-writecheck" suffix
-    # to skip primary_local_root_write_ready syncerctl-writecheck in
-    # the repair path. Each loop iteration's writecheck INSERTs into
-    # kb_health_check generating 1 binlog event per fire; in Round
-    # 1c-G 2nd this fired 18 times in 2.5min on mdb-async-10271 pod-0
-    # accumulating 18 orphan events that caused post-reconfigure
-    # switchover GTID divergence + alpha.60 fail-closed. Skipping the
-    # writecheck here removes the orphan event source while preserving
-    # primary_internal_root_write_ready (kb_addon_write_probe addon-
-    # owned with explicit SET sql_log_bin=0) + marker emit + role
-    # probe + read_only management + lock/unlock logic.
-    expose_sql_listener_for_primary_role "syncer-promoted-primary-existing-listener-no-writecheck" || return 1
+    # The existing-listener repair path uses the same write gates as
+    # other primary promotion paths. The addon-owned probe is local-only
+    # (sql_log_bin=0), so repeated reconciliation does not generate
+    # orphan replication heartbeat events.
+    expose_sql_listener_for_primary_role "syncer-promoted-primary-existing-listener" || return 1
     mark_replication_ready
     prestop_watchdog_log "runtime-primary-listener-reconcile-repair-complete role=${role}"
     return 0
