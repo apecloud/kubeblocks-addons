@@ -120,9 +120,12 @@ At any replica count, `server.0` through
 `server.2` are voting participants, and `server.3` and higher are non-voting observers.
 
 The `parametersSchema` rejects direct changes to any `server.N`, including
-`server.6` and higher, through either an `OpsRequest` of type `Reconfiguring`
-or a `ParameterView`. The `ComponentParameter` reports `MergeFailed`. For an
-`OpsRequest`, the request reports `Failed`.
+`server.6` and higher. For an `OpsRequest` of type `Reconfiguring`, the desired
+update is written to `ComponentParameter.spec.desired` but merge validation fails:
+the `ComponentParameter` reports `MergeFailed`, and the `OpsRequest` reports
+`Failed`. For a `ParameterView`, validation fails before
+`ComponentParameter.spec.desired` is written, so the `ParameterView` itself reports
+`Invalid` and the `ComponentParameter` is not modified or set to `MergeFailed`.
 
 Avoid editing `server.N` entries through the advanced
 `ComponentParameter.spec.desired.unmanagedUpdates` field or by changing raw `content`
