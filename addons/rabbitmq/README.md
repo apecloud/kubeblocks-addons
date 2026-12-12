@@ -25,6 +25,16 @@ RabbitMQ is an open-source and lightweight message broker which supports multipl
 | 4.2 | 4.2.1|
 | 4.3 | 4.3.1|
 
+## Known issues
+
+### RabbitMQ 3.9.29: a node may hang after a network partition heals
+
+- **Symptom**: After a network partition isolates a minority node and the partition heals, that node never rejoins the cluster: AMQP port 5672 refuses connections (`connection refused`) and the node is not listed as running in `rabbitmqctl cluster_status` on the other nodes. The container restart count stays `0`. Because this addon defines only a startup probe on the `rabbitmq` container (no readiness or liveness probe), the Pod may still be shown as Ready, so check port 5672 and `cluster_status` instead of the Pod status. The file log `/var/lib/rabbitmq/log/rabbit.log` inside the container stops right after `Global hang workaround: global state on ... seems broken` and two `The global_name_server received an unexpected message` warnings for `{nodedown,...}` and `{nodeup,...}`. These lines are not visible in `kubectl logs` because console logging is disabled.
+- **Trigger**: With `cluster_partition_handling = pause_minority` (the addon default), the minority node stops the `rabbit` application and restarts it in the same Erlang VM once the majority is reachable again. In our chaos tests (90s partition of one node in a 3-node cluster), 4 of 5 runs on 3.9.29 hung. Other events that make nodes reconnect, such as rolling restarts, may also trigger it (not verified).
+- **Root cause**: The official 3.9.29 image runs on Erlang/OTP 25.3. During the restart RabbitMQ calls `global:sync()` without a timeout. The 3.9.x "global hang workaround" sends `{nodedown, Node}` / `{nodeup, Node}` messages that OTP 25.1+ no longer handles, so `global:sync()` never returns. The upstream fix ([rabbitmq/rabbitmq-server#6046](https://github.com/rabbitmq/rabbitmq-server/pull/6046)) was backported to 3.10.x but not to 3.9.x. The addon defines no liveness probe, so the kubelet does not restart the container.
+- **Recovery**: Delete the stuck Pod, for example `kubectl delete pod <cluster-name>-rabbitmq-0 -n <namespace>`. In our tests the recreated node rejoined and the cluster was back to 3 running nodes with no alarms or partitions about 3 to 4 minutes after the deletion. The issue can happen again on the next partition.
+- **Recommendation**: Use RabbitMQ 3.10 or later (3.13.7 recommended) for new clusters.
+
 ## Prerequisites
 
 - Kubernetes cluster >= v1.21
