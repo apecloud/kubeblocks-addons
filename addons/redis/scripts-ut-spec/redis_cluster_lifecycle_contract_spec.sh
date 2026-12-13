@@ -74,9 +74,10 @@ Describe "Redis Cluster lifecycle action contract"
     write_fake_manage_script "$tmp_scripts/redis-cluster6-manage.sh"
 
     command=$(extract_lifecycle_command "$action" "$major") || return $?
-    command=${command//\/scripts\//$tmp_scripts/}
-    command=${command//\/tmp\//$tmp_scripts/}
-    LEGACY_REDIS=$legacy FAKE_MANAGE_RC=$rc /bin/bash -c "$command"
+    # Use relative paths so a TMPDIR below /tmp cannot be substituted twice.
+    command=${command//\/scripts\//.\/}
+    command=${command//\/tmp\//.\/}
+    (cd "$tmp_scripts" && LEGACY_REDIS=$legacy FAKE_MANAGE_RC=$rc /bin/bash -c "$command")
   }
 
   cleanup_lifecycle_contract() {
