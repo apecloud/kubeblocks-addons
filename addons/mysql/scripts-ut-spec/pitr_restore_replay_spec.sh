@@ -2,6 +2,7 @@
 
 Describe "MySQL PITR binlog replay"
   setup_replay() {
+    replay_user=kbadmin
     fixture=$(mktemp -d)
     export fixture
     cat > "$fixture/wal-g" <<'SH'
@@ -17,6 +18,7 @@ exit "$decode_rc"
 SH
     cat > "$fixture/mysql" <<'SH'
 #!/bin/sh
+printf '%s\n' "$@" > "$fixture/replay-args"
 cat > "$fixture/applied"
 exit "$replay_rc"
 SH
@@ -28,7 +30,7 @@ SH
 
   restore() (
     export PATH="$fixture:$PATH" PITR_DIR="$fixture/pitr"
-    export MYSQL_ADMIN_USER=kbadmin DP_DB_HOST=mysql-0.mysql-headless
+    export MYSQL_ADMIN_USER="$replay_user" DP_DB_HOST=mysql-0.mysql-headless
     export decode_rc="$1" replay_rc="$2"
     bash "${@:3}" -c 'source "$1/common-scripts.sh"; source "$1/mysql-pitr-restore.sh"' \
       _ "$SHELLSPEC_CWD/addons/mysql/dataprotection"
@@ -51,6 +53,17 @@ SH
     When call restore 141 23 -e
     The status should equal 23
     The stdout should not include "mysql binlog replay done."
+  End
+
+  It "passes a username containing spaces as one client argument"
+    replay_user='restore user'
+    When call restore 0 0 -e
+    The status should be success
+    The stdout should include "mysql binlog replay done."
+    The contents of file "$fixture/replay-args" should equal "-u
+restore user
+-h
+mysql-0.mysql-headless"
   End
 
   It "reports completion after successful replay"

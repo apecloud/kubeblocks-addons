@@ -12,7 +12,8 @@ export WALG_MYSQL_CHECK_GTIDS=true
 export MYSQL_PWD=${MYSQL_ADMIN_PASSWORD}
 export DATASAFED_BACKEND_BASE_PATH="$DP_BACKUP_BASE_PATH"
 export WALG_MYSQL_BINLOG_DST=${PITR_DIR}
-export MYSQL_BINLOG_REPLAY_PIPELINE="mysqlbinlog --stop-datetime=\"\$WALG_MYSQL_BINLOG_END_TS\" \"\$WALG_MYSQL_CURRENT_BINLOG\" | mysql -u ${MYSQL_ADMIN_USER} -h ${DP_DB_HOST}"
+export MYSQL_ADMIN_USER DP_DB_HOST
+export MYSQL_BINLOG_REPLAY_PIPELINE='mysqlbinlog --stop-datetime="$WALG_MYSQL_BINLOG_END_TS" "$WALG_MYSQL_CURRENT_BINLOG" | mysql -u "$MYSQL_ADMIN_USER" -h "$DP_DB_HOST"'
 # WAL-G starts a separate shell for each binlog. Enable pipefail in that shell.
 export WALG_MYSQL_BINLOG_REPLAY_COMMAND='exec bash -o pipefail -c "$MYSQL_BINLOG_REPLAY_PIPELINE"'
 
