@@ -1,49 +1,83 @@
 #!/bin/bash
 
-calculate_signature_with_openssl() {
-    local data="$1"
-    local sk="$2"
+# Traditional HA writes brokerRole once in broker-setup.sh (brokerId 0 =>
+# ASYNC_MASTER, otherwise SLAVE). That file is authoritative there.
+#
+# DLedger does not write brokerRole. The elected leader is SYNC_MASTER and
+# followers are SLAVE, and that changes at runtime, so the role has to come
+# from GET_BROKER_CONFIG (request code 26).
+#
+# A missing role must not default to master. That labeled every scaled-out
+# replica as master when ACL made the response larger than curl's read window
+# (apecloud/apecloud#21787). Exit non-zero instead so the previous label stays.
 
-    printf "%s" "$data" | openssl dgst -sha1 -hmac "$sk" -binary | base64
+conf="${DATA_DIR:-/home/rocketmq/store}/broker.conf"
+if [ ! -f "$conf" ]; then
+    echo "broker.conf not found: $conf" >&2
+    exit 1
+fi
+
+report_role() {
+    case "$1" in
+        SLAVE)
+            echo -n "slave"
+            ;;
+        ASYNC_MASTER|SYNC_MASTER)
+            echo -n "master"
+            ;;
+        *)
+            echo "unknown brokerRole: ${1:-<empty>}" >&2
+            exit 1
+            ;;
+    esac
 }
 
-BINARY_DATA=""
-if [ "$ENABLE_ACL" = "true" ]; then
-    # 26 is request code of GET_BROKER_CONFIG
-    sig=$(calculate_signature_with_openssl "$ROCKETMQ_USER" "$ROCKETMQ_PASSWORD")
+dledger=$(grep -E '^enableDLegerCommitLog=' "$conf" | tail -n 1 | cut -d= -f2 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+if [ "$dledger" != "true" ]; then
+    report_role "$(grep -E '^brokerRole=' "$conf" | tail -n 1 | cut -d= -f2 | tr -d '[:space:]')"
+    exit 0
+fi
 
-    JSON_HEADER='{"code":26,"language":"GO","version":317,"opaque":1,"flag":0,"remark":"","extFields":{"Signature":"'$sig'","AccessKey":"'$ROCKETMQ_USER'"}}'
-    HEADER_LEN=${#JSON_HEADER}
-    BODY_LEN=0
-    FRAME_SIZE=$((4 + HEADER_LEN + BODY_LEN))
-    CODEC_TYPE=0
+if [ -z "${BROKER_PORT:-}" ]; then
+    echo "BROKER_PORT is empty" >&2
+    exit 1
+fi
 
-    BINARY_DATA+="\\x$(printf %08x $FRAME_SIZE | cut -c1-2)"
-    BINARY_DATA+="\\x$(printf %08x $FRAME_SIZE | cut -c3-4)"
-    BINARY_DATA+="\\x$(printf %08x $FRAME_SIZE | cut -c5-6)"
-    BINARY_DATA+="\\x$(printf %08x $FRAME_SIZE | cut -c7-8)"
+build_request() {
+    local json_header="$1"
+    local header_len=${#json_header}
+    local frame_size=$((4 + header_len))
+    local binary=""
+    local i char ascii
 
-    BINARY_DATA+="\\x$(printf %02x $CODEC_TYPE)"
-
-    BINARY_DATA+="\\x$(printf %06x "$HEADER_LEN" | cut -c1-2)"
-    BINARY_DATA+="\\x$(printf %06x "$HEADER_LEN" | cut -c3-4)"
-    BINARY_DATA+="\\x$(printf %06x "$HEADER_LEN" | cut -c5-6)"
-
-    for (( i=0; i<${#JSON_HEADER}; i++ )); do
-        CHAR="${JSON_HEADER:$i:1}"
-        ASCII_CODE=$(printf "%d" "'$CHAR")
-        BINARY_DATA+="\\x$(printf %02x "$ASCII_CODE")"
+    binary+="\\x$(printf %08x "$frame_size" | cut -c1-2)"
+    binary+="\\x$(printf %08x "$frame_size" | cut -c3-4)"
+    binary+="\\x$(printf %08x "$frame_size" | cut -c5-6)"
+    binary+="\\x$(printf %08x "$frame_size" | cut -c7-8)"
+    binary+="\\x00"
+    binary+="\\x$(printf %06x "$header_len" | cut -c1-2)"
+    binary+="\\x$(printf %06x "$header_len" | cut -c3-4)"
+    binary+="\\x$(printf %06x "$header_len" | cut -c5-6)"
+    for (( i=0; i<header_len; i++ )); do
+        char="${json_header:$i:1}"
+        ascii=$(printf "%d" "'$char")
+        binary+="\\x$(printf %02x "$ascii")"
     done
+    printf '%s' "$binary"
+}
+
+if [ "${ENABLE_ACL:-false}" = "true" ]; then
+    if [ -z "${ROCKETMQ_USER:-}" ] || [ -z "${ROCKETMQ_PASSWORD:-}" ]; then
+        echo "ACL credentials are empty" >&2
+        exit 1
+    fi
+    sig=$(printf '%s' "$ROCKETMQ_USER" | openssl dgst -sha1 -hmac "$ROCKETMQ_PASSWORD" -binary | base64)
+    json_header='{"code":26,"language":"GO","version":317,"opaque":1,"flag":0,"remark":"","extFields":{"Signature":"'"$sig"'","AccessKey":"'"$ROCKETMQ_USER"'"}}'
 else
-    # Since the JSON_HEADER format is fixed and the calculation process is also fixed,
-    # it can directly provide the BINARY_DATA.
-    BINARY_DATA='\x00\x00\x00\x5c\x00\x00\x00\x58\x7b\x22\x63\x6f\x64\x65\x22\x3a\x32\x36\x2c\x22\x6c\x61\x6e\x67\x75\x61\x67\x65\x22\x3a\x22\x47\x4f\x22\x2c\x22\x76\x65\x72\x73\x69\x6f\x6e\x22\x3a\x33\x31\x37\x2c\x22\x6f\x70\x61\x71\x75\x65\x22\x3a\x31\x2c\x22\x66\x6c\x61\x67\x22\x3a\x30\x2c\x22\x72\x65\x6d\x61\x72\x6b\x22\x3a\x22\x22\x2c\x22\x65\x78\x74\x46\x69\x65\x6c\x64\x73\x22\x3a\x7b\x7d\x7d'
+    json_header='{"code":26,"language":"GO","version":317,"opaque":1,"flag":0,"remark":"","extFields":{}}'
 fi
 
-brokerConfig=$(echo -e "$BINARY_DATA" | curl telnet://127.0.0.1:"$BROKER_PORT" --no-buffer --max-time 0.5 | tr -d '\0')
-role=$(echo "$brokerConfig" | grep -o 'brokerRole=[^ ]*' | cut -d= -f2)
-if [ "$role" == "SLAVE" ]; then
-    echo -n "slave"
-else
-    echo -n "master"
-fi
+# curl --max-time waits for the broker to close the connection, which it does
+# not. awk exits as soon as brokerRole appears, and that closes the pipe.
+role=$(echo -e "$(build_request "$json_header")" | curl --silent --no-buffer --max-time 2 "telnet://127.0.0.1:${BROKER_PORT}" | tr -d '\0' | awk 'match($0, /brokerRole=[^ ]+/) { split(substr($0, RSTART, RLENGTH), parts, "="); print parts[2]; exit }')
+report_role "$role"

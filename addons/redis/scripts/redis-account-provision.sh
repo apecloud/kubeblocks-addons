@@ -32,4 +32,5 @@ provision_account() {
 
 ${__SOURCED__:+false} : || return 0
 
+. /scripts/redis-cli-tls.sh
 provision_account
