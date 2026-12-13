@@ -114,8 +114,17 @@ function archive_pair_files() {
     "${AOF_DIR}/$(basename "${incr_file}")" "${AOF_DIR}/$(basename "${base_file}")" \
     "users.acl" | datasafed push -z zstd - "${target_file}"
 
-  # delete remote and local uncompressed files we are tracking.
-  datasafed rm -r "${backup_files_prefix}.dir"
+  # A rewrite before the first upload (or multiple rewrites between polls)
+  # can leave a complete pair without a remote tracking directory.
+  local tracking_dir="${backup_files_prefix}.dir" listed
+  if ! listed=$(datasafed list -d --name "$tracking_dir" /) ||
+     [[ -n "$listed" && "$listed" != "$tracking_dir/" ]]; then
+    DP_error_log "Failed to verify PITR tracking directory: $tracking_dir"
+    return 1
+  fi
+  if [[ -n "$listed" ]]; then
+    datasafed rm -r "$tracking_dir" || return $?
+  fi
   rm "${incr_file}" "${base_file}"
 
   DP_log "Archived files: ${incr_file} and ${base_file} to $target_file"

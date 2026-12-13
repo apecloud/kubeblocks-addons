@@ -70,6 +70,15 @@ EOF
 #!/bin/sh
 case "$1" in
   list)
+    if [ "$3" = "--name" ]; then
+      [ "$*" = "list -d --name 1000.1.dir /" ] || exit 2
+      case "$PITR_DIR_MODE" in
+        present) echo "1000.1.dir/" ;;
+        partial) echo "1000.1.dir/"; exit 42 ;;
+        unexpected) echo "1000.10.dir/" ;;
+      esac
+      exit 0
+    fi
     case "$PITR_DATASAFED_LIST_MODE" in
       directory)
         if [ "$2" = "-r" ]; then
@@ -85,6 +94,7 @@ case "$1" in
     ;;
   push)
     echo "push $*" >> "$PITR_DATASAFED_LOG"
+    if [ "$2" = "-z" ]; then cat >/dev/null; fi
     exit "${PITR_PUSH_STATUS:-0}"
     ;;
   pull)
@@ -95,6 +105,8 @@ case "$1" in
   rm)
     echo "rm $*" >> "$PITR_DATASAFED_LOG"
     touch "$PITR_RM_MARKER"
+    [ "$*" = "rm -r 1000.1.dir" ] && [ "$PITR_DIR_MODE" = "present" ] || exit 1
+    exit "${PITR_RM_STATUS:-0}"
     ;;
   stat)
     echo "TotalSize 0"
@@ -115,6 +127,8 @@ EOF
   run_pitr_backup() {
     (
       cd "$PITR_WORKDIR" || exit 1
+      # Stop after one backup cycle, without waiting for the archive interval.
+      sleep() { echo "next sequence: $global_backup_seq"; exit 0; }
       . "$PITR_REPO_ROOT/addons/redis/dataprotection/common-scripts.sh"
       . "$PITR_REPO_ROOT/addons/redis/dataprotection/pitr-backup.sh"
     )
@@ -149,6 +163,60 @@ EOF
     The path "$BACKUP_BASE_FILE" should be exist
     The path "$BACKUP_INCR_FILE" should be exist
     The path "$PITR_RM_MARKER" should not be exist
+  End
+
+  It "advances after a rewrite without a prior tracking directory"
+    prepare_archive_pair
+    export PITR_PUSH_STATUS=0 PITR_DIR_MODE=absent
+    When run run_pitr_backup
+    The status should be success
+    The stdout should include "next sequence: 2"
+    The stderr should include "appendonly.aof.1.incr.aof"
+    The path "$PITR_RM_MARKER" should not be exist
+    The path "$BACKUP_BASE_FILE" should not be exist
+    The path "$BACKUP_INCR_FILE" should not be exist
+  End
+
+  It "removes an existing tracking directory before deleting the local pair"
+    prepare_archive_pair
+    export PITR_PUSH_STATUS=0 PITR_DIR_MODE=present
+    When run run_pitr_backup
+    The status should be success
+    The stdout should include "next sequence: 2"
+    The stderr should include "appendonly.aof.1.incr.aof"
+    The path "$PITR_RM_MARKER" should be exist
+    The path "$BACKUP_BASE_FILE" should not be exist
+    The path "$BACKUP_INCR_FILE" should not be exist
+  End
+
+  Describe "tracking directory lookup"
+    Parameters
+      partial
+      unexpected
+    End
+    It "preserves both copies when the directory listing is $1"
+      prepare_archive_pair
+      export PITR_PUSH_STATUS=0 PITR_DIR_MODE="$1"
+      When run run_pitr_backup
+      The status should be failure
+      The stdout should include "tracking directory"
+      The stderr should include "appendonly.aof.1.incr.aof"
+      The path "$PITR_RM_MARKER" should not be exist
+      The path "$BACKUP_BASE_FILE" should be exist
+      The path "$BACKUP_INCR_FILE" should be exist
+    End
+  End
+
+  It "keeps the local pair when an existing directory cannot be removed"
+    prepare_archive_pair
+    export PITR_PUSH_STATUS=0 PITR_DIR_MODE=present PITR_RM_STATUS=42
+    When run run_pitr_backup
+    The status should equal 42
+    The stdout should not include "next sequence"
+    The stderr should include "appendonly.aof.1.incr.aof"
+    The path "$PITR_RM_MARKER" should be exist
+    The path "$BACKUP_BASE_FILE" should be exist
+    The path "$BACKUP_INCR_FILE" should be exist
   End
 
   It "fails restore when no PITR archive matches the requested restore time"
