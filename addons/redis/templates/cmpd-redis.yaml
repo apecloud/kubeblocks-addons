@@ -16,7 +16,6 @@ spec:
   provider: kubeblocks
   description: A Redis v{{ .major }}.0 component definition for Kubernetes
   serviceKind: redis
-  serviceVersion: {{ .serviceVersion }}
   podManagementPolicy: OrderedReady
   podUpgradePolicy: ReCreate
   minReadySeconds: 10
@@ -67,10 +66,11 @@ spec:
     - name: primary
       updatePriority: 2
       participatesInQuorum: false
-      isExclusive: true
     - name: secondary
       updatePriority: 1
       participatesInQuorum: false
+  available:
+    withRole: primary
   logConfigs:
     {{- range $name,$pattern := $.Values.logConfigs }}
     - name: {{ $name }}
@@ -97,7 +97,7 @@ spec:
   systemAccounts:
     - name: default
       initAccount: true
-      passwordGenerationPolicy:
+      passwordConfig:
         length: 10
         numDigits: 5
         numSymbols: 0
@@ -124,6 +124,12 @@ spec:
     ## the name of current cluster instance
     - name: REDIS_DIAL_TIMEOUT
       value: "2"
+    - name: CLUSTER_DOMAIN
+      value: "{{ $.Values.clusterDomain }}"
+    - name: SERVICE_VERSION
+      valueFrom:
+        componentVarRef:
+          serviceVersion: Required
     - name: CLUSTER_NAME
       valueFrom:
         clusterVarRef:

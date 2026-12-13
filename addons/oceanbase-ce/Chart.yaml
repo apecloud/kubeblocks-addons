@@ -4,7 +4,7 @@ description: "OceanBase has served over 400 customers across the globe and has b
 
 type: application
 
-version: 1.2.0-alpha.0
+version: 1.2.0-alpha.1
 
 appVersion: "4.3.5-lts"
 
@@ -15,7 +15,7 @@ maintainers:
     url: https://github.com/shanshanying
 
 annotations:
-  addon.kubeblocks.io/kubeblocks-version: ">=1.0.0"
+  addon.kubeblocks.io/kubeblocks-version: ">=1.2.0"
   addon.kubeblocks.io/model: "RDBMS"
   addon.kubeblocks.io/provider: "community"
 
