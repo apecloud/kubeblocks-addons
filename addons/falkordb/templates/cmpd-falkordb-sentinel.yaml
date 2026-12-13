@@ -13,7 +13,6 @@ spec:
   provider: kubeblocks
   description: A falkordb Sentinel v{{ .major }}.0 component definition for Kubernetes
   serviceKind: falkordb-sent
-  serviceVersion: {{ .serviceVersion }}
   podManagementPolicy: Parallel
   podUpgradePolicy: ReCreate
   tls:
@@ -71,7 +70,7 @@ spec:
     ## TODO: the other accounts should be created for backward compatibility
     - name: default
       initAccount: true
-      passwordGenerationPolicy:
+      passwordConfig:
         length: 10
         numDigits: 5
         numSymbols: 0

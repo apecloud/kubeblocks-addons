@@ -64,6 +64,8 @@ spec:
     - name: slave
       updatePriority: 1
       participatesInQuorum: false
+  available:
+    withRole: master
   volumes:
     - name: data
   vars:
@@ -230,7 +232,7 @@ spec:
   systemAccounts:
     - name: rocketmq-admin
       initAccount: true
-      passwordGenerationPolicy:
+      passwordConfig:
         length: 8
         numDigits: 6
         letterCase: MixedCases

@@ -313,6 +313,8 @@ roles:
   - name: secondary
     updatePriority: 1
     participatesInQuorum: false
+available:
+  withRole: primary
 volumes:
   - name: data
     needSnapshot: true
@@ -378,7 +380,7 @@ lifecycleActions:
 systemAccounts:
   - name: {{ $rootAccount }}
     initAccount: true
-    passwordGenerationPolicy:
+    passwordConfig:
       length: 10
       numDigits: 5
       numSymbols: 0

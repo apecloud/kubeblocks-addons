@@ -224,20 +224,21 @@ s3:
   use_custom_storage_class: false # S3_USE_CUSTOM_STORAGE_CLASS
   storage_class: STANDARD # S3_STORAGE_CLASS, by default allow only from list https://github.com/aws/aws-sdk-go-v2/blob/main/service/s3/types/enums.go#L787-L799
   concurrency: 1 # S3_CONCURRENCY
-  max_parts_count: 4000 # S3_MAX_PARTS_COUNT, number of parts for S3 multipart uploads
+  max_parts_count: 2000 # S3_MAX_PARTS_COUNT, number of parts for S3 multipart uploads
   allow_multipart_download: false # S3_ALLOW_MULTIPART_DOWNLOAD, allow faster multipart download speed, but will require additional disk space, download_concurrency * part size in worst case
   checksum_algorithm: "" # S3_CHECKSUM_ALGORITHM, use it when you use object lock which allow to avoid delete keys from bucket until some timeout after creation, use CRC32 as fastest
   object_labels: {} # S3_OBJECT_LABELS, allow setup metadata for each object during upload, use {macro_name} from system.macros and {backupName} for current backup name The format for this env variable is "key1:value1,key2:value2". For YAML please continue using map syntax
   custom_storage_class_map: {} # S3_CUSTOM_STORAGE_CLASS_MAP, allow setup storage class depending on the backup name regexp pattern, format nameRegexp > className
   request_payer: "" # S3_REQUEST_PAYER, define who will pay to request, look https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html for details, possible values requester, if empty then bucket owner
   debug: false # S3_DEBUG
+  retry_mode: adaptive
 EOF
 	export CLICKHOUSE_BACKUP_CONFIG="$clickhouse_backup_config"
 }
 
 function getToolConfigValue() {
-	local var=$1
-	cat "$toolConfig" | grep "$var" | awk '{print $NF}'
+    local var=$1
+    cat $toolConfig | grep "${var}[[:space:]]*=" | awk '{print $NF}'
 }
 
 function configure_clickhouse_backup_custom_storage_if_encrypted() {
@@ -390,32 +391,13 @@ function set_clickhouse_backup_config_env() {
 		exit 1
 	fi
 
-	local provider=""
-	local access_key_id=""
-	local secret_access_key=""
-	local region=""
-	local endpoint=""
-	local bucket=""
-
-	IFS=$'\n'
-	for line in $(cat ${toolConfig}); do
-		line=$(eval echo $line)
-		if [[ $line == "access_key_id"* ]]; then
-			access_key_id=$(getToolConfigValue "$line")
-		elif [[ $line == "secret_access_key"* ]]; then
-			secret_access_key=$(getToolConfigValue "$line")
-		elif [[ $line == "region"* ]]; then
-			region=$(getToolConfigValue "$line")
-		elif [[ $line == "endpoint"* ]]; then
-			endpoint=$(getToolConfigValue "$line")
-		elif [[ $line == "root"* ]]; then
-			bucket=$(getToolConfigValue "$line")
-		elif [[ $line == "chunk_size"* ]]; then
-			chunk_size=$(getToolConfigValue "$line")
-		elif [[ $line == "provider"* ]]; then
-			provider=$(getToolConfigValue "$line")
-		fi
-	done
+	local provider=$(getToolConfigValue "provider")
+	local access_key_id=$(getToolConfigValue "access_key_id")
+	local secret_access_key=$(getToolConfigValue "secret_access_key")
+	local region=$(getToolConfigValue "region")
+	local endpoint=$(getToolConfigValue "endpoint")
+	local bucket=$(getToolConfigValue "root")
+	local chunk_size=$(getToolConfigValue "chunk_size")
 
 	if [[ ! $endpoint =~ ^https?:// ]]; then
 		endpoint="https://${endpoint}"
@@ -442,7 +424,9 @@ function set_clickhouse_backup_config_env() {
 	else
 		echo "Unsupported provider: $provider"
 	fi
-
+  if [ "$region" = "=" ]; then
+    region="us-east-1"
+  fi
 	export S3_ACCESS_KEY="${access_key_id}"
 	export S3_SECRET_KEY="${secret_access_key}"
 	export S3_REGION="${region}"
@@ -579,14 +563,66 @@ function detect_restore_mode() {
 	echo "cluster:$first_component"
 }
 
+# Marker table name used to coordinate the schema restore across shards.
+# Keep one table per backup so a retry can detect a schema restore that was
+# already completed by a previous attempt.
+function get_restore_marker_table() {
+	local backup_name="$1"
+	echo "__restore_ready_$(echo "$backup_name" | tr '-' '_')__"
+}
+
+function restore_marker_exists() {
+	local backup_name="$1"
+	local schema_table
+	schema_table=$(get_restore_marker_table "$backup_name")
+	[[ "$(ch_query "EXISTS TABLE \`kubeblocks\`.\`${schema_table}\`")" == "1" ]]
+}
+
+# Restore the schema of the current shard from its own backup on every pod of
+# the shard.
+# The first shard restores the schema with ON CLUSTER, but that schema only
+# contains the tables of the first shard's backup. Shards are allowed to have
+# different schemas (e.g. tables created without ON CLUSTER), so every shard
+# must restore its own schema as well.
+# ON CLUSTER is explicitly disabled here: applying this shard's DDL to the whole
+# cluster would drop and recreate the tables of the other shards.
+function restore_current_shard_schema() {
+	local backup_name="$1"
+	local original_host="${CLICKHOUSE_HOST}"
+	local on_cluster="${RESTORE_SCHEMA_ON_CLUSTER:-}"
+	local shard_pod_list="${CLICKHOUSE_POD_FQDN_LIST:-${DP_DB_HOST}}"
+	local shard_pods=()
+	local pod
+
+	unset RESTORE_SCHEMA_ON_CLUSTER
+	IFS=',' read -r -a shard_pods <<<"$shard_pod_list"
+	for pod in "${shard_pods[@]}"; do
+		pod="${pod// /}"
+		[[ -z "$pod" ]] && continue
+		export CLICKHOUSE_HOST="$pod"
+		DP_log "Restoring schema of backup '$backup_name' on shard pod ${pod}..."
+		if ! clickhouse-backup restore_remote "$backup_name" --schema; then
+			DP_error_log "Clickhouse-backup restore_remote --schema for shard pod $pod FAILED"
+			export CLICKHOUSE_HOST="$original_host"
+			[[ -n "$on_cluster" ]] && export RESTORE_SCHEMA_ON_CLUSTER="$on_cluster"
+			return 1
+		fi
+	done
+
+	export CLICKHOUSE_HOST="$original_host"
+	[[ -n "$on_cluster" ]] && export RESTORE_SCHEMA_ON_CLUSTER="$on_cluster"
+	return 0
+}
+
 # Restore schema and wait for sync across shards
 function restore_schema_and_sync() {
 	local backup_name="$1"
 	local mode_info="$2"
 	local schema_db="kubeblocks"
-	local schema_table="__restore_ready__"
+	local schema_table
 	local timeout="${RESTORE_SCHEMA_READY_TIMEOUT_SECONDS:-1800}"
 	local interval="${RESTORE_SCHEMA_READY_CHECK_INTERVAL_SECONDS:-5}"
+	schema_table=$(get_restore_marker_table "$backup_name")
 
 	# Determine if this pod should execute schema restore
 	local should_restore_schema=false
@@ -600,38 +636,49 @@ function restore_schema_and_sync() {
 	if [[ "$should_restore_schema" == "true" ]]; then
 		# No-keeper restore: unset ON CLUSTER because distributed DDL requires Keeper/ZooKeeper.
 		[[ "$mode_info" == "standalone" ]] && unset RESTORE_SCHEMA_ON_CLUSTER
-		local restore_args=(restore_remote "$backup_name" --schema)
-		if [[ -n "${CH_KEEPER_POD_FQDN_LIST:-}" ]]; then
-			export PATH="$PATH:${DP_DATASAFED_BIN_PATH:-}"
-			export DATASAFED_BACKEND_BASE_PATH="${DP_BACKUP_BASE_PATH}/${DP_BACKUP_NAME}"
-			if datasafed list -f / 2>/dev/null | grep -q "access.tar"; then
-				restore_args+=(--rbac)
-			else
-				DP_log "Skip RBAC restore because no access.tar found in backup"
-			fi
+
+		if [[ "$mode_info" != "standalone" ]] && restore_marker_exists "$backup_name"; then
+			# A previous attempt already restored the cluster-wide schema. Restoring
+			# it again would drop the data restored by that attempt.
+			DP_log "Schema for backup '$backup_name' is already restored, skip schema restore."
 		else
-			DP_log "Skip RBAC restore because ClickHouse keeper is not configured"
-		fi
-		clickhouse-backup "${restore_args[@]}" || {
-			DP_error_log "Clickhouse-backup restore_remote backup $backup_name FAILED"
-			return 1
-		}
-		# Cluster mode: create marker table for cross-shard coordination
-		if [[ "$mode_info" != "standalone" ]]; then
-			ch_query "CREATE DATABASE IF NOT EXISTS \`${schema_db}\` ON CLUSTER \`${INIT_CLUSTER_NAME}\`" || {
-				DP_error_log "Failed to create database ${schema_db}"
+			local restore_args=(restore_remote "$backup_name" --schema)
+			if [[ -n "${CH_KEEPER_POD_FQDN_LIST:-}" ]]; then
+				export PATH="$PATH:${DP_DATASAFED_BIN_PATH:-}"
+				export DATASAFED_BACKEND_BASE_PATH="${DP_BACKUP_BASE_PATH}/${DP_BACKUP_NAME}"
+				if datasafed list -f / 2>/dev/null | grep -q "access.tar"; then
+					restore_args+=(--rbac)
+				else
+					DP_log "Skip RBAC restore because no access.tar found in backup"
+				fi
+			else
+				DP_log "Skip RBAC restore because ClickHouse keeper is not configured"
+			fi
+			clickhouse-backup "${restore_args[@]}" || {
+				DP_error_log "Clickhouse-backup restore_remote backup $backup_name FAILED"
 				return 1
 			}
-			ch_query "CREATE TABLE IF NOT EXISTS \`${schema_db}\`.\`${schema_table}\` ON CLUSTER \`${INIT_CLUSTER_NAME}\` (shard String, finished_at DateTime, backup_name String) ENGINE=TinyLog" || {
-				DP_error_log "Failed to create schema ready marker"
-				return 1
-			}
+			# Cluster mode: create marker table for cross-shard coordination
+			if [[ "$mode_info" != "standalone" ]]; then
+				ch_query "CREATE DATABASE IF NOT EXISTS \`${schema_db}\` ON CLUSTER \`${INIT_CLUSTER_NAME}\`" || {
+					DP_error_log "Failed to create database ${schema_db}"
+					return 1
+				}
+				ch_query "CREATE TABLE IF NOT EXISTS \`${schema_db}\`.\`${schema_table}\` ON CLUSTER \`${INIT_CLUSTER_NAME}\` (shard String, finished_at DateTime, backup_name String) ENGINE=TinyLog" || {
+					DP_error_log "Failed to create schema ready marker"
+					return 1
+				}
+				ch_query "INSERT INTO \`${schema_db}\`.\`${schema_table}\` (shard, finished_at, backup_name) VALUES ('${CURRENT_SHARD_COMPONENT_SHORT_NAME}', now(), '${backup_name}')" || {
+					DP_error_log "Failed to insert schema ready marker"
+					return 1
+				}
+			fi
 		fi
 	else
 		DP_log "Waiting for schema ready table on ${CLICKHOUSE_HOST}..."
 		local start=$(date +%s)
 		while true; do
-			if [[ "$(ch_query "EXISTS TABLE \`${schema_db}\`.\`${schema_table}\`")" == "1" ]]; then
+			if restore_marker_exists "$backup_name"; then
 				break
 			fi
 			local now=$(date +%s)
@@ -641,17 +688,19 @@ function restore_schema_and_sync() {
 			fi
 			sleep "$interval"
 		done
+		# The first shard only restored its own schema with ON CLUSTER. Restore
+		# this shard's schema from its own backup before restoring its data.
+		restore_current_shard_schema "$backup_name" || return 1
 	fi
 }
 
-# Full restore: schema + data + marker
+# Full restore: schema + data
 function do_restore() {
 	local backup_name="$1"
 	local mode_info="$2"
-	local schema_db="kubeblocks"
-	local schema_table="__restore_ready__"
 
-	# Restore schema (first shard in cluster uses ON CLUSTER DDL)
+	# Restore schema (the first shard restores the cluster-wide schema, every
+	# shard restores its own schema)
 	restore_schema_and_sync "$backup_name" "$mode_info" || return 1
 
 	# Restore data
@@ -659,12 +708,4 @@ function do_restore() {
 		DP_error_log "Clickhouse-backup restore_remote --data FAILED"
 		return 1
 	}
-
-	# Insert shard ready marker (cluster mode only)
-	if [[ "$mode_info" != "standalone" ]]; then
-		ch_query "INSERT INTO \`${schema_db}\`.\`${schema_table}\` (shard, finished_at, backup_name) VALUES ('${CURRENT_SHARD_COMPONENT_SHORT_NAME}', now(), '$backup_name')" || {
-			DP_error_log "Failed to insert shard ready marker"
-			return 1
-		}
-	fi
 }

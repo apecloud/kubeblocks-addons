@@ -10,9 +10,6 @@ spec:
   provider: ApeCloud
   description: {{ .Chart.Description }}
   serviceKind: {{ .Chart.Name }}
-  replicasLimit:
-    minReplicas: 1
-    maxReplicas: 6
   services:
     - name: default
       spec:
@@ -34,6 +31,22 @@ spec:
             port: 2888
           - name: admin
             port: 8080
+    - name: lb-advertised
+      serviceName: lb-advertised
+      spec:
+        ## the type can override in cluster componentSpec services, type can loadBalancer
+        type: LoadBalancer
+        # allocateLoadBalancerNodePorts: false
+        externalTrafficPolicy: Cluster
+        ports:
+          - name: client
+            port: 2181
+            targetPort: client
+          - name: admin
+            port: 8080
+            targetPort: admin
+      podService: true
+      disableAutoProvision: true
   roles:
     - name: leader
       updatePriority: 3
@@ -45,6 +58,8 @@ spec:
     - name: observer
       updatePriority: 1
       participatesInQuorum: false
+  available:
+    withRole: leader
   updateStrategy: BestEffortParallel
   vars:
     - name: ZOOKEEPER_POD_FQDN_LIST
@@ -109,6 +124,11 @@ spec:
       namespace: {{ .Release.Namespace }}
       template: {{ include "zookeeper.dynamicConfigTplName" . }}
       volumeName: dynamic-config
+      externalManaged: true
+      reconfigure:
+        exec:
+          container: zookeeper
+          command: ["/bin/sh", "-c", "exit 0"]
   lifecycleActions:
     roleProbe:
       exec:
