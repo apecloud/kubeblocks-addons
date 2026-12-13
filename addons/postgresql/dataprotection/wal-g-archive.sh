@@ -233,48 +233,55 @@ function uploadDoneHistoryWALs() {
 # WAL-G should rename the file to done automatically, but sometimes it
 # doesn't work, so we need to manually rename the file.
 # Uses a tracking file system to prevent continuous retries on problem files.
-# If upload fails, we keep the tracking file and only retry after UPLOAD_MISSING_LOGS_RETRY_INTERVAL minutes.
+# Keep the tracking file after a failed push and retry after the interval (seconds).
 function uploadMissingLogs() {
-  # Now iterate through ready WAL files and push them
-  for ready_file in $(find "${LOG_DIR}/archive_status/" -name "*.ready" -type f | sort); do
-    i=$(basename "$ready_file")
-    wal_name=${i%.*}
-    DP_log "upload ${wal_name} ..."
+  local ready_files ready_file wal_name tracking_file now last_attempt exit_code
+  local incomplete=0
+  if ! ready_files=$(set -o pipefail; find "${LOG_DIR}/archive_status/" -name "*.ready" -type f | sort); then
+    DP_error_log "Cannot list ready WAL files"
+    return 1
+  fi
 
-    # Create a tracking file to avoid infinite retries
-    tracking_file="${LOG_DIR}/archive_status/${wal_name}.uploading"
-    if [ -f "$tracking_file" ]; then
-      file_age=$(($(date +%s) - $(date -r "$tracking_file" +%s)))
-      # If file is older than the retry interval, we assume the previous attempt failed
-      if [ "$file_age" -lt ${UPLOAD_MISSING_LOGS_RETRY_INTERVAL} ]; then
+  # Rescue later segments even if one fails, but never publish past a known gap.
+  while IFS= read -r ready_file; do
+    [[ -n ${ready_file} ]] || continue
+    wal_name=${ready_file##*/}
+    wal_name=${wal_name%.ready}
+    tracking_file="${ready_file%.ready}.uploading"
+    if [[ -f ${tracking_file} ]]; then
+      if ! now=$(date +%s) || ! last_attempt=$(date -r "${tracking_file}" +%s); then
+        DP_error_log "Cannot check retry interval for ${wal_name}"
+        incomplete=1
+        continue
+      fi
+      if (( now - last_attempt < UPLOAD_MISSING_LOGS_RETRY_INTERVAL )); then
         DP_log "Skipping ${wal_name} - recent upload attempt in progress"
+        incomplete=1
         continue
       fi
     fi
-    touch "$tracking_file"
-
-    # Try upload with WAL-G. envdir reads the env files directly: no shell
-    # re-parse of values, no passphrase on the command line.
-    envdir "${VOLUME_DATA_DIR}/wal-g/env" "${VOLUME_DATA_DIR}/wal-g/wal-g" wal-push "${LOG_DIR}/${wal_name}"
-    exit_code=$?
-
-    # Check if rename succeeded by checking if .ready file still exists
-    if [ "$exit_code" -eq 0 ]; then
-      DP_log "WAL-G upload succeeded for ${wal_name}"
-      # Check if WAL-G renamed the file already
-      if [ -f "${LOG_DIR}/archive_status/${wal_name}.ready" ]; then
-        DP_log "WAL-G didn't rename status file, doing it manually for ${wal_name}"
-        mv "${LOG_DIR}/archive_status/${wal_name}.ready" "${LOG_DIR}/archive_status/${wal_name}.done" || DP_error_log "Failed to manually rename ${wal_name}.ready"
-      fi
-      # Only remove tracking file on success
-      rm -f "$tracking_file"
-    else
-      DP_error_log "Failed to upload ${wal_name}, exit code: ${exit_code}"
-      # Keep the tracking file on failure to prevent immediate retry
-      # Update the timestamp to track when the last retry happened
-      touch "$tracking_file"
+    if ! touch "${tracking_file}"; then
+      DP_error_log "Cannot track upload for ${wal_name}"
+      incomplete=1
+      continue
     fi
-  done
+
+    DP_log "upload ${wal_name} ..."
+    if envdir "${VOLUME_DATA_DIR}/wal-g/env" "${VOLUME_DATA_DIR}/wal-g/wal-g" wal-push "${LOG_DIR}/${wal_name}"; then
+      DP_log "WAL-G upload succeeded for ${wal_name}"
+      if [[ -f ${ready_file} ]] && ! mv "${ready_file}" "${ready_file%.ready}.done"; then
+        DP_error_log "Failed to manually rename ${wal_name}.ready"
+        incomplete=1
+      fi
+      rm -f "${tracking_file}"
+    else
+      exit_code=$?
+      DP_error_log "Failed to upload ${wal_name}, exit code: ${exit_code}"
+      incomplete=1
+      touch "${tracking_file}"
+    fi
+  done <<< "${ready_files}"
+  return "${incomplete}"
 }
 
 function check_pg_process() {
@@ -291,9 +298,7 @@ function check_pg_process() {
     if [[ ${is_ok} == "false" ]];then
       DP_error_log "target backup pod/${DP_TARGET_POD_NAME} is not OK, target role: ${TARGET_POD_ROLE}, pg_is_in_recovery: ${is_secondary}!"
       DP_log "Before switching to a new instance, back up any remaining WAL logs."
-      if uploadDoneHistoryWALs; then
-        uploadMissingLogs
-        # The shutdown flush must obey the same history gate as normal rounds.
+      if uploadDoneHistoryWALs && uploadMissingLogs; then
         save_backup_status
       fi
       exit 1
@@ -315,9 +320,8 @@ while true; do
     sleep "${LOG_ARCHIVE_SECONDS}"
     continue
   fi
-  # upload wal logs
-  uploadMissingLogs
-  # save backup status which will be updated to `backup` CR by the sidecar
-  save_backup_status
+  if uploadMissingLogs; then
+    save_backup_status
+  fi
   sleep "${LOG_ARCHIVE_SECONDS}"
 done

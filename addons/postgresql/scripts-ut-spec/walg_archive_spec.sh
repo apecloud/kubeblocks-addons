@@ -36,7 +36,7 @@ Describe "dataprotection/wal-g-archive.sh"
     unset DATASAFED_LIST_EXIT DATASAFED_LIST_OUT DATASAFED_PULL_EXIT DATASAFED_STAT_EXIT \
       DATASAFED_STAT_OUT DATE_D_EXIT DATE_D_FAIL_ON_CALL DATE_D_OUT MV_EXIT \
       PG_WALDUMP_EXIT PG_WALDUMP_FAIL_ON_CALL \
-      PG_WALDUMP_OUT WALG_EXIT PSQL_EXIT 2>/dev/null || true
+      PG_WALDUMP_OUT WALG_EXIT WALG_FAIL_SEGMENT PSQL_EXIT 2>/dev/null || true
 
     write_stubs
     build_shim
@@ -59,6 +59,7 @@ Describe "dataprotection/wal-g-archive.sh"
     cat > "${VOLUME_DATA_DIR}/wal-g/wal-g" <<'EOF'
 #!/bin/sh
 printf 'wal-g %s\n' "$*" >> "${CALL_LOG}"
+if [ "${2##*/}" = "${WALG_FAIL_SEGMENT:-}" ]; then exit 41; fi
 exit "${WALG_EXIT:-0}"
 EOF
     cat > "${bindir}/pg_waldump" <<'EOF'
@@ -160,8 +161,10 @@ EOF
   }
 
   run_archive_round() (
+    # Match the ActionSet wrapper, including when called outside a When block.
+    set +e
+    set -o pipefail
     check_pg_process() { :; }
-    uploadMissingLogs() { echo normal-upload >> "${CALL_LOG}"; }
     save_backup_status() { echo status-published >> "${CALL_LOG}"; }
     sleep() { exit 0; }
     eval "$(sed -n '/^while true; do$/,$p' ../dataprotection/wal-g-archive.sh)"
@@ -227,23 +230,25 @@ EOF
     End
 
     It "blocks WAL upload and status publication after history upload failure"
+      touch "${LOG_DIR}/000000010000000000000001" "${LOG_DIR}/archive_status/000000010000000000000001.ready"
       touch "${LOG_DIR}/00000002.history" "${LOG_DIR}/archive_status/00000002.history.done"
       export WALG_EXIT=41
       When run run_archive_round
       The status should eq 0
       The output should include "timeline history upload incomplete"
-      The result of function call_log should not include "normal-upload"
+      The result of function call_log should not include "wal-push ${LOG_DIR}/000000010000000000000001"
       The result of function call_log should not include "status-published"
     End
 
     It "resumes publication once the failed history upload succeeds"
+      touch "${LOG_DIR}/000000010000000000000001" "${LOG_DIR}/archive_status/000000010000000000000001.ready"
       touch "${LOG_DIR}/00000002.history" "${LOG_DIR}/archive_status/00000002.history.done"
       WALG_EXIT=41 run_archive_round >/dev/null
       export WALG_EXIT=0
       When run run_archive_round
       The status should eq 0
       The output should include "Successfully uploaded file"
-      The result of function call_log should include "normal-upload"
+      The result of function call_log should include "wal-push ${LOG_DIR}/000000010000000000000001"
       The result of function call_log should include "status-published"
     End
 
@@ -282,12 +287,99 @@ EOF
   End
 
   Describe "uploadMissingLogs()"
+    ready_wal() {
+      touch "${LOG_DIR}/$1" "${LOG_DIR}/archive_status/$1.ready"
+    }
+
+    It "rescues later WALs but withholds status if an earlier push failed"
+      ready_wal 000000010000000000000002
+      ready_wal 000000010000000000000003
+      export WALG_FAIL_SEGMENT=000000010000000000000002
+      When run run_archive_round
+      The status should eq 0
+      The output should include "Failed to upload 000000010000000000000002"
+      The path "${LOG_DIR}/archive_status/000000010000000000000002.ready" should be exist
+      The path "${LOG_DIR}/archive_status/000000010000000000000003.done" should be exist
+      The result of function call_log should not include "status-published"
+    End
+
+    It "withholds status while a pending segment is in backoff"
+      ready_wal 000000010000000000000002
+      touch "${LOG_DIR}/archive_status/000000010000000000000002.uploading"
+      When run run_archive_round
+      The status should eq 0
+      The output should include "Skipping"
+      The result of function wal_g_call_count should eq 0
+      The result of function call_log should not include "status-published"
+    End
+
+    It "publishes again after a pending segment is successfully retried"
+      ready_wal 000000010000000000000002
+      WALG_EXIT=41 run_archive_round >/dev/null
+      UPLOAD_MISSING_LOGS_RETRY_INTERVAL=0
+      When run run_archive_round
+      The status should eq 0
+      The output should include "WAL-G upload succeeded"
+      The result of function wal_g_call_count should eq 2
+      The result of function call_log should include "status-published"
+    End
+
+    It "does not publish on shutdown when a WAL push fails"
+      ready_wal 000000010000000000000002
+      export PSQL_EXIT=1 WALG_EXIT=41
+      sleep() { :; }
+      save_backup_status() { echo BAD-status; }
+      When run check_pg_process
+      The status should eq 1
+      The output should include "Failed to upload"
+      The output should not include "BAD-status"
+    End
+
+    It "publishes on shutdown after the last pending WAL succeeds"
+      ready_wal 000000010000000000000002
+      export PSQL_EXIT=1
+      sleep() { :; }
+      save_backup_status() { echo status-published; }
+      When run check_pg_process
+      The status should eq 1
+      The output should include "status-published"
+      The path "${LOG_DIR}/archive_status/000000010000000000000002.done" should be exist
+    End
+
+    It "reports an unreadable ready directory instead of treating it as empty"
+      find() { return 1; }
+      When call uploadMissingLogs
+      The status should be failure
+      The output should include "Cannot list ready WAL files"
+    End
+
+    It "withholds status if the manual ready-to-done rename fails"
+      ready_wal 000000010000000000000002
+      export MV_EXIT=17
+      When run run_archive_round
+      The status should eq 0
+      The output should include "Failed to manually rename"
+      The path "${LOG_DIR}/archive_status/000000010000000000000002.ready" should be exist
+      The result of function call_log should not include "status-published"
+    End
+
+    It "reports a tracking file creation failure before calling WAL-G"
+      ready_wal 000000010000000000000002
+      printf '%s\n' '#!/bin/sh' 'exit 1' > "${bindir}/touch"
+      chmod +x "${bindir}/touch"
+      hash -r  # ready_wal may have cached the system touch before the stub existed.
+      When call uploadMissingLogs
+      The status should be failure
+      The output should include "Cannot track"
+      The result of function wal_g_call_count should eq 0
+    End
+
     It "keeps the .ready file and the tracking file when wal-push fails"
       touch "${LOG_DIR}/000000010000000000000001"
       touch "${LOG_DIR}/archive_status/000000010000000000000001.ready"
       export WALG_EXIT=1
       When call uploadMissingLogs
-      The status should eq 0
+      The status should be failure
       The output should include "Failed to upload 000000010000000000000001"
       The path "${LOG_DIR}/archive_status/000000010000000000000001.ready" should be exist
       The path "${LOG_DIR}/archive_status/000000010000000000000001.uploading" should be exist
@@ -309,7 +401,7 @@ EOF
       touch "${LOG_DIR}/archive_status/000000010000000000000001.ready"
       touch "${LOG_DIR}/archive_status/000000010000000000000001.uploading"
       When call uploadMissingLogs
-      The status should eq 0
+      The status should be failure
       The output should include "Skipping 000000010000000000000001 - recent upload attempt in progress"
       The result of function call_log should not include "wal-g"
     End
