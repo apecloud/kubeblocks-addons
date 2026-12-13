@@ -71,6 +71,13 @@ EOF
 case "$1" in
   list)
     case "$PITR_DATASAFED_LIST_MODE" in
+      directory)
+        if [ "$2" = "-r" ]; then
+          echo "1000.1.dir/appendonlydir/appendonly.aof.1.incr.aof"
+          exit 42
+        fi
+        echo "1000.1.dir/" ;;
+      partial) echo "1000.1.tar.zst"; exit 42 ;;
       tar) echo "1000.1.tar.zst" ;;
       unknown) echo "1000.1.bad" ;;
       *) : ;;
@@ -151,6 +158,24 @@ EOF
     The status should be failure
     The output should include "ERROR: No backup found for the given restore time"
     The path "$DATA_DIR/.kb-data-protection" should be exist
+    The output should not include "Restore complete."
+  End
+
+  It "does not pull a stale archive from an incomplete repository listing"
+    export PITR_DATASAFED_LIST_MODE="partial"
+    When run run_pitr_restore
+    The status should be failure
+    The stdout should include "Failed to list PITR archives"
+    The path "$PITR_DATASAFED_LOG" should not be exist
+    The output should not include "Restore complete."
+  End
+
+  It "does not download files from an incomplete directory listing"
+    export PITR_DATASAFED_LIST_MODE="directory"
+    When run run_pitr_restore
+    The status should be failure
+    The stdout should include "Failed to list PITR directory"
+    The path "$PITR_DATASAFED_LOG" should not be exist
     The output should not include "Restore complete."
   End
 
