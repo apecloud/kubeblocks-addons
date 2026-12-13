@@ -56,7 +56,12 @@ function aof_base_file() {
 }
 
 function get_backup_seq() {
-  local remote_aof_dir=$(datasafed list -d / | sort -Vr | head -n 1)
+  local remote_aof_dir
+  # Drain the sorted output so pipefail also works for large repositories.
+  if ! remote_aof_dir=$(datasafed list -d / | sort -Vr | awk 'NR == 1 { print }'); then
+    DP_error_log "Failed to list PITR tracking directories" >&2
+    return 1
+  fi
   local remote_aof_seq=$(echo "$remote_aof_dir" | awk -F '.' '{print $2}')
   if [[ -z "$remote_aof_seq" ]] || ! [[ "$remote_aof_seq" =~ ^[0-9]+$ ]]; then
     echo 1
@@ -185,13 +190,17 @@ function save_backup_status() {
   if [[ -z ${total_size} || ${total_size} -eq 0 || ${total_size} == ${global_old_size} ]]; then
     return
   fi
-  global_old_size=${total_size}
-  local start_time=$(datasafed list / | awk -F '.' '{print $1}' | sort | head -n 1)
+  local start_time
+  if ! start_time=$(datasafed list / | awk -F '.' '{print $1}' | sort | awk 'NR == 1 { print }'); then
+    DP_error_log "Failed to list PITR backup start time"
+    return 1
+  fi
   if [ -z "$start_time" ]; then
     start_time=$(date +%s)
     DP_log "save_backup_status: empty start_time from backup repo, use current time"
   fi
   DP_save_backup_status_info "${total_size}" "${start_time}" "$(date +%s)"
+  global_old_size=${total_size}
 }
 
 function check_conf() {

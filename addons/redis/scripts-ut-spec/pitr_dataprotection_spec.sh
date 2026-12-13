@@ -80,6 +80,14 @@ case "$1" in
       exit 0
     fi
     case "$PITR_DATASAFED_LIST_MODE" in
+      start-empty) exit 42 ;;
+      start-partial) echo "1000.1.dir/"; exit 42 ;;
+      status-empty|status-partial)
+        if [ "$2" = "/" ]; then
+          if [ "$PITR_DATASAFED_LIST_MODE" = "status-partial" ]; then echo "1000.1.tar.zst"; fi
+          exit 42
+        fi
+        ;;
       directory)
         if [ "$2" = "-r" ]; then
           echo "1000.1.dir/appendonlydir/appendonly.aof.1.incr.aof"
@@ -109,7 +117,7 @@ case "$1" in
     exit "${PITR_RM_STATUS:-0}"
     ;;
   stat)
-    echo "TotalSize 0"
+    echo "TotalSize ${PITR_TOTAL_SIZE:-0}"
     ;;
 esac
 EOF
@@ -163,6 +171,33 @@ EOF
     The path "$BACKUP_BASE_FILE" should be exist
     The path "$BACKUP_INCR_FILE" should be exist
     The path "$PITR_RM_MARKER" should not be exist
+  End
+
+  Describe "failed repository listings"
+    Parameters
+      empty
+      partial
+    End
+    It "does not start archiving from a failed $1 sequence listing"
+      prepare_archive_pair
+      export PITR_DATASAFED_LIST_MODE="start-$1" PITR_PUSH_STATUS=0
+      When run run_pitr_backup
+      The status should be failure
+      The stderr should include "Failed to list PITR tracking directories"
+      The path "$PITR_DATASAFED_LOG" should not be exist
+      The path "$BACKUP_BASE_FILE" should be exist
+      The path "$BACKUP_INCR_FILE" should be exist
+    End
+
+    It "does not publish a restore window from a failed $1 status listing"
+      prepare_archive_pair
+      export PITR_DATASAFED_LIST_MODE="status-$1" PITR_PUSH_STATUS=0 PITR_TOTAL_SIZE=20
+      When run run_pitr_backup
+      The status should be failure
+      The stdout should include "Failed to list PITR backup start time"
+      The stderr should include "appendonly.aof.1.incr.aof"
+      The path "$DP_BACKUP_INFO_FILE" should not be exist
+    End
   End
 
   It "advances after a rewrite without a prior tracking directory"
