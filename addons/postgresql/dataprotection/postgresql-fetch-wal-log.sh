@@ -1,100 +1,69 @@
 #!/bin/bash
-function get_wal_name() {
-    local fileName=$1
-    local file_without_ext=${fileName%.*}
-    basename "$file_without_ext"
+# A segment may have been uploaded under a later date than its successors.
+# Keep its repository path for pull, but order and deduplicate by basename.
+function list_wal_archives() {
+    local dirs dir files file name
+    dirs=$(datasafed list /) || return 1
+    for dir in $dirs; do
+        [[ $dir == */ ]] || continue
+        files=$(datasafed list "$dir") || return 1
+        for file in $files; do
+            [[ $file == *.zst ]] || continue
+            name=${file##*/}
+            name=${name%.zst}
+            if [[ $name =~ ^[0-9A-F]{24}(\.partial)?$ || $name =~ ^[0-9A-F]{8}\.history$ ]]; then
+                printf '%s\t%s\n' "$name" "$file"
+            fi
+        done
+    done
 }
 
-function fetch-wal-log(){
-    local wal_destination_dir=$1
-    local start_wal_name=$2
-    local restore_time
-    if ! restore_time=$(date -d "$3" +%s); then
-       DP_error_log "failed to parse PITR restore time $3"
-       return 1
-    fi
-    local pitr=$4
+function fetch-wal-log() (
+    local wal_destination_dir=$1 start_wal_name=$2 restore_time pitr=$4
+    restore_time=$(date -d "$3" +%s) || return 1
     DP_log "PITR: $pitr"
 
-    if ! mkdir -p "$wal_destination_dir"; then
-       DP_error_log "failed to create WAL destination ${wal_destination_dir}"
-       return 1
-    fi
-    local dir_names dir_name dir_files file wal_name archive_files=
-    if ! dir_names=$(datasafed list /); then
-       DP_error_log "failed to list the WAL archive root"
-       return 1
-    fi
-    # Date directories describe upload time, not WAL order: reconciliation
-    # can put an older segment in a later directory. Index every directory
-    # before using a commit timestamp to stop fetching any timeline.
-    for dir_name in $dir_names; do
-       [[ ${dir_name} == */ ]] || continue
-       if ! dir_files=$(datasafed list "${dir_name}"); then
-          DP_error_log "failed to list WAL archive directory ${dir_name}"
-          return 1
-       fi
-       for file in $dir_files; do
-          [[ ${file} == *.zst ]] || continue
-          wal_name=$(get_wal_name "$file")
-          if [[ $wal_name =~ ^[0-9A-F]{24}$ || $wal_name =~ ^[0-9A-F]{8}\.history$ ]]; then
-             archive_files+="${wal_name}"$'\t'"${file}"$'\n'
-          fi
-       done
-    done
-    if ! archive_files=$(printf '%s' "${archive_files}" | LC_ALL=C sort -k1,1 -k2,2); then
-       DP_error_log "failed to sort the WAL archive index"
-       return 1
+    # Sort on disk before the first pull. Do not use a partial index if
+    # listing a later directory failed, even if an earlier WAL passed the target.
+    local index
+    mkdir -p "$wal_destination_dir" || return 1
+    index=$(mktemp "$wal_destination_dir/.wal-index.XXXXXX") || return 1
+    trap 'rm -f "$index"' EXIT
+    if ! (
+        set -f
+        set -o pipefail
+        list_wal_archives | LC_ALL=C sort -k1,1 -k2,2 > "$index"
+    ); then
+        DP_error_log "failed to index WAL archive"
+        return 1
     fi
 
-    # Fetch history independently of WAL cutoffs. PostgreSQL uses these files
-    # to follow timeline ancestry; a later upload date must not hide them.
-    local previous_name=
-    if [[ ${pitr} == true ]]; then
-       while IFS=$'\t' read -r wal_name file; do
-          [[ ${wal_name} == *.history && ${wal_name} != "${previous_name}" ]] || continue
-          if ! datasafed pull -d zstd "$file" "${wal_destination_dir}/${wal_name}"; then
-             DP_error_log "failed to pull WAL archive ${file}"
-             return 1
-          fi
-          previous_name=${wal_name}
-       done <<< "${archive_files}"
-    fi
-
-    local start_timeline=${start_wal_name:0:8}
-    local completed_timeline='' timeline wal_dump latest_commit_time timestamp
-    previous_name=
+    local wal_name file previous='' timeline completed_timeline='' latest_commit_time timestamp
     while IFS=$'\t' read -r wal_name file; do
-       [[ ${wal_name} =~ ^[0-9A-F]{24}$ ]] || continue
-       [[ ${wal_name} != "${previous_name}" ]] || continue
-       previous_name=${wal_name}
-       [[ ${wal_name} < ${start_wal_name} ]] && continue
-       timeline=${wal_name:0:8}
-       if [[ ${pitr} != true && ${timeline} != "${start_timeline}" ]]; then
-          continue
-       fi
-       [[ ${timeline} == "${completed_timeline}" ]] && continue
-       DP_log "copying $wal_name"
-       if ! datasafed pull -d zstd "$file" "${wal_destination_dir}/${wal_name}"; then
-          DP_error_log "failed to pull WAL archive ${file}"
-          return 1
-       fi
-       if ! wal_dump=$(pg_waldump "${wal_destination_dir}/${wal_name}" --rmgr=Transaction 2>/dev/null); then
-          DP_error_log "failed to inspect WAL ${wal_name}"
-          return 1
-       fi
-       latest_commit_time=$(printf '%s\n' "${wal_dump}" | tail -n 1 | awk -F ' COMMIT ' '{print $2}' | awk -F ';' '{print $1}')
-       [[ -n ${latest_commit_time} ]] || continue
-       if ! timestamp=$(date -d "$latest_commit_time" +%s); then
-          DP_error_log "failed to parse commit time for WAL ${wal_name}: ${latest_commit_time}"
-          return 1
-       fi
-       if [[ ${timestamp} -gt ${restore_time} ]]; then
-          DP_log "reached the target time on timeline ${timeline}"
-          # Other timelines may contain the required continuation after a
-          # promotion. Let PostgreSQL select its ancestry from the history.
-          completed_timeline=${timeline}
-       fi
-    done <<< "${archive_files}"
+        [[ $wal_name != "$previous" ]] || continue
+        previous=$wal_name
+        timeline=${wal_name:0:8}
+        if [[ $wal_name == *.history ]]; then
+            # PostgreSQL needs the timeline ancestry regardless of the cutoff.
+            [[ $pitr == true ]] || continue
+        else
+            [[ $wal_name < $start_wal_name ]] && continue
+            [[ $pitr == true || $timeline == "${start_wal_name:0:8}" ]] || continue
+            [[ $timeline != "$completed_timeline" ]] || continue
+        fi
+
+        DP_log "copying $wal_name"
+        datasafed pull -d zstd "$file" "$wal_destination_dir/$wal_name" || return 1
+        [[ $wal_name == *.history ]] && continue
+
+        latest_commit_time=$(pg_waldump "$wal_destination_dir/$wal_name" --rmgr=Transaction 2>/dev/null | tail -n 1 | awk -F ' COMMIT ' '{print $2}' | awk -F ';' '{print $1}')
+        [[ -n $latest_commit_time ]] || continue
+        timestamp=$(date -d "$latest_commit_time" +%s) || return 1
+        if [[ $timestamp -gt $restore_time ]]; then
+            DP_log "exit when reaching the target time log."
+            # The next timeline may still be required after a promotion.
+            completed_timeline=$timeline
+        fi
+    done < "$index"
     return 0
-}
+)
