@@ -38,6 +38,11 @@ There are two key components in the ClickHouse cluster:
 | 22             | 22.3.18, 22.3.20, 22.6.1, 22.8.21, 22.9.4 |
 | 24             | 24.7.2, 24.8.3, 24.12.2   |
 | 25             | 25.4.4, 25.9.7            |
+| 26             | 26.3.33 (ClickHouse 26.3.33.24 LTS) |
+
+Select `version=26.3.33` in the cluster chart to create a 26.3 cluster.
+The default remains 25.9.7. In-place upgrades from earlier release lines to
+26.3 are not supported by this addition.
 
 ## Password configuration compatibility
 
@@ -1256,6 +1261,7 @@ You can choose the appropriate method based on your needs and operational prefer
 
 - Backups are created per shard.
 - Schema and RBAC restore runs once on the first shard and uses `ON CLUSTER INIT_CLUSTER_NAME` to apply DDL across all shards.
+- Every shard additionally restores its own schema locally before restoring its data, so shards with different schemas (for example tables created without `ON CLUSTER`) are restored correctly.
 - Data is restored from each shard's backup.
 - **Important**: Standalone and cluster backups are NOT interchangeable. A backup from standalone can only be restored to standalone, and a cluster backup can only be restored to a cluster with compatible topology.
 
