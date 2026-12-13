@@ -101,7 +101,7 @@ scripts:
 systemAccounts:
   - name: root
     initAccount: true
-    passwordGenerationPolicy:
+    passwordConfig:
       length: 16
       numDigits: 8
       numSymbols: 0
@@ -109,7 +109,7 @@ systemAccounts:
   - name: kbadmin
     statement:
       create: CREATE USER ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT ALL PRIVILEGES ON ${ALL_DB} TO ${KB_ACCOUNT_NAME};
-    passwordGenerationPolicy: &defaultPasswordGenerationPolicy
+    passwordConfig: &defaultPasswordGenerationPolicy
       length: 16
       numDigits: 8
       numSymbols: 0
@@ -117,19 +117,19 @@ systemAccounts:
   - name: kbdataprotection
     statement:
       create: CREATE USER ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}';GRANT RELOAD, LOCK TABLES, PROCESS, REPLICATION CLIENT ON ${ALL_DB} TO ${KB_ACCOUNT_NAME}; GRANT LOCK TABLES,RELOAD,PROCESS,REPLICATION CLIENT, SUPER,SELECT,EVENT,TRIGGER,SHOW VIEW ON ${ALL_DB} TO ${KB_ACCOUNT_NAME};
-    passwordGenerationPolicy: *defaultPasswordGenerationPolicy
+    passwordConfig: *defaultPasswordGenerationPolicy
   - name: kbprobe
     statement:
       create: CREATE USER ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT REPLICATION CLIENT, PROCESS ON ${ALL_DB} TO ${KB_ACCOUNT_NAME}; GRANT SELECT ON performance_schema.* TO ${KB_ACCOUNT_NAME};
-    passwordGenerationPolicy: *defaultPasswordGenerationPolicy
+    passwordConfig: *defaultPasswordGenerationPolicy
   - name: kbmonitoring
     statement:
       create: CREATE USER ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT REPLICATION CLIENT, PROCESS ON ${ALL_DB} TO ${KB_ACCOUNT_NAME}; GRANT SELECT ON performance_schema.* TO ${KB_ACCOUNT_NAME};
-    passwordGenerationPolicy: *defaultPasswordGenerationPolicy
+    passwordConfig: *defaultPasswordGenerationPolicy
   - name: kbreplicator
     statement:
       create: CREATE USER ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT REPLICATION SLAVE ON ${ALL_DB} TO ${KB_ACCOUNT_NAME} WITH GRANT OPTION;
-    passwordGenerationPolicy: *defaultPasswordGenerationPolicy
+    passwordConfig: *defaultPasswordGenerationPolicy
 tls:
   volumeName: tls
   mountPath: /etc/pki/tls
@@ -147,6 +147,8 @@ roles:
   - name: learner
     updatePriority: 1
     participatesInQuorum: false
+available:
+  withRole: leader
 lifecycleActions:
   roleProbe:
     periodSeconds: {{ .Values.roleProbe.periodSeconds }}
@@ -345,11 +347,11 @@ env:
   - name: CLUSTER_START_INDEX
     value: {{ .Values.cluster.clusterStartIndex | default "1" | quote }}
   - name: MYSQL_TEMPLATE_CONFIG
-    value: {{ if .Values.cluster.templateConfig }}{{ .Values.cluster.templateConfig }}{{ end }}
+    value: {{ .Values.cluster.templateConfig | default "" | quote }}
   - name: MYSQL_CUSTOM_CONFIG
-    value: {{ if .Values.cluster.customConfig }}{{ .Values.cluster.customConfig }}{{ end }}
+    value: {{ .Values.cluster.customConfig | default "" | quote }}
   - name: MYSQL_DYNAMIC_CONFIG
-    value: {{ if .Values.cluster.dynamicConfig }}{{ .Values.cluster.dynamicConfig }}{{ end }}
+    value: {{ .Values.cluster.dynamicConfig | default "" | quote }}
   - name: KB_EMBEDDED_WESQL
     value: {{ .Values.cluster.kbWeSQLImage | default "1" | quote }}
   - name: KB_MYSQL_VOLUME_DIR
@@ -420,6 +422,7 @@ env:
   - name: VTTABLET_PORT
     value: "15100"
   - name: VTTABLET_GRPC_PORT
+    value: "16100"
   - name: VTCTLD_HOST
     value: "$(CLUSTER_NAME)-wescale-ctrl-headless"
   - name: VTCTLD_WEB_PORT

@@ -50,10 +50,12 @@ spec:
     - name: secondary
       updatePriority: 1
       participatesInQuorum: false
+  available:
+    withRole: primary
   systemAccounts:
     - name: root
       initAccount: true
-      passwordGenerationPolicy:
+      passwordConfig:
         length: 16
         numDigits: 8
         numSymbols: 2
