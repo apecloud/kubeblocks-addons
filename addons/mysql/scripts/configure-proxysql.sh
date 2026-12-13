@@ -162,7 +162,7 @@ if [ "${__SOURCED__:+x}" ]; then
 fi
 
 
-log "INFO" "backend user=$MYSQL_ROOT_USER server=$BACKEND_SERVER port=$MYSQL_PORT"
+log "$MYSQL_ROOT_USER $BACKEND_SERVER $MYSQL_PORT"
 wait_for_mysql "$MYSQL_ROOT_USER" "$MYSQL_ROOT_PASSWORD" "$BACKEND_SERVER" "$MYSQL_PORT"
 
 writable_mysql_server=$(get_writable_mysql_server)
@@ -177,7 +177,7 @@ mysql_version=$(mysql_exec $MYSQL_ROOT_USER $MYSQL_ROOT_PASSWORD $writable_mysql
 #     log "Unsupported mysql version"
 # fi
 
-log "INFO" "connecting to mysql user=$MYSQL_ROOT_USER server=$writable_mysql_server port=$MYSQL_PORT"
+log "connecting to mysql $MYSQL_ROOT_USER $writable_mysql_server $MYSQL_PORT"
 if is_group_replication_backend "$writable_mysql_server"; then
     init_group_replication_monitor_view "$writable_mysql_server"
 fi
