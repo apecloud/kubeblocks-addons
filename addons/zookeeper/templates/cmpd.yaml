@@ -10,9 +10,6 @@ spec:
   provider: ApeCloud
   description: {{ .Chart.Description }}
   serviceKind: {{ .Chart.Name }}
-  replicasLimit:
-    minReplicas: 1
-    maxReplicas: 6
   services:
     - name: default
       spec:
@@ -61,6 +58,8 @@ spec:
     - name: observer
       updatePriority: 1
       participatesInQuorum: false
+  available:
+    withRole: leader
   updateStrategy: BestEffortParallel
   vars:
     - name: ZOOKEEPER_POD_FQDN_LIST
@@ -125,6 +124,11 @@ spec:
       namespace: {{ .Release.Namespace }}
       template: {{ include "zookeeper.dynamicConfigTplName" . }}
       volumeName: dynamic-config
+      externalManaged: true
+      reconfigure:
+        exec:
+          container: zookeeper
+          command: ["/bin/sh", "-c", "exit 0"]
   lifecycleActions:
     roleProbe:
       exec:

@@ -16,7 +16,8 @@ Describe "Milvus embedded MinIO credential contract"
       abort "root system account not rendered" unless account
       puts "accounts=#{component.dig("spec", "systemAccounts").map { |item| item["name"] }.join(",")}"
 
-      policy = account["passwordGenerationPolicy"] || {}
+      abort "deprecated password policy still rendered" if account.key?("passwordGenerationPolicy")
+      policy = account.fetch("passwordConfig")
       puts "policy=#{policy.values_at("length", "numDigits", "numSymbols", "letterCase").join(",")}"
 
       vars = component.dig("spec", "vars").to_h { |item| [item["name"], item] }
@@ -77,7 +78,7 @@ client_contract=true"
     printf 'versions=%s,%s\n' "$addon_version" "$cluster_version"
 
     helm template milvus .. | ruby -ryaml -e '
-      documents = YAML.load_stream(ARGF.read).compact
+      documents = YAML.load_stream(STDIN.read).compact
       definitions = documents.select { |document| document["kind"] == "ComponentDefinition" }
       names = definitions.map { |definition| definition.dig("metadata", "name") }
       definition_names = names.grep(/milvus-(minio|standalone)-/).sort.join(",")
@@ -95,9 +96,9 @@ client_contract=true"
       binding_names = bindings.map { |name, pattern| "#{name}:#{pattern}" }.join(",")
       puts "parameter_definitions=#{binding_names}"
 
-      component_definitions = %w[
-        milvus-standalone-1.2.0-alpha.0
-        milvus-standalone-1.2.0-alpha.1
+      component_definitions = [
+        "milvus-standalone-1.2.0-alpha.0",
+        "milvus-standalone-#{ARGV.fetch(0)}"
       ]
       matrix = bindings.map do |name, pattern|
         matches = component_definitions.select { |component_definition| Regexp.new(pattern).match?(component_definition) }
@@ -105,7 +106,7 @@ client_contract=true"
         "#{name}:#{matches.first}"
       end
       puts "parameter_binding_matrix=#{matrix.join(",")}"
-    '
+    ' "$addon_version"
 
     helm dependency build ../../../addons-cluster/milvus >/dev/null
     helm template milvus-cluster ../../../addons-cluster/milvus --set mode=standalone | ruby -ryaml -e '
@@ -125,13 +126,61 @@ client_contract=true"
   }
 
   It "publishes immutable definitions and migrates existing components through Upgrade OpsRequest"
+    current_version=$(awk '$1 == "version:" { print $2; exit }' ../Chart.yaml)
+    current_pattern=$(printf '%s' "$current_version" | sed 's/\./[.]/g')
     When call render_upgrade_contract
-    The output should eq "versions=1.2.0-alpha.1,1.2.0-alpha.0
-definitions=milvus-minio-1.2.0-alpha.1,milvus-standalone-1.2.0-alpha.1
-parameter_definitions=milvus-standalone-pd-1.2.0-alpha.0:^milvus-standalone-1[.]2[.]0-alpha[.]0$,milvus-standalone-pd-1.2.0-alpha.1:^milvus-standalone-1[.]2[.]0-alpha[.]1$
-parameter_binding_matrix=milvus-standalone-pd-1.2.0-alpha.0:milvus-standalone-1.2.0-alpha.0,milvus-standalone-pd-1.2.0-alpha.1:milvus-standalone-1.2.0-alpha.1
+    The output should eq "versions=$current_version,1.2.0-alpha.0
+definitions=milvus-minio-$current_version,milvus-standalone-$current_version
+parameter_definitions=milvus-standalone-pd-1.2.0-alpha.0:^milvus-standalone-1[.]2[.]0-alpha[.]0$,milvus-standalone-pd-$current_version:^milvus-standalone-$current_pattern$
+parameter_binding_matrix=milvus-standalone-pd-1.2.0-alpha.0:milvus-standalone-1.2.0-alpha.0,milvus-standalone-pd-$current_version:milvus-standalone-$current_version
 cluster_definition_api=topology
 migration=milvus-standalone-minio-root-migrate,Upgrade,precondition=600,force=false,milvus-minio-1.2.0-alpha.1,milvus-standalone-1.2.0-alpha.1"
     The status should be success
   End
+
+  check_minio_identity() {
+    local chart="$1" version
+    shift
+    version=$(helm show chart "$chart" | ruby -ryaml -e 'puts YAML.safe_load(STDIN.read).fetch("version")') || return
+    helm template milvus "$chart" "$@" | ruby -ryaml -e '
+      document = YAML.load_stream(STDIN.read).compact.find do |doc|
+        doc["kind"] == "ComponentDefinition" && doc.dig("spec", "serviceKind") == "milvus-minio"
+      end
+      abort "embedded MinIO definition is missing" unless document
+      name = document.fetch("metadata").fetch("name")
+      # These published definitions use the previous immutable account schema.
+      old_names = (0..2).map { |revision| "milvus-minio-1.2.0-alpha.#{revision}" }
+      abort "must not overwrite a published account schema" if old_names.include?(name)
+      abort "identity must follow Chart.Version" unless name == "milvus-minio-#{ARGV.fetch(0)}"
+      abort "definition must be retained" unless document.dig("metadata", "annotations", "helm.sh/resource-policy") == "keep"
+      expected = [{"name" => "root", "initAccount" => true, "passwordConfig" => {
+        "length" => 16, "numDigits" => 4, "numSymbols" => 0, "letterCase" => "MixedCases"
+      }}]
+      abort "root account or password rules changed" unless document.dig("spec", "systemAccounts") == expected
+    ' "$version"
+  }
+
+  check_future_minio_identity() (
+    local contract_dir
+    contract_dir=$(mktemp -d) || return
+    trap 'rm -rf "$contract_dir"' EXIT
+    helm package .. --version 9.9.9-identity-test --destination "$contract_dir" >/dev/null || return
+    check_minio_identity "$contract_dir/milvus-9.9.9-identity-test.tgz"
+  )
+
+  It "installs the root passwordConfig under a new retained chart-versioned identity"
+    When call check_minio_identity ..
+    The status should be success
+  End
+
+  It "does not overwrite the old MinIO account schema during chart upgrade"
+    When call check_minio_identity .. --is-upgrade
+    The status should be success
+  End
+
+  It "follows later chart versions instead of freezing the MinIO identity"
+    When call check_future_minio_identity
+    The status should be success
+  End
+
 End
