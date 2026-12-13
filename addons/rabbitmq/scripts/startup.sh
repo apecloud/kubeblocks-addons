@@ -26,4 +26,6 @@ if [ "${TLS_ENABLED:-false}" = "true" ]; then
   done
 fi
 
+# Older images set RABBITMQ_LOGS=-, overriding the file logging config.
+unset RABBITMQ_LOGS
 exec /opt/rabbitmq/sbin/rabbitmq-server
