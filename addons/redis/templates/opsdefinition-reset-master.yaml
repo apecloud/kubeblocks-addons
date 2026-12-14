@@ -16,6 +16,11 @@ spec:
           valueFrom:
             envRef:
               envName: REDIS_COMPONENT_NAME
+        - name: CUSTOM_SENTINEL_MASTER_NAME
+          optional: true
+          valueFrom:
+            envRef:
+              envName: CUSTOM_SENTINEL_MASTER_NAME
         - name: CLUSTER_NAMESPACE
           valueFrom:
             envRef:
@@ -28,6 +33,11 @@ spec:
           valueFrom:
             envRef:
               envName: SENTINEL_POD_NAME_LIST
+        - name: SENTINEL_SERVICE_PORT
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SENTINEL_SERVICE_PORT
         - name: REDIS_CLI_TLS_CMD
           valueFrom:
             envRef:

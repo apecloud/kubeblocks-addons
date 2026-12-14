@@ -67,6 +67,8 @@ spec:
     - name: secondary
       updatePriority: 1
       participatesInQuorum: false
+  available:
+    withRole: primary
 
   # ── Storage volumes ────────────────────────────────────────────────────
   volumes:
