@@ -18,6 +18,7 @@ check_join_member() {
   printf '%s\n' "$members" | awk -F ', ' -v name="$KB_JOIN_MEMBER_POD_NAME" -v peer="$peer_url" '
     NF != 6 || $1 !~ /^[0-9a-f]+$/ || ($2 != "started" && $2 != "unstarted") { invalid=1; next }
     $2 == "started" && $3 == "" { invalid=1; next }
+    $4 == "" || ($6 != "true" && $6 != "false") { invalid=1; next }
     $4 == peer {
       found++
       if (($3 != "" && $3 != name) || $6 != "false") conflict=1
@@ -30,7 +31,7 @@ check_join_member() {
     }'
 }
 
-# Bound diagnostics so the snapshot fits in the action failure tail.
+# Limit the membership snapshot written to /tmp/member-join.log.
 log_join_membership() {
   log "Last observed membership${join_membership_query_error}: $(printf '%s\n' "$join_membership_snapshot" | awk 'NR <= 20 { print substr($0, 1, 512) }')"
 }
@@ -38,11 +39,15 @@ log_join_membership() {
 # Reconcile engine registration, including add committed but reply/state lost.
 add_member() {
   local leader_endpoint join_member_endpoint peer_protocol peer_url status
-  local join_membership_snapshot="<not observed>" join_membership_query_error="" add_result
+  local join_membership_snapshot="<not observed>" join_membership_query_error=""
 
   leader_pod_name="${LEADER_POD_FQDN%%.*}"
   leader_endpoint=$(get_endpoint_adapt_lb "$PEER_ENDPOINT" "$leader_pod_name" "$LEADER_POD_FQDN")
   join_member_endpoint=$(get_endpoint_adapt_lb "$PEER_ENDPOINT" "$KB_JOIN_MEMBER_POD_NAME" "$KB_JOIN_MEMBER_POD_FQDN")
+  if [ -z "$KB_JOIN_MEMBER_POD_NAME" ] || [ -z "$leader_endpoint" ] || [ -z "$join_member_endpoint" ]; then
+    error_exit "Missing member name or endpoint"
+    return 1
+  fi
   peer_protocol=$(get_protocol "initial-advertise-peer-urls")
   peer_url="$peer_protocol://$join_member_endpoint:2380"
 
@@ -60,16 +65,14 @@ add_member() {
   fi
 
   if exec_etcdctl "$leader_endpoint:2379" member add "$KB_JOIN_MEMBER_POD_NAME" --peer-urls="$peer_url"; then
-    add_result="successful add"
-  else
-    # The server may have committed the add despite an error reaching this runner.
-    add_result="add error"
-    log "Member add failed; checking whether the target was registered"
+    log "Member $KB_JOIN_MEMBER_POD_NAME joined cluster via leader $leader_endpoint"
+    return 0
   fi
 
-  # Even a successful command must be followed by an authoritative identity check.
+  # The server may have committed the add despite an error reaching this runner.
+  log "Member add failed; checking whether the target was registered"
   if check_join_member "$leader_endpoint:2379" "$peer_url"; then
-    log "Member $KB_JOIN_MEMBER_POD_NAME registration confirmed after $add_result"
+    log "Member $KB_JOIN_MEMBER_POD_NAME registration confirmed after add error"
     return 0
   fi
   log_join_membership

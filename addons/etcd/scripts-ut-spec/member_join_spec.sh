@@ -23,21 +23,24 @@ Describe 'Etcd memberJoin registration reconciliation'
     peer='http://etcd-1.headless:2380'
     scenario=absent
     add_count=0
+    # The list command runs in a subshell, so record the call sequence on disk.
+    calls="$SHELLSPEC_TMPBASE/member-join.calls"
+    : > "$calls"
     get_endpoint_adapt_lb() { echo "$3"; }
     get_protocol() { echo http; }
     log() { echo "$1"; }
     error_exit() { echo "$1"; return 1; }
     exec_etcdctl() {
+      echo "$3" >> "$calls"
       [ "$1" = 'etcd-0.headless:2379' ] || return 90
       shift
       case "$*" in
         'member list -w simple')
           if [ "$add_count" -gt 0 ]; then
             case "$scenario" in
-              absent|lost_reply) echo "2, unstarted, , $peer, , false"; return;;
-              add_failure|post_success_absent) echo '1, started, etcd-0, http://etcd-0.headless:2380, http://etcd-0.headless:2379, false'; return;;
-              post_query_failure|post_success_query_failure) return 1;;
-              post_success_conflict) echo "2, started, wrong, $peer, , false"; return;;
+              lost_reply) echo "2, unstarted, , $peer, , false"; return;;
+              post_query_failure) return 1;;
+              post_conflict) echo "2, started, wrong, $peer, , false"; return;;
             esac
           fi
           case "$scenario" in
@@ -51,6 +54,8 @@ Describe 'Etcd memberJoin registration reconciliation'
               echo "2, unstarted, , $peer, , false"
               echo "3, unstarted, , $peer, , false";;
             malformed) echo 'not membership';;
+            empty_peer) echo '1, started, etcd-0, , http://etcd-0.headless:2379, false';;
+            invalid_learner) echo '1, started, etcd-0, http://etcd-0.headless:2380, http://etcd-0.headless:2379, fals';;
             empty) :;;
             query_failure) return 1;;
             *) echo '1, started, etcd-0, http://etcd-0.headless:2380, http://etcd-0.headless:2379, false';;
@@ -58,7 +63,7 @@ Describe 'Etcd memberJoin registration reconciliation'
           ;;
         "member add etcd-1 --peer-urls=$peer")
           add_count=$((add_count + 1))
-          case "$scenario" in lost_reply|add_failure|post_query_failure) return 1;; esac
+          case "$scenario" in lost_reply|add_failure|post_query_failure|post_conflict) return 1;; esac
           ;;
         *) return 93;;
       esac
@@ -66,11 +71,28 @@ Describe 'Etcd memberJoin registration reconciliation'
   }
   BeforeEach setup
 
-  It 'adds a missing member'
+  It 'returns immediately after a successful add'
     When call add_member
     The status should be success
     The variable add_count should equal 1
-    The output should include 'registration confirmed after successful add'
+    The contents of file "$calls" should equal $'list\nadd'
+    The output should include 'Member etcd-1 joined cluster via leader etcd-0.headless'
+  End
+
+  Context "empty join inputs"
+    Parameters
+      KB_JOIN_MEMBER_POD_NAME
+      LEADER_POD_FQDN
+      KB_JOIN_MEMBER_POD_FQDN
+    End
+    It 'rejects an empty name or endpoint before querying membership'
+      printf -v "$1" '%s' ''
+      When call add_member
+      The status should be failure
+      The output should include 'Missing member name or endpoint'
+      The contents of file "$calls" should equal ''
+      The variable add_count should equal 0
+    End
   End
 
   Context "already registered"
@@ -96,6 +118,8 @@ Describe 'Etcd memberJoin registration reconciliation'
       learner
       duplicate
       malformed
+      empty_peer
+      invalid_learner
       empty
       query_failure
     End
@@ -115,6 +139,7 @@ Describe 'Etcd memberJoin registration reconciliation'
     When call add_member
     The status should be success
     The variable add_count should equal 1
+    The contents of file "$calls" should equal $'list\nadd\nlist'
     The output should include 'registration confirmed after add error'
   End
 
@@ -122,15 +147,14 @@ Describe 'Etcd memberJoin registration reconciliation'
     Parameters
       add_failure
       post_query_failure
-      post_success_absent
-      post_success_conflict
-      post_success_query_failure
+      post_conflict
     End
     It 'does not hide an unconfirmed add failure'
       scenario="$1"
       When call add_member
       The status should be failure
       The variable add_count should equal 1
+      The contents of file "$calls" should equal $'list\nadd\nlist'
       The output should include 'registration could not be confirmed'
       The output should include 'Last observed membership'
     End
@@ -138,8 +162,8 @@ Describe 'Etcd memberJoin registration reconciliation'
   Context "failure diagnostics"
     Parameters
       wrong_name '2, started, other, http://etcd-1.headless:2380'
-      post_success_absent '1, started, etcd-0, http://etcd-0.headless:2380'
-      post_success_query_failure '(query failed)'
+      add_failure '1, started, etcd-0, http://etcd-0.headless:2380'
+      post_query_failure '(query failed)'
       empty '<(empty)>'
     End
     It 'includes the observed membership or an explicit failure marker'
