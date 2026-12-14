@@ -8,29 +8,26 @@ set -exo pipefail
 # conflicting membership must never be treated as absence.
 get_leave_member_id() {
   local members
-  members=$(exec_etcdctl "$1:2379" --dial-timeout=3s --command-timeout=5s member list -w simple) || return 1
+  members=$(exec_etcdctl "$1:2379" member list -w simple) || return 1
   awk -F ', ' -v name="$KB_LEAVE_MEMBER_POD_NAME" -v peer="$2" -v removed_id="${3:-}" '
-    function valid_urls(field, urls, n, i) {
-      n = split(field, urls, ",")
-      for (i = 1; i <= n; i++)
-        if (urls[i] !~ /^https?:\/\/([[:alnum:]_.-]+|\[[[:xdigit:].:]+\])(:[0-9]+)?$/) return 0
-      return n > 0
-    }
-    NF != 6 || $1 !~ /^[1-9a-f][0-9a-f]*$/ || length($1) > 16 || seen["id:" $1]++ ||
-      ($2 != "started" && $2 != "unstarted") || (($2 == "unstarted") != ($3 == "")) ||
-      !valid_urls($4) || ($5 != "" && !valid_urls($5)) || $6 !~ /^(true|false)$/ { exit 1 }
+    NF != 6 || $1 !~ /^[1-9a-f][0-9a-f]*$/ ||
+      ($2 != "started" && $2 != "unstarted") ||
+      ($2 == "started" && $3 == "") { err=1; exit 1 }
     index("," $4 ",", "," peer ",") {
-      if (id != "" || ($3 != "" && $3 != name)) exit 1
+      if (id != "" || ($3 != "" && $3 != name)) { err=1; exit 1 }
       id = $1
       next
     }
-    $3 == name || ("id:" $1 == "id:" removed_id) { exit 1 }
-    END { if (id != "") print id }
+    $3 == name || ("id:" $1 == "id:" removed_id) { err=1; exit 1 }
+    END {
+      if (err || NR == 0) exit 1
+      if (id != "") print id
+    }
   ' <<< "$members"
 }
 
 member_leave() {
-  local leaver_endpoint leader_endpoint peer_protocol peer_url etcd_id remaining_id
+  local leader_endpoint peer_protocol peer_url remaining_id
   [ -n "$KB_LEAVE_MEMBER_POD_NAME" ] && [ -n "$LEADER_POD_FQDN" ] || error_exit "Missing leaving pod name or leader"
   leaver_endpoint=$(get_endpoint_adapt_lb "$PEER_ENDPOINT" "$KB_LEAVE_MEMBER_POD_NAME" "$KB_LEAVE_MEMBER_POD_FQDN")
   [ -z "$leaver_endpoint" ] && error_exit "Leave member pod endpoint is empty"
@@ -46,10 +43,11 @@ member_leave() {
   fi
 
   log "Removing member $etcd_id via leader $leader_endpoint"
-  exec_etcdctl "$leader_endpoint:2379" --dial-timeout=3s --command-timeout=5s member remove "$etcd_id" ||
+  if ! exec_etcdctl "$leader_endpoint:2379" member remove "$etcd_id"; then
     log "Member remove returned an error; checking membership"
-  remaining_id=$(get_leave_member_id "$leader_endpoint" "$peer_url" "$etcd_id") || error_exit "Cannot confirm removal via $leader_endpoint"
-  [ -z "$remaining_id" ] || error_exit "Member $KB_LEAVE_MEMBER_POD_NAME is still present"
+    remaining_id=$(get_leave_member_id "$leader_endpoint" "$peer_url" "$etcd_id") || error_exit "Cannot confirm removal via $leader_endpoint"
+    [ -z "$remaining_id" ] || error_exit "Member $KB_LEAVE_MEMBER_POD_NAME is still present"
+  fi
   log "Member $KB_LEAVE_MEMBER_POD_NAME left cluster"
 }
 
