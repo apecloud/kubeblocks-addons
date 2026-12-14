@@ -18,18 +18,38 @@ trap handle_exit EXIT
 # topic1                   1              1
 # topic2                   1              1
 #
-# We also ignores the __consumer_offsets topic as offsets won't be backuped up.
+# Ignore only the internal offsets topic. Use the same successful listing
+# for both the manifest and the topics whose messages we consume.
 echo "getting topics..."
-topic_list=$(kafkactl get topics | tail -n +2)
+topic_retries="${KAFKA_BACKUP_TOPIC_DISCOVERY_RETRIES:-12}"
+if [[ ! "$topic_retries" =~ ^[1-9][0-9]*$ ]]; then
+  echo "KAFKA_BACKUP_TOPIC_DISCOVERY_RETRIES must be a positive integer" >&2
+  exit 1
+fi
+for ((attempt = 1; ; attempt++)); do
+  if topic_table=$(kafkactl get topics); then
+    break
+  else
+    rc=$?
+    echo "kafkactl get topics failed attempt=${attempt}/${topic_retries} rc=${rc}"
+    if (( attempt >= topic_retries )); then
+      exit "$rc"
+    fi
+    sleep 5
+  fi
+done
+
+topic_list=$(awk 'NR > 1 && NF && $1 != "__consumer_offsets" {print $1, $2, $3}' <<< "$topic_table")
 if [[ -z $topic_list ]]; then
   echo "nothing to backup"
   DP_save_backup_status_info 0
   exit 0
 fi
-echo "$topic_list" | grep -v __consumer_offsets | datasafed push - topics.txt
-readarray -t topics < <(kafkactl get topics -o compact | grep -v  __consumer_offsets)
+printf '%s\n' "$topic_list" | datasafed push - topics.txt
+readarray -t entries <<< "$topic_list"
 
-for topic in "${topics[@]}"; do
+for entry in "${entries[@]}"; do
+  topic=${entry%% *}
   echo "backing up ${topic}..."
   kafkactl consume "${topic}" --from-beginning --print-keys --print-timestamps --exit --print-headers -o json-raw | datasafed push - "data/${topic}.json"
 done
