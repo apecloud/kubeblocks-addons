@@ -1,10 +1,14 @@
 #!/bin/bash
+set -exo pipefail
+
+# shellcheck disable=SC1091
+. "/scripts/common.sh"
 
 # Return 0 for the intended voter, 1 if absent, and 2 for an identity conflict
 # or unreadable membership. Newly added members may not have a name yet.
 check_join_member() {
   local endpoint="$1" peer_url="$2" members
-  if ! members=$(exec_etcdctl "$endpoint" --dial-timeout=3s --command-timeout=5s member list -w simple); then
+  if ! members=$(exec_etcdctl "$endpoint" member list -w simple); then
     join_membership_query_error=" (query failed)"
     log "Failed to query membership via $endpoint"
     return 2
@@ -13,6 +17,7 @@ check_join_member() {
   join_membership_snapshot="${members:-<(empty)>}"
   printf '%s\n' "$members" | awk -F ', ' -v name="$KB_JOIN_MEMBER_POD_NAME" -v peer="$peer_url" '
     NF != 6 || $1 !~ /^[0-9a-f]+$/ || ($2 != "started" && $2 != "unstarted") { invalid=1; next }
+    $2 == "started" && $3 == "" { invalid=1; next }
     $4 == peer {
       found++
       if (($3 != "" && $3 != name) || $6 != "false") conflict=1
@@ -32,8 +37,9 @@ log_join_membership() {
 
 # Reconcile engine registration, including add committed but reply/state lost.
 add_member() {
-  local leader_pod_name leader_endpoint join_member_endpoint peer_protocol peer_url status
+  local leader_endpoint join_member_endpoint peer_protocol peer_url status
   local join_membership_snapshot="<not observed>" join_membership_query_error="" add_result
+
   leader_pod_name="${LEADER_POD_FQDN%%.*}"
   leader_endpoint=$(get_endpoint_adapt_lb "$PEER_ENDPOINT" "$leader_pod_name" "$LEADER_POD_FQDN")
   join_member_endpoint=$(get_endpoint_adapt_lb "$PEER_ENDPOINT" "$KB_JOIN_MEMBER_POD_NAME" "$KB_JOIN_MEMBER_POD_FQDN")
@@ -53,7 +59,7 @@ add_member() {
     fi
   fi
 
-  if exec_etcdctl "$leader_endpoint:2379" --dial-timeout=3s --command-timeout=5s member add "$KB_JOIN_MEMBER_POD_NAME" --peer-urls="$peer_url"; then
+  if exec_etcdctl "$leader_endpoint:2379" member add "$KB_JOIN_MEMBER_POD_NAME" --peer-urls="$peer_url"; then
     add_result="successful add"
   else
     # The server may have committed the add despite an error reaching this runner.
@@ -71,10 +77,9 @@ add_member() {
   return 1
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-  set -eo pipefail
-  # shellcheck disable=SC1091
-  . /scripts/common.sh
-  load_common_library
-  add_member
-fi
+# Shellspec magic
+setup_shellspec
+
+# main
+load_common_library
+add_member

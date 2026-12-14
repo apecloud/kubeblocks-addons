@@ -8,7 +8,12 @@ if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
 fi
 
 Describe 'Etcd memberJoin registration reconciliation'
-  Include ../scripts/member-join.sh
+  # setup_shellspec returns only from itself. Load the production functions
+  # without changing ShellSpec's options or starting the action.
+  ut_mode=true
+  sed -n '/^check_join_member()/,/^# Shellspec magic/p' ../scripts/member-join.sh > "$SHELLSPEC_TMPBASE/member-join-functions.sh"
+  Include "$SHELLSPEC_TMPBASE/member-join-functions.sh"
+  unset ut_mode
 
   setup() {
     LEADER_POD_FQDN=etcd-0.headless
@@ -17,20 +22,17 @@ Describe 'Etcd memberJoin registration reconciliation'
     PEER_ENDPOINT=''
     peer='http://etcd-1.headless:2380'
     scenario=absent
-    added=false
+    add_count=0
     get_endpoint_adapt_lb() { echo "$3"; }
     get_protocol() { echo http; }
     log() { echo "$1"; }
     error_exit() { echo "$1"; return 1; }
     exec_etcdctl() {
-      # Validate that every query/add is bounded and uses the leader endpoint.
       [ "$1" = 'etcd-0.headless:2379' ] || return 90
-      [ "$2" = '--dial-timeout=3s' ] || return 91
-      [ "$3" = '--command-timeout=5s' ] || return 92
-      shift 3
+      shift
       case "$*" in
         'member list -w simple')
-          if [ "$added" = true ]; then
+          if [ "$add_count" -gt 0 ]; then
             case "$scenario" in
               absent|lost_reply) echo "2, unstarted, , $peer, , false"; return;;
               add_failure|post_success_absent) echo '1, started, etcd-0, http://etcd-0.headless:2380, http://etcd-0.headless:2379, false'; return;;
@@ -41,6 +43,7 @@ Describe 'Etcd memberJoin registration reconciliation'
           case "$scenario" in
             present) echo "2, started, etcd-1, $peer, http://etcd-1.headless:2379, false";;
             unstarted) echo "2, unstarted, , $peer, , false";;
+            started_empty_name) echo "2, started, , $peer, http://etcd-1.headless:2379, false";;
             wrong_name) echo "2, started, other, $peer, http://other:2379, false";;
             wrong_peer) echo '2, started, etcd-1, http://wrong:2380, http://wrong:2379, false';;
             learner) echo "2, unstarted, , $peer, , true";;
@@ -54,8 +57,7 @@ Describe 'Etcd memberJoin registration reconciliation'
           esac
           ;;
         "member add etcd-1 --peer-urls=$peer")
-          added=true
-          echo ADD
+          add_count=$((add_count + 1))
           case "$scenario" in lost_reply|add_failure|post_query_failure) return 1;; esac
           ;;
         *) return 93;;
@@ -67,7 +69,7 @@ Describe 'Etcd memberJoin registration reconciliation'
   It 'adds a missing member'
     When call add_member
     The status should be success
-    The output should include 'ADD'
+    The variable add_count should equal 1
     The output should include 'registration confirmed after successful add'
   End
 
@@ -81,13 +83,14 @@ Describe 'Etcd memberJoin registration reconciliation'
       When call add_member
       The status should be success
       The output should include 'already registered'
-      The output should not include 'ADD'
+      The variable add_count should equal 0
     End
 
   End
 
   Context "invalid precondition"
     Parameters
+      started_empty_name
       wrong_name
       wrong_peer
       learner
@@ -102,7 +105,7 @@ Describe 'Etcd memberJoin registration reconciliation'
       The status should be failure
       The output should include 'Cannot safely join member'
       The output should include 'Last observed membership'
-      The output should not include 'ADD'
+      The variable add_count should equal 0
     End
 
   End
@@ -111,6 +114,7 @@ Describe 'Etcd memberJoin registration reconciliation'
     scenario=lost_reply
     When call add_member
     The status should be success
+    The variable add_count should equal 1
     The output should include 'registration confirmed after add error'
   End
 
@@ -126,6 +130,7 @@ Describe 'Etcd memberJoin registration reconciliation'
       scenario="$1"
       When call add_member
       The status should be failure
+      The variable add_count should equal 1
       The output should include 'registration could not be confirmed'
       The output should include 'Last observed membership'
     End
@@ -167,15 +172,39 @@ Describe 'Etcd memberJoin registration reconciliation'
       sed 's|/scripts/|./scripts/|g; s|/tmp/|./tmp/|g')
     export LEADER_POD_FQDN KB_JOIN_MEMBER_POD_NAME KB_JOIN_MEMBER_POD_FQDN PEER_ENDPOINT
     export CONFIG_FILE_PATH=/dev/null
-    etcdctl() { return 1; }
+    export scenario
+    etcdctl() {
+      [ "$scenario" = lost_reply ] || return 1
+      case "$*" in
+        '--endpoints=http://etcd-0.headless:2379 member list -w simple')
+          echo '1, started, etcd-0, http://etcd-0.headless:2380, http://etcd-0.headless:2379, false'
+          if [ -f ./tmp/added ]; then
+            echo '2, unstarted, , http://etcd-1.headless:2380, , false'
+          fi
+          ;;
+        '--endpoints=http://etcd-0.headless:2379 member add etcd-1 --peer-urls=http://etcd-1.headless:2380')
+          touch ./tmp/added
+          return 1
+          ;;
+        *) return 1;;
+      esac
+    }
     export -f etcdctl
     cd "$pod_root" || return 1
     "$SHELLSPEC_SHELL" -c "$action"
   )
 
   It 'writes membership query failures to the log collected for memberJoin'
+    scenario=query_failure
     When call run_member_join_action
     The status should be failure
-    The contents of file "$SHELLSPEC_TMPBASE/member-join-pod/tmp/member-join.log" should include 'Cannot safely join member'
+    The contents of file "$SHELLSPEC_TMPBASE/member-join-pod/tmp/member-join.log" should include '] ERROR: Cannot safely join member'
+  End
+
+  It 'rechecks a lost add reply with errexit enabled in the action'
+    scenario=lost_reply
+    When call run_member_join_action
+    The status should be success
+    The contents of file "$SHELLSPEC_TMPBASE/member-join-pod/tmp/member-join.log" should include '] Member etcd-1 registration confirmed after add error'
   End
 End
