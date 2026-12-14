@@ -15,22 +15,21 @@ Describe "Kafka topic backup"
     script=$(cat ../dataprotection/common.sh ../dataprotection/backup.sh)
     (
       cd "$dir" || exit 1
-      env -i PATH="$PATH" DP_BACKUP_INFO_FILE="$dir/status" \
-        KAFKA_BACKUP_TOPIC_DISCOVERY_RETRIES="$1" failures="$2" empty="$3" \
+      # Expand the mock arguments in the child Bash process.
+      # shellcheck disable=SC2016
+      env -i PATH="$PATH" DP_BACKUP_INFO_FILE="$dir/status" scenario="$1" \
         bash -c '
           sleep() { echo "$1" >> waits; }
           kafkactl() {
             case "$1" in
               get)
                 echo query >> calls
-                if (( $(wc -l < calls) <= failures )); then return 17; fi
-                if [[ "$*" == *compact* ]]; then
-                  printf '%s\n' __consumer_offsets orders orders__consumer_offsets
-                  return
-                fi
+                [[ "$*" == "get topics" ]] || return 99
+                if [[ "$scenario" == failure ]]; then return 17; fi
                 echo "TOPIC PARTITIONS REPLICATION"
                 echo "__consumer_offsets 50 3"
-                if [[ "$empty" != yes ]]; then
+                echo ""
+                if [[ "$scenario" == normal ]]; then
                   echo "orders 3 2"
                   echo "orders__consumer_offsets 1 1"
                 fi ;;
@@ -51,7 +50,7 @@ Describe "Kafka topic backup"
   }
 
   It "uses one listing for the manifest and payloads and excludes only the exact offsets topic"
-    When run run_backup 3 0 no
+    When run run_backup normal
     The status should be success
     The output should include "backing up orders"
     The contents of file "$dir/calls" should equal "query"
@@ -60,49 +59,30 @@ orders__consumer_offsets 1 1"
     The contents of file "$dir/consumed" should equal "orders
 orders__consumer_offsets"
     The file "$dir/data/orders__consumer_offsets.json" should be exist
-  End
-
-  It "saves a zero-size backup when there are only consumer offsets"
-    When run run_backup 3 0 yes
-    The status should be success
-    The output should include "nothing to backup"
-    The contents of file "$dir/status" should equal '{"totalSize":"0"}'
-    The file "$dir/topics.txt" should not be exist
-    The file "$dir/consumed" should not be exist
-  End
-
-  It "recovers on the last allowed attempt without querying again"
-    When run run_backup 3 2 no
-    The status should be success
-    The output should include "backing up orders"
-    The contents of file "$dir/calls" should equal "query
-query
-query"
-    The contents of file "$dir/waits" should equal "5
-5"
     The contents of file "$dir/status" should equal '{"totalSize":"42"}'
     The file "$dir/status.exit" should not be exist
   End
 
-  It "preserves the last failure and marker without writing a successful backup"
-    When run run_backup 2 5 no
-    The status should equal 17
-    The output should include "failed with exit code 17"
-    The contents of file "$dir/calls" should equal "query
-query"
-    The contents of file "$dir/waits" should equal "5"
-    The file "$dir/status.exit" should be exist
-    The file "$dir/status" should not be exist
+  It "saves a zero-size backup when there are only consumer offsets"
+    When run run_backup empty
+    The status should be success
+    The output should include "nothing to backup"
+    The contents of file "$dir/calls" should equal "query"
+    The contents of file "$dir/status" should equal '{"totalSize":"0"}'
+    The file "$dir/status.exit" should not be exist
     The file "$dir/topics.txt" should not be exist
     The file "$dir/consumed" should not be exist
   End
 
-  It "rejects an invalid retry limit before querying"
-    When run run_backup 0 0 no
-    The status should be failure
-    The output should include "failed with exit code"
-    The stderr should include "KAFKA_BACKUP_TOPIC_DISCOVERY_RETRIES"
+  It "propagates the first listing failure and marks it without sleeping or writing backup data"
+    When run run_backup failure
+    The status should equal 17
+    The output should include "failed with exit code 17"
+    The contents of file "$dir/calls" should equal "query"
+    The file "$dir/waits" should not be exist
     The file "$dir/status.exit" should be exist
-    The file "$dir/calls" should not be exist
+    The file "$dir/status" should not be exist
+    The file "$dir/topics.txt" should not be exist
+    The file "$dir/consumed" should not be exist
   End
 End

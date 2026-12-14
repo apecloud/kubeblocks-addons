@@ -21,24 +21,7 @@ trap handle_exit EXIT
 # Ignore only the internal offsets topic. Use the same successful listing
 # for both the manifest and the topics whose messages we consume.
 echo "getting topics..."
-topic_retries="${KAFKA_BACKUP_TOPIC_DISCOVERY_RETRIES:-12}"
-if [[ ! "$topic_retries" =~ ^[1-9][0-9]*$ ]]; then
-  echo "KAFKA_BACKUP_TOPIC_DISCOVERY_RETRIES must be a positive integer" >&2
-  exit 1
-fi
-for ((attempt = 1; ; attempt++)); do
-  if topic_table=$(kafkactl get topics); then
-    break
-  else
-    rc=$?
-    echo "kafkactl get topics failed attempt=${attempt}/${topic_retries} rc=${rc}"
-    if (( attempt >= topic_retries )); then
-      exit "$rc"
-    fi
-    sleep 5
-  fi
-done
-
+topic_table=$(kafkactl get topics)
 topic_list=$(awk 'NR > 1 && NF && $1 != "__consumer_offsets" {print $1, $2, $3}' <<< "$topic_table")
 if [[ -z $topic_list ]]; then
   echo "nothing to backup"
