@@ -47,6 +47,11 @@ Create a Redis replication cluster with two components, one for Redis, and one f
 
 For optimal reliability, you should run at least three Redis Sentinel replicas. Having three or more Sentinels ensures a quorum can be reached during failover decisions, maintaining the high availability of your Redis deployment.
 
+> [!IMPORTANT]
+> Multi-component Redis topologies require a shared CA for TLS.
+> In `replication` and `replication-twemproxy`, set `issuer.name` to `UserProvided` and point `issuer.secretRef` to the same Secret for both `redis` and `redis-sentinel`.
+> The built-in `KubeBlocks` issuer generates a separate CA per Component, so Redis and Sentinel cannot verify each other's certificates.
+
 ```yaml
 # cat examples/redis/cluster.yaml
 apiVersion: apps.kubeblocks.io/v1
