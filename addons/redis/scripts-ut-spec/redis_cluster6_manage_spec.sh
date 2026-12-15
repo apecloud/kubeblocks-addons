@@ -26,6 +26,21 @@ Describe "Redis Cluster6 Manage Script Tests"
   }
   AfterAll 'cleanup'
 
+  Describe "postProvision safety"
+    Context "when initialization is inconclusive"
+      check_cluster_initialized() { return 2; }
+      initialize_redis_cluster() { echo unexpected-create; }
+      sync_acl_for_redis_cluster_shard() { echo unexpected-sync; }
+      scale_out_redis_cluster_shard() { echo unexpected-scale-out; }
+      It "defers without mutating the cluster"
+        When run initialize_or_scale_out_redis_cluster
+        The status should be failure
+        The stderr should include "defer"
+        The stdout should not include "unexpected"
+      End
+    End
+  End
+
   Describe "scale_out_redis_cluster_shard() secondary membership detection"
     Context "when secondary is already in the cluster (Redis 6 IP-based detection)"
       init_current_comp_default_nodes_for_scale_out() {

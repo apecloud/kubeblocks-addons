@@ -263,7 +263,7 @@ Describe "Redis Cluster Common Bash Script Tests"
   Describe "check_cluster_initialized()"
     Context "returns 0 when cluster is initialized"
       get_cluster_info() {
-        echo "cluster_state:ok"
+        printf 'cluster_state:ok\r\ncluster_known_nodes:6\r\ncluster_slots_assigned:16384\r\n'
         return 0
       }
 
@@ -288,7 +288,7 @@ Describe "Redis Cluster Common Bash Script Tests"
 
     Context "returns 1 when cluster is not initialized"
       get_cluster_info() {
-        echo "cluster_state:fail"
+        printf 'cluster_state:fail\ncluster_known_nodes:1\ncluster_slots_assigned:0\ncluster_current_epoch:0\ncluster_my_epoch:0\n'
         return 0
       }
 
@@ -306,12 +306,12 @@ Describe "Redis Cluster Common Bash Script Tests"
 
       It "returns 1 when cluster is not initialized"
         When call check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$SERVICE_PORT"
-        The status should be failure
+        The status should eq 1
         The stderr should include "Redis Cluster not initialized"
       End
     End
 
-    Context "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
+    Context "returns 2 when cluster_node_list or cluster_pod_name_list is empty"
       setup() {
         export KB_CLUSTER_POD_FQDN_LIST=""
       }
@@ -322,10 +322,82 @@ Describe "Redis Cluster Common Bash Script Tests"
       }
       After "un_setup"
 
-      It "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
+      It "returns 2 when cluster_node_list or cluster_pod_name_list is empty"
         When run check_cluster_initialized "$KB_CLUSTER_POD_FQDN_LIST"
-        The status should be failure
+        The status should eq 2
         The stderr should include "Error: Required environment variable cluster_pod_fqdn_list is not set."
+      End
+    End
+  End
+
+  Describe "Cluster bootstrap evidence"
+    get_cluster_info_with_retry() {
+      case "$1" in
+        down) return 1 ;;
+        empty) return 0 ;;
+        error) echo 'LOADING dataset' ;;
+        partial) printf 'cluster_state:fail\ncluster_known_nodes:3\ncluster_slots_assigned:8172\n' ;;
+        peer) printf 'cluster_state:fail\ncluster_known_nodes:2\ncluster_slots_assigned:0\ncluster_current_epoch:0\ncluster_my_epoch:0\n' ;;
+        old) printf 'cluster_state:fail\ncluster_known_nodes:1\ncluster_slots_assigned:0\ncluster_current_epoch:7\ncluster_my_epoch:7\n' ;;
+        fresh) printf 'cluster_state:fail\ncluster_known_nodes:1\ncluster_slots_assigned:0\ncluster_current_epoch:0\ncluster_my_epoch:0\n' ;;
+        ready) printf 'cluster_state:ok\ncluster_known_nodes:6\ncluster_slots_assigned:16384\n' ;;
+        incomplete) printf 'cluster_state:ok\ncluster_known_nodes:3\ncluster_slots_assigned:8192\n' ;;
+        duplicate) printf 'cluster_state:ok\ncluster_state:fail\ncluster_known_nodes:3\ncluster_slots_assigned:16384\n' ;;
+      esac
+    }
+
+    Context "inconclusive replies"
+      Parameters
+        "empty"
+        "down"
+        "error"
+        "peer"
+        "partial"
+        "old"
+        "duplicate"
+        "incomplete"
+        "ready,partial"
+        "ready,down"
+        "fresh,empty"
+      End
+      It "defers when evidence is unsafe ($1)"
+        When call check_cluster_initialized "$1"
+        The status should eq 2
+        The stderr should include "defer"
+        The stdout should be blank
+      End
+    End
+
+    It "admits a fresh shard alongside a healthy cluster"
+      When call check_cluster_initialized "fresh,ready"
+      The status should eq 0
+      The output should include "already initialized"
+    End
+
+    get_cluster_info() { get_cluster_info_with_retry "$1"; }
+    build_redis_cluster_create_command() { echo 'echo create-attempted'; }
+    redis-cli() { echo 0; }
+
+    It "rechecks all primary endpoints right before create"
+      When call create_redis_cluster "fresh:6379 fresh:6380 partial:6381"
+      The status should be failure
+      The stderr should include "Refusing"
+      The stdout should be blank
+    End
+
+    It "allows create for verified fresh, empty primaries"
+      When call create_redis_cluster "fresh:6379 fresh:6380 fresh:6381"
+      The status should be success
+      The stdout should include "create-attempted"
+    End
+
+    Context "when a primary already has data"
+      redis-cli() { echo 9; }
+      It "does not run create"
+        When call create_redis_cluster "fresh:6379 fresh:6380 fresh:6381"
+        The status should be failure
+        The stderr should include "Refusing"
+        The stdout should be blank
       End
     End
   End

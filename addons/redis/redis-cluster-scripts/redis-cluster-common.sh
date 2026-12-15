@@ -559,30 +559,62 @@ count_node_slots() {
     }'
 }
 
-# check if the cluster has been initialized
+# A failed state alone is not proof of a new cluster. Refuse partial,
+# malformed or previously joined views, even when the CLI exits successfully.
+cluster_bootstrap_view() {
+  awk -F: '
+    { sub(/\r$/, "") }
+    /^cluster_(state|known_nodes|slots_assigned|current_epoch|my_epoch):/ {
+      if (NF != 2 || seen[$1]++) invalid = 1
+      value[$1] = $2
+    }
+    END {
+      if (invalid) exit 1
+      nodes = value["cluster_known_nodes"]
+      slots = value["cluster_slots_assigned"]
+      if (value["cluster_state"] == "ok" && nodes ~ /^[1-9][0-9]*$/ &&
+          nodes + 0 >= 3 && slots ~ /^16384$/) {
+        print "ready"
+      } else if (value["cluster_state"] == "fail" && nodes ~ /^1$/ &&
+                 slots ~ /^0$/ && value["cluster_current_epoch"] ~ /^0$/ &&
+                 value["cluster_my_epoch"] ~ /^0$/) {
+        print "fresh"
+      } else {
+        exit 1
+      }
+    }'
+}
+
+# 0: existing cluster (possibly with fresh shards); 1: all nodes pristine;
+# 2: inconclusive. Callers must defer on 2, never create or repair.
 check_cluster_initialized() {
   local cluster_pod_fqdn_list="$1"
+  local pod_fqdn service_port info view ready=false
+  local -a pods
   if is_empty "$cluster_pod_fqdn_list"; then
     echo "Error: Required environment variable cluster_pod_fqdn_list is not set." >&2
-    return 1
+    return 2
   fi
-
-  local service_port
-  for pod_fqdn in $(echo "$cluster_pod_fqdn_list" | tr ',' ' '); do
-    pod_name=${pod_fqdn%%.*}
-    service_port=$(get_pod_service_port_by_network_mode "${pod_name}")
-    cluster_info=$(get_cluster_info_with_retry "$pod_fqdn" "$service_port")
-    status=$?
-    if [ $status -ne 0 ]; then
-      echo "Failed to get cluster info in check_cluster_initialized" >&2
-      return 1
+  if [[ "$cluster_pod_fqdn_list" == ,* || "$cluster_pod_fqdn_list" == *, || "$cluster_pod_fqdn_list" == *,,* ]]; then
+    echo "Incomplete pod list; defer postProvision" >&2
+    return 2
+  fi
+  IFS=',' read -r -a pods <<< "$cluster_pod_fqdn_list"
+  for pod_fqdn in "${pods[@]}"; do
+    if ! service_port=$(get_pod_service_port_by_network_mode "${pod_fqdn%%.*}") ||
+       ! info=$(get_cluster_info_with_retry "$pod_fqdn" "$service_port") ||
+       ! view=$(cluster_bootstrap_view <<< "$info"); then
+      echo "Uncertain cluster state at $pod_fqdn; defer postProvision" >&2
+      return 2
     fi
-    cluster_state=$(echo "$cluster_info" | awk -F: '/cluster_state/{print $2}' | tr -d '[:space:]')
-    if is_empty "$cluster_state" || equals "$cluster_state" "ok"; then
-      echo "Redis Cluster already initialized"
-      return 0
+    if [[ "$view" == ready ]]; then
+      ready=true
     fi
   done
+  if [[ "$ready" == true ]]; then
+    echo "Redis Cluster already initialized"
+    return 0
+  fi
   echo "Redis Cluster not initialized" >&2
   return 1
 }
@@ -708,6 +740,32 @@ build_acl_save_command() {
 
 create_redis_cluster() {
   local primary_nodes="$1"
+  # Another shard can begin creating the cluster while we wait for readiness.
+  # Re-read the actual advertised endpoints immediately before the write.
+  local endpoint host port info view size
+  local -a endpoints
+  read -r -a endpoints <<< "$primary_nodes"
+  if (( ${#endpoints[@]} < 3 )); then
+    echo "Refusing to create a cluster without three primaries" >&2
+    return 1
+  fi
+  for endpoint in "${endpoints[@]}"; do
+    host=${endpoint%:*}
+    port=${endpoint##*:}
+    if ! info=$(get_cluster_info "$host" "$port") ||
+       ! view=$(cluster_bootstrap_view <<< "$info") || [[ "$view" != fresh ]] ||
+       ! size=$(
+         set +x
+         if [[ -n "$REDIS_DEFAULT_PASSWORD" ]]; then
+           export REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD"
+         fi
+         redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" --raw DBSIZE
+       ) ||
+       [[ "$size" != 0 ]]; then
+      echo "Refusing to create a cluster on unverified or nonempty primary $endpoint" >&2
+      return 1
+    fi
+  done
   initialize_command=$(build_redis_cluster_create_command "$primary_nodes")
   if ! $initialize_command; then
     echo "Failed to create Redis Cluster" >&2

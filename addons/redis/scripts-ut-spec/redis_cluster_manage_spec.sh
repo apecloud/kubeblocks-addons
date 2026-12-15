@@ -31,6 +31,21 @@ Describe "Redis Cluster Manage Bash Script Tests"
   }
   AfterAll 'cleanup'
 
+  Describe "postProvision safety"
+    Context "when initialization is inconclusive"
+      check_cluster_initialized() { return 2; }
+      initialize_redis_cluster() { echo unexpected-create; }
+      sync_acl_for_redis_cluster_shard() { echo unexpected-sync; }
+      scale_out_redis_cluster_shard() { echo unexpected-scale-out; }
+      It "defers without mutating the cluster"
+        When run initialize_or_scale_out_redis_cluster
+        The status should be failure
+        The stderr should include "defer"
+        The stdout should not include "unexpected"
+      End
+    End
+  End
+
   Describe "init_other_components_and_pods_info()"
     It "initializes other components and pods info correctly"
       export KB_CLUSTER_COMPONENT_LIST="component1,component2,component3"

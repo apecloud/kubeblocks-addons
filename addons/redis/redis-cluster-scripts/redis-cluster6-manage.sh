@@ -1019,7 +1019,13 @@ initialize_or_scale_out_redis_cluster() {
   sleep_random_second_when_ut_mode_false 10 1
 
   # if the cluster is not initialized, initialize it
-  if ! check_cluster_initialized "$KB_CLUSTER_POD_FQDN_LIST"; then
+  local init_status=0
+  check_cluster_initialized "$KB_CLUSTER_POD_FQDN_LIST" || init_status=$?
+  if [[ "$init_status" != 0 && "$init_status" != 1 ]]; then
+    echo "Unable to confirm cluster initialization; defer postProvision" >&2
+    return 1
+  fi
+  if [[ "$init_status" == 1 ]]; then
     echo "Redis Cluster not initialized, initializing..."
     if initialize_redis_cluster; then
       echo "Redis Cluster initialized successfully"
