@@ -196,17 +196,22 @@ Describe 'Etcd memberJoin registration reconciliation'
       sed 's|/scripts/|./scripts/|g; s|/tmp/|./tmp/|g')
     export LEADER_POD_FQDN KB_JOIN_MEMBER_POD_NAME KB_JOIN_MEMBER_POD_FQDN PEER_ENDPOINT
     export CONFIG_FILE_PATH=/dev/null
-    export scenario
+    export scenario member_list
     etcdctl() {
-      [ "$scenario" = lost_reply ] || return 1
       case "$*" in
         '--endpoints=http://etcd-0.headless:2379 member list -w simple')
+          if [ "$scenario" = large_list ]; then
+            printf '%s\n' "$member_list"
+            return
+          fi
+          [ "$scenario" = lost_reply ] || return 1
           echo '1, started, etcd-0, http://etcd-0.headless:2380, http://etcd-0.headless:2379, false'
           if [ -f ./tmp/added ]; then
             echo '2, unstarted, , http://etcd-1.headless:2380, , false'
           fi
           ;;
         '--endpoints=http://etcd-0.headless:2379 member add etcd-1 --peer-urls=http://etcd-1.headless:2380')
+          [ "$scenario" = lost_reply ] || return 1
           touch ./tmp/added
           return 1
           ;;
@@ -217,6 +222,41 @@ Describe 'Etcd memberJoin registration reconciliation'
     cd "$pod_root" || return 1
     "$SHELLSPEC_SHELL" -c "$action"
   )
+
+  large_membership() {
+    local i
+    # The marker starts at character 513. Only the final row matches the peer.
+    printf '1, started, %0500dLONG_TAIL, http://row-1:2380, , false\n' 1
+    for i in {2..24}; do
+      echo "$i, started, row-$i, http://row-$i:2380, , false"
+    done
+    echo "25, started, $1, $peer, http://row-25:2379, false"
+  }
+
+  It 'logs only the bounded snapshot on conflict and resumes tracing'
+    scenario=large_list
+    member_list=$(large_membership wrong)
+    expected=$(printf '%s\n' "$member_list" | head -n 20 | cut -c 1-512)
+    action_log="$SHELLSPEC_TMPBASE/member-join-pod/tmp/member-join.log"
+    When call run_member_join_action
+    The status should be failure
+    The contents of file "$action_log" should include "] Last observed membership: $expected"
+    The contents of file "$action_log" should not include 'LONG_TAIL'
+    The contents of file "$action_log" should not match pattern '*row-2[1-5]*'
+    The contents of file "$action_log" should include '+ log_join_membership'
+    The contents of file "$action_log" should include '+ error_exit'
+  End
+
+  It 'checks the last voter without tracing the list and resumes tracing on success'
+    scenario=large_list
+    member_list=$(large_membership etcd-1)
+    action_log="$SHELLSPEC_TMPBASE/member-join-pod/tmp/member-join.log"
+    When call run_member_join_action
+    The status should be success
+    The contents of file "$action_log" should include "+ log 'Member etcd-1 already registered"
+    The contents of file "$action_log" should not include 'row-'
+    The contents of file "$action_log" should not include 'LONG_TAIL'
+  End
 
   It 'writes membership query failures to the log collected for memberJoin'
     scenario=query_failure

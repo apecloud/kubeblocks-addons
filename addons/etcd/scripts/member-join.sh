@@ -7,6 +7,18 @@ set -exo pipefail
 # Return 0 for the intended voter, 1 if absent, and 2 for an identity conflict
 # or unreadable membership. Newly added members may not have a name yet.
 check_join_member() {
+  # The action captures stderr too. Keep raw membership out of xtrace and
+  # save nonzero results before errexit can interrupt trace restoration.
+  local flags=$- result=0
+  set +x
+  check_join_member_untraced "$@" || result=$?
+  if [[ $flags == *x* ]]; then
+    set -x
+  fi
+  return "$result"
+}
+
+check_join_member_untraced() {
   local endpoint="$1" peer_url="$2" members
   if ! members=$(exec_etcdctl "$endpoint" member list -w simple); then
     join_membership_query_error=" (query failed)"
@@ -32,9 +44,10 @@ check_join_member() {
 }
 
 # Limit the membership snapshot written to /tmp/member-join.log.
-log_join_membership() {
+log_join_membership() (
+  set +x
   log "Last observed membership${join_membership_query_error}: $(printf '%s\n' "$join_membership_snapshot" | awk 'NR <= 20 { print substr($0, 1, 512) }')"
-}
+)
 
 # Reconcile engine registration, including add committed but reply/state lost.
 add_member() {
