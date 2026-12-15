@@ -1069,7 +1069,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
       It "returns error when no exist available node found or cluster status is not ok"
         When call scale_out_redis_cluster_shard
         The status should be failure
-        The error should include "No exist available node found or cluster status is not ok"
+        The error should include "No stable peer found; defer postProvision without slot repair"
         The stdout should include "Redis cluster scale out shard default primary and secondary nodes successfully"
       End
     End
@@ -1191,10 +1191,6 @@ Describe "Redis Cluster Manage Bash Script Tests"
 
       check_slots_covered() {
         return 1
-      }
-
-      fix_unstable_cluster_and_defer() {
-        return 0
       }
 
       count_node_slots() {

@@ -796,10 +796,6 @@ scale_out_redis_cluster_shard() {
     return 1
   fi
 
-  if [ ${#other_component_nodes[@]} -gt 0 ]; then
-    fix_unstable_cluster_and_defer "${other_component_nodes[0]}" || return 1
-  fi
-
   # check the current component shard whether is already scaled out
   if [ ${#scale_out_shard_default_primary_node[@]} -eq 0 ]; then
     echo "Failed to generate primary nodes when scaling out" >&2
@@ -819,15 +815,18 @@ scale_out_redis_cluster_shard() {
     fi
   fi
 
-  # add the primary node for the current shard
-  if [ "$current_primary_joined" = "false" ]; then
-    # find the exist available node which is not in the current component
-    available_node=$(find_exist_available_node)
-    if is_empty "$available_node"; then
-      echo "No exist available node found or cluster status is not ok" >&2
+  # Another new shard may be first in the pod list. Check all candidates
+  # until one is stable and use its announced address for the join.
+  local available_node
+  if [ "$current_primary_joined" = false ] || [ ${#other_component_nodes[@]} -gt 0 ]; then
+    if ! available_node=$(find_exist_available_node) || is_empty "$available_node"; then
+      echo "No stable peer found; defer postProvision without slot repair" >&2
       return 1
     fi
+  fi
 
+  # add the primary node for the current shard
+  if [ "$current_primary_joined" = false ]; then
     # Forget fail node when cluster is ok
     forget_fail_node_when_cluster_is_ok "${available_node%%:*}" "${available_node##*:}"
 
@@ -889,7 +888,8 @@ scale_out_redis_cluster_shard() {
       echo "Redis cluster scale out shard already owns $current_slots slots and cluster is stable"
       return 0
     fi
-    fix_unstable_cluster_and_defer "$primary_node_with_port" || return 1
+    echo "Cluster slots unstable; defer postProvision" >&2
+    return 1
   fi
 
   if scale_out_shard_reshard "$primary_node_with_port" "$mapping_primary_cluster_id" "$remaining_slots"; then
