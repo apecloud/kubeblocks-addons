@@ -187,6 +187,29 @@ EOF
       The output should include "Cannot list ready WAL files"
     End
 
+    It "succeeds when the archive status directory is empty"
+      When call uploadMissingLogs
+      The status should eq 0
+      The result of function wal_g_call_count should eq 0
+    End
+
+    It "fails when Bash cannot redirect the ready file list into the loop"
+      # Exceed 64 KiB so Bash needs a temporary file for the here-string.
+      find() {
+        awk 'BEGIN { for (i=1; i<=1500; i++) printf "pg_wal/archive_status/%024d.ready\n", i }'
+      }
+      run_with_file_limit() {
+        local out rc=0
+        # Keep logs in a pipe until the file size limit is out of scope.
+        out=$( ( trap '' XFSZ; ulimit -f 0; uploadMissingLogs ) 2>/dev/null ) || rc=$?
+        printf '%s\n' "${out}"
+        return "${rc}"
+      }
+      When call run_with_file_limit
+      The status should eq 1
+      The output should include "Cannot redirect ready WAL file list"
+    End
+
     It "withholds status if the manual ready-to-done rename fails"
       ready_wal 000000010000000000000002
       mv() { return 17; }
@@ -197,15 +220,37 @@ EOF
       The result of function call_log should not include "status-published"
     End
 
-    It "reports a tracking file creation failure before calling WAL-G"
-      ready_wal 000000010000000000000002
+    fail_tracking() {
       printf '%s\n' '#!/bin/sh' 'exit 1' > "${bindir}/touch"
       chmod +x "${bindir}/touch"
       hash -r  # ready_wal may already have cached the system touch.
+    }
+
+    It "reports a tracking file creation failure before calling WAL-G"
+      ready_wal 000000010000000000000002
+      fail_tracking
       When call uploadMissingLogs
-      The status should be failure
+      The status should eq 1
       The output should include "Cannot track"
       The result of function wal_g_call_count should eq 0
+      The path "${LOG_DIR}/archive_status/000000010000000000000002.ready" should be exist
+      The path "${LOG_DIR}/archive_status/000000010000000000000002.uploading" should not be exist
+    End
+
+    It "rescues an untracked WAL once on shutdown without publishing status"
+      ready_wal 000000010000000000000002
+      fail_tracking
+      export PSQL_EXIT=1
+      sleep() { :; }
+      save_backup_status() { echo status-published; }
+      When run check_pg_process
+      The status should eq 1
+      The output should include "Cannot track"
+      The output should not include "status-published"
+      The result of function wal_g_call_count should eq 1
+      The path "${LOG_DIR}/archive_status/000000010000000000000002.done" should be exist
+      The path "${LOG_DIR}/archive_status/000000010000000000000002.ready" should not be exist
+      The path "${LOG_DIR}/archive_status/000000010000000000000002.uploading" should not be exist
     End
 
     It "keeps the .ready file and the tracking file when wal-push fails"

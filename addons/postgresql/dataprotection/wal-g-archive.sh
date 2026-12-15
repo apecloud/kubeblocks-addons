@@ -145,7 +145,7 @@ function uploadDoneHistoryWALs() {
 # Keep the tracking file after a failed push and retry after the interval (seconds).
 function uploadMissingLogs() {
   local ready_files ready_file wal_name tracking_file now last_attempt exit_code
-  local incomplete=0
+  local mode="${1:-}" tracked incomplete=0
   if ! ready_files=$(set -o pipefail; find "${LOG_DIR}/archive_status/" -name "*.ready" -type f | sort); then
     DP_error_log "Cannot list ready WAL files"
     return 1
@@ -154,6 +154,7 @@ function uploadMissingLogs() {
   # Rescue later segments even if one fails, but never publish past a known gap.
   while IFS= read -r ready_file; do
     [[ -n ${ready_file} ]] || continue
+    tracked=1
     wal_name=${ready_file##*/}
     wal_name=${wal_name%.ready}
     tracking_file="${ready_file%.ready}.uploading"
@@ -172,7 +173,9 @@ function uploadMissingLogs() {
     if ! touch "${tracking_file}"; then
       DP_error_log "Cannot track upload for ${wal_name}"
       incomplete=1
-      continue
+      # On shutdown there is no next round, so try the push without tracking.
+      [[ ${mode} == final-flush ]] || continue
+      tracked=0
     fi
 
     DP_log "upload ${wal_name} ..."
@@ -182,14 +185,18 @@ function uploadMissingLogs() {
         DP_error_log "Failed to manually rename ${wal_name}.ready"
         incomplete=1
       fi
-      rm -f "${tracking_file}"
+      (( tracked )) && rm -f "${tracking_file}"
     else
       exit_code=$?
       DP_error_log "Failed to upload ${wal_name}, exit code: ${exit_code}"
       incomplete=1
-      touch "${tracking_file}"
+      (( tracked )) && touch "${tracking_file}"
     fi
-  done <<< "${ready_files}"
+    : # Keep the last command's status separate from redirection failure.
+  done <<< "${ready_files}" || {
+    DP_error_log "Cannot redirect ready WAL file list"
+    return 1
+  }
   return "${incomplete}"
 }
 
@@ -207,7 +214,7 @@ function check_pg_process() {
     if [[ ${is_ok} == "false" ]];then
       DP_error_log "target backup pod/${DP_TARGET_POD_NAME} is not OK, target role: ${TARGET_POD_ROLE}, pg_is_in_recovery: ${is_secondary}!"
       DP_log "Before switching to a new instance, back up any remaining WAL logs."
-      if uploadMissingLogs; then
+      if uploadMissingLogs final-flush; then
         save_backup_status
       fi
       exit 1
