@@ -26,7 +26,8 @@ Describe "dataprotection PITR restore"
     export PATH CALL_LOG DATA_DIR PITR_DIR CONF_DIR RESTORE_SCRIPT_DIR \
       DP_RESTORE_TIME DP_RESTORE_TIMESTAMP DP_BACKUP_BASE_PATH DP_DATASAFED_BIN_PATH
     unset DATASAFED_LIST_ROOT DATASAFED_LIST_DIR DATASAFED_LIST_DIR_20260816 \
-      DATASAFED_LIST_DIR_20260817 DATASAFED_LIST_FAIL_PATH PG_WALDUMP_EARLY_OBJECT 2>/dev/null || true
+      DATASAFED_LIST_DIR_20260817 DATASAFED_LIST_FAIL_PATH DATASAFED_TRUNCATE_AFTER \
+      PG_WALDUMP_EARLY_OBJECT 2>/dev/null || true
 
     write_stubs
     build_concat
@@ -59,7 +60,15 @@ case "$1" in
   pull)
     # last arg is the destination file
     for arg; do dest="$arg"; done
-    echo "wal-bytes" > "$dest"
+    echo "wal-bytes" > "$dest" || exit 1
+    if [ "${dest##*/}" = "${DATASAFED_TRUNCATE_AFTER:-}" ]; then
+      for idx in "${PITR_DIR}"/.wal-index.*; do
+        [ -f "$idx" ] || continue
+        grep -q '^000000010000000000000003[[:space:]]' "$idx" || continue
+        : > "$idx" || exit 1
+        printf 'truncated index after pulling %s\n' "${dest##*/}" >> "${CALL_LOG}"
+      done
+    fi
     ;;
 esac
 EOF
@@ -144,6 +153,26 @@ EOF
       The path "${DATA_DIR}" should not be exist
       The path "${DATA_DIR}.old" should be exist
       The path "${CONF_DIR}/recovery.conf" should be exist
+    End
+
+    It "aborts before staging the data directory if the WAL index is truncated during a pull"
+      mkdir -p "${DATA_DIR}/pg_wal"
+      echo x > "${DATA_DIR}/pg_wal/000000010000000000000001"
+      export DATASAFED_LIST_ROOT="waldir/"
+      export DATASAFED_LIST_DIR="000000010000000000000002.zst
+000000010000000000000003.zst"
+      export PG_WALDUMP_EARLY_OBJECT="000000010000000000000002"
+      export DATASAFED_TRUNCATE_AFTER="000000010000000000000002"
+      When run bash "${concat}"
+      The result of function call_log should include "truncated index after pulling 000000010000000000000002"
+      The path "${PITR_DIR}/000000010000000000000002" should be exist
+      The result of function call_log should not include "datasafed pull -d zstd 000000010000000000000003.zst"
+      The status should be failure
+      The output should include "ERROR: incomplete WAL archive index"
+      The output should not include "done."
+      The path "${DATA_DIR}/pg_wal/000000010000000000000001" should be exist
+      The path "${DATA_DIR}.old" should not be exist
+      The path "${CONF_DIR}/recovery.conf" should not be exist
     End
 
     It "continues preparation after the target WAL is found before another archive directory"

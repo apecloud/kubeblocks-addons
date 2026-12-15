@@ -32,14 +32,21 @@ function fetch-wal-log() (
     if ! (
         set -f
         set -o pipefail
-        list_wal_archives | LC_ALL=C sort -k1,1 -k2,2 > "$index"
+        list_wal_archives | LC_ALL=C sort -k1,1 -k2,2 > "$index" &&
+            printf '%s\n' '__END__' >> "$index"
     ); then
         DP_error_log "failed to index WAL archive"
         return 1
     fi
 
     local wal_name file previous='' timeline completed_timeline='' latest_commit_time timestamp
-    while IFS=$'\t' read -r wal_name file; do
+    # A failed read looks like EOF, so require the marker even for an empty archive.
+    local index_complete=0
+    while IFS=$'\t' read -r -u 3 wal_name file; do
+        if [[ $wal_name == "__END__" && -z $file ]]; then
+            index_complete=1
+            break
+        fi
         [[ $wal_name != "$previous" ]] || continue
         previous=$wal_name
         timeline=${wal_name:0:8}
@@ -64,6 +71,10 @@ function fetch-wal-log() (
             # The next timeline may still be required after a promotion.
             completed_timeline=$timeline
         fi
-    done < "$index"
+    done 3< "$index"
+    if [[ $index_complete -ne 1 ]]; then
+        DP_error_log "incomplete WAL archive index"
+        return 1
+    fi
     return 0
 )
