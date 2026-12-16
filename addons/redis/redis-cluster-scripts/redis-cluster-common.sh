@@ -567,7 +567,7 @@ cluster_probe_cli() {
 # "myself", so a clean master table alone cannot establish cluster stability.
 parse_cluster_nodes() {
   awk -v mode="$1" '
-    function valid_id(id) { return length(id) == 40 && id ~ /^[[:xdigit:]]+$/ }
+    function valid_id(id) { return length(id) == 40 && id ~ /^[0-9a-fA-F]+$/ }
     NF {
       flags = "," $3 ","
       if (mode == "self") {
@@ -588,8 +588,8 @@ parse_cluster_nodes() {
           split($i, ends, "-")
           if (ends[2]+0 < ends[1]+0 || ends[2]+0 >= 16384) exit 1
           slots += ends[2] - ends[1] + 1
-        } else if ($i ~ /^\[[0-9]+-<-[[:xdigit:]]+\]$/) imp = 1
-        else if ($i ~ /^\[[0-9]+->-[[:xdigit:]]+\]$/) mig = 1
+        } else if ($i ~ /^\[[0-9]+-<-[0-9a-fA-F]+\]$/) imp = 1
+        else if ($i ~ /^\[[0-9]+->-[0-9a-fA-F]+\]$/) mig = 1
         else exit 1
       }
       if (slots > 16384) exit 1
@@ -730,7 +730,7 @@ current_shard_absent_from_anchor() {
   [[ -n "$anchor_pod" && -n "${g_probe_nodes[$anchor_pod]}" ]] || return 1
   while read -r pod _; do
     read_node_view "${g_probe_line[$pod]}" view
-    [[ ${view[id]} =~ ^[[:xdigit:]]{40}$ ]] || return 1
+    [[ ${view[id]} =~ ^[0-9a-fA-F]{40}$ ]] || return 1
     local_ids[${view[id]}]=1
   done <<< "$cur_endpoints"
   while read -r id _; do

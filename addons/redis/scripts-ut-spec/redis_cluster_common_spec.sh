@@ -288,6 +288,29 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "parse_cluster_nodes()"
+    It "avoids POSIX character classes unsupported by mawk 1.3.3"
+      When call declare -f parse_cluster_nodes
+      The status should be success
+      The output should not include '[[:'
+    End
+
+    Parameters
+      0 0 ''
+      1 0 '[110-<-abcdef0123456789ABCDEF0123456789abcdef01]'
+      0 1 '[102->-abcdef0123456789ABCDEF0123456789abcdef01]'
+    End
+    It "parses mixed-case hex IDs with imp=$1 mig=$2"
+      node_id=0123456789ABCDEF0123456789abcdef01234567
+      parse_self() {
+        parse_cluster_nodes self <<< "$node_id 10.0.0.1:6379@16379 myself,master - 0 0 8 connected 0-99 102 $1"
+      }
+      When call parse_self "$3"
+      The status should be success
+      The output should eq "$node_id master - 101 $1 $2 10.0.0.1:6379@16379"
+    End
+  End
+
   Describe "probe_cluster_node()"
     setup_probe() {
       node_id=0123456789abcdef0123456789abcdef01234567
