@@ -196,21 +196,21 @@ parse_advertised_svc_and_port() {
 }
 
 get_pod_service_port_by_network_mode() {
-  local target_pod_name="$1"
-  local service_port=${SERVICE_PORT:-6379}
-  # if redis cluster is using host network, the service port should be the host network port
-  if ! is_empty "$REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT"; then
+  local mapping shard component="${1%-*}"
+  local -a port_mappings
+  if [[ -n "$REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT" ]]; then
     IFS=',' read -ra port_mappings <<< "$REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT"
     for mapping in "${port_mappings[@]}"; do
-      shard_name=$(echo "$mapping" | cut -d':' -f1)
-      mapping_port=$(echo "$mapping" | cut -d':' -f2)
-      if echo "${target_pod_name}" | grep -q "$shard_name"; then
-        service_port=$mapping_port
-        break
+      shard=${mapping%%:*}
+      if [[ ( -n "$CLUSTER_NAME" && "$component" == "$CLUSTER_NAME-$shard" ) ||
+            ( -z "$CLUSTER_NAME" && "$component" == *-"$shard" ) ]]; then
+        echo "${mapping#*:}"
+        return 0
       fi
     done
+    return 1
   fi
-  echo "$service_port"
+  echo "${REDIS_CLUSTER_HOST_NETWORK_PORT:-${SERVICE_PORT:-6379}}"
 }
 
 send_cluster_meet() {
@@ -559,6 +559,243 @@ count_node_slots() {
     }'
 }
 
+# Use a short, single-attempt probe. redis-cli can return success for a Redis
+# error reply, so callers must also validate stdout.
+cluster_probe_cli() {
+  unset_xtrace_when_ut_mode_false
+  local -a args=()
+  local rc=0
+  read -ra args <<< "$REDIS_CLI_TLS_CMD"
+  if [[ -n "$REDIS_DEFAULT_PASSWORD" ]]; then
+    args+=(-a "$REDIS_DEFAULT_PASSWORD")
+  fi
+  timeout "${probe_timeout:-5}" redis-cli "${args[@]}" "$@" || rc=$?
+  set_xtrace_when_ut_mode_false
+  return "$rc"
+}
+
+# Both views count slots the same way. Open-slot annotations are local to
+# "myself", so a clean master table alone cannot establish cluster stability.
+parse_cluster_nodes() {
+  awk -v mode="$1" '
+    function valid_id(id) { return length(id) == 40 && id ~ /^[[:xdigit:]]+$/ }
+    NF {
+      flags = "," $3 ","
+      if (mode == "self") {
+        if (!index(flags, ",myself,")) next
+        if (++seen > 1) exit 1
+      } else if (!index(flags, ",master,") || flags ~ /,fail[?]?,/) next
+      if (NF < 8 || !valid_id($1)) exit 1
+      if (index(flags, ",master,")) {
+        if (index(flags, ",slave,") || $4 != "-") exit 1
+        role = "master"
+      } else if (index(flags, ",slave,") && valid_id($4)) {
+        role = "slave"
+      } else exit 1
+      slots = imp = mig = 0
+      for (i = 9; i <= NF; i++) {
+        if ($i ~ /^[0-9]+$/ && $i < 16384) slots++
+        else if ($i ~ /^[0-9]+-[0-9]+$/) {
+          split($i, ends, "-")
+          if (ends[2]+0 < ends[1]+0 || ends[2]+0 >= 16384) exit 1
+          slots += ends[2] - ends[1] + 1
+        } else if ($i ~ /^\[[0-9]+-<-[[:xdigit:]]+\]$/) imp = 1
+        else if ($i ~ /^\[[0-9]+->-[[:xdigit:]]+\]$/) mig = 1
+        else exit 1
+      }
+      if (slots > 16384) exit 1
+      if (mode == "self") print $1, role, $4, slots, imp, mig, $2
+      else print $1, slots, imp, mig
+    }
+    END { if (mode == "self" && seen != 1) exit 1 }
+  '
+}
+
+# The optional pod key retains the same NODES snapshot for address and ID
+# checks. Call directly (without command substitution) when filling the cache.
+declare -gA g_probe_class g_probe_line g_probe_announce g_probe_nodes
+probe_cluster_node() {
+  local host="$1" port="$2" pod="${3:-}" info nodes key value parsed
+  local state known assigned size cepoch id role master slots imp mig addr line
+  [[ -n "$host" && "$port" =~ ^[0-9]+$ ]] || return 1
+  info=$(cluster_probe_cli -h "$host" -p "$port" cluster info) || return 1
+  while IFS=: read -r key value; do
+    case "$key" in
+      cluster_state) state=$value ;;
+      cluster_known_nodes) known=$value ;;
+      cluster_slots_assigned) assigned=$value ;;
+      cluster_size) size=$value ;;
+      cluster_current_epoch) cepoch=$value ;;
+    esac
+  done <<< "${info//$'\r'/}"
+  [[ "$state" == ok || "$state" == fail ]] || return 1
+  [[ "$known" =~ ^[1-9][0-9]*$ && "$assigned" =~ ^[0-9]+$ &&
+     "$size" =~ ^[0-9]+$ && "$cepoch" =~ ^[0-9]+$ ]] || return 1
+
+  nodes=$(cluster_probe_cli -h "$host" -p "$port" cluster nodes) || return 1
+  nodes=${nodes//$'\r'/}
+  parsed=$(parse_cluster_nodes self <<< "$nodes") || return 1
+  read -r id role master slots imp mig addr <<< "$parsed"
+  line="state=$state known=$known assigned=$assigned size=$size cepoch=$cepoch id=$id role=$role master=$master slots=$slots imp=$imp mig=$mig"
+  if [[ -n "$pod" ]]; then
+    g_probe_line[$pod]=$line
+    g_probe_nodes[$pod]=$nodes
+    addr=${addr%%,*}
+    addr=${addr%%@*}
+    # Fresh nodes may not have an announce host yet. Never write via :port.
+    if [[ ! "$addr" =~ ^.+:[1-9][0-9]*$ ]]; then addr=""; fi
+    g_probe_announce[$pod]=$addr
+  fi
+  echo "$line"
+}
+
+# Parse only the key=value record produced above, without eval.
+read_node_view() {
+  local -n result="$2"
+  local -a fields
+  local field
+  result=()
+  read -ra fields <<< "$1"
+  for field in "${fields[@]}"; do
+    result[${field%%=*}]=${field#*=}
+  done
+}
+
+classify_node_view() {
+  local -A v
+  read_node_view "$1" v
+  if [[ ${v[known]} == 1 ]]; then
+    if [[ ${v[assigned]} == 0 && ${v[cepoch]} == 0 ]]; then
+      echo fresh
+    else
+      echo dirty
+    fi
+  elif [[ ${v[state]} == ok && ${v[assigned]} == 16384 && ${v[size]} -ge 3 ]]; then
+    echo healthy
+  else
+    echo forming
+  fi
+}
+
+cache_cluster_pod() {
+  local pod="$1" host="$2" port="$3"
+  if [[ -n "${g_probe_class[$pod]}" ]]; then return 0; fi
+  if probe_cluster_node "$host" "$port" "$pod" >/dev/null; then
+    g_probe_class[$pod]=$(classify_node_view "${g_probe_line[$pod]}")
+  else
+    g_probe_class[$pod]=unknown
+  fi
+}
+
+list_sorted_shards() {
+  local names
+  names=$(get_all_shards_components) || return 1
+  [[ -n "$names" ]] || return 1
+  tr ',' '\n' <<< "$names" | LC_ALL=C sort -u
+}
+
+get_bootstrap_leader_shard() {
+  local names
+  names=$(list_sorted_shards) || return 1
+  echo "${names%%$'\n'*}"
+}
+
+list_shard_endpoints() {
+  local shard="$1" cluster="${CLUSTER_NAME:-${CURRENT_SHARD_COMPONENT_NAME%-"$CURRENT_SHARD_COMPONENT_SHORT_NAME"}}" pod fqdn port
+  local -a fqdns
+  [[ -n "$cluster" && -n "$shard" ]] || return 1
+  IFS=, read -ra fqdns <<< "$KB_CLUSTER_POD_FQDN_LIST"
+  for fqdn in "${fqdns[@]}"; do
+    pod=${fqdn%%.*}
+    [[ "$pod" =~ ^"$cluster-$shard-"[0-9]+$ ]] || continue
+    port=$(get_pod_service_port_by_network_mode "$pod")
+    printf '%s %s %s %s\n' "${pod##*-}" "$pod" "$fqdn" "$port"
+  done | LC_ALL=C sort -n | cut -d' ' -f2-
+}
+
+find_healthy_anchor() {
+  local exclude_shard="$1" shard pod host port
+  local -A v
+  g_anchor_host="" g_anchor_port="" g_anchor_id="" g_anchor_announce=""
+  while read -r shard; do
+    [[ "$shard" != "$exclude_shard" ]] || continue
+    while read -r pod host port; do
+      cache_cluster_pod "$pod" "$host" "$port"
+      if [[ ${g_probe_class[$pod]} == healthy ]]; then
+        read_node_view "${g_probe_line[$pod]}" v
+        g_anchor_host=$host g_anchor_port=$port g_anchor_id=${v[id]}
+        g_anchor_announce=${g_probe_announce[$pod]}
+        echo "$g_anchor_host $g_anchor_port $g_anchor_id"
+        return 0
+      fi
+    done < <(list_shard_endpoints "$shard")
+  done < <(list_sorted_shards)
+  return 1
+}
+
+slot_target_and_tol() {
+  [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 1
+  local target=$((16384 / $1)) tol
+  tol=$(((target + 49) / 50 + 1))
+  echo "$target $tol $((target - tol))"
+}
+
+# Missing or under-target shards hold the queue. An unavailable replica
+# does not block it once we can confirm a healthy primary at the threshold.
+is_my_reshard_turn() {
+  local self="$1" threshold="$2" shard pod host port ready
+  local -A v
+  while read -r shard; do
+    [[ "$shard" != "$self" ]] || return 0
+    ready=false
+    while read -r pod host port; do
+      cache_cluster_pod "$pod" "$host" "$port"
+      [[ ${g_probe_class[$pod]} == healthy ]] || continue
+      read_node_view "${g_probe_line[$pod]}" v
+      if [[ ${v[role]} == master && ${v[slots]} -ge "$threshold" ]]; then
+        ready=true
+        break
+      fi
+    done < <(list_shard_endpoints "$shard")
+    if [[ $ready == false ]]; then
+      echo "Waiting for shard $shard to reach $threshold slots" >&2
+      return 1
+    fi
+  done < <(list_sorted_shards)
+  return 1
+}
+
+get_master_slot_table() {
+  local nodes
+  nodes=$(cluster_probe_cli -h "$1" -p "$2" cluster nodes) || return 1
+  [[ -n "$nodes" ]] || return 1
+  parse_cluster_nodes masters <<< "${nodes//$'\r'/}"
+}
+
+pick_reshard_donor() {
+  local target="$3" self_id="$4" table id slots imp mig donor="" surplus=0
+  table=$(get_master_slot_table "$1" "$2") || return 1
+  while read -r id slots imp mig; do
+    [[ -n "$id" && "$id" != "$self_id" && $imp == 0 && $mig == 0 ]] || continue
+    if (( slots - target > surplus )); then
+      donor=$id
+      surplus=$((slots - target))
+    fi
+  done <<< "$table"
+  [[ -n "$donor" ]] || return 1
+  echo "$donor $surplus"
+}
+
+cluster_check_stable() {
+  local check
+  check=$(cluster_probe_cli --cluster check "$1:$2" -p "$2" 2>&1) || return 1
+  [[ "$check" == *"All 16384 slots covered"* &&
+     "$check" != *"[ERR]"* &&
+     "$check" != *"[WARNING] The following slots are open"* &&
+     "$check" != *"has slots in importing state"* &&
+     "$check" != *"has slots in migrating state"* ]]
+}
+
 # check if the cluster has been initialized
 check_cluster_initialized() {
   local cluster_pod_fqdn_list="$1"
@@ -639,12 +876,13 @@ build_reshard_command() {
   local primary_node_with_port="$1"
   local mapping_primary_cluster_id="$2"
   local slots_per_shard="$3"
+  local from_id="${4:-all}"
   unset_xtrace_when_ut_mode_false
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    reshard_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster reshard $primary_node_with_port --cluster-from all --cluster-to $mapping_primary_cluster_id --cluster-slots $slots_per_shard --cluster-yes"
+    reshard_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster reshard $primary_node_with_port --cluster-from $from_id --cluster-to $mapping_primary_cluster_id --cluster-slots $slots_per_shard --cluster-yes"
     logging_mask_reshard_command="$reshard_command"
   else
-    reshard_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster reshard $primary_node_with_port --cluster-from all --cluster-to $mapping_primary_cluster_id --cluster-slots $slots_per_shard -a $REDIS_DEFAULT_PASSWORD --cluster-yes"
+    reshard_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster reshard $primary_node_with_port --cluster-from $from_id --cluster-to $mapping_primary_cluster_id --cluster-slots $slots_per_shard -a $REDIS_DEFAULT_PASSWORD --cluster-yes"
     logging_mask_reshard_command="${reshard_command/$REDIS_DEFAULT_PASSWORD/********}"
   fi
   echo "scale out shard reshard command: $logging_mask_reshard_command" >&2
@@ -750,7 +988,8 @@ scale_out_shard_reshard() {
   local primary_node_with_port="$1"
   local mapping_primary_cluster_id="$2"
   local slots_per_shard="$3"
-  reshard_command=$(build_reshard_command "$primary_node_with_port" "$mapping_primary_cluster_id" "$slots_per_shard")
+  local from_id="${4:-all}"
+  reshard_command=$(build_reshard_command "$primary_node_with_port" "$mapping_primary_cluster_id" "$slots_per_shard" "$from_id") || return 1
   if ! $reshard_command; then
     echo "Failed to reshard the cluster when scale_out_shard_reshard" >&2
     return 1
