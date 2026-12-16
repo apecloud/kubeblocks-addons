@@ -115,6 +115,34 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "redis-cli exit status"
+    It "rejects PONG when redis-cli fails"
+      redis-cli() { echo "PONG"; return 42; }
+
+      When call check_redis_server_ready "redis-0" "6379"
+      The status should eq 1
+      The stderr should include "Failed to execute the check ready command"
+    End
+
+    It "discards cluster info when redis-cli fails"
+      redis-cli() { echo "cluster_state:ok"; return 42; }
+
+      When call get_cluster_info "redis-0" "6379"
+      The status should eq 1
+      The stdout should be blank
+      The stderr should include "Failed to execute the get cluster info command"
+    End
+
+    It "discards cluster nodes when redis-cli fails"
+      redis-cli() { echo "node1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460"; return 42; }
+
+      When call get_cluster_nodes_info "redis-0" "6379"
+      The status should eq 1
+      The stdout should be blank
+      The stderr should include "Failed to execute the get cluster nodes info command"
+    End
+  End
+
   Describe "get_cluster_id()"
     It "gets cluster ID successfully"
       get_cluster_nodes_info() {
@@ -260,75 +288,288 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
-  Describe "check_cluster_initialized()"
-    Context "returns 0 when cluster is initialized"
-      get_cluster_info() {
-        echo "cluster_state:ok"
-        return 0
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_IP_LIST="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_IP_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns 0 when cluster is initialized"
-        When call check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$SERVICE_PORT"
-        The status should be success
-        The output should include "Redis Cluster already initialized"
+  Describe "redis_config_get()"
+    Context "TLS"
+      Parameters
+        authenticated "test-password" "-a test-password "
+        passwordless "" ""
+      End
+      It "requests the announce IP over TLS ($1)"
+        REDIS_CLI_TLS_CMD="--tls --insecure"
+        expected="--tls --insecure -h r-2pk-1.svc -p 6380 ${3}config get cluster-announce-ip"
+        redis-cli() {
+          [[ "$*" == "$expected" ]] || return 2
+          printf 'cluster-announce-ip\n10.0.0.2\n'
+        }
+        When call redis_config_get r-2pk-1.svc 6380 "$2" "config get cluster-announce-ip"
+        The status should eq 0
+        The output should eq $'cluster-announce-ip\n10.0.0.2'
       End
     End
 
-    Context "returns 1 when cluster is not initialized"
-      get_cluster_info() {
-        echo "cluster_state:fail"
-        return 0
-      }
+    It "discards the reply if redis-cli failed"
+      redis-cli() { printf 'cluster-announce-ip\n10.0.0.2\n'; return 42; }
+      When call redis_config_get r-2pk-1.svc 6380 "" "config get cluster-announce-ip"
+      The status should eq 1
+      The stdout should be blank
+      The stderr should include "status 42"
+    End
 
-      setup() {
-        export KB_CLUSTER_POD_IP_LIST="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
+    It "rejects a successful command with empty output"
+      redis-cli() { return 0; }
+      When call redis_config_get r-2pk-1.svc 6380 "" "config get cluster-announce-ip"
+      The status should eq 1
+      The stdout should be blank
+      The stderr should include "no output"
+    End
+  End
 
-      un_setup() {
-        unset KB_CLUSTER_POD_IP_LIST
-        unset SERVICE_PORT
+  Describe "probe_cluster_node()"
+    setup_probe() {
+      node_id=0123456789abcdef0123456789abcdef01234567
+      other_id=abcdeabcdeabcdeabcdeabcdeabcdeabcdeabcde
+      info_reply=$'cluster_state:ok\r\ncluster_known_nodes:6\r\ncluster_slots_assigned:16384\r\ncluster_size:3\r\ncluster_current_epoch:8\r\n'
+      nodes_reply="$node_id 10.0.0.1:6379@16379 myself,master - 0 0 8 connected 0-99 102 105-107"
+      info_rc=0 nodes_rc=0
+      timeout() {
+        [[ $1 == 5 && $2 == redis-cli ]] || return 1
+        shift
+        "$@"
       }
-      After "un_setup"
+      redis-cli() {
+        case "$*" in
+          *"cluster info") printf '%s' "$info_reply"; return "$info_rc" ;;
+          *"cluster nodes") printf '%s\n' "$nodes_reply"; return "$nodes_rc" ;;
+          *) return 2 ;;
+        esac
+      }
+    }
+    Before 'setup_probe'
 
-      It "returns 1 when cluster is not initialized"
-        When call check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$SERVICE_PORT"
-        The status should be failure
-        The stderr should include "Redis Cluster not initialized"
+    It "counts ranges and singletons in Redis 5/6 and identifies importing and migrating slots"
+      nodes_reply+=" [110-<-$other_id] [102->-$other_id]"$'\r'
+      When call probe_cluster_node redis-0 6379
+      The output should eq "state=ok known=6 assigned=16384 size=3 cepoch=8 id=$node_id role=master master=- slots=104 imp=1 mig=1"
+      The status should be success
+    End
+
+    It "reads the fourth column of a Redis 7 replica even with a hostname and a password warning"
+      REDIS_DEFAULT_PASSWORD=secret REDIS_CLI_TLS_CMD="--tls --insecure"
+      nodes_reply="$other_id 10.0.0.1:6379@16379,redis-1 slave,myself $node_id 0 0 8 connected"
+      timeout() {
+        [[ "$*" == *"--tls --insecure"* && "$*" == *"-a secret"* ]] || return 1
+        echo "Warning: Using a password" >&2
+        shift
+        "$@"
+      }
+      When call probe_cluster_node redis-1 6379
+      The output should eq "state=ok known=6 assigned=16384 size=3 cepoch=8 id=$other_id role=slave master=$node_id slots=0 imp=0 mig=0"
+      The stderr should include "Warning"
+      The status should be success
+    End
+
+    Context "redis-cli failure"
+      Parameters
+        info_rc 42
+        nodes_rc 124
+        info_reply ''
+        info_reply 'NOAUTH Authentication required.'
+        nodes_reply '(error) LOADING Redis is loading the dataset in memory'
+        nodes_reply 'ERR unknown command'
+        nodes_reply ''
+      End
+      It "discards an unusable $1 ($2)"
+        printf -v "$1" '%s' "$2"
+        When call probe_cluster_node redis-0 6379
+        The status should eq 1
+        The stdout should be blank
       End
     End
 
-    Context "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
-      setup() {
-        export KB_CLUSTER_POD_IP_LIST=""
-        export KB_CLUSTER_POD_NAME_LIST=""
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_IP_LIST
-        unset KB_CLUSTER_POD_NAME_LIST
-      }
-      After "un_setup"
-
-      It "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
-        When run check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$KB_CLUSTER_POD_NAME_LIST"
-        The status should be failure
-        The stderr should include "Error: Required environment variable cluster_pod_ip_list or cluster_pod_name_list is not set."
+    Context "invalid INFO fields"
+      Parameters
+        'cluster_state:ok' 'cluster_state:'
+        'cluster_state:ok' 'cluster_state:maybe'
+        'cluster_known_nodes:6' 'cluster_known_nodes:0'
+        'cluster_slots_assigned:16384' 'cluster_slots_assigned:-1'
+        'cluster_size:3' 'cluster_size:2x'
+        'cluster_current_epoch:8' ''
       End
+      It "rejects a missing or malformed $1"
+        info_reply="${info_reply/$1/$2}"
+        When call probe_cluster_node redis-0 6379
+        The status should eq 1
+        The output should be blank
+      End
+    End
+
+    Context "invalid NODES fields"
+      Parameters
+        missing
+        duplicate
+        short
+        nonhex
+        wrong_flags
+        reversed
+      End
+      It "rejects $1 myself rows or fields"
+        case $1 in
+          missing) nodes_reply="${nodes_reply/myself/notmyself}" ;;
+          duplicate) nodes_reply+=$'\n'"$nodes_reply" ;;
+          short) nodes_reply="${nodes_reply:1}" ;;
+          nonhex) nodes_reply="z${nodes_reply:1}" ;;
+          wrong_flags) nodes_reply="${nodes_reply/master/notmaster}" ;;
+          reversed) nodes_reply+=" 20-10" ;;
+        esac
+        When call probe_cluster_node redis-0 6379
+        The status should eq 1
+        The output should be blank
+      End
+    End
+  End
+
+  Describe "classify_node_view()"
+    Parameters
+      fail 1 0 0 0 fresh
+      fail 1 0 0 1 dirty
+      fail 1 8172 1 2 dirty
+      ok 1 16384 1 3 dirty
+      ok 3 16384 2 5 forming
+      ok 6 16383 3 5 forming
+      fail 2 0 0 0 forming
+      ok 6 16384 3 5 healthy
+    End
+    It "classifies $1 known=$2 assigned=$3 size=$4 epoch=$5 as $6"
+      When call classify_node_view "state=$1 known=$2 assigned=$3 size=$4 cepoch=$5 id=0123456789abcdef0123456789abcdef01234567 role=master master=- slots=0 imp=0 mig=0"
+      The output should eq "$6"
+      The status should be success
+    End
+  End
+
+  Describe "ordered shard discovery"
+    clear_shard_fqdns() {
+      unset ALL_SHARDS_POD_FQDN_LIST_SH_AA
+    }
+    Before 'clear_shard_fqdns'
+    After 'clear_shard_fqdns'
+
+    It "sorts three shard names in C order and removes duplicates"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="tln:tln,fhd:fhd,9dz:9dz,tln:tln"
+      When call list_sorted_shards
+      The output should eq $'9dz\nfhd\ntln'
+    End
+
+    It "elects the first of five shards"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="tln:tln,9dz:9dz,fhd:fhd,xq9:xq9,2pk:2pk"
+      When call get_bootstrap_leader_shard
+      The output should eq "2pk"
+    End
+
+    It "keeps hostNetwork port lookups exact even for suffixes shared between shards"
+      CLUSTER_NAME=r
+      REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT="a:1000,shard-a:1001"
+      When call get_post_provision_service_port r-shard-a-0
+      The output should eq "1001"
+    End
+
+    It "matches exact cluster and shard names, sorts ordinals numerically and uses the shard's own port"
+      CLUSTER_NAME=app-redis
+      export ALL_SHARDS_POD_FQDN_LIST_SH_AA="app-redis-sh-aa-10.svc,other-sh-aa-1.svc,app-redis-sh-aa-2.svc,app-redis-sh-a-0.svc,app-redis-sh-aa-xyz.svc"
+      REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT="sh-a:1101,sh-aa:1102"
+      When call list_shard_endpoints sh-aa
+      The output should eq $'app-redis-sh-aa-2 app-redis-sh-aa-2.svc 1102\napp-redis-sh-aa-10 app-redis-sh-aa-10.svc 1102'
+    End
+  End
+
+  Describe "slot thresholds"
+    Parameters
+      3 "5461 111 5350"
+      4 "4096 83 4013"
+      5 "3276 67 3209"
+    End
+    It "computes T, tolerance and L for $1 shards"
+      When call slot_target_and_tol "$1"
+      The output should eq "$2"
+    End
+  End
+
+  Describe "donor selection"
+    setup_table() {
+      self_id=0000000000000000000000000000000000000001
+      donor_id=0000000000000000000000000000000000000002
+      timeout() { shift; "$@"; }
+      redis-cli() {
+        echo "$self_id 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5999"
+        echo "$donor_id 10.0.0.2:6379@16379 master - 0 0 1 connected 6000-9499 9501"
+        echo "0000000000000000000000000000000000000003 host master,fail - 0 0 1 disconnected 1-6500"
+        echo "0000000000000000000000000000000000000004 host slave $self_id 0 0 1 connected"
+        echo "0000000000000000000000000000000000000005 host master - 0 0 1 connected 9502-14000 [9502->-$self_id]"
+        echo "0000000000000000000000000000000000000006 host master - 0 0 1 connected 0-3275"
+      }
+    }
+    Before 'setup_table'
+
+    It "skips self, failed, replica and open masters and counts the greatest usable surplus"
+      When call pick_reshard_donor redis-0 6379 3276 "$self_id"
+      The output should eq "$donor_id 225"
+      The status should be success
+    End
+
+    It "waits when remaining candidates are at or below target"
+      When call pick_reshard_donor redis-0 6379 3501 "$self_id"
+      The output should be blank
+      The status should eq 1
+    End
+  End
+
+  Describe "switchover safety"
+    Parameters
+      redis-cluster-switchover.sh
+      redis-cluster6-switchover.sh
+    End
+    It "$1 still rejects an open slot through check_slots_covered"
+      check_switchover() {
+        local __SOURCED__=1
+        # shellcheck disable=SC1090
+        source "../redis-cluster-scripts/$1"
+        ut_mode=true service_port=6379
+        getent() { echo "10.0.0.2"; }
+        check_redis_role() { echo secondary; }
+        get_current_shard_primary() { echo primary:6379; }
+        redis-cli() {
+          [[ "$*" == "--cluster check primary:6379 -p 6379" ]] || return 2
+          echo "[OK] All 16384 slots covered."
+          echo "[WARNING] The following slots are open: 1"
+        }
+        do_switchover candidate candidate.svc true
+      }
+      When call check_switchover "$1"
+      The status should eq 1
+      The stderr should include "slots are covered but cluster check is not stable"
+      The stderr should include "Cluster health check failed"
+    End
+  End
+
+  Describe "cluster_check_stable()"
+    Parameters
+      stable 0 0
+      incomplete 0 1
+      "[ERR] check failed" 0 1
+      "[WARNING] The following slots are open: 1" 0 1
+      "Node has slots in importing state" 0 1
+      "Node has slots in migrating state" 0 1
+      stable 124 1
+    End
+    It "checks full coverage, timeout and warnings ($1, rc=$2)"
+      warning="$1" check_rc="$2"
+      timeout() {
+        [[ "$*" == "5 redis-cli --cluster check redis-0:6379"* ]] || return 2
+        if [[ "$warning" != incomplete ]]; then echo "[OK] All 16384 slots covered."; fi
+        echo "$warning" >&2
+        return "$check_rc"
+      }
+      When call cluster_check_stable redis-0 6379
+      The status should eq "$3"
     End
   End
 
@@ -434,7 +675,37 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "postProvision write commands"
+    It "keeps the password out of xtrace and returns failure before restoring tracing"
+      run_writes() (
+        ut_mode=false
+        REDIS_DEFAULT_PASSWORD=redis
+        timeout() { return 42; }
+        set -x
+        create_redis_cluster "a:6379 b:6379 c:6379" && return 2
+        scale_out_shard_primary_join_cluster "d:6379" "a:6379" && return 2
+        secondary_replicated_to_primary "r:6379" "a:6379" id && return 2
+        scale_out_shard_reshard "a:6379" target 100 source && return 2
+        [[ $- == *x* ]]
+      )
+      When run run_writes
+      The status should eq 0
+      The stderr should include "********"
+      The stderr should not include "-a redis"
+      The stderr should include "Failed to reshard"
+    End
+  End
+
   Describe "build_reshard_command()"
+    It "passes a specific donor through the command runner with TLS and the data timeout"
+      REDIS_CLI_TLS_CMD="--tls --insecure"
+      timeout() { echo "$*"; }
+      When call scale_out_shard_reshard node:6379 recipient 1024 donor
+      The output should eq "1800 redis-cli --tls --insecure --cluster reshard node:6379 --cluster-from donor --cluster-to recipient --cluster-slots 1024 --cluster-yes"
+      The stderr should include "--cluster-from donor"
+      The status should be success
+    End
+
     Context "when REDIS_DEFAULT_PASSWORD is not set"
       It "builds reshard command without password"
         primary_node_with_port="172.0.0.1:6379"
