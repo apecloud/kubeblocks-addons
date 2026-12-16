@@ -10,14 +10,14 @@
 #   - If the leaving pod is a secondary: no Sentinel action is needed.
 #     Sentinel auto-detects the pod going down and excludes it from quorum
 #     and election decisions via down-after-milliseconds + replica-timeout.
-#   - If the leaving pod is the current primary: trigger SENTINEL FAILOVER
-#     first so Sentinel promotes a new primary before this pod goes away.
+#   - For a primary or an unknown role, check Sentinel's view and verify
+#     the new primary by run ID before allowing the member to leave.
 #
-# When Sentinel is absent: fail closed unless the leaving pod is confirmed to
-# be a replica. A primary leave without Sentinel cannot be made safe here.
+# Without Sentinel a known primary cannot leave. If the leaving process is
+# already down on replay, require exactly one surviving primary.
 #
 # Note: SENTINEL RESET is intentionally NOT called from this script. See the
-# detailed comment above the master-leave block for rationale.
+# detailed comment above member_leave_main for rationale.
 
 # shellcheck disable=SC2034
 ut_mode="false"
@@ -60,104 +60,94 @@ build_sentinel_cli() {
   fi
 }
 
-# Fail-closed safety check: when no Sentinel is reachable, only allow
-# member-leave to succeed if the leaving pod is a confirmed replica.
-# Returns 0 for slave, 1 for master/unknown/empty.
-no_sentinel_safety_check() {
-  local role="$1"
-  if [ "${role}" = "slave" ]; then
-    echo "WARNING: no reachable Sentinel — skipping (leaving pod is a confirmed replica)." >&2
+# Clear both fields before each probe. An unreachable node has an unknown role.
+get_node_info() {
+  local info line
+  _node_role=""
+  _node_run_id=""
+  build_data_cli "$1"
+  info=$("${_data_cli_cmd[@]}" INFO server replication 2>/dev/null) || return 0
+  while IFS= read -r line; do
+    case "$line" in
+      role:master|role:slave) _node_role="${line#role:}" ;;
+      run_id:*) _node_run_id="${line#run_id:}" ;;
+    esac
+  done <<< "${info//$'\r'/}"
+}
+
+verify_surviving_primary() {
+  local fqdn survivors=0 masters=0
+  local pod_fqdns=()
+  IFS=',' read -ra pod_fqdns <<< "${VALKEY_POD_FQDN_LIST}"
+  for fqdn in "${pod_fqdns[@]}"; do
+    [ -z "$fqdn" ] && continue
+    [ "${fqdn%%.*}" = "$leaving_name" ] && continue
+    survivors=$((survivors + 1))
+    get_node_info "$fqdn"
+    if [ "$_node_role" = master ]; then
+      masters=$((masters + 1))
+    fi
+  done
+
+  if [ "$survivors" -eq 0 ]; then
+    echo "ERROR: no surviving member to verify after memberLeave." >&2
+  elif [ "$masters" -eq 0 ]; then
+    echo "ERROR: no surviving master confirmed." >&2
+  elif [ "$masters" -gt 1 ]; then
+    echo "ERROR: multiple surviving masters detected." >&2
+  else
     return 0
   fi
-  echo "ERROR: no reachable Sentinel and the leaving pod role is ${role:-unknown} — cannot ensure safe failover." >&2
   return 1
 }
 
+# Only for topologies without a Sentinel component.
+no_sentinel_safety_check() {
+  case "$1" in
+    slave) return 0 ;;
+    master)
+      echo "ERROR: cannot safely remove a master without Sentinel." >&2
+      return 1 ;;
+    *) verify_surviving_primary ;;
+  esac
+}
+
+# A different advertised address can still point to the leaving node. Only
+# trust a new primary whose run ID matches a surviving member reporting master.
 sentinel_master_state() {
-  # Prints one of:
-  #   leaving   - Sentinel still reports the leaving pod as master
-  #   different - Sentinel reports another concrete master
-  #   unknown   - Sentinel has no concrete master answer
-  local sm
-  sm=$("${s_cli[@]}" SENTINEL get-master-addr-by-name "${master_name}" 2>/dev/null \
-         | head -n1 | tr -d '\r\n') || true
-  if is_empty "${sm}" || [ "${sm}" = "(nil)" ]; then
+  local sm_host sm_info sm_runid fqdn
+  local pod_fqdns=()
+  sm_host=$("${s_cli[@]}" SENTINEL get-master-addr-by-name "$master_name" 2>/dev/null) || sm_host=""
+  sm_host="${sm_host%%$'\n'*}"
+  sm_host="${sm_host%$'\r'}"
+  if [ -z "$sm_host" ] || [ "$sm_host" = "(nil)" ]; then
     echo "unknown"
     return 0
   fi
-  if contains "${sm}" "${KB_LEAVE_MEMBER_POD_NAME}." || \
-     { ! is_empty "${leaving_ip}" && [ "${sm}" = "${leaving_ip}" ]; }; then
+
+  sm_info=$("${s_cli[@]}" SENTINEL MASTER "$master_name" 2>/dev/null) || sm_info=""
+  sm_runid=$(awk '/^runid$/ {if (getline > 0) print; exit}' <<< "${sm_info//$'\r'/}")
+  if [ "${sm_host%%.*}" = "$leaving_name" ] ||
+     { [ -n "$leaving_ip" ] && [ "$sm_host" = "$leaving_ip" ]; } ||
+     { [ -n "$leaving_run_id" ] && [ "$sm_runid" = "$leaving_run_id" ]; }; then
     echo "leaving"
     return 0
   fi
-  echo "different"
+
+  if [ -n "$sm_runid" ]; then
+    IFS=',' read -ra pod_fqdns <<< "${VALKEY_POD_FQDN_LIST}"
+    for fqdn in "${pod_fqdns[@]}"; do
+      [ -z "$fqdn" ] && continue
+      [ "${fqdn%%.*}" = "$leaving_name" ] && continue
+      get_node_info "$fqdn"
+      if [ "$_node_role" = master ] && [ "$_node_run_id" = "$sm_runid" ]; then
+        echo "different"
+        return 0
+      fi
+    done
+  fi
+  echo "unknown"
 }
-
-# This is magic for shellspec ut framework, do not modify!
-${__SOURCED__:+false} : || return 0
-
-# ── main ─────────────────────────────────────────────────────────────────────
-load_common_library
-
-if is_empty "${SENTINEL_COMPONENT_NAME}" || is_empty "${SENTINEL_POD_FQDN_LIST}"; then
-  if is_empty "${KB_LEAVE_MEMBER_POD_FQDN}"; then
-    echo "ERROR: no Sentinel component and KB_LEAVE_MEMBER_POD_FQDN is not set — cannot prove memberLeave is safe." >&2
-    exit 1
-  fi
-  build_data_cli "${KB_LEAVE_MEMBER_POD_FQDN}"
-  leaving_role=$("${_data_cli_cmd[@]}" INFO replication 2>/dev/null \
-                   | grep "^role:" | tr -d '\r\n' | cut -d: -f2) || true
-  echo "Leaving pod: ${KB_LEAVE_MEMBER_POD_FQDN}, role: ${leaving_role:-unknown}"
-  no_sentinel_safety_check "${leaving_role}"
-  exit $?
-fi
-
-if is_empty "${KB_LEAVE_MEMBER_POD_FQDN}"; then
-  echo "KB_LEAVE_MEMBER_POD_FQDN not set — skipping." >&2
-  exit 0
-fi
-
-master_name="${VALKEY_COMPONENT_NAME}"
-leaving_fqdn="${KB_LEAVE_MEMBER_POD_FQDN}"
-
-# Determine the role of the leaving pod
-build_data_cli "${leaving_fqdn}"
-leaving_role=$("${_data_cli_cmd[@]}" INFO replication 2>/dev/null \
-                 | grep "^role:" | tr -d '\r\n' | cut -d: -f2) || true
-
-echo "Leaving pod: ${leaving_fqdn}, role: ${leaving_role:-unknown}"
-
-# Pick the most up-to-date reachable Sentinel (highest config-epoch).
-# Using config-epoch avoids choosing an isolated/stale sentinel that has
-# fallen behind after repeated failovers — stale sentinels have no slaves
-# and will reject or silently no-op SENTINEL FAILOVER requests.
-sentinel_fqdn=""
-best_epoch=-1
-IFS=',' read -ra sentinel_fqdns <<< "${SENTINEL_POD_FQDN_LIST}"
-for s in "${sentinel_fqdns[@]}"; do
-  build_sentinel_cli "${s}"
-  if "${_sentinel_cli_cmd[@]}" PING 2>/dev/null | grep -q "PONG"; then
-    epoch=$("${_sentinel_cli_cmd[@]}" SENTINEL masters 2>/dev/null \
-              | awk '/^config-epoch$/{getline; gsub(/\r/,""); print; exit}')
-    epoch="${epoch:-0}"
-    if [ "${epoch}" -gt "${best_epoch}" ]; then
-      best_epoch="${epoch}"
-      sentinel_fqdn="${s}"
-    fi
-  fi
-done
-
-if is_empty "${sentinel_fqdn}"; then
-  no_sentinel_safety_check "${leaving_role}"
-  exit $?
-fi
-
-echo "Using sentinel ${sentinel_fqdn} (config-epoch=${best_epoch})"
-build_sentinel_cli "${sentinel_fqdn}"
-s_cli=("${_sentinel_cli_cmd[@]}")
-
-# Resolve the leaving pod's IP once for all comparisons below.
-leaving_ip=$(getent hosts "${leaving_fqdn}" 2>/dev/null | awk '{print $1}' | head -n1) || true
 
 # Policy: never call SENTINEL RESET on member leave.
 #
@@ -199,62 +189,91 @@ leaving_ip=$(getent hosts "${leaving_fqdn}" 2>/dev/null | awk '{print $1}' | hea
 #   - Call RESET (previous behaviour): roughly 17 percent chance of stuck
 #     slave bound to deleted master via stale sentinel answer (real
 #     functional break observed in 12h smoke run R6).
-#
-# Behaviour for each leave path:
-#   - leaving_role == "master" AND sentinel still points at leaving pod:
-#       call FAILOVER, wait for new master to be confirmed, then return.
-#       Sentinel itself transitions the demoted master to s_down via
-#       down-after-milliseconds.
-#   - leaving_role == "master" AND sentinel already moved on (fast-path):
-#       skip FAILOVER. KubeBlocks removes the pod next; sentinel naturally
-#       marks it s_down and excludes it from decisions.
-#   - leaving_role == "slave" (non-master):
-#       no sentinel action needed. Sentinel self-cleans once the pod is gone.
-
-if [ "${leaving_role}" = "master" ]; then
-  # Double-check sentinel's current opinion before issuing FAILOVER.
-  # KubeBlocks calls switchover before memberLeave; if the chosen sentinel
-  # already reports a different master the failover is done — skip FAILOVER
-  # (sentinel auto-cleans when the pod actually goes away).
-  sentinel_state=$(sentinel_master_state)
-  if [ "${sentinel_state}" = "leaving" ]; then
-    echo "Leaving pod is the primary per sentinel — triggering SENTINEL FAILOVER first..."
-    # valkey-cli exits 0 even for protocol errors; capture output and log it.
-    failover_out=$("${s_cli[@]}" SENTINEL FAILOVER "${master_name}" 2>&1) || true
-    echo "SENTINEL FAILOVER response: ${failover_out}"
-    case "${failover_out}" in
-      *"ERR"*|*"error"*|*"BUSY"*)
-        echo "ERROR: SENTINEL FAILOVER rejected — ${failover_out}" >&2
-        exit 1 ;;
-    esac
-    # Wait up to 30 s for a new primary to emerge
-    failover_done=false
-    for _ in $(seq 1 10); do
-      sleep_when_ut_mode_false 3
-      new_master=$("${s_cli[@]}" SENTINEL get-master-addr-by-name "${master_name}" 2>/dev/null \
-                     | head -n1 | tr -d '\r\n') || true
-      # Accept the failover as complete when Sentinel reports a master that is
-      # neither the leaving pod's IP nor its pod name/FQDN fragment.
-      # Append "." so "valkey-1." does not match "valkey-10.headless...".
-      if ! is_empty "${new_master}" && \
-         [ "${new_master}" != "(nil)" ] && \
-         ! contains "${new_master}" "${KB_LEAVE_MEMBER_POD_NAME}." && \
-         { is_empty "${leaving_ip}" || [ "${new_master}" != "${leaving_ip}" ]; }; then
-        echo "New primary elected: ${new_master}"
-        failover_done=true
-        break
-      fi
-    done
-    if [ "${failover_done}" = "false" ]; then
-      echo "ERROR: failover still in progress after 30s — refusing memberLeave success while the leaving pod is still master." >&2
-      exit 1
-    fi
-  elif [ "${sentinel_state}" = "different" ]; then
-    echo "Sentinel already reports a different master — skipping SENTINEL FAILOVER. Sentinel will self-clean when the pod is deleted by KubeBlocks."
-  else
-    echo "ERROR: Sentinel returned no concrete master for ${master_name}; refusing memberLeave success while leaving pod is locally master." >&2
-    exit 1
+member_leave_main() {
+  local leaving_fqdn="${KB_LEAVE_MEMBER_POD_FQDN}"
+  if [ -z "$leaving_fqdn" ]; then
+    echo "ERROR: KB_LEAVE_MEMBER_POD_FQDN is not set." >&2
+    return 1
   fi
-fi
 
-echo "Member leave handling complete."
+  local leaving_name="${KB_LEAVE_MEMBER_POD_NAME:-${leaving_fqdn%%.*}}"
+  get_node_info "$leaving_fqdn"
+  local leaving_role="$_node_role" leaving_run_id="$_node_run_id"
+  echo "Leaving pod: $leaving_fqdn, role: ${leaving_role:-unknown}"
+
+  if [ -z "${SENTINEL_COMPONENT_NAME}" ]; then
+    no_sentinel_safety_check "$leaving_role" || return 1
+    return 0
+  fi
+  # Even if all Sentinels are down, a confirmed replica is safe to remove.
+  [ "$leaving_role" = slave ] && return 0
+
+  # Pick the reachable Sentinel with the highest config-epoch. A stale
+  # Sentinel may have no replicas and reject or ignore a failover request.
+  local sentinel_fqdn="" best_epoch=-1 s epoch
+  local sentinel_fqdns=()
+  IFS=',' read -ra sentinel_fqdns <<< "${SENTINEL_POD_FQDN_LIST}"
+  for s in "${sentinel_fqdns[@]}"; do
+    [ -z "$s" ] && continue
+    build_sentinel_cli "$s"
+    if "${_sentinel_cli_cmd[@]}" PING 2>/dev/null | grep -q "PONG"; then
+      epoch=$("${_sentinel_cli_cmd[@]}" SENTINEL masters 2>/dev/null \
+              | tr -d '\r' | awk '/^config-epoch$/ {if (getline > 0) print; exit}') || epoch=""
+      epoch="${epoch:-0}"
+      if [ "$epoch" -gt "$best_epoch" ]; then
+        best_epoch="$epoch"
+        sentinel_fqdn="$s"
+      fi
+    fi
+  done
+  if [ -z "$sentinel_fqdn" ]; then
+    echo "ERROR: no reachable Sentinel and the leaving pod is not a confirmed replica." >&2
+    return 1
+  fi
+
+  echo "Using sentinel $sentinel_fqdn (config-epoch=$best_epoch)"
+  build_sentinel_cli "$sentinel_fqdn"
+  local s_cli=("${_sentinel_cli_cmd[@]}")
+  local master_name="${VALKEY_COMPONENT_NAME}" leaving_ip
+  leaving_ip=$(getent hosts "$leaving_fqdn" 2>/dev/null | awk 'NR == 1 {print $1}') || leaving_ip=""
+
+  # Switchover or an earlier execution may already have moved the primary.
+  case "$(sentinel_master_state)" in
+    different)
+      echo "Verified a different primary. Skipping failover."
+      return 0 ;;
+    leaving)
+      echo "Sentinel still points to the leaving pod. Triggering SENTINEL FAILOVER." ;;
+    *)
+      echo "ERROR: cannot verify the primary reported by Sentinel for $master_name." >&2
+      return 1 ;;
+  esac
+
+  local failover_out attempt
+  if ! failover_out=$("${s_cli[@]}" SENTINEL FAILOVER "$master_name" 2>&1); then
+    echo "ERROR: SENTINEL FAILOVER command failed." >&2
+    return 1
+  fi
+  # valkey-cli may exit successfully for protocol errors.
+  case "$failover_out" in
+    *ERR*|*error*|*BUSY*)
+      echo "ERROR: SENTINEL FAILOVER rejected — $failover_out" >&2
+      return 1 ;;
+  esac
+
+  for ((attempt = 0; attempt < 10; attempt++)); do
+    sleep_when_ut_mode_false 3
+    if [ "$(sentinel_master_state)" = different ]; then
+      echo "New primary verified."
+      return 0
+    fi
+  done
+  echo "ERROR: could not confirm a new primary after 30s." >&2
+  return 1
+}
+
+# This is magic for shellspec ut framework, do not modify!
+${__SOURCED__:+false} : || return 0
+
+load_common_library
+member_leave_main
