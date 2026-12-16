@@ -722,6 +722,24 @@ find_healthy_anchor() {
   return 1
 }
 
+# Bootstrap can finish between the local fresh probes and anchor discovery.
+# Compare only the ID column of that later snapshot before writing anything.
+current_shard_absent_from_anchor() {
+  local anchor_pod="${g_anchor_host%%.*}" pod id
+  local -A local_ids=() view
+  [[ -n "$anchor_pod" && -n "${g_probe_nodes[$anchor_pod]}" ]] || return 1
+  while read -r pod _; do
+    read_node_view "${g_probe_line[$pod]}" view
+    [[ ${view[id]} =~ ^[[:xdigit:]]{40}$ ]] || return 1
+    local_ids[${view[id]}]=1
+  done <<< "$cur_endpoints"
+  while read -r id _; do
+    [[ -n "$id" ]] || continue
+    [[ -z "${local_ids[$id]}" ]] || return 1
+  done <<< "${g_probe_nodes[$anchor_pod]}"
+  return 0
+}
+
 slot_target_and_tol() {
   [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 1
   local target=$((16384 / $1)) tol
@@ -810,6 +828,10 @@ resolve_pod_announce_endpoint() {
       fi
     done
     [[ -n "$advertised" ]] || return 1
+  elif [[ -n "$advertised" ]]; then
+    # Current-shard ports are indexed by ordinal only, which repeats across shards.
+    component=${CURRENT_SHARD_COMPONENT_NAME:-$CLUSTER_NAME-$CURRENT_SHARD_COMPONENT_SHORT_NAME}
+    [[ ${pod%-*} == "$component" ]] || return 1
   fi
   if [[ -n "$advertised" ]]; then
     svc_port=$(parse_advertised_svc_and_port "$pod" "$advertised" true) || return 1
@@ -938,10 +960,21 @@ inspect_current_shard() {
 
 confirm_shard_replica() {
   local host="$1" port="$2" master_id="$3" attempt line
+  local deadline=$((SECONDS + 10)) remaining probe_timeout="${probe_timeout:-5}"
   local -A v
+  # Keep an iteration limit too: unit tests skip the sleep.
   for attempt in {1..10}; do
+    (( SECONDS + 1 < deadline )) || return 1
     sleep_when_ut_mode_false 1
+    # Reserve a second for the whole-second clock, then split the rest
+    # between INFO and NODES. A zero timeout would disable the limit.
+    remaining=$((deadline - SECONDS - 1))
+    (( remaining >= 2 )) || return 1
+    if (( probe_timeout <= 0 || 2 * probe_timeout > remaining )); then
+      probe_timeout=$((remaining / 2))
+    fi
     if line=$(probe_cluster_node "$host" "$port"); then
+      (( SECONDS < deadline )) || return 1
       read_node_view "$line" v
       if [[ ${v[role]} == slave && ${v[master]} == "$master_id" &&
             $(classify_node_view "$line") == healthy ]]; then

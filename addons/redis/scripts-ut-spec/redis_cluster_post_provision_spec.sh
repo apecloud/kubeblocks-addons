@@ -44,6 +44,7 @@ Describe "Redis Cluster postProvision"
     acl_result=0 write_result=0 check_result=stable after_check=stable
     post_view="" confirm_replica=true
     unset REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD ALL_SHARDS_ADVERTISED_PORT CURRENT_SHARD_ADVERTISED_PORT
+    unset ALL_SHARDS_LB_ADVERTISED_PORT CURRENT_SHARD_LB_ADVERTISED_PORT
     unset ALL_SHARDS_LB_ADVERTISED_HOST REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT REDIS_CLUSTER_HOST_NETWORK_PORT
   }
   Before 'setup_cluster'
@@ -292,7 +293,28 @@ $old_id host master - 0 0 1 connected 5000-10460"
     The contents of file "$calls" should be blank
   End
 
+  It "Redis $2 waits without writes if concurrent bootstrap already included our primary"
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=7m8 CURRENT_SHARD_COMPONENT_NAME=r-7m8
+    CURRENT_SHARD_POD_FQDN_LIST=r-7m8-0.svc,r-7m8-1.svc
+    views[r-2pk-0]="master 5461"
+    members="$old_id"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=2 action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 checks all local IDs even when only the second pod is visible to the anchor"
+    views[r-7m8-1]="master 5461"
+    members="$sid"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=2 action=wait"
+    The contents of file "$calls" should be blank
+  End
+
   It "Redis $2 joins through the second remote pod, even for the lexically first shard"
+    members="$old_id"
     views[r-7m8-1]="master 5461"
     expected=acl
     if [[ $1 == 6 ]]; then expected+=$'\nforget 10.0.0.4 30001'; fi
@@ -323,6 +345,7 @@ $old_id host master - 0 0 1 connected 5000-10460"
   End
 
   It "Redis $2 contains ACL exit and does not join or forget on failure"
+    members="$old_id"
     acl_result="exit"
     views[r-hs4-1]="master 5461"
     When call run_round "$1"
@@ -332,6 +355,7 @@ $old_id host master - 0 0 1 connected 5000-10460"
   End
 
   It "Redis $2 defers a failed add-node without attaching a replica"
+    members="$old_id"
     write_result=1
     views[r-7m8-0]="master 5461"
     When call run_round "$1"
@@ -451,6 +475,36 @@ $old_id host master - 0 0 1 connected 5000-10460"
     The status should eq 1
     The output should include "action=wait"
     The contents of file "$calls" should eq "attach $4:6379 10.0.0.1:30001 $mid"
+  End
+
+  It "Redis $2 shares the remaining confirmation time between INFO and NODES after a slow poll"
+    slow_confirmation() {
+      load_manage "$1"
+      views[r-2pk-1]="pending $mid"
+      # Model six seconds elapsed between polls without sleeping in the suite.
+      sleep_when_ut_mode_false() { SECONDS=$((SECONDS + 6)); }
+      timeout() {
+        echo "${*: -1} $1" >> "$calls"
+        shift
+        "$@"
+      }
+      confirm_shard_replica r-2pk-1.svc 6379 "$mid"
+    }
+    When call slow_confirmation "$1"
+    The status should eq 1
+    The contents of file "$calls" should eq $'info 1\nnodes 1'
+  End
+
+  It "Redis $2 never starts another probe once the ten-second replica deadline expires"
+    expired_confirmation() {
+      load_manage "$1"
+      views[r-2pk-1]="slave $mid"
+      sleep_when_ut_mode_false() { SECONDS=$((SECONDS + 10)); }
+      confirm_shard_replica r-2pk-1.svc 6379 "$mid"
+    }
+    When call expired_confirmation "$1"
+    The status should eq 1
+    The contents of file "$reads" should be blank
   End
 
   It "Redis $2 stops on failed replica add-node"
@@ -642,7 +696,23 @@ $old_id host master - 0 0 1 connected 3209-6484"
     The contents of file "$calls" should eq "reshard 10.0.0.1:30001 $mid 1024 $old_id"
   End
 
+  It "Redis $2 keeps waiting on the next round if a remote slot is still open at L"
+    five_shards
+    views[r-2pk-0]="master 2185" post_view="master 3209" after_check=open
+    retry_after_reshard() {
+      load_manage "$1"
+      initialize_or_scale_out_redis_cluster 2>&1 && return 2
+      initialize_or_scale_out_redis_cluster 2>&1
+    }
+    When call retry_after_reshard "$1"
+    The status should eq 1
+    The output should include "unstable_after_reshard"
+    The output should not include "action=done"
+    The contents of file "$calls" should eq "reshard 10.0.0.1:30001 $mid 1024 $old_id"
+  End
+
   It "Redis $2 waits on a missing NodePort announce IP before syncing ACL"
+    members="$old_id"
     views[r-hs4-0]="master 5461"
     ALL_SHARDS_ADVERTISED_PORT="2pk@svc-0:31000,svc-1:31001"
     ips[r-2pk-0]=""
@@ -657,6 +727,29 @@ $old_id host master - 0 0 1 connected 3209-6484"
     When call endpoint "$1" r-7m8-1.svc
     The status should eq 0
     The output should eq "10.0.0.4:31001"
+  End
+
+  It "Redis $2 waits instead of creating remote primaries with this shard's NodePort"
+    CURRENT_SHARD_ADVERTISED_PORT="r-2pk-svc-0:31000,r-2pk-svc-1:31001"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=3 action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 rejects a remote pod when only the local LoadBalancer mapping is available"
+    CURRENT_SHARD_LB_ADVERTISED_PORT="r-2pk-lb-0:31000"
+    ALL_SHARDS_LB_ADVERTISED_HOST="2pk@r-2pk-lb-0:lb.example.net"
+    When call endpoint "$1" r-7m8-0.svc
+    The status should eq 1
+    The output should be blank
+  End
+
+  It "Redis $2 still resolves a local pod from the current shard's advertised ports"
+    CURRENT_SHARD_ADVERTISED_PORT="r-2pk-svc-0:31000,r-2pk-svc-1:31001"
+    When call endpoint "$1" r-2pk-1.svc
+    The status should eq 0
+    The output should eq "10.0.0.2:31001"
   End
 
   It "Redis $2 refuses to create with a missing advertised shard"

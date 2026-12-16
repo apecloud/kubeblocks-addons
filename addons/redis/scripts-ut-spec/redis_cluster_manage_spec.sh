@@ -189,6 +189,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
     End
 
     It "supports the current shard advertised port when the combined list is missing"
+      CURRENT_SHARD_COMPONENT_NAME=r-shard-a
       CURRENT_SHARD_ADVERTISED_PORT="r-shard-a-0:30001,r-shard-a-1:30002"
       redis_config_get() { echo "cluster-announce-ip"; echo "10.0.0.2"; }
       When call get_pod_announce_endpoint r-shard-a-1.svc

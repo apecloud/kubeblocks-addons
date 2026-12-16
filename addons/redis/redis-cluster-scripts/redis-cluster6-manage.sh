@@ -332,6 +332,10 @@ join_redis_cluster_as_new_shard() {
     cluster_decision 2 wait local_pods_or_anchor_not_ready
     return 1
   fi
+  if ! current_shard_absent_from_anchor; then
+    cluster_decision 2 wait anchor_already_knows_shard
+    return 1
+  fi
   read -r pod fqdn port <<< "$cur_endpoints"
   if ! address=$(get_pod_announce_endpoint "$fqdn"); then
     cluster_decision 2 wait missing_primary_address
@@ -526,6 +530,10 @@ initialize_or_scale_out_redis_cluster() {
     if (( cur_master_slots < threshold )); then
       scale_out_redis_cluster_shard || return 1
       return 0
+    fi
+    if ! cluster_check_stable "$cur_master_view_host" "$cur_master_view_port"; then
+      cluster_decision 1 wait unstable_cluster >&2
+      return 1
     fi
     cluster_decision 1 "done" shard_ready
     return 0
