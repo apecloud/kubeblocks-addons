@@ -63,7 +63,6 @@ spec:
     - name: primary
       updatePriority: 2
       participatesInQuorum: false
-      isExclusive: true
     - name: secondary
       updatePriority: 1
       participatesInQuorum: false
@@ -441,6 +440,7 @@ spec:
           - redis
           - getrole
     postProvision:
+      timeoutSeconds: 60
       exec:
         container: falkordb-cluster
         command:
