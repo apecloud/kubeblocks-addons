@@ -8,11 +8,23 @@ function server_is_ok() {
 	return $?
 }
 
+function ch_ident() {
+	local value=${1//\\/\\\\}
+	value=${value//\`/\\\`}
+	printf "\`%s\`" "$value"
+}
+
+function ch_literal() {
+	local value=${1//\\/\\\\}
+	value=${value//\'/\\\'}
+	printf "'%s'" "$value"
+}
+
 function create_databases() {
 	pod_fqdn="$1"
 	echo "Creating databases..."
 	ch_query "$pod_fqdn" "select name from system.databases WHERE name NOT IN ('system', 'INFORMATION_SCHEMA','information_schema')" | while read -r db; do
-		create_query=$(ch_query "$pod_fqdn" "SHOW CREATE DATABASE ${db} FORMAT TabSeparatedRaw")
+		create_query=$(ch_query "$pod_fqdn" "SHOW CREATE DATABASE $(ch_ident "$db") FORMAT TabSeparatedRaw")
 		echo "create database sql: $create_query"
 		ch_query "${KB_JOIN_MEMBER_POD_FQDN}" "$create_query;"
 	done
@@ -29,9 +41,9 @@ function create_tables() {
 			echo "Skip inner table: $table"
 			continue
 		fi
-		query=$(ch_query "$pod_fqdn" "SHOW CREATE TABLE ${database}.${table} FORMAT TabSeparatedRaw")
+		query=$(ch_query "$pod_fqdn" "SHOW CREATE TABLE $(ch_ident "$database").$(ch_ident "$table") FORMAT TabSeparatedRaw")
 		if [[ "$query" == *"CREATE MATERIALIZED VIEW"* ]]; then
-			inner_uuid=$(ch_query "$pod_fqdn" "SELECT uuid FROM system.tables WHERE database = '${database}' AND name = '.inner_id.${uuid}'")
+			inner_uuid=$(ch_query "$pod_fqdn" "SELECT uuid FROM system.tables WHERE database = $(ch_literal "$database") AND name = $(ch_literal ".inner_id.$uuid")")
 			query=$(echo "$query" | sed "s/MATERIALIZED VIEW ${database}.${table}/MATERIALIZED VIEW ${database}.${table} UUID '${uuid}' TO INNER UUID '${inner_uuid}'/")
 		elif [[ "$query" == *"CREATE LIVE VIEW"* ]]; then
 			query="SET allow_experimental_live_view = 1;${query};"
@@ -48,7 +60,7 @@ function create_tables() {
 		ch_query "${KB_JOIN_MEMBER_POD_FQDN}" "$query;"
 		if [[ $? -eq 253 ]]; then
 			echo "Replicas already exists, will drop the replica"
-			ch_query "$pod_fqdn" "SYSTEM DROP REPLICA '${KB_JOIN_MEMBER_POD_NAME}' FROM TABLE ${database}.${table}"
+			ch_query "$pod_fqdn" "SYSTEM DROP REPLICA $(ch_literal "$KB_JOIN_MEMBER_POD_NAME") FROM TABLE $(ch_ident "$database").$(ch_ident "$table")"
 			ch_query "${KB_JOIN_MEMBER_POD_FQDN}" "$query;"
 		fi
 	done
