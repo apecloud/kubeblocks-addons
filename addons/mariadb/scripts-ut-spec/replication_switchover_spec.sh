@@ -6,7 +6,7 @@
 Describe "replication-switchover.sh"
   chart_alpha_at_least_26() {
     chart_file="$1"
-    chart_version=$(awk '$1 == "version:" { print $2; exit }' "${chart_file}") || return 1
+    chart_version=$(awk '/^version:[[:space:]]/ { print $2; exit }' "${chart_file}") || return 1
     case "${chart_version}" in
       1.2.0-alpha.*) ;;
       *) return 1 ;;

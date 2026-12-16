@@ -80,7 +80,7 @@ Describe "alpha.72 v1 replication user path convergence (static gates)"
   MEMBER_JOIN="${ADDON_ROOT}/scripts/replication-member-join.sh"
 
   chart_alpha_at_least_26() {
-    chart_version=$(awk '$1 == "version:" { print $2; exit }' "${CHART_YAML}") || return 1
+    chart_version=$(awk '/^version:[[:space:]]/ { print $2; exit }' "${CHART_YAML}") || return 1
     case "${chart_version}" in
       1.2.0-alpha.*) ;;
       *) return 1 ;;

@@ -49,7 +49,7 @@ Describe "alpha.86 reconfigureAction.persisted semisync gates"
 
     It "uses the $1 chart version for all three topologies"
       chart="${ADDON_ROOT}"
-      version=$(awk '$1 == "version:" { print $2; exit }' "${CHART}")
+      version=$(awk '/^version:[[:space:]]/ { print $2; exit }' "${CHART}")
       if [ "$1" = "repackaged" ]; then
         version="${version}-test"
         helm package "${chart}" --version "${version}" --destination "${SHELLSPEC_TMPBASE}" >/dev/null
@@ -732,11 +732,10 @@ mariadb-replication-merged-${version}"
     #   log_error_verbosity -> `unknown variable`, mariadbd exits rc=7 (MySQL-only)
     #   secure_timestamp     -> `ERROR 1238 ... read only variable` (static, not dynamic)
     param_section() {
-      # Prints the section header (staticParameters/dynamicParameters) that a
-      # given list entry falls under, or empty if the entry is absent.
+      # Print all matching section headers so duplicate classifications are visible.
       awk -v want="$1" '
         /^[A-Za-z].*:[[:space:]]*$/ { section = $1; sub(/:$/, "", section) }
-        $0 ~ "^[[:space:]]*-[[:space:]]*" want "[[:space:]]*$" { print section; exit }
+        $0 ~ "^[[:space:]]*-[[:space:]]*" want "[[:space:]]*$" { print section }
       ' "${EFFECT_SCOPE}"
     }
 
@@ -783,7 +782,7 @@ mariadb-replication-merged-${version}"
 
     It "does not list secure_timestamp under dynamicParameters"
       When call param_section "secure_timestamp"
-      The output should not equal "dynamicParameters"
+      The output should not include "dynamicParameters"
     End
   End
 End
