@@ -8,6 +8,18 @@ function server_is_ok() {
 	return $?
 }
 
+function ch_ident() {
+	local value=${1//\\/\\\\}
+	value=${value//\`/\\\`}
+	printf "\`%s\`" "$value"
+}
+
+function ch_literal() {
+	local value=${1//\\/\\\\}
+	value=${value//\'/\\\'}
+	printf "'%s'" "$value"
+}
+
 function ch_count() {
 	local count
 	count=$(ch_query "$1" "$2") || return 1
@@ -18,7 +30,7 @@ function ch_count() {
 # Existence checks return 0 for present, 1 for absent and 2 for unknown.
 function target_database_exists() {
 	local count
-	count=$(ch_count "$KB_JOIN_MEMBER_POD_FQDN" "SELECT count() FROM system.databases WHERE name='$1'") || return 2
+	count=$(ch_count "$KB_JOIN_MEMBER_POD_FQDN" "SELECT count() FROM system.databases WHERE name=$(ch_literal "$1")") || return 2
 	case "$count" in
 		1) return 0 ;;
 		0) return 1 ;;
@@ -28,7 +40,7 @@ function target_database_exists() {
 
 function target_table_exists() {
 	local count
-	count=$(ch_count "$KB_JOIN_MEMBER_POD_FQDN" "SELECT count() FROM system.tables WHERE database='$1' AND name='$2'") || return 2
+	count=$(ch_count "$KB_JOIN_MEMBER_POD_FQDN" "SELECT count() FROM system.tables WHERE database=$(ch_literal "$1") AND name=$(ch_literal "$2")") || return 2
 	case "$count" in
 		1) return 0 ;;
 		0) return 1 ;;
@@ -44,7 +56,7 @@ function ensure_database() {
 		return 1
 	fi
 
-	query=$(ch_query "$donor" "SHOW CREATE DATABASE ${db} FORMAT TabSeparatedRaw") || return 1
+	query=$(ch_query "$donor" "SHOW CREATE DATABASE $(ch_ident "$db") FORMAT TabSeparatedRaw") || return 1
 	# A concurrent join or a lost reply can leave the database present despite an error.
 	ch_query "$KB_JOIN_MEMBER_POD_FQDN" "$query;" || :
 	target_database_exists "$db" || return 1
@@ -52,9 +64,9 @@ function ensure_database() {
 
 function build_table_query() {
 	local pod_fqdn="$1" database="$2" table="$3" uuid="$4" query inner_uuid
-	query=$(ch_query "$pod_fqdn" "SHOW CREATE TABLE ${database}.${table} FORMAT TabSeparatedRaw") || return 1
+	query=$(ch_query "$pod_fqdn" "SHOW CREATE TABLE $(ch_ident "$database").$(ch_ident "$table") FORMAT TabSeparatedRaw") || return 1
 	if [[ "$query" == *"CREATE MATERIALIZED VIEW"* ]]; then
-		inner_uuid=$(ch_query "$pod_fqdn" "SELECT uuid FROM system.tables WHERE database = '${database}' AND name = '.inner_id.${uuid}'") || return 1
+		inner_uuid=$(ch_query "$pod_fqdn" "SELECT uuid FROM system.tables WHERE database = $(ch_literal "$database") AND name = $(ch_literal ".inner_id.$uuid")") || return 1
 		query=$(echo "$query" | sed "s/MATERIALIZED VIEW ${database}.${table}/MATERIALIZED VIEW ${database}.${table} UUID '${uuid}' TO INNER UUID '${inner_uuid}'/")
 	elif [[ "$query" == *"CREATE LIVE VIEW"* ]]; then
 		query="SET allow_experimental_live_view = 1;${query};"
@@ -73,7 +85,7 @@ function build_table_query() {
 function drop_stale_replica() {
 	local donor="$1" db="$2" table="$3" uuid="$4"
 	local row replica_table zk_path active
-	row=$(ch_query "$donor" "SELECT table, zookeeper_path FROM system.replicas WHERE database='$db' AND table IN ('$table','.inner_id.$uuid')") || return 1
+	row=$(ch_query "$donor" "SELECT table, zookeeper_path FROM system.replicas WHERE database=$(ch_literal "$db") AND table IN ($(ch_literal "$table"),$(ch_literal ".inner_id.$uuid"))") || return 1
 	if [[ -z "$row" || "$row" == *$'\n'* ]]; then
 		echo "ERROR: expected exactly one replica path for $db.$table" >&2
 		return 1
@@ -84,12 +96,12 @@ function drop_stale_replica() {
 		return 1
 	fi
 
-	active=$(ch_count "$donor" "SELECT count() FROM system.zookeeper WHERE path='$zk_path/replicas/$KB_JOIN_MEMBER_POD_NAME' AND name='is_active'") || return 1
+	active=$(ch_count "$donor" "SELECT count() FROM system.zookeeper WHERE path=$(ch_literal "$zk_path/replicas/$KB_JOIN_MEMBER_POD_NAME") AND name='is_active'") || return 1
 	if [[ "$active" != 0 ]]; then
 		echo "ERROR: replica $KB_JOIN_MEMBER_POD_NAME is active for $db.$replica_table" >&2
 		return 1
 	fi
-	ch_query "$donor" "SYSTEM DROP REPLICA '$KB_JOIN_MEMBER_POD_NAME' FROM TABLE \`$db\`.\`$replica_table\`" || return 1
+	ch_query "$donor" "SYSTEM DROP REPLICA $(ch_literal "$KB_JOIN_MEMBER_POD_NAME") FROM TABLE $(ch_ident "$db").$(ch_ident "$replica_table")" || return 1
 }
 
 function ensure_table() {

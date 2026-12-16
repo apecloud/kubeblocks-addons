@@ -16,8 +16,10 @@ Describe 'ClickHouse server memberJoin'
     fail_sql=''
     list_db="select name from system.databases WHERE name NOT IN ('system', 'INFORMATION_SCHEMA','information_schema')"
     list_tables="SELECT database,name, uuid FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA','information_schema') order by dependencies_table desc"
-    show_db='SHOW CREATE DATABASE db1 FORMAT TabSeparatedRaw'
-    show_table='SHOW CREATE TABLE db1.events FORMAT TabSeparatedRaw'
+    show_db="SHOW CREATE DATABASE \`db1\` FORMAT TabSeparatedRaw"
+    show_table="SHOW CREATE TABLE \`db1\`.\`events\` FORMAT TabSeparatedRaw"
+    db_ddl='CREATE DATABASE db1'
+    table_ddl="CREATE TABLE db1.events ENGINE=ReplicatedMergeTree('/tables/{uuid}', '{replica}')"
     inner_sql="SELECT uuid FROM system.tables WHERE database = 'db1' AND name = '.inner_id.mv-id'"
     check_db="SELECT count() FROM system.databases WHERE name='db1'"
     check_table="SELECT count() FROM system.tables WHERE database='db1' AND name='events'"
@@ -49,9 +51,9 @@ Describe 'ClickHouse server memberJoin'
       "$target show databases"|"$peer show databases") echo default ;;
       "$peer $list_db") printf 'default\n\ndb1\n' ;;
       "$peer $list_tables") printf 'db1\tevents\ttable-id\n\ndb1\t.inner_id.mv-id\tinner-id\ndb1\tmv\tmv-id\n' ;;
-      "$peer $show_db") echo 'CREATE DATABASE db1' ;;
-      "$peer $show_table") echo "CREATE TABLE db1.events ENGINE=ReplicatedMergeTree('/tables/{uuid}', '{replica}')" ;;
-      "$peer SHOW CREATE TABLE db1.mv FORMAT TabSeparatedRaw") echo 'CREATE MATERIALIZED VIEW db1.mv AS SELECT * FROM db1.events' ;;
+      "$peer $show_db") printf '%s\n' "$db_ddl" ;;
+      "$peer $show_table") printf '%s\n' "$table_ddl" ;;
+      "$peer SHOW CREATE TABLE \`db1\`.\`mv\` FORMAT TabSeparatedRaw") echo 'CREATE MATERIALIZED VIEW db1.mv AS SELECT * FROM db1.events' ;;
       "$peer $inner_sql") echo inner-id ;;
       "$target SELECT count() FROM system.databases WHERE name='default'") echo 1 ;;
       "$target $check_db") echo "$db_count" ;;
@@ -59,7 +61,7 @@ Describe 'ClickHouse server memberJoin'
         [[ "$table_count" != error ]] || return 1
         echo "$table_count" ;;
       "$target SELECT count() FROM system.tables WHERE database='db1' AND name='mv'") echo "$mv_count" ;;
-      "$target CREATE DATABASE db1;") db_count=$db_after; return "$db_rc" ;;
+      "$target $db_ddl;") db_count=$db_after; return "$db_rc" ;;
       "$target $create_table"|"$target $create_mv")
         attempts=$((attempts + 1))
         if [[ $attempts -gt 1 && $create_rc -eq 253 ]]; then
@@ -74,7 +76,7 @@ Describe 'ClickHouse server memberJoin'
         return "$create_rc"
         ;;
       "$peer $locate"|"$peer SELECT table, zookeeper_path FROM system.replicas WHERE database='db1' AND table IN ('mv','.inner_id.mv-id')")
-        echo "$replica_rows" ;;
+        printf '%s\n' "$replica_rows" ;;
       "$peer $active_sql") echo "$active_count" ;;
       "$peer $drop_sql"|"$peer SYSTEM DROP REPLICA 'ch-shard-0-1' FROM TABLE \`db1\`.\`.inner_id.mv-id\`") return "$drop_rc" ;;
       *) return 1 ;;
@@ -89,7 +91,81 @@ Describe 'ClickHouse server memberJoin'
     The contents of file "$calls" should include "$target CREATE DATABASE db1;"
     The contents of file "$calls" should include "$target $create_table"
     The contents of file "$calls" should include "$target $create_mv"
-    The contents of file "$calls" should not include 'SHOW CREATE TABLE db1..inner'
+    The contents of file "$calls" should not include "SHOW CREATE TABLE \`db1\`.\`.inner"
+  End
+
+  It 'keeps a statement separator inside the database name'
+    db_count=0
+    check_db="SELECT count() FROM system.databases WHERE name='x; DROP DATABASE y'"
+    show_db="SHOW CREATE DATABASE \`x; DROP DATABASE y\` FORMAT TabSeparatedRaw"
+    db_ddl="CREATE DATABASE \`x; DROP DATABASE y\`"
+    When call ensure_database "$peer" 'x; DROP DATABASE y'
+    The status should be success
+    The contents of file "$calls" should equal "$target $check_db
+$peer $show_db
+$target $db_ddl;
+$target $check_db"
+  End
+
+  Context 'names containing spaces, quotes, semicolons and backslashes'
+    quoted_names() {
+      db_name="my db;\`'\\end"
+      table_name="order details;\`'\\end"
+      db_ident="\`my db;\\\`'\\\\end\`"
+      table_ident="\`order details;\\\`'\\\\end\`"
+      db_literal="'my db;\`\\'\\\\end'"
+      table_literal="'order details;\`\\'\\\\end'"
+      show_table="SHOW CREATE TABLE $db_ident.$table_ident FORMAT TabSeparatedRaw"
+    }
+    BeforeEach quoted_names
+
+    It 'quotes the database as a literal for both checks and an identifier for SHOW CREATE'
+      db_count=0
+      check_db="SELECT count() FROM system.databases WHERE name=$db_literal"
+      show_db="SHOW CREATE DATABASE $db_ident FORMAT TabSeparatedRaw"
+      db_ddl="CREATE DATABASE $db_ident"
+      When call ensure_database "$peer" "$db_name"
+      The status should be success
+      The contents of file "$calls" should equal "$target $check_db
+$peer $show_db
+$target $db_ddl;
+$target $check_db"
+    End
+
+    It 'quotes database and table separately for checks and SHOW CREATE'
+      check_table="SELECT count() FROM system.tables WHERE database=$db_literal AND name=$table_literal"
+      table_ddl="CREATE TABLE $db_ident.$table_ident (id UInt64) ENGINE=Memory"
+      create_table="$table_ddl;"
+      When call ensure_table "$peer" "$db_name" "$table_name" table-id
+      The status should be success
+      The contents of file "$calls" should equal "$target $check_table
+$peer $show_table
+$target $create_table
+$target $check_table"
+    End
+
+    It 'escapes the full inner table name when looking up its UUID'
+      table_ddl="CREATE MATERIALIZED VIEW $db_ident.$table_ident AS SELECT 1"
+      inner_sql="SELECT uuid FROM system.tables WHERE database = $db_literal AND name = '.inner_id.mv\\'\\\\id'"
+      When call build_table_query "$peer" "$db_name" "$table_name" "mv'\\id"
+      The status should be success
+      The output should include 'CREATE MATERIALIZED VIEW'
+      The contents of file "$calls" should equal "$peer $show_table
+$peer $inner_sql"
+    End
+
+    It 'escapes the replica lookup, full Keeper path, replica name and DROP identifiers'
+      KB_JOIN_MEMBER_POD_NAME="pod'\\one"
+      replica_rows="$table_name"$'\t''/tables/a\b'
+      locate="SELECT table, zookeeper_path FROM system.replicas WHERE database=$db_literal AND table IN ($table_literal,'.inner_id.t\\'\\\\id')"
+      active_sql="SELECT count() FROM system.zookeeper WHERE path='/tables/a\\\\b/replicas/pod\\'\\\\one' AND name='is_active'"
+      drop_sql="SYSTEM DROP REPLICA 'pod\\'\\\\one' FROM TABLE $db_ident.$table_ident"
+      When call drop_stale_replica "$peer" "$db_name" "$table_name" "t'\\id"
+      The status should be success
+      The contents of file "$calls" should equal "$peer $locate
+$peer $active_sql
+$peer $drop_sql"
+    End
   End
 
   It 'replays a complete schema without CREATE or DROP'
