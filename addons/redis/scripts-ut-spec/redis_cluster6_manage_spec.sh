@@ -26,175 +26,39 @@ Describe "Redis Cluster6 Manage Script Tests"
   }
   AfterAll 'cleanup'
 
-  Describe "scale_out_redis_cluster_shard() secondary membership detection"
-    Context "when secondary is already in the cluster (Redis 6 IP-based detection)"
-      init_current_comp_default_nodes_for_scale_out() {
-        declare -gA scale_out_shard_default_primary_node
-        scale_out_shard_default_primary_node["redis-shard-98x-0"]="10.42.0.1:6379"
-        declare -gA scale_out_shard_default_other_nodes
-        scale_out_shard_default_other_nodes["redis-shard-98x-1"]="10.42.0.2:6379"
+  Describe "Redis 5/6 announce addresses"
+    It "resolves the actual pod IP in default mode"
+      redis_config_get() {
+        [[ $1 == redis-shard-a-1.svc && $2 == 6380 && $4 == "config get cluster-announce-ip" ]] || return 1
+        printf 'cluster-announce-ip\n10.0.0.2\n'
       }
-
-      get_cluster_id() { echo "cluster_id_123"; }
-
-      check_slots_covered() {
-        if [ "$1" = "10.42.0.1:6379" ]; then return 0; else return 1; fi
-      }
-
-      check_current_shard_other_nodes_are_joined() { return 0; }
-
-      count_node_slots() { echo "16384"; }
-
-      check_node_in_cluster() {
-        local node_name="$3"
-        if [ "$node_name" = "10.42.0.2:6379" ]; then
-          return 0
-        fi
-        if [ "$node_name" = "redis-shard-98x-1" ]; then
-          echo "BUG: check_node_in_cluster received pod name instead of IP:port" >&2
-          return 1
-        fi
-        return 1
-      }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export CURRENT_SHARD_COMPONENT_NAME="redis-shard-98x"
-        export CURRENT_SHARD_POD_NAME_LIST="redis-shard-98x-0,redis-shard-98x-1"
-        export KB_CLUSTER_POD_NAME_LIST="redis-shard-98x-0,redis-shard-98x-1"
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1"
-        export KB_CLUSTER_COMPONENT_LIST="shard-98x"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset CURRENT_SHARD_COMPONENT_NAME
-        unset CURRENT_SHARD_POD_NAME_LIST
-        unset KB_CLUSTER_POD_NAME_LIST
-        unset KB_CLUSTER_POD_FQDN_LIST
-        unset KB_CLUSTER_COMPONENT_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "detects already-joined secondary by IP:port and skips re-adding"
-        When call scale_out_redis_cluster_shard
-        The status should be success
-        The output should include "Secondary node redis-shard-98x-1 already joined the cluster, skip replicating to primary"
-        The stderr should not include "BUG: check_node_in_cluster received pod name instead of IP:port"
-      End
+      SERVICE_PORT=6380
+      When call get_pod_announce_endpoint redis-shard-a-1.svc
+      The status should be success
+      The output should eq "10.0.0.2:6380"
     End
 
-    Context "when secondary is NOT in the cluster and needs to be added"
-      init_current_comp_default_nodes_for_scale_out() {
-        declare -gA scale_out_shard_default_primary_node
-        scale_out_shard_default_primary_node["redis-shard-98x-0"]="10.42.0.1:6379"
-        declare -gA scale_out_shard_default_other_nodes
-        scale_out_shard_default_other_nodes["redis-shard-98x-1"]="10.42.0.3:6379"
-      }
-
-      get_cluster_id() { echo "cluster_id_456"; }
-
-      check_slots_covered() { return 0; }
-
-      check_current_shard_other_nodes_are_joined() { return 1; }
-
-      check_node_in_cluster() { return 1; }
-
-      secondary_replicated_to_primary() {
-        if [ "$1" = "10.42.0.3:6379" ]; then
-          return 0
-        fi
-        return 1
-      }
-
-      count_node_slots() { echo "16384"; }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export CURRENT_SHARD_COMPONENT_NAME="redis-shard-98x"
-        export CURRENT_SHARD_POD_NAME_LIST="redis-shard-98x-0,redis-shard-98x-1"
-        export KB_CLUSTER_POD_NAME_LIST="redis-shard-98x-0,redis-shard-98x-1"
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1"
-        export KB_CLUSTER_COMPONENT_LIST="shard-98x"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset CURRENT_SHARD_COMPONENT_NAME
-        unset CURRENT_SHARD_POD_NAME_LIST
-        unset KB_CLUSTER_POD_NAME_LIST
-        unset KB_CLUSTER_POD_FQDN_LIST
-        unset KB_CLUSTER_COMPONENT_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "adds secondary when it is not yet in the cluster"
-        When call scale_out_redis_cluster_shard
-        The status should be success
-        The output should include "Redis cluster scale out shard secondary node redis-shard-98x-1 successfully"
-      End
+    It "rejects an unavailable announce IP"
+      redis_config_get() { return 1; }
+      When call get_pod_announce_endpoint redis-shard-a-1.svc
+      The status should eq 1
+      The output should be blank
     End
+  End
 
-    Context "regression: reverting to pod name breaks Redis 6 IP-based detection"
-      init_current_comp_default_nodes_for_scale_out() {
-        declare -gA scale_out_shard_default_primary_node
-        scale_out_shard_default_primary_node["redis-shard-98x-0"]="10.42.0.1:6379"
-        declare -gA scale_out_shard_default_other_nodes
-        scale_out_shard_default_other_nodes["redis-shard-98x-1"]="10.42.0.2:6379"
-      }
-
-      get_cluster_id() { echo "cluster_id_789"; }
-
-      check_slots_covered() {
-        if [ "$1" = "10.42.0.1:6379" ]; then return 0; else return 1; fi
-      }
-
-      check_current_shard_other_nodes_are_joined() { return 1; }
-
-      count_node_slots() { echo "16384"; }
-
-      captured_node_name=""
-      check_node_in_cluster() {
-        captured_node_name="$3"
-        if [ "$3" = "10.42.0.2:6379" ]; then
-          return 0
-        fi
-        return 1
-      }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export CURRENT_SHARD_COMPONENT_NAME="redis-shard-98x"
-        export CURRENT_SHARD_POD_NAME_LIST="redis-shard-98x-0,redis-shard-98x-1"
-        export KB_CLUSTER_POD_NAME_LIST="redis-shard-98x-0,redis-shard-98x-1"
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1"
-        export KB_CLUSTER_COMPONENT_LIST="shard-98x"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset CURRENT_SHARD_COMPONENT_NAME
-        unset CURRENT_SHARD_POD_NAME_LIST
-        unset KB_CLUSTER_POD_NAME_LIST
-        unset KB_CLUSTER_POD_FQDN_LIST
-        unset KB_CLUSTER_COMPONENT_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "passes IP:port to check_node_in_cluster even when check_current_shard_other_nodes_are_joined fails"
-        When call scale_out_redis_cluster_shard
-        The status should be success
-        The output should include "Secondary node redis-shard-98x-1 already joined the cluster, skip replicating to primary"
-      End
+  Describe "scale_in_redis_cluster_shard()"
+    It "keeps the existing Redis 6 forget and repair path during scale-in"
+      CURRENT_SHARD_COMPONENT_SHORT_NAME=shard-a
+      KB_CLUSTER_POD_FQDN_LIST=r-shard-a-0.svc,r-shard-b-0.svc
+      KB_CLUSTER_COMPONENT_LIST=shard-a,shard-b SERVICE_PORT=6379
+      forget_fail_node_when_cluster_is_ok() { echo "forget $*"; }
+      check_slots_covered() { return 1; }
+      fix_cluster_slots() { echo "fix $*"; }
+      When call scale_in_redis_cluster_shard
+      The status should eq 1
+      The output should include "forget 127.0.0.1 6379"
+      The output should include "fix r-shard-b-0.svc:6379 6379"
+      The stderr should include "defer current lifecycle action"
     End
   End
 End

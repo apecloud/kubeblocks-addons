@@ -48,17 +48,6 @@ if ! command -v timeout >/dev/null 2>&1; then
   }
 fi
 
-# usage: sleep_random_second_when_ut_mode_false <max_time> <min_time>
-sleep_random_second_when_ut_mode_false() {
-  if [ "false" == "$ut_mode" ]; then
-    local max_time="$1"
-    local min_time="$2"
-    local random_time=$((RANDOM % (max_time - min_time + 1) + min_time))
-    echo "Sleeping for $random_time seconds"
-    sleep "$random_time"
-  fi
-}
-
 ## the component names of all shard
 ## the value format of ALL_SHARDS_COMPONENT_SHORT_NAMES is like "shard-98x:shard-98x,shard-cq7:shard-cq7,shard-hy7:shard-hy7"
 ## return the component names of all shards with the format "shard-98x,shard-cq7,shard-hy7"
@@ -695,8 +684,8 @@ list_sorted_shards() {
 }
 
 get_bootstrap_leader_shard() {
-  local names
-  names=$(list_sorted_shards) || return 1
+  local names="${1:-}"
+  if [[ -z "$names" ]]; then names=$(list_sorted_shards) || return 1; fi
   echo "${names%%$'\n'*}"
 }
 
@@ -708,7 +697,7 @@ list_shard_endpoints() {
   for fqdn in "${fqdns[@]}"; do
     pod=${fqdn%%.*}
     [[ "$pod" =~ ^"$cluster-$shard-"[0-9]+$ ]] || continue
-    port=$(get_pod_service_port_by_network_mode "$pod")
+    port=$(get_pod_service_port_by_network_mode "$pod") || port=""
     printf '%s %s %s %s\n' "${pod##*-}" "$pod" "$fqdn" "$port"
   done | LC_ALL=C sort -n | cut -d' ' -f2-
 }
@@ -796,31 +785,258 @@ cluster_check_stable() {
      "$check" != *"has slots in migrating state"* ]]
 }
 
-# check if the cluster has been initialized
-check_cluster_initialized() {
-  local cluster_pod_fqdn_list="$1"
-  if is_empty "$cluster_pod_fqdn_list"; then
-    echo "Error: Required environment variable cluster_pod_fqdn_list is not set." >&2
-    return 1
+# Resolve a cluster-manager write address. Probes always use the pod's own
+# FQDN and service port, independent of how Redis advertises the node.
+resolve_pod_announce_endpoint() {
+  local fqdn="$1" default_mode="$2" pod="${1%%.*}" cluster component shard port host
+  local combined="${ALL_SHARDS_ADVERTISED_PORT:-$ALL_SHARDS_LB_ADVERTISED_PORT}"
+  local advertised="${CURRENT_SHARD_ADVERTISED_PORT:-$CURRENT_SHARD_LB_ADVERTISED_PORT}"
+  local entry svc_port service_port config rc=0
+  local -a mappings
+  [[ "$pod" =~ -[0-9]+$ ]] || return 1
+  service_port=$(get_pod_service_port_by_network_mode "$pod") || return 1
+  port=$service_port
+  if [[ -n "$combined" ]]; then
+    cluster=${CLUSTER_NAME:-${CURRENT_SHARD_COMPONENT_NAME%-"$CURRENT_SHARD_COMPONENT_SHORT_NAME"}}
+    component=${pod%-*}
+    [[ -n "$cluster" && "$component" == "$cluster-"* ]] || return 1
+    shard=${component#"$cluster-"}
+    advertised=""
+    IFS='.' read -ra mappings <<< "$combined"
+    for entry in "${mappings[@]}"; do
+      if [[ ${entry%%@*} == "$shard" ]]; then
+        advertised=${entry#*@}
+        break
+      fi
+    done
+    [[ -n "$advertised" ]] || return 1
   fi
-
-  local service_port
-  for pod_fqdn in $(echo "$cluster_pod_fqdn_list" | tr ',' ' '); do
-    pod_name=${pod_fqdn%%.*}
-    service_port=$(get_pod_service_port_by_network_mode "${pod_name}")
-    cluster_info=$(get_cluster_info_with_retry "$pod_fqdn" "$service_port")
-    status=$?
-    if [ $status -ne 0 ]; then
-      echo "Failed to get cluster info in check_cluster_initialized" >&2
-      return 1
-    fi
-    cluster_state=$(echo "$cluster_info" | awk -F: '/cluster_state/{print $2}' | tr -d '[:space:]')
-    if is_empty "$cluster_state" || equals "$cluster_state" "ok"; then
-      echo "Redis Cluster already initialized"
+  if [[ -n "$advertised" ]]; then
+    svc_port=$(parse_advertised_svc_and_port "$pod" "$advertised" true) || return 1
+    port=${svc_port##*:}
+    host=$(extract_lb_host_by_svc_name "${svc_port%:*}")
+    if [[ -n "$host" ]]; then
+      echo "$host:6379"
       return 0
     fi
+  elif [[ "$default_mode" == fqdn && -z "$REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT" &&
+          -z "$REDIS_CLUSTER_HOST_NETWORK_PORT" ]]; then
+    host=$fqdn
+  fi
+  [[ "$port" =~ ^[1-9][0-9]*$ ]] || return 1
+  if [[ -z "$host" ]]; then
+    unset_xtrace_when_ut_mode_false
+    config=$(redis_config_get "$fqdn" "$service_port" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip") || rc=$?
+    set_xtrace_when_ut_mode_false
+    [[ $rc == 0 && "$config" == *$'\n'* ]] || return 1
+    host=${config#*$'\n'}
+    [[ -n "$host" && "$host" != *[[:space:]]* ]] || return 1
+  fi
+  echo "$host:$port"
+}
+
+cluster_decision() {
+  echo "decision: step=$1 action=$2 reason=$3"
+}
+
+prepare_cluster_round() {
+  local self="$CURRENT_SHARD_COMPONENT_SHORT_NAME" names tol
+  g_probe_class=() g_probe_line=() g_probe_announce=() g_probe_nodes=()
+  if ! names=$(list_sorted_shards) || [[ -z "$names" ]]; then
+    echo "decision-input: shards= self=$self leader= N=0 T= L="
+    cluster_decision 1 wait missing_shards
+    return 1
+  fi
+  mapfile -t shards <<< "$names"
+  leader=$(get_bootstrap_leader_shard "$names") || return 1
+  read -r target tol threshold < <(slot_target_and_tol "${#shards[@]}") || return 1
+  echo "decision-input: shards=${names//$'\n'/,} self=$self leader=$leader N=${#shards[@]} T=$target L=$threshold"
+  if [[ -z "$self" || $'\n'"$names"$'\n' != *$'\n'"$self"$'\n'* ]]; then
+    cluster_decision 1 wait missing_local_shard
+    return 1
+  fi
+  return 0
+}
+
+# Inspect all local pods before any writes. After a partial MEET more than
+# one zero-slot master can be visible, even after a failover to ordinal 1.
+inspect_current_shard() {
+  local pod host port class dirty="" owners=0 score best=0
+  local -A followed=() v
+  cur_master_pod="" cur_master_id="" cur_master_announce=""
+  cur_fresh=0 cur_unknown=0 cur_count=0
+  cur_endpoints=$(list_shard_endpoints "$CURRENT_SHARD_COMPONENT_SHORT_NAME")
+  if [[ -z "$cur_endpoints" || -z "$CURRENT_SHARD_POD_FQDN_LIST" ]]; then
+    cluster_decision 1 wait no_local_pods
+    return 1
+  fi
+  while read -r pod host port; do
+    cache_cluster_pod "$pod" "$host" "$port"
+    cur_count=$((cur_count + 1))
+    class=${g_probe_class[$pod]}
+    case "$class" in
+      fresh) cur_fresh=$((cur_fresh + 1)) ;;
+      unknown) cur_unknown=$((cur_unknown + 1)) ;;
+      dirty)
+        read_node_view "${g_probe_line[$pod]}" v
+        dirty+=" $pod assigned=${v[assigned]} epoch=${v[cepoch]}"
+        ;;
+      healthy|forming)
+        read_node_view "${g_probe_line[$pod]}" v
+        if [[ ${v[role]} == slave ]]; then
+          followed[${v[master]}]=1
+        elif (( v[slots] > 0 )); then
+          owners=$((owners + 1))
+        fi
+        ;;
+    esac
+  done <<< "$cur_endpoints"
+  if [[ -n "$dirty" ]]; then
+    cluster_decision 1 fail_closed "dirty$dirty" >&2
+    return 1
+  fi
+  while read -r pod host port; do
+    [[ ${g_probe_class[$pod]} == healthy ]] || continue
+    read_node_view "${g_probe_line[$pod]}" v
+    [[ ${v[role]} == master ]] || continue
+    score=1
+    if (( v[slots] > 0 )); then
+      score=3
+    elif [[ -n "${followed[${v[id]}]}" ]]; then
+      score=2
+    fi
+    (( score > best )) || continue
+    best=$score
+    cur_master_pod=$pod cur_master_id=${v[id]} cur_master_slots=${v[slots]}
+    cur_master_imp=${v[imp]} cur_master_mig=${v[mig]}
+    cur_master_view_host=$host cur_master_view_port=$port
+    cur_master_announce=${g_probe_announce[$pod]}
+  done <<< "$cur_endpoints"
+
+  if [[ -z "$cur_master_pod" ]]; then
+    if (( cur_fresh + cur_unknown == cur_count )); then return 0; fi
+    cluster_decision 1 wait no_healthy_master
+    return 1
+  fi
+  if (( owners > 1 || (owners == 1 && cur_master_slots == 0) )); then
+    cluster_decision 1 fail_closed conflicting_slot_owners >&2
+    return 1
+  fi
+  local parent
+  for parent in "${!followed[@]}"; do
+    if [[ "$parent" != "$cur_master_id" ]]; then
+      cluster_decision 1 fail_closed "foreign_master=$parent" >&2
+      return 1
+    fi
   done
-  echo "Redis Cluster not initialized" >&2
+  if (( cur_master_imp || cur_master_mig )) || [[ -z "$cur_master_announce" ]]; then
+    cluster_decision 1 wait "master=$cur_master_pod imp=$cur_master_imp mig=$cur_master_mig announce=$cur_master_announce" >&2
+    return 1
+  fi
+  return 0
+}
+
+confirm_shard_replica() {
+  local host="$1" port="$2" master_id="$3" attempt line
+  local -A v
+  for attempt in {1..10}; do
+    sleep_when_ut_mode_false 1
+    if line=$(probe_cluster_node "$host" "$port"); then
+      read_node_view "$line" v
+      if [[ ${v[role]} == slave && ${v[master]} == "$master_id" &&
+            $(classify_node_view "$line") == healthy ]]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+ensure_current_shard_replicas() {
+  local anchor="$1" master_id="$2" pod host port address reply pending=0
+  local -A v
+  while read -r pod host port; do
+    [[ "$pod" != "$cur_master_pod" ]] || continue
+    case "${g_probe_class[$pod]}" in
+      unknown) pending=1; continue ;;
+      fresh)
+        address=$(get_pod_announce_endpoint "$host") || return 1
+        cluster_decision 1 attach "add_replica=$pod"
+        secondary_replicated_to_primary "$address" "$anchor" "$master_id" || return 1
+        ;;
+      healthy|forming)
+        read_node_view "${g_probe_line[$pod]}" v
+        # Compare the whole ID column as a string, including all-numeric IDs.
+        if ! awk -v id="${v[id]}" '("id:" $1) == ("id:" id) { found=1 } END { exit !found }' \
+          <<< "${g_probe_nodes[$cur_master_pod]}"; then
+          pending=1
+          continue
+        fi
+        if [[ ${v[role]} == slave ]]; then
+          [[ ${v[master]} == "$master_id" ]] || return 1
+          if [[ ${g_probe_class[$pod]} != healthy ]]; then pending=1; fi
+          continue
+        fi
+        # The earlier add-node may have completed MEET but not REPLICATE.
+        # Only convert a slotless member of this exact cluster.
+        (( v[slots] == 0 && v[imp] == 0 && v[mig] == 0 )) || return 1
+        cluster_decision 1 attach "replicate=$pod"
+        reply=$(cluster_probe_cli -h "$host" -p "$port" cluster replicate "$master_id") || return 1
+        [[ "$reply" == OK ]] || return 1
+        ;;
+      *) return 1 ;;
+    esac
+    confirm_shard_replica "$host" "$port" "$master_id" || pending=1
+  done <<< "$cur_endpoints"
+  return "$pending"
+}
+
+declare -gA initialize_redis_cluster_primary_nodes
+gen_initialize_redis_cluster_primary_node() {
+  local shard endpoints pod fqdn port address
+  initialize_redis_cluster_primary_nodes=()
+  for shard in "${shards[@]}"; do
+    endpoints=$(list_shard_endpoints "$shard") || return 1
+    [[ -n "$endpoints" ]] || return 1
+    read -r pod fqdn port <<< "$endpoints"
+    [[ ${g_probe_class[$pod]} == fresh ]] || return 1
+    address=$(get_pod_announce_endpoint "$fqdn") || return 1
+    initialize_redis_cluster_primary_nodes[$shard]=$address
+  done
+}
+
+# Reuse the complete scan from step 2. No second probe or cross-shard replica
+# writes here: each postProvision invocation owns only its shard's replicas.
+bootstrap_redis_cluster_as_leader() {
+  local class shard
+  local -a addresses=()
+  local -A counts=([dirty]=0 [forming]=0 [unknown]=0 [fresh]=0)
+  for class in "${g_probe_class[@]}"; do
+    counts[$class]=$((counts[$class] + 1))
+  done
+  if [[ "$CURRENT_SHARD_COMPONENT_SHORT_NAME" != "$leader" ]]; then
+    cluster_decision 3 wait "leader=$leader fresh=${counts[fresh]} unknown=${counts[unknown]} dirty=${counts[dirty]} forming=${counts[forming]}"
+    return 1
+  fi
+  if (( counts[dirty] || counts[forming] )); then
+    cluster_decision 3 fail_closed dirty_or_forming_cluster >&2
+    return 1
+  fi
+  if (( counts[unknown] || ${#shards[@]} < 3 || counts[fresh] != ${#g_probe_class[@]} )); then
+    cluster_decision 3 wait initial_pods_not_ready
+    return 1
+  fi
+  if ! gen_initialize_redis_cluster_primary_node; then
+    cluster_decision 3 wait missing_primary_endpoint
+    return 1
+  fi
+  for shard in "${shards[@]}"; do
+    addresses+=("${initialize_redis_cluster_primary_nodes[$shard]}")
+  done
+  cluster_decision 3 create primaries_only
+  if ! create_redis_cluster "${addresses[*]}"; then
+    cluster_decision 3 wait create_failed
+  fi
   return 1
 }
 
@@ -832,11 +1048,11 @@ build_redis_cluster_create_command() {
     logging_mask_initialize_command="$initialize_command"
   else
     initialize_command="timeout ${cluster_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster create $primary_nodes -a $REDIS_DEFAULT_PASSWORD --cluster-yes"
-    logging_mask_initialize_command="${initialize_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_initialize_command="${initialize_command/"-a $REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "initialize cluster command: $logging_mask_initialize_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$initialize_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_secondary_replicated_command() {
@@ -849,11 +1065,11 @@ build_secondary_replicated_command() {
     logging_mask_replicated_command="$replicated_command"
   else
     replicated_command="timeout ${cluster_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster add-node $secondary_endpoint_with_port $mapping_primary_endpoint_with_port --cluster-slave --cluster-master-id $mapping_primary_cluster_id -a $REDIS_DEFAULT_PASSWORD"
-    logging_mask_replicated_command="${replicated_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_replicated_command="${replicated_command/"-a $REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "initialize cluster secondary add-node command: $logging_mask_replicated_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$replicated_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_scale_out_shard_primary_join_command() {
@@ -865,11 +1081,11 @@ build_scale_out_shard_primary_join_command() {
     logging_mask_add_node_command="$add_node_command"
   else
     add_node_command="timeout ${cluster_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster add-node $scale_out_shard_default_primary_endpoint_with_port $exist_available_node -a $REDIS_DEFAULT_PASSWORD"
-    logging_mask_add_node_command="${add_node_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_add_node_command="${add_node_command/"-a $REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "scale out shard primary add-node command: $logging_mask_add_node_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$add_node_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_reshard_command() {
@@ -883,11 +1099,11 @@ build_reshard_command() {
     logging_mask_reshard_command="$reshard_command"
   else
     reshard_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster reshard $primary_node_with_port --cluster-from $from_id --cluster-to $mapping_primary_cluster_id --cluster-slots $slots_per_shard -a $REDIS_DEFAULT_PASSWORD --cluster-yes"
-    logging_mask_reshard_command="${reshard_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_reshard_command="${reshard_command/"-a $REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "scale out shard reshard command: $logging_mask_reshard_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$reshard_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_rebalance_to_zero_command() {
@@ -944,10 +1160,22 @@ build_acl_save_command() {
   echo "$acl_save_command"
 }
 
+# Builders log a masked command. Keep the assignment and actual invocation
+# outside xtrace too, and restore tracing only after saving the exit status.
+run_cluster_manager_command() {
+  local command rc=0
+  unset_xtrace_when_ut_mode_false
+  if command=$("$@"); then
+    $command || rc=$?
+  else
+    rc=1
+  fi
+  set_xtrace_when_ut_mode_false
+  return "$rc"
+}
+
 create_redis_cluster() {
-  local primary_nodes="$1"
-  initialize_command=$(build_redis_cluster_create_command "$primary_nodes")
-  if ! $initialize_command; then
+  if ! run_cluster_manager_command build_redis_cluster_create_command "$1"; then
     echo "Failed to create Redis Cluster" >&2
     return 1
   fi
@@ -958,9 +1186,14 @@ secondary_replicated_to_primary() {
   local secondary_endpoint_with_port="$1"
   local mapping_primary_endpoint_with_port="$2"
   local mapping_primary_cluster_id="$3"
-  replicated_command=$(build_secondary_replicated_command "$secondary_endpoint_with_port" "$mapping_primary_endpoint_with_port" "$mapping_primary_cluster_id")
-  replicated_output=$($replicated_command 2>&1)
-  replicated_exit_code=$?
+  local replicated_command replicated_output replicated_exit_code=0
+  unset_xtrace_when_ut_mode_false
+  if replicated_command=$(build_secondary_replicated_command "$secondary_endpoint_with_port" "$mapping_primary_endpoint_with_port" "$mapping_primary_cluster_id"); then
+    replicated_output=$($replicated_command 2>&1) || replicated_exit_code=$?
+  else
+    replicated_exit_code=1
+  fi
+  set_xtrace_when_ut_mode_false
   if [ $replicated_exit_code -ne 0 ]; then
     if [ $replicated_exit_code -eq 124 ]; then
       echo "Timed out after ${cluster_operation_timeout}s while adding the secondary node $secondary_endpoint_with_port to the cluster, the cluster likely still contains an unreachable failed node (${replicated_output})" >&2
@@ -976,8 +1209,7 @@ secondary_replicated_to_primary() {
 scale_out_shard_primary_join_cluster() {
   local scale_out_shard_default_primary_endpoint_with_port="$1"
   local exist_available_node="$2"
-  add_node_command=$(build_scale_out_shard_primary_join_command "$scale_out_shard_default_primary_endpoint_with_port" "$exist_available_node")
-  if ! $add_node_command; then
+  if ! run_cluster_manager_command build_scale_out_shard_primary_join_command "$scale_out_shard_default_primary_endpoint_with_port" "$exist_available_node"; then
     echo "Failed to add the node $scale_out_shard_default_primary_endpoint_with_port to the cluster when scale_out_shard_primary_join_cluster" >&2
     return 1
   fi
@@ -989,8 +1221,7 @@ scale_out_shard_reshard() {
   local mapping_primary_cluster_id="$2"
   local slots_per_shard="$3"
   local from_id="${4:-all}"
-  reshard_command=$(build_reshard_command "$primary_node_with_port" "$mapping_primary_cluster_id" "$slots_per_shard" "$from_id") || return 1
-  if ! $reshard_command; then
+  if ! run_cluster_manager_command build_reshard_command "$primary_node_with_port" "$mapping_primary_cluster_id" "$slots_per_shard" "$from_id"; then
     echo "Failed to reshard the cluster when scale_out_shard_reshard" >&2
     return 1
   fi

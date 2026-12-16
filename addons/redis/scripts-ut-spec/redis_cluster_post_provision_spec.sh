@@ -1,0 +1,693 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034,SC1090
+# Exercise both entry points with real INFO/NODES parsing and a write log shared
+# by subprocesses (including sync_acl). Only redis-cli and Redis writes are mocked.
+if ! validate_shell_type_and_version "bash" 5 &>/dev/null; then
+  echo "redis_cluster_post_provision_spec.sh requires Bash 5"
+  exit 0
+fi
+
+source ./utils.sh
+common_library_file="./common.sh"
+generate_common_library "$common_library_file"
+
+Describe "Redis Cluster postProvision"
+  Include $common_library_file
+  Include ../redis-cluster-scripts/redis-cluster-common.sh
+
+  cleanup() { rm -f "$common_library_file"; }
+  AfterAll 'cleanup'
+
+  setup_cluster() {
+    calls="$SHELLSPEC_TMPBASE/cluster-writes"
+    reads="$SHELLSPEC_TMPBASE/cluster-reads"
+    : > "$calls"
+    : > "$reads"
+    CLUSTER_NAME=r SERVICE_PORT=6379
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=2pk
+    CURRENT_SHARD_COMPONENT_NAME=r-2pk
+    CURRENT_SHARD_POD_FQDN_LIST=r-2pk-1.svc,r-2pk-0.svc
+    ALL_SHARDS_COMPONENT_SHORT_NAMES="hs4:hs4,2pk:2pk,7m8:7m8"
+    KB_CLUSTER_POD_FQDN_LIST="r-hs4-1.svc,r-7m8-1.svc,$CURRENT_SHARD_POD_FQDN_LIST,r-7m8-0.svc,r-hs4-0.svc"
+    declare -gA views=() ids=() ips=()
+    local n=0 pod
+    for pod in r-2pk-0 r-2pk-1 r-7m8-0 r-7m8-1 r-hs4-0 r-hs4-1 r-stl-0 r-xq9-0 r-2pk-2; do
+      n=$((n + 1))
+      printf -v "ids[$pod]" '%040x' "$n"
+      ips[$pod]="10.0.0.$n"
+    done
+    mid=${ids[r-2pk-0]}
+    sid=${ids[r-2pk-1]}
+    old_id=${ids[r-7m8-0]}
+    members="$mid $sid ${ids[r-2pk-2]}"
+    donors=""
+    acl_result=0 write_result=0 check_result=stable after_check=stable
+    post_view="" confirm_replica=true
+    unset REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD ALL_SHARDS_ADVERTISED_PORT CURRENT_SHARD_ADVERTISED_PORT
+    unset ALL_SHARDS_LB_ADVERTISED_HOST REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT REDIS_CLUSTER_HOST_NETWORK_PORT
+  }
+  Before 'setup_cluster'
+
+  timeout() {
+    shift
+    "$@"
+  }
+
+  redis-cli() {
+    local host pod id kind value open state=ok known=6 assigned=16384 size=3 epoch=5
+    local role=master master=- slots="" addr member
+    if [[ "$*" == *"--cluster check"* ]]; then
+      echo "check $*" >> "$reads"
+      echo "[OK] All 16384 slots covered."
+      if [[ "$check_result" != stable ]]; then
+        echo "[WARNING] Node has slots in migrating state" >&2
+      fi
+      return 0
+    fi
+    [[ $1 == -h && $3 == -p ]] || return 2
+    host=$2 pod=${2%%.*}
+    id=${ids[$pod]}
+    [[ -n "$id" ]] || return 2
+    read -r kind value open <<< "${views[$pod]:-fresh}"
+    if [[ -s "$calls.replica" ]]; then
+      read -r replica_host new_master < "$calls.replica"
+      if [[ "$host" == "$replica_host" ]]; then kind=slave value=$new_master; fi
+    fi
+    case "$kind" in
+      unknown) return 1 ;;
+      fresh) state=fail known=1 assigned=0 size=0 epoch=0 ;;
+      dirty) state=fail known=1 assigned=8172 size=1 epoch=1 ;;
+      forming) state=fail known=2 assigned=0 size=0 ;;
+      slave|pending) role=slave master=$value; if [[ $kind == pending ]]; then state=fail; fi ;;
+      master) if (( value > 0 )); then slots="0-$((value - 1))"; fi ;;
+      *) return 2 ;;
+    esac
+    case "$open" in
+      fail) state=fail ;;
+      imp) slots+=" [1-<-$old_id]" ;;
+      mig) slots+=" [1->-$old_id]" ;;
+    esac
+    case "${*:5}" in
+      "cluster info")
+        echo "info $host $4" >> "$reads"
+        printf 'cluster_state:%s\r\ncluster_known_nodes:%s\r\ncluster_slots_assigned:%s\r\ncluster_size:%s\r\ncluster_current_epoch:%s\r\n' \
+          "$state" "$known" "$assigned" "$size" "$epoch"
+        ;;
+      "cluster nodes")
+        addr="${ips[$pod]}:30001@40001"
+        if [[ -z "$variant" ]]; then addr+=",$host"; fi
+        echo "$id $addr myself,$role $master 0 0 1 connected $slots"
+        if (( known > 1 )); then
+          for member in $members; do
+            if [[ $member != "$id" ]]; then
+              echo "$member 192.0.2.10:6379@16379 master - 0 0 1 connected"
+            fi
+          done
+          printf '%s\n' "$donors"
+        fi
+        ;;
+      "cluster replicate "*)
+        echo "replicate $host ${7}" >> "$calls"
+        [[ $write_result == 0 ]] || return 1
+        if [[ $confirm_replica == true ]]; then echo "$host ${7}" > "$calls.replica"; fi
+        echo OK
+        ;;
+      *) echo "unexpected $*" >> "$calls"; return 2 ;;
+    esac
+  }
+
+  load_manage() {
+    local __SOURCED__=1
+    variant=${1/7/}
+    source "../redis-cluster-scripts/redis-cluster${variant}-manage.sh"
+    ut_mode=true
+    rm -f "$calls.replica"
+    redis_config_get() {
+      [[ -n "${ips[${1%%.*}]}" && $2 == "${want_port:-6379}" ]] || return 1
+      printf 'cluster-announce-ip\n%s\n' "${ips[${1%%.*}]}"
+    }
+    sync_acl_for_redis_cluster_shard() {
+      echo acl >> "$calls"
+      if [[ $acl_result == exit ]]; then exit 1; fi
+      return "$acl_result"
+    }
+    forget_fail_node_when_cluster_is_ok() { echo "forget $*" >> "$calls"; }
+    fix_cluster_slots() { echo fix >> "$calls"; return 1; }
+    create_redis_cluster() { echo "create $*" >> "$calls"; return "$write_result"; }
+    scale_out_shard_primary_join_cluster() { echo "join $*" >> "$calls"; return "$write_result"; }
+    secondary_replicated_to_primary() {
+      echo "attach $*" >> "$calls"
+      [[ $write_result == 0 ]] || return 1
+      if [[ $confirm_replica == true ]]; then views[$replica_pod]="slave $3"; fi
+      return 0
+    }
+    scale_out_shard_reshard() {
+      echo "reshard $*" >> "$calls"
+      [[ $write_result == 0 ]] || return 1
+      local target_pod
+      for target_pod in "${!ids[@]}"; do
+        if [[ ${ids[$target_pod]} == "$2" ]]; then views[$target_pod]="$post_view"; fi
+      done
+      check_result="$after_check"
+    }
+  }
+
+  run_round() {
+    load_manage "$1"
+    initialize_or_scale_out_redis_cluster 2>&1
+  }
+
+  endpoint() {
+    load_manage "$1"
+    get_pod_announce_endpoint "$2"
+  }
+
+  five_shards() {
+    ALL_SHARDS_COMPONENT_SHORT_NAMES+=",xq9:xq9,stl:stl"
+    KB_CLUSTER_POD_FQDN_LIST+=",r-xq9-0.svc,r-stl-0.svc"
+    views[r-2pk-0]="master 0"
+    views[r-2pk-1]="slave $mid"
+    views[r-7m8-0]="master 5461"
+    views[r-hs4-0]="master 5461"
+    views[r-stl-0]="master 5462"
+    donors="${ids[r-hs4-0]} host master - 0 0 1 connected 0-4999
+$old_id host master - 0 0 1 connected 5000-10460"
+    post_view="master 2185"
+  }
+
+  Parameters
+    '7' '7/8' 'r-2pk-0.svc' 'r-2pk-1.svc'
+    '6' '5/6' '10.0.0.1' '10.0.0.2'
+  End
+
+  It "Redis $2 selects only one primary per shard in order, probes each pod once and defers replicas"
+    expected="create $3:6379 r-7m8-0.svc:6379 r-hs4-0.svc:6379"
+    if [[ $1 == 6 ]]; then expected="create $3:6379 10.0.0.3:6379 10.0.0.5:6379"; fi
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "decision-input: shards=2pk,7m8,hs4 self=2pk leader=2pk N=3 T=5461 L=5350"
+    The output should include "action=create"
+    The contents of file "$calls" should eq "$expected"
+    The contents of file "$reads" should eq $'info r-2pk-0.svc 6379\ninfo r-2pk-1.svc 6379\ninfo r-7m8-0.svc 6379\ninfo r-7m8-1.svc 6379\ninfo r-hs4-0.svc 6379\ninfo r-hs4-1.svc 6379'
+  End
+
+  It "Redis $2 reports a failed create without attempting any replicas"
+    write_result=1
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "create_failed"
+    The contents of file "$calls" should not include "attach"
+  End
+
+  It "Redis $2 lets only the leader create a fresh cluster"
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=7m8 CURRENT_SHARD_COMPONENT_NAME=r-7m8
+    CURRENT_SHARD_POD_FQDN_LIST=r-7m8-0.svc,r-7m8-1.svc
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=3 action=wait"
+    The output should include "fresh=6"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 waits before anchor selection for an empty local pod list"
+    KB_CLUSTER_POD_FQDN_LIST=r-7m8-0.svc,r-hs4-0.svc
+    views[r-7m8-0]="master 5461"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=1 action=wait"
+    The contents of file "$reads" should be blank
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 waits when the local ACL target list is explicitly empty"
+    CURRENT_SHARD_POD_FQDN_LIST=""
+    views[r-7m8-0]="master 5461"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=1 action=wait"
+    The contents of file "$reads" should be blank
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 clears the prior round's probe cache when the cluster finishes forming"
+    two_rounds() {
+      load_manage "$1"
+      views[r-2pk-0]=forming
+      initialize_or_scale_out_redis_cluster 2>&1 && return 1
+      views[r-2pk-0]="master 5461" views[r-2pk-1]="slave $mid"
+      initialize_or_scale_out_redis_cluster 2>&1
+    }
+    When call two_rounds "$1"
+    The status should eq 0
+    The output should include "step=1 action=wait"
+    The output should include "step=1 action=done"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 waits on missing shard metadata"
+    ALL_SHARDS_COMPONENT_SHORT_NAMES=""
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 requires at least three distinct shards"
+    ALL_SHARDS_COMPONENT_SHORT_NAMES="2pk:2pk,7m8:7m8,7m8:7m8"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=3 action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 waits if any shard has no pods"
+    ALL_SHARDS_COMPONENT_SHORT_NAMES+=",stl:stl"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=3 action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 waits for a delayed pod during restore"
+    views[r-hs4-1]=unknown
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=3 action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 refuses to recreate a partially formed cluster"
+    views[r-7m8-0]=forming
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=3 action=fail_closed"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 refuses to create with a dirty remote node"
+    views[r-hs4-0]=dirty
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=3 action=fail_closed"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 joins through the second remote pod, even for the lexically first shard"
+    views[r-7m8-1]="master 5461"
+    expected=acl
+    if [[ $1 == 6 ]]; then expected+=$'\nforget 10.0.0.4 30001'; fi
+    expected+=$'\n'"join $3:6379 10.0.0.4:30001"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=2 action=join"
+    The contents of file "$calls" should eq "$expected"
+    The contents of file "$reads" should not include "hs4"
+  End
+
+  It "Redis $2 blocks ACL and primary join when one local pod is unreachable"
+    views[r-7m8-0]="master 5461"
+    views[r-2pk-1]=unknown
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=2 action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 rejects a missing anchor announce host"
+    views[r-7m8-0]="master 5461"
+    ips[r-7m8-0]=""
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 contains ACL exit and does not join or forget on failure"
+    acl_result="exit"
+    views[r-hs4-1]="master 5461"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "acl_failed"
+    The contents of file "$calls" should eq acl
+  End
+
+  It "Redis $2 defers a failed add-node without attaching a replica"
+    write_result=1
+    views[r-7m8-0]="master 5461"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "join_failed"
+    The contents of file "$calls" should not include "attach"
+  End
+
+  It "Redis $2 reports the dirty pod and stops even with a healthy master"
+    views[r-2pk-0]="master 5461"
+    views[r-2pk-1]=dirty
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=1 action=fail_closed"
+    The output should include "r-2pk-1"
+    The output should include "assigned=8172"
+    The output should include "epoch=1"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 waits when only a healthy replica can be seen"
+    views[r-2pk-0]=unknown
+    views[r-2pk-1]="slave $mid"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=1 action=wait"
+    The contents of file "$reads" should not include "7m8"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 waits on forming masters without entering the join step"
+    views[r-2pk-0]=forming views[r-2pk-1]=forming
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=1 action=wait"
+    The contents of file "$reads" should not include "7m8"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 refuses two slot owners"
+    views[r-2pk-0]="master 5461" views[r-2pk-1]="master 3"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=1 action=fail_closed"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 checks all replicas for a foreign master before adding any fresh pod"
+    KB_CLUSTER_POD_FQDN_LIST+=",r-2pk-2.svc"
+    CURRENT_SHARD_POD_FQDN_LIST+=",r-2pk-2.svc"
+    views[r-2pk-0]="master 5461" views[r-2pk-2]="slave $old_id"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=1 action=fail_closed"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 leaves a pending replica alone"
+    views[r-2pk-0]="master 5461" views[r-2pk-1]="pending $mid"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 waits when the local replica cannot be reached"
+    views[r-2pk-0]="master 5461" views[r-2pk-1]=unknown
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 recognizes existing replicas by ID despite different addresses"
+    views[r-2pk-0]="master 5350" views[r-2pk-1]="slave $mid"
+    When call run_round "$1"
+    The status should eq 0
+    The output should include "step=1 action=done"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 waits if a reporting replica ID is absent from its master's view"
+    views[r-2pk-0]="master 5461" views[r-2pk-1]="slave $mid"
+    members="$mid $old_id"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 attaches only the local fresh replica on a non-leader"
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=7m8 CURRENT_SHARD_COMPONENT_NAME=r-7m8
+    CURRENT_SHARD_POD_FQDN_LIST=r-7m8-0.svc,r-7m8-1.svc
+    views[r-7m8-0]="master 5461"
+    replica_pod=r-7m8-1
+    replica_addr=r-7m8-1.svc
+    if [[ $1 == 6 ]]; then replica_addr=10.0.0.4; fi
+    When call run_round "$1"
+    The status should eq 0
+    The output should include "action=attach"
+    The contents of file "$calls" should eq "attach $replica_addr:6379 10.0.0.3:30001 $old_id"
+  End
+
+  It "Redis $2 attaches ordinal zero to ordinal one after failover"
+    views[r-2pk-1]="master 5461"
+    replica_pod=r-2pk-0
+    When call run_round "$1"
+    The status should eq 0
+    The output should include "action=done"
+    The contents of file "$calls" should eq "attach $3:6379 10.0.0.2:30001 $sid"
+  End
+
+  It "Redis $2 does not issue a second add-node when confirmation never arrives"
+    views[r-2pk-0]="master 5461"
+    confirm_replica=false
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should eq "attach $4:6379 10.0.0.1:30001 $mid"
+  End
+
+  It "Redis $2 stops on failed replica add-node"
+    views[r-2pk-0]="master 0" write_result=1
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should eq "attach $4:6379 10.0.0.1:30001 $mid"
+  End
+
+  It "Redis $2 resumes a MEET with two zero-slot masters by replicating to the first"
+    views[r-2pk-0]="master 0" views[r-2pk-1]="master 0"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=attach"
+    The contents of file "$calls" should eq "replicate r-2pk-1.svc $mid"
+  End
+
+  It "Redis $2 prefers a zero-slot master already followed by a local replica"
+    KB_CLUSTER_POD_FQDN_LIST+=",r-2pk-2.svc"
+    CURRENT_SHARD_POD_FQDN_LIST+=",r-2pk-2.svc"
+    views[r-2pk-0]="master 0" views[r-2pk-1]="master 0" views[r-2pk-2]="slave $sid"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=attach"
+    The contents of file "$calls" should eq "replicate r-2pk-0.svc $sid"
+  End
+
+  It "Redis $2 requires the extra master's ID in the anchor's view"
+    members="$mid $old_id"
+    views[r-2pk-0]="master 5461" views[r-2pk-1]="master 0"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 never converts an importing zero-slot master into a replica"
+    views[r-2pk-0]="master 5461" views[r-2pk-1]="master 0 imp"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 waits on an importing primary even if it already has enough slots"
+    views[r-2pk-0]="master 5461 imp"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 waits on a migrating primary before adding any replica"
+    views[r-2pk-0]="master 0 mig"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 allows 2pk one reshard, leaving the largest donor at T"
+    five_shards
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "T=3276 L=3209"
+    The output should include "action=reshard"
+    The contents of file "$calls" should eq "reshard 10.0.0.1:30001 $mid 2185 $old_id"
+  End
+
+  It "Redis $2 stops exactly at L on a later donor and never resyncs ACL"
+    five_shards
+    views[r-2pk-0]="master 2185" post_view="master 3209"
+    donors="${ids[r-hs4-0]} host master - 0 0 1 connected 0-5460
+$old_id host master - 0 0 1 connected 5461-8736"
+    When call run_round "$1"
+    The status should eq 0
+    The output should include "action=reshard"
+    The contents of file "$calls" should eq "reshard 10.0.0.1:30001 $mid 1024 ${ids[r-hs4-0]}"
+  End
+
+  It "Redis $2 holds xq9 behind an unjoined 2pk"
+    five_shards
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=xq9 CURRENT_SHARD_COMPONENT_NAME=r-xq9
+    CURRENT_SHARD_POD_FQDN_LIST=r-xq9-0.svc
+    views[r-xq9-0]="master 0" views[r-2pk-0]=fresh views[r-2pk-1]=fresh
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "Waiting for shard 2pk"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 holds xq9 behind an under-target 2pk"
+    five_shards
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=xq9 CURRENT_SHARD_COMPONENT_NAME=r-xq9
+    CURRENT_SHARD_POD_FQDN_LIST=r-xq9-0.svc
+    views[r-xq9-0]="master 0" views[r-2pk-0]="master 3208"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "2pk"
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 holds xq9 when no earlier primary is observable"
+    five_shards
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=xq9 CURRENT_SHARD_COMPONENT_NAME=r-xq9
+    CURRENT_SHARD_POD_FQDN_LIST=r-xq9-0.svc
+    views[r-xq9-0]="master 0" views[r-2pk-0]=unknown views[r-2pk-1]=unknown
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 lets xq9 proceed once 2pk reaches L despite an unavailable earlier replica"
+    five_shards
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=xq9 CURRENT_SHARD_COMPONENT_NAME=r-xq9
+    CURRENT_SHARD_POD_FQDN_LIST=r-xq9-0.svc
+    views[r-xq9-0]="master 0" views[r-2pk-0]="master 3209" views[r-7m8-1]=unknown
+    donors+=$'\n'"$mid host master - 0 0 1 connected 11000-14208"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=reshard"
+    The contents of file "$calls" should eq "reshard 10.0.0.8:30001 ${ids[r-xq9-0]} 2185 $old_id"
+  End
+
+  It "Redis $2 refuses to reshard when only other recipients at or below T remain"
+    five_shards
+    donors="${ids[r-xq9-0]} host master - 0 0 1 connected 0-3208
+$old_id host master - 0 0 1 connected 3209-6484"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "no_surplus_donor"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 defers an unstable cluster without calling fix"
+    five_shards
+    check_result=open
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 stops on redis-cli reshard failure"
+    five_shards
+    write_result=1
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "reshard_failed"
+    The contents of file "$calls" should eq "reshard 10.0.0.1:30001 $mid 2185 $old_id"
+  End
+
+  It "Redis $2 defers when the post-reshard probe fails"
+    five_shards
+    views[r-2pk-0]="master 2185" post_view=unknown
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "refresh_failed"
+    The contents of file "$calls" should eq "reshard 10.0.0.1:30001 $mid 1024 $old_id"
+  End
+
+  It "Redis $2 rechecks cluster state after reshard"
+    five_shards
+    views[r-2pk-0]="master 2185" post_view="master 3209 fail"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should eq "reshard 10.0.0.1:30001 $mid 1024 $old_id"
+  End
+
+  It "Redis $2 rechecks importing slots at L"
+    five_shards
+    views[r-2pk-0]="master 2185" post_view="master 3209 imp"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should eq "reshard 10.0.0.1:30001 $mid 1024 $old_id"
+  End
+
+  It "Redis $2 catches a remote open slot after the receiver reaches L"
+    five_shards
+    views[r-2pk-0]="master 2185" post_view="master 3209" after_check=open
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should eq "reshard 10.0.0.1:30001 $mid 1024 $old_id"
+  End
+
+  It "Redis $2 waits on a missing NodePort announce IP before syncing ACL"
+    views[r-hs4-0]="master 5461"
+    ALL_SHARDS_ADVERTISED_PORT="2pk@svc-0:31000,svc-1:31001"
+    ips[r-2pk-0]=""
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "missing_primary_address"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 resolves NodePort by exact remote shard and ordinal"
+    ALL_SHARDS_ADVERTISED_PORT="7m@wrong-1:30000.7m8@svc-0:31000,svc-1:31001"
+    When call endpoint "$1" r-7m8-1.svc
+    The status should eq 0
+    The output should eq "10.0.0.4:31001"
+  End
+
+  It "Redis $2 refuses to create with a missing advertised shard"
+    ALL_SHARDS_ADVERTISED_PORT="2pk@svc-0:32001.7m8@svc-0:32002.hs4x@svc-0:32003"
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 rejects missing advertised ordinals"
+    ALL_SHARDS_ADVERTISED_PORT="7m8@svc-0:31000"
+    When call endpoint "$1" r-7m8-1.svc
+    The status should eq 1
+    The output should be blank
+  End
+
+  It "Redis $2 reads a LoadBalancer address before requesting the announce IP"
+    ALL_SHARDS_ADVERTISED_PORT="7m8@svc-1:31001"
+    ALL_SHARDS_LB_ADVERTISED_HOST="7m8@svc-1:lb.example.net"
+    ips[r-7m8-1]=""
+    When call endpoint "$1" r-7m8-1.svc
+    The status should eq 0
+    The output should eq "lb.example.net:6379"
+  End
+
+  It "Redis $2 uses a remote hostNetwork port for both config and announce"
+    REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT="2pk:1100,7m8:1101"
+    REDIS_CLUSTER_HOST_NETWORK_PORT=1100 want_port=1101
+    When call endpoint "$1" r-7m8-1.svc
+    The status should eq 0
+    The output should eq "10.0.0.4:1101"
+  End
+End

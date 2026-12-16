@@ -480,20 +480,49 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "switchover safety"
+    Parameters
+      redis-cluster-switchover.sh
+      redis-cluster6-switchover.sh
+    End
+    It "$1 still rejects an open slot through check_slots_covered"
+      check_switchover() {
+        local __SOURCED__=1
+        # shellcheck disable=SC1090
+        source "../redis-cluster-scripts/$1"
+        ut_mode=true service_port=6379
+        getent() { echo "10.0.0.2"; }
+        check_redis_role() { echo secondary; }
+        get_current_shard_primary() { echo primary:6379; }
+        redis-cli() {
+          [[ "$*" == "--cluster check primary:6379 -p 6379" ]] || return 2
+          echo "[OK] All 16384 slots covered."
+          echo "[WARNING] The following slots are open: 1"
+        }
+        do_switchover candidate candidate.svc true
+      }
+      When call check_switchover "$1"
+      The status should eq 1
+      The stderr should include "slots are covered but cluster check is not stable"
+      The stderr should include "Cluster health check failed"
+    End
+  End
+
   Describe "cluster_check_stable()"
     Parameters
-      "" 0 0
+      stable 0 0
+      incomplete 0 1
       "[ERR] check failed" 0 1
       "[WARNING] The following slots are open: 1" 0 1
       "Node has slots in importing state" 0 1
       "Node has slots in migrating state" 0 1
-      "" 124 1
+      stable 124 1
     End
     It "checks full coverage, timeout and warnings ($1, rc=$2)"
       warning="$1" check_rc="$2"
       timeout() {
         [[ "$*" == "5 redis-cli --cluster check redis-0:6379"* ]] || return 2
-        echo "[OK] All 16384 slots covered."
+        if [[ "$warning" != incomplete ]]; then echo "[OK] All 16384 slots covered."; fi
         echo "$warning" >&2
         return "$check_rc"
       }
@@ -601,6 +630,27 @@ Describe "Redis Cluster Common Bash Script Tests"
         The output should eq "timeout 120 redis-cli  --cluster add-node 172.0.0.4:6379 172.0.0.2:6379 -a password"
         The stderr should include "scale out shard primary add-node command: timeout 120 redis-cli  --cluster add-node 172.0.0.4:6379 172.0.0.2:6379 -a ********"
       End
+    End
+  End
+
+  Describe "postProvision write commands"
+    It "keeps the password out of xtrace and returns failure before restoring tracing"
+      run_writes() (
+        ut_mode=false
+        REDIS_DEFAULT_PASSWORD=redis
+        timeout() { return 42; }
+        set -x
+        create_redis_cluster "a:6379 b:6379 c:6379" && return 2
+        scale_out_shard_primary_join_cluster "d:6379" "a:6379" && return 2
+        secondary_replicated_to_primary "r:6379" "a:6379" id && return 2
+        scale_out_shard_reshard "a:6379" target 100 source && return 2
+        [[ $- == *x* ]]
+      )
+      When run run_writes
+      The status should eq 0
+      The stderr should include "********"
+      The stderr should not include "-a redis"
+      The stderr should include "Failed to reshard"
     End
   End
 
