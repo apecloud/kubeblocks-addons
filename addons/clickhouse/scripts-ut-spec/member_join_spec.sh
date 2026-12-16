@@ -16,6 +16,8 @@ Describe 'ClickHouse server memberJoin'
     fail_sql=''
     list_db="select name from system.databases WHERE name NOT IN ('system', 'INFORMATION_SCHEMA','information_schema')"
     list_tables="SELECT database,name, uuid FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA','information_schema') order by dependencies_table desc"
+    donor_dbs=$'default\n\ndb1'
+    donor_tables=$'db1\tevents\ttable-id\n\ndb1\t.inner_id.mv-id\tinner-id\ndb1\t.inner.old\told-id\ndb1\tmv\tmv-id'
     show_db="SHOW CREATE DATABASE db1 FORMAT TabSeparatedRaw"
     show_table="SHOW CREATE TABLE db1.events FORMAT TabSeparatedRaw"
     db_ddl='CREATE DATABASE db1'
@@ -50,8 +52,8 @@ Describe 'ClickHouse server memberJoin'
     [[ "$2" != "$fail_sql" ]] || return 1
     case "$1 $2" in
       "$target show databases"|"$peer show databases") echo default ;;
-      "$peer $list_db") printf 'default\n\ndb1\n' ;;
-      "$peer $list_tables") printf 'db1\tevents\ttable-id\n\ndb1\t.inner_id.mv-id\tinner-id\ndb1\t.inner.old\told-id\ndb1\tmv\tmv-id\n' ;;
+      "$peer $list_db") printf '%s\n' "$donor_dbs" ;;
+      "$peer $list_tables") printf '%s\n' "$donor_tables" ;;
       "$peer $show_db") printf '%s\n' "$db_ddl" ;;
       "$peer $show_table") printf '%s\n' "$table_ddl" ;;
       "$peer SHOW CREATE TABLE db1.mv FORMAT TabSeparatedRaw") echo 'CREATE MATERIALIZED VIEW db1.mv AS SELECT * FROM db1.events' ;;
@@ -107,6 +109,25 @@ Describe 'ClickHouse server memberJoin'
     The output should include 'Creating tables...'
     The contents of file "$calls" should not include 'CREATE'
     The contents of file "$calls" should not include 'DROP'
+  End
+
+  It 'rejects events archive even when events already exists'
+    donor_tables=$'db1\tevents\ttable-id\ndb1\tevents archive\tarchive-id'
+    table_count=1
+    When call member_join
+    The status should equal 1
+    The output should include 'CLIC-4'
+    The contents of file "$calls" should include "$target $check_table"
+    The contents of file "$calls" should not include 'CREATE'
+  End
+
+  It 'rejects a database name with a trailing space even when db1 exists'
+    donor_dbs='db1 '
+    When call member_join
+    The status should equal 1
+    The output should include 'CLIC-4'
+    The contents of file "$calls" should not include "$target $check_db"
+    The contents of file "$calls" should not include 'CREATE'
   End
 
   It 'creates only the missing view on a partial replay'

@@ -23,8 +23,12 @@ function create_databases() {
 	local pod_fqdn="$1" dbs db db_sql create_query
 	echo "Creating databases..."
 	dbs=$(ch_query "$pod_fqdn" "select name from system.databases WHERE name NOT IN ('system', 'INFORMATION_SCHEMA','information_schema')") || return 1
-	while read -r db <&3; do
+	while IFS= read -r db <&3; do
 		[[ -n "$db" ]] || continue
+		if [[ "$db" =~ [[:space:]] ]]; then
+			echo "Whitespace in database name '$db' is not supported yet (see CLIC-4)"
+			return 1
+		fi
 		db_sql="SELECT count() FROM system.databases WHERE name='${db}'"
 		if target_has "$db_sql"; then
 			continue
@@ -67,14 +71,15 @@ function drop_stale_replica() {
 }
 
 function create_tables() {
-	local pod_fqdn="$1" rows row database table uuid table_sql query inner_uuid rc
+	local pod_fqdn="$1" rows database table uuid table_sql query inner_uuid rc
 	echo "Creating tables..."
 	rows=$(ch_query "$pod_fqdn" "SELECT database,name, uuid FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA','information_schema') order by dependencies_table desc") || return 1
-	while read -r -a row <&3; do
-		[[ ${#row[@]} -gt 0 ]] || continue
-		database=${row[0]}
-		table=${row[1]}
-		uuid=${row[2]}
+	while IFS=$'\t' read -r database table uuid <&3; do
+		[[ -n "$database" ]] || continue
+		if [[ "$database" =~ [[:space:]] || "$table" =~ [[:space:]] ]]; then
+			echo "Whitespace in database or table name '$database.$table' is not supported yet (see CLIC-4)"
+			return 1
+		fi
 		if [[ "$table" == *".inner_id."* ]] || [[ "$table" == *".inner."* ]]; then
 			echo "Skip inner table: $table"
 			continue
