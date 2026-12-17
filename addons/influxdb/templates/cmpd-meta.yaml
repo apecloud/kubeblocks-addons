@@ -18,11 +18,13 @@ spec:
             port: 8091
             targetPort: http
   vars:
-    - name: INTERNAL_TLS_ENABLED
+    - name: TLS_ENABLED
       valueFrom:
         tlsVarRef:
           enabled: Optional
           optional: true
+    - name: TLS_MOUNT_PATH
+      value: {{ .Values.tlsMountPath | default "/etc/pki/tls" }}
     - name: POD_FQDN_LIST
       valueFrom:
         componentVarRef:
@@ -33,8 +35,8 @@ spec:
         clusterVarRef:
           clusterName: Required
   tls:
-    volumeName: internal-tls
-    mountPath: /etc/pki/internal-tls
+    volumeName: tls
+    mountPath: {{ .Values.tlsMountPath | default "/etc/pki/tls" }}
     caFile: ca.crt
     certFile: tls.crt
     keyFile: tls.key
@@ -93,6 +95,9 @@ spec:
               - -ec
               - source /scripts/internal_tls.sh && meta_request ping
         volumeMounts:
+          - name: peer-ca
+            mountPath: /etc/pki/peer-ca
+            readOnly: true
           - name: data
             mountPath: /var/lib/influxdb
           - name: scripts

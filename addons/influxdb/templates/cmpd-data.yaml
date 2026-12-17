@@ -18,11 +18,11 @@ spec:
             port: 8086
             targetPort: http
   vars:
-    - name: INTERNAL_TLS_ENABLED
+    - name: META_POD_FQDN_LIST
       valueFrom:
-        tlsVarRef:
+        componentVarRef:
           compDef: {{ include "influxdb.meta.cmpdName" . }}
-          enabled: Optional
+          podFQDNs: Required
           optional: true
     - name: POD_FQDN_LIST
       valueFrom:
@@ -137,9 +137,8 @@ spec:
           tcpSocket:
             port: http
         volumeMounts:
-          # Supply a Secret through componentSpecs[].volumes when Meta TLS is enabled.
-          - name: internal-tls
-            mountPath: /etc/pki/internal-tls
+          - name: peer-ca
+            mountPath: /etc/pki/peer-ca
             readOnly: true
           - name: data
             mountPath: /var/lib/influxdb
