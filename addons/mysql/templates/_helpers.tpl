@@ -264,9 +264,8 @@ roles:
 {{- end }}
 
 {{/*
-Group Replication is a majority-based protocol: members participate in quorum
-so KubeBlocks will not take down a majority at once during rolling updates,
-scale-in, stop, or failure recovery.
+Mark both MGR roles (primary and secondary) with participatesInQuorum: true
+so KubeBlocks accounts for quorum when planning BestEffortParallel rolling updates.
 */}}
 {{- define "mysql.spec.roles.mgr" -}}
 roles:
