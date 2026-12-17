@@ -8,30 +8,57 @@ function server_is_ok() {
 	return $?
 }
 
+function target_has() {
+	local count
+	count=$(ch_query "$KB_JOIN_MEMBER_POD_FQDN" "$1") || return 2
+	case "$count" in
+		1) return 0 ;;
+		0) return 1 ;;
+		*) return 2 ;;
+	esac
+}
+
 function create_databases() {
 	pod_fqdn="$1"
 	echo "Creating databases..."
-	ch_query "$pod_fqdn" "select name from system.databases WHERE name NOT IN ('system', 'INFORMATION_SCHEMA','information_schema')" | while read -r db; do
-		create_query=$(ch_query "$pod_fqdn" "SHOW CREATE DATABASE ${db} FORMAT TabSeparatedRaw")
+	local dbs db db_sql create_query
+	dbs=$(ch_query "$pod_fqdn" "select name from system.databases WHERE name NOT IN ('system', 'INFORMATION_SCHEMA','information_schema')") || return 1
+	while IFS= read -r db <&3; do
+		[[ -n "$db" ]] || continue
+		db_sql="SELECT count() FROM system.databases WHERE name='${db}'"
+		if target_has "$db_sql"; then
+			continue
+		elif [[ $? -eq 2 ]]; then
+			return 1
+		fi
+		create_query=$(ch_query "$pod_fqdn" "SHOW CREATE DATABASE ${db} FORMAT TabSeparatedRaw") || return 1
 		echo "create database sql: $create_query"
 		ch_query "${KB_JOIN_MEMBER_POD_FQDN}" "$create_query;"
-	done
+		target_has "$db_sql" || { echo "Database ${db} create failed"; return 1; }
+	done 3<<<"$dbs"
+	return 0
 }
 
 function create_tables() {
 	pod_fqdn="$1"
 	echo "Creating tables..."
-	ch_query "$pod_fqdn" "SELECT database,name, uuid FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA','information_schema') order by dependencies_table desc" | while read -a row; do
-		database=${row[0]}
-		table=${row[1]}
-		uuid=${row[2]}
+	local rows database table uuid table_sql query inner_uuid
+	rows=$(ch_query "$pod_fqdn" "SELECT database,name, uuid FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA','information_schema') order by dependencies_table desc") || return 1
+	while IFS=$'\t' read -r database table uuid <&3; do
+		[[ -n "$database" ]] || continue
 		if [[ "$table" == *".inner_id."* ]] || [[ "$table" == *".inner."* ]]; then
 			echo "Skip inner table: $table"
 			continue
 		fi
-		query=$(ch_query "$pod_fqdn" "SHOW CREATE TABLE ${database}.${table} FORMAT TabSeparatedRaw")
+		table_sql="SELECT count() FROM system.tables WHERE database='${database}' AND name='${table}'"
+		if target_has "$table_sql"; then
+			continue
+		elif [[ $? -eq 2 ]]; then
+			return 1
+		fi
+		query=$(ch_query "$pod_fqdn" "SHOW CREATE TABLE ${database}.${table} FORMAT TabSeparatedRaw") || return 1
 		if [[ "$query" == *"CREATE MATERIALIZED VIEW"* ]]; then
-			inner_uuid=$(ch_query "$pod_fqdn" "SELECT uuid FROM system.tables WHERE database = '${database}' AND name = '.inner_id.${uuid}'")
+			inner_uuid=$(ch_query "$pod_fqdn" "SELECT uuid FROM system.tables WHERE database = '${database}' AND name = '.inner_id.${uuid}'") || return 1
 			query=$(echo "$query" | sed "s/MATERIALIZED VIEW ${database}.${table}/MATERIALIZED VIEW ${database}.${table} UUID '${uuid}' TO INNER UUID '${inner_uuid}'/")
 		elif [[ "$query" == *"CREATE LIVE VIEW"* ]]; then
 			query="SET allow_experimental_live_view = 1;${query};"
@@ -47,11 +74,18 @@ function create_tables() {
 		echo "create table sql: $query"
 		ch_query "${KB_JOIN_MEMBER_POD_FQDN}" "$query;"
 		if [[ $? -eq 253 ]]; then
+			if target_has "$table_sql"; then
+				continue
+			elif [[ $? -eq 2 ]]; then
+				return 1
+			fi
 			echo "Replicas already exists, will drop the replica"
-			ch_query "$pod_fqdn" "SYSTEM DROP REPLICA '${KB_JOIN_MEMBER_POD_NAME}' FROM TABLE ${database}.${table}"
-			ch_query "${KB_JOIN_MEMBER_POD_FQDN}" "$query;"
+			ch_query "$pod_fqdn" "SYSTEM DROP REPLICA '${KB_JOIN_MEMBER_POD_NAME}' FROM TABLE ${database}.${table}" || return 1
+			ch_query "${KB_JOIN_MEMBER_POD_FQDN}" "$query;" || return 1
 		fi
-	done
+		target_has "$table_sql" || { echo "Table ${database}.${table} create failed"; return 1; }
+	done 3<<<"$rows"
+	return 0
 }
 
 if server_is_ok "${KB_JOIN_MEMBER_POD_FQDN}"; then
