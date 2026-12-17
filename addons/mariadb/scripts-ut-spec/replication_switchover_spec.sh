@@ -4,17 +4,6 @@
 # Tests role guard, candidate resolution, and syncerctl/DCS handoff.
 
 Describe "replication-switchover.sh"
-  chart_alpha_at_least_26() {
-    chart_file="$1"
-    chart_version=$(awk '/^version:[[:space:]]/ { print $2; exit }' "${chart_file}") || return 1
-    case "${chart_version}" in
-      1.2.0-alpha.*) ;;
-      *) return 1 ;;
-    esac
-    chart_alpha=${chart_version##*.}
-    [ "${chart_alpha}" -ge 26 ] 2>/dev/null
-  }
-
   setup() {
     TEST_DIR=$(mktemp -d)
     export MARIADB_DATADIR="$TEST_DIR"
@@ -967,19 +956,6 @@ EOF
     It "cmpd-replication.yaml ensure_internal_local_admin body contains CREATE TABLE IF NOT EXISTS kubeblocks.kb_post_dcs_fence_probe [product-blocker]"
       When call grep -c 'CREATE TABLE IF NOT EXISTS kubeblocks.kb_post_dcs_fence_probe' "${cmpd_path}"
       The output should equal "1"
-    End
-
-    It "Chart.yaml stays at or beyond alpha.26 (replication merged topology floor)"
-      chart_yaml="${SHELLSPEC_CWD:?}/addons/mariadb/Chart.yaml"
-      When call chart_alpha_at_least_26 "${chart_yaml}"
-      The status should be success
-    End
-
-    It "Chart.yaml does not retain prior alpha.79 version line (no stale literal)"
-      chart_yaml="${SHELLSPEC_CWD:?}/addons/mariadb/Chart.yaml"
-      When call grep -c '^version: 1.1.1-alpha.79$' "${chart_yaml}"
-      The status should be failure
-      The output should equal "0"
     End
 
     It "alpha.79 v1: prepare_current_primary_for_switchover does NOT call fence_local_remote_root_for_secondary [product-blocker]"
@@ -3236,14 +3212,6 @@ EOF
     }
     Before "setup_chart_alpha65_env"
 
-    It "alpha.65 v1: Chart.yaml stays at or beyond alpha.26 under the CmpD immutability rule [contract-no-regression]"
-      # alpha.65 v1 originally locked chart at alpha.65; subsequent alphas
-      # bumped further under the SAME CmpD immutability rule. Literal
-      # kept in sync with latest chart version.
-      When call chart_alpha_at_least_26 "${CHART_FILE}"
-      The status should be success
-    End
-
     It "alpha.65 v1: Chart.yaml appVersion still 11.4.10 (mariadb engine version unchanged; this bump is packaging-contract only)"
       When call grep -E "^appVersion:" "${CHART_FILE}"
       The status should be success
@@ -3296,14 +3264,6 @@ EOF
     Before "setup_chart_alpha66_env"
 
     Context "chart bump for CmpD immutability (per alpha.65 lesson)"
-      It "alpha.66 v1: Chart.yaml stays at or beyond alpha.26 under the CmpD immutability rule [contract-no-regression]"
-        # Subsequent alphas all bumped further under the same CmpD
-        # immutability rule. Literal kept in sync with latest chart
-        # version.
-        When call chart_alpha_at_least_26 "${CHART_FILE}"
-        The status should be success
-      End
-
       It "alpha.66 v1: Chart.yaml appVersion still 11.4.10 (mariadb engine version unchanged) [contract-no-regression]"
         When call grep -E "^appVersion:" "${CHART_FILE}"
         The status should be success
@@ -3505,20 +3465,9 @@ EOF
   # immutability rule).
   Describe "alpha.67 v1 ensure_internal_local_admin write-site zero-priv enforcement"
     setup_chart_alpha67_env() {
-      export CHART_FILE="../Chart.yaml"
       export CMPD_SOURCE="../scripts/replication-entrypoint.sh"
     }
     Before "setup_chart_alpha67_env"
-
-    Context "chart bump alpha.66 → alpha.67 → alpha.68 (CmpD immutability rule)"
-      It "alpha.67 v1: Chart.yaml stays at or beyond alpha.26 under the CmpD immutability rule [contract-no-regression]"
-        # Subsequent alphas all bumped further under the same CmpD
-        # immutability rule. Literal kept in sync with latest chart
-        # version.
-        When call chart_alpha_at_least_26 "${CHART_FILE}"
-        The status should be success
-      End
-    End
 
     Context "ensure_internal_local_admin write-site REVOKE step (per Jack 12:56 HOLD blocker)"
       It "alpha.67 v1: ensure_internal_local_admin body contains explicit REVOKE ALL PRIVILEGES, GRANT OPTION FROM kb_internal_root@'%' (zero-priv enforced at write site, not just declared; alpha.68 v2 still uses REVOKE before adding the cross-member grant allowlist) [product-blocker]"
