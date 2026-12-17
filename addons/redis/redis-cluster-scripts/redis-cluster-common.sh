@@ -747,10 +747,10 @@ slot_target_and_tol() {
   echo "$target $tol $((target - tol))"
 }
 
-# Missing or under-target shards hold the queue. An unavailable replica
-# does not block it once we can confirm a healthy primary at the threshold.
+# Order the start of migrations. A manually rebalanced primary may stay
+# below the new shard's target indefinitely, even though it already owns slots.
 is_my_reshard_turn() {
-  local self="$1" threshold="$2" shard pod host port ready
+  local self="$1" shard pod host port ready
   local -A v
   while read -r shard; do
     [[ "$shard" != "$self" ]] || return 0
@@ -759,13 +759,13 @@ is_my_reshard_turn() {
       cache_cluster_pod "$pod" "$host" "$port"
       [[ ${g_probe_class[$pod]} == healthy ]] || continue
       read_node_view "${g_probe_line[$pod]}" v
-      if [[ ${v[role]} == master && ${v[slots]} -ge "$threshold" ]]; then
+      if [[ ${v[role]} == master && ${v[slots]} -gt 0 ]]; then
         ready=true
         break
       fi
     done < <(list_shard_endpoints "$shard")
     if [[ $ready == false ]]; then
-      echo "Waiting for shard $shard to reach $threshold slots" >&2
+      echo "Waiting for shard $shard to have a healthy primary with slots" >&2
       return 1
     fi
   done < <(list_sorted_shards)
@@ -1024,6 +1024,56 @@ ensure_current_shard_replicas() {
   return "$pending"
 }
 
+# Called with tracing disabled. The join condition suppresses errexit, and
+# redis-cli can exit successfully even when Redis reports an error.
+copy_redis_cluster_acl() {
+  local fqdn port cluster_info cluster_state acl_list rule reply
+  local -a pods targets tokens rules=()
+  IFS=, read -ra pods <<< "$KB_CLUSTER_POD_FQDN_LIST"
+  IFS=, read -ra targets <<< "$CURRENT_SHARD_POD_FQDN_LIST"
+  for fqdn in "${pods[@]}"; do
+    [[ ",$CURRENT_SHARD_POD_FQDN_LIST," == *",$fqdn,"* ]] && continue
+    port=$(get_pod_service_port_by_network_mode "${fqdn%%.*}") || continue
+    cluster_info=$(get_cluster_info_with_retry "$fqdn" "$port") || continue
+    cluster_state=$(awk -F: '$1 == "cluster_state" && NF == 2 {print $2}' <<< "${cluster_info//$'\r'/}") || continue
+    equals "$cluster_state" "ok" || continue
+    acl_list=$(cluster_probe_cli -h "$fqdn" -p "$port" ACL LIST) || continue
+
+    # Validate the complete reply before writing any users to this shard.
+    while IFS= read -r rule; do
+      [[ -n "$rule" ]] || continue
+      if [[ ! "$rule" =~ ^user[[:space:]]+[^[:space:]]+ ]]; then
+        rules=()
+        break
+      fi
+      rules+=("$rule")
+    done <<< "${acl_list//$'\r'/}"
+    (( ${#rules[@]} > 0 )) && break
+  done
+  if (( ${#rules[@]} == 0 )); then
+    echo "Failed to get ACL LIST from other shard pods" >&2
+    return 1
+  fi
+
+  for rule in "${rules[@]}"; do
+    read -ra tokens <<< "$rule"
+    [[ ${tokens[1]} == default ]] && continue
+    for fqdn in "${targets[@]}"; do
+      if ! reply=$(cluster_probe_cli -h "$fqdn" -p "$SERVICE_PORT" ACL SETUSER "${tokens[@]:1}") ||
+         [[ ${reply//$'\r'/} != OK ]]; then
+        echo "ACL SETUSER failed on $fqdn" >&2
+        return 1
+      fi
+      if ! reply=$(cluster_probe_cli -h "$fqdn" -p "$SERVICE_PORT" ACL SAVE) ||
+         [[ ${reply//$'\r'/} != OK ]]; then
+        echo "ACL SAVE failed on $fqdn" >&2
+        return 1
+      fi
+    done
+  done
+  return 0
+}
+
 declare -gA initialize_redis_cluster_primary_nodes
 gen_initialize_redis_cluster_primary_node() {
   local shard endpoints pod fqdn port address
@@ -1038,10 +1088,10 @@ gen_initialize_redis_cluster_primary_node() {
   done
 }
 
-# Reuse the complete scan from step 2. No second probe or cross-shard replica
-# writes here: each postProvision invocation owns only its shard's replicas.
+# Reuse the topology scan from step 2. A fresh cluster view alone does not
+# establish that a candidate primary has an empty database.
 bootstrap_redis_cluster_as_leader() {
-  local class shard
+  local class shard pod fqdn port dbsize
   local -a addresses=()
   local -A counts=([dirty]=0 [forming]=0 [unknown]=0 [fresh]=0)
   for class in "${g_probe_class[@]}"; do
@@ -1064,6 +1114,21 @@ bootstrap_redis_cluster_as_leader() {
     return 1
   fi
   for shard in "${shards[@]}"; do
+    # Use the same lowest ordinal as create, but probe its internal endpoint.
+    if ! read -r pod fqdn port < <(list_shard_endpoints "$shard") ||
+       ! dbsize=$(cluster_probe_cli -h "$fqdn" -p "$port" dbsize); then
+      cluster_decision 3 wait "dbsize_probe_failed shard=$shard"
+      return 1
+    fi
+    dbsize=${dbsize//$'\r'/}
+    if [[ ! "$dbsize" =~ ^(0|[1-9][0-9]*)$ ]]; then
+      cluster_decision 3 wait "invalid_dbsize pod=$pod"
+      return 1
+    fi
+    if [[ $dbsize != 0 ]]; then
+      cluster_decision 3 fail_closed "nonempty_primary pod=$pod dbsize=$dbsize" >&2
+      return 1
+    fi
     addresses+=("${initialize_redis_cluster_primary_nodes[$shard]}")
   done
   cluster_decision 3 create primaries_only

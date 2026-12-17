@@ -324,7 +324,6 @@ join_redis_cluster_as_new_shard() {
     cluster_decision 2 wait missing_primary_address
     return 1
   fi
-  # The ACL helper changes shell options and may call exit on failure.
   if ! ( sync_acl_for_redis_cluster_shard ); then
     cluster_decision 2 wait acl_failed
     return 1
@@ -340,7 +339,7 @@ scale_out_redis_cluster_shard() {
   local host="$cur_master_view_host" port="$cur_master_view_port"
   local selection donor surplus n line
   local -A v
-  if ! is_my_reshard_turn "$CURRENT_SHARD_COMPONENT_SHORT_NAME" "$threshold"; then
+  if ! is_my_reshard_turn "$CURRENT_SHARD_COMPONENT_SHORT_NAME"; then
     cluster_decision 1 wait queued
     return 1
   fi
@@ -380,62 +379,11 @@ scale_out_redis_cluster_shard() {
 }
 
 sync_acl_for_redis_cluster_shard() {
-  echo "Sync ACL rules for redis cluster shard..."
-  set +ex
-  redis_base_cmd="redis-cli $REDIS_CLI_TLS_CMD -a $REDIS_DEFAULT_PASSWORD"
-  if [ -z "$REDIS_DEFAULT_PASSWORD" ]; then
-     redis_base_cmd="redis-cli $REDIS_CLI_TLS_CMD"
-  fi
-  is_ok=false
-  acl_list=""
-  # 1. get acl list from other pods
-  for pod_fqdn in $(echo "$KB_CLUSTER_POD_FQDN_LIST" | tr ',' ' '); do
-    pod_name=${pod_fqdn%%.*}
-    pod_service_port=$(get_pod_service_port_by_network_mode "$pod_name")
-    cluster_info=$(get_cluster_info_with_retry "$pod_fqdn" "$pod_service_port")
-    status=$?
-    if [ $status -ne 0 ]; then
-      continue
-    fi
-    cluster_state=$(echo "$cluster_info" | awk -F: '/cluster_state/{print $2}' | tr -d '[:space:]')
-    if is_empty "$cluster_state" || equals "$cluster_state" "ok"; then
-       acl_list=$($redis_base_cmd -p $pod_service_port -h "$pod_fqdn" ACL LIST)
-       is_ok=true
-       break
-    fi
-  done
-
-  if [ "$is_ok" = false ]; then
-      echo "Failed to get ACL LIST from other shard pods" >&2
-      exit 1
-  fi
-
-  if [ -z "$acl_list" ]; then
-      echo "No ACL rules found in other pods, skip synchronization" >&2
-      return
-  fi
-  # 2. apply acl list to current shard pods
-  set -e
-  while IFS= read -r user_rule; do
-      [[ -z "$user_rule" ]] && continue
-
-      if [[ "$user_rule" =~ ^user[[:space:]]+([^[:space:]]+) ]]; then
-          username="${BASH_REMATCH[1]}"
-      else
-        # skip invalid user rule
-        continue
-      fi
-
-      if [[ "$username" == "default" ]]; then
-          continue
-      fi
-      rule_part="${user_rule#user $username }"
-      for pod_fqdn in $(echo "$CURRENT_SHARD_POD_FQDN_LIST" | tr ',' '\n'); do
-         $redis_base_cmd -h $pod_fqdn -p $SERVICE_PORT ACL SETUSER "$username" $rule_part >&2
-         $redis_base_cmd -h $pod_fqdn -p $SERVICE_PORT ACL save >&2
-      done
-  done <<< "$acl_list"
+  local rc=0
+  unset_xtrace_when_ut_mode_false
+  copy_redis_cluster_acl || rc=$?
   set_xtrace_when_ut_mode_false
+  return "$rc"
 }
 
 scale_in_redis_cluster_shard() {
