@@ -88,26 +88,46 @@ function create_tables() {
 	return 0
 }
 
-if server_is_ok "${KB_JOIN_MEMBER_POD_FQDN}"; then
-	echo "Server ${KB_JOIN_MEMBER_POD_NAME} is OK"
-else
-	echo "Server ${KB_JOIN_MEMBER_POD_NAME} is not OK"
-	exit 1
-fi
-
-for pod_fqdn in $(echo "$CLICKHOUSE_POD_FQDN_LIST" | tr ',' '\n'); do
-	pod_fqdn=${pod_fqdn%:*}
-	if [ "$pod_fqdn" == "${KB_JOIN_MEMBER_POD_NAME}*" ]; then
-		echo "Skipping new member pod: $pod_fqdn"
-		continue
-	fi
-	if server_is_ok "$pod_fqdn"; then
-		echo "Server $pod_fqdn is OK"
+function member_join() {
+	local pod_fqdn has_self=false has_peer=false
+	if server_is_ok "${KB_JOIN_MEMBER_POD_FQDN}"; then
+		echo "Server ${KB_JOIN_MEMBER_POD_NAME} is OK"
 	else
-		echo "Server $pod_fqdn is not OK, skipping..."
-		continue
+		echo "Server ${KB_JOIN_MEMBER_POD_NAME} is not OK"
+		return 1
 	fi
-	create_databases "$pod_fqdn"
-	create_tables "$pod_fqdn"
-	break
-done
+
+	for pod_fqdn in $(echo "$CLICKHOUSE_POD_FQDN_LIST" | tr ',' '\n'); do
+		pod_fqdn=${pod_fqdn%:*}
+		[[ -z "$pod_fqdn" ]] && continue
+		if [[ "$pod_fqdn" == "$KB_JOIN_MEMBER_POD_FQDN" || "$pod_fqdn" == "${KB_JOIN_MEMBER_POD_NAME}."* ]]; then
+			echo "Skipping new member pod: $pod_fqdn"
+			has_self=true
+			continue
+		fi
+		has_peer=true
+		if server_is_ok "$pod_fqdn"; then
+			echo "Server $pod_fqdn is OK"
+		else
+			echo "Server $pod_fqdn is not OK, skipping..."
+			continue
+		fi
+		create_databases "$pod_fqdn" || return $?
+		create_tables "$pod_fqdn" || return $?
+		return 0
+	done
+
+	if [[ "$has_peer" == true ]]; then
+		echo "No healthy peer found"
+		return 1
+	fi
+	if [[ "$has_self" == true ]]; then
+		echo "No peer to sync from, only the joining member is listed"
+		return 0
+	fi
+	echo "CLICKHOUSE_POD_FQDN_LIST is empty"
+	return 1
+}
+
+# main
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then member_join; fi

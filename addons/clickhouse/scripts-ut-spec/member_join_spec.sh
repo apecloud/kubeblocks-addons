@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 
 Describe 'ClickHouse memberJoin schema sync'
-  sed -n '/^function server_is_ok()/,/^if server_is_ok/p' ../scripts/member-join.sh | sed '$d' > "$SHELLSPEC_TMPBASE/member-join-functions.sh"
+  sed -n '/^function server_is_ok()/,/^# main$/p' ../scripts/member-join.sh > "$SHELLSPEC_TMPBASE/member-join-functions.sh"
   Include "$SHELLSPEC_TMPBASE/member-join-functions.sh"
 
   setup() {
