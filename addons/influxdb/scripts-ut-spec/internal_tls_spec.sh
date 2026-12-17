@@ -39,7 +39,7 @@ Describe "InfluxDB internal TLS"
     When run run_tls
     The line 1 should equal "true true"
     The line 2 should equal "-bind-tls -bind meta-0.example:8091 add-meta meta-1.example:8091"
-    The line 3 should equal "-fsS --cacert $INTERNAL_TLS_MOUNT_PATH/ca.crt --resolve meta-0.example:8091:127.0.0.1 https://meta-0.example:8091/status"
+    The line 3 should equal "-fsS --cacert $INTERNAL_TLS_MOUNT_PATH/ca.crt https://meta-0.example:8091/status"
   End
 
   It "encrypts both Data links with external TLS off"

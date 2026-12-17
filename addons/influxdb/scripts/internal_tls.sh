@@ -40,7 +40,7 @@ internal_ctl() {
 
 meta_request() {
     if [[ "${INTERNAL_TLS_ENABLED:-false}" == true ]]; then
-        curl -fsS --cacert "$SSL_CERT_FILE" --resolve "$meta_bind:127.0.0.1" "https://$meta_bind/$1"
+        curl -fsS --cacert "$SSL_CERT_FILE" "https://$meta_bind/$1"
     else
         curl -fsS "http://$meta_bind/$1"
     fi
