@@ -16,239 +16,205 @@
 # shellcheck disable=SC2153
 # shellcheck disable=SC1090
 ut_mode="false"
-test || __() {
-  # when running in non-unit test mode, set the options "set -ex".
-  set -ex;
-}
+test || __() { :; }
 
 load_redis_cluster_common_utils() {
   # the common.sh and falkordb-cluster-common.sh scripts are defined in the falkordb-cluster-scripts-template configmap
   # and are mounted to the same path which defined in the cmpd.spec.scripts
   kblib_common_library_file="/scripts/common.sh"
   redis_cluster_common_library_file="/scripts/falkordb-cluster-common.sh"
-  source "${kblib_common_library_file}"
+  source "${kblib_common_library_file}" || return 1
   source "${redis_cluster_common_library_file}"
 }
 
 check_environment_exist() {
-  local required_vars=(
-    "CURRENT_SHARD_POD_NAME_LIST"
-    "CURRENT_SHARD_POD_FQDN_LIST"
-  )
-
-  if [[ ${COMPONENT_REPLICAS} -lt 2 ]]; then
-    exit 0
-  fi
-
+  local var
+  local -a required_vars=(CURRENT_SHARD_POD_NAME_LIST CURRENT_SHARD_POD_FQDN_LIST)
+  if [[ -z $KB_SWITCHOVER_CANDIDATE_FQDN ]]; then required_vars+=(CURRENT_POD_IP); fi
   for var in "${required_vars[@]}"; do
-    if is_empty "${!var}"; then
-      echo "Error: Required environment variable $var is not set." >&2
+    if [[ -z ${!var} ]]; then
+      echo "Missing required variable $var" >&2
       return 1
     fi
   done
-
-  if [ "$KB_SWITCHOVER_ROLE" != "primary" ]; then
-    echo "switchover not triggered for primary, nothing to do, exit 0"
-    exit 0
-  fi
 }
 
-init_redis_cluster_service_port() {
-  service_port=6379
-  if [ -n "$SERVICE_PORT" ]; then
-    service_port=$SERVICE_PORT
-  fi
+node_role() {
+  local info
+  info=$(falkordb_cluster_cli "$1" "$2" INFO replication) || return 1
+  case $'\n'$info$'\n' in
+    *$'\nrole:master\n'*) echo primary ;;
+    *$'\nrole:slave\n'*) echo secondary ;;
+    *) return 1 ;;
+  esac
 }
 
-get_current_shard_primary() {
-  local host=$1
-  local port=$2
-  local master_info
-  unset_xtrace_when_ut_mode_false
-  if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    master_info=$(redis-cli $REDIS_CLI_TLS_CMD -h $host -p $port info replication)
-  else
-    master_info=$(redis-cli $REDIS_CLI_TLS_CMD -h $host -p $port -a "$REDIS_DEFAULT_PASSWORD" info replication)
-  fi
-  set_xtrace_when_ut_mode_false
-
-  local master_host
-  local master_port
-
-  master_host=$(echo "$master_info" | grep "master_host:" | cut -d':' -f2 | tr -d '[:space:]')
-  master_port=$(echo "$master_info" | grep "master_port:" | cut -d':' -f2 | tr -d '[:space:]')
-
-  if is_empty "$master_host"|| is_empty "$master_port"; then
-    return 1
-  fi
-
-  echo "$master_host:$master_port"
+current_shard_primary() {
+  local info line host port
+  info=$(falkordb_cluster_cli "$1" "$2" INFO replication) || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      master_host:*) host=${line#master_host:} ;;
+      master_port:*) port=${line#master_port:} ;;
+    esac
+  done <<< "$info"
+  [[ -n $host && $port =~ ^[0-9]+$ ]] || return 1
+  echo "$host:$port"
 }
 
-get_all_shards_master() {
-  local host=$1
-  local port=$2
-  local cluster_nodes_info
-  unset_xtrace_when_ut_mode_false
-  if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    cluster_nodes_info=$(redis-cli $REDIS_CLI_TLS_CMD -h $host -p $port cluster nodes)
-  else
-    cluster_nodes_info=$(redis-cli $REDIS_CLI_TLS_CMD -h $host -p $port -a "$REDIS_DEFAULT_PASSWORD" cluster nodes)
-  fi
-  set_xtrace_when_ut_mode_false
+# Keep the announced IP (possibly IPv6) and client port together.
+node_endpoint() {
+  local addr=${1%%,*}
+  addr=${addr%@*}
+  [[ $addr =~ ^.+:[0-9]+$ ]] || return 1
+  echo "$addr"
+}
 
-  echo "$cluster_nodes_info" | grep "master" | grep -v "fail" | while read -r line; do
-    node_addr=$(echo "$line" | cut -d' ' -f2 | cut -d'@' -f1)
-    echo "$node_addr"
-  done
+# Never let an empty or truncated reply turn into an isolated node or omit
+# a primary from the candidate checks.
+read_cluster_nodes() {
+  local nodes id flags link found=false
+  nodes=$(falkordb_cluster_cli "$1" "$2" CLUSTER NODES) || return 1
+  while read -r id _ flags _ _ _ _ link _; do
+    [[ $id =~ ^[[:xdigit:]]{40}$ && ( $link == connected || $link == disconnected ) ]] || return 1
+    [[ ,$flags, == *,myself,* ]] || continue
+    [[ $found == false && ,$flags, =~ ,(master|slave), ]] || return 1
+    found=true
+  done <<< "$nodes"
+  [[ $found == true ]] || return 1
+  printf '%s\n' "$nodes"
+}
+
+all_shard_primaries() {
+  local nodes addr flags found=false
+  nodes=$(read_cluster_nodes "$1" "$2") || return 1
+  while read -r _ addr flags _; do
+    [[ ,$flags, == *,master,* && ! ,$flags, =~ ,(fail|fail\?), ]] || continue
+    node_endpoint "$addr" || return 1
+    found=true
+  done <<< "$nodes"
+  [[ $found == true ]]
+}
+
+node_known_by() {
+  local nodes id addr hostname
+  nodes=$(read_cluster_nodes "$1" "$2") || return 1
+  [[ $nodes == *$'\n'* ]] || return 1
+  while read -r id addr _; do
+    # For replicas without a hostname the candidate is identified by node ID.
+    [[ $id == "$3" ]] && return 0
+    [[ $addr == *,* ]] || continue
+    hostname=${addr#*,}
+    hostname=${hostname%%,*}
+    [[ ${hostname%%.*} == "$3" ]] && return 0
+  done <<< "$nodes"
+  return 1
+}
+
+check_cluster_state_ok() {
+  local info
+  info=$(falkordb_cluster_cli "$1" "$2" CLUSTER INFO) || return 1
+  [[ $'\n'$info$'\n' == *$'\ncluster_state:ok\n'* &&
+     $'\n'$info$'\n' == *$'\ncluster_slots_ok:16384\n'* ]]
 }
 
 do_switchover() {
-  candidate_pod=$1
-  candidate_pod_fqdn=$2
-  need_check=$3
+  local pod=$1 host=$2 port=$3 role primary primaries reply attempt
+  role=$(node_role "$host" "$port") || return 1
+  [[ $role != primary ]] || return 0
+  [[ $role == secondary ]] || return 1
 
-  # check candidate pod is ready and has the role of secondary
-  role=$(check_redis_role "$candidate_pod_fqdn" $service_port)
-  if [ "$role" = "primary" ]; then
-    echo "Info: Candidate pod $candidate_pod is already a primary"
-    exit 0
-  fi
-  if ! equals "$role" "secondary"; then
-    echo "Error: Candidate pod $candidate_pod is not a secondary" >&2
+  primary=$(current_shard_primary "$host" "$port") || return 1
+  if ! check_cluster_state_ok "${primary%:*}" "${primary##*:}"; then
+    echo "Cluster is unhealthy or has incomplete slot coverage" >&2
     return 1
   fi
-
-  # get current shard primary
-  current_shard_primary=$(get_current_shard_primary "$candidate_pod_fqdn" $service_port)
-  if is_empty "$current_shard_primary"; then
-    echo "Error: Could not determine current shard primary for $candidate_pod" >&2
-    return 1
-  fi
-
-  # check cluster health from current shard primary
-  if ! check_slots_covered "$current_shard_primary" $service_port; then
-    echo "Error: Cluster health check failed" >&2
-    return 1
-  fi
-
-  # check if candidate is known by all the shards primary
-  current_shard_primary_host=$(echo "$current_shard_primary" | cut -d':' -f1)
-  current_shard_primary_port=$(echo "$current_shard_primary" | cut -d':' -f2)
-  if is_empty "$current_shard_primary_host" || is_empty "$current_shard_primary_port"; then
-    echo "Error: Could not determine current shard primary host and port" >&2
-    return 1
-  fi
-  primaries=$(get_all_shards_master "$current_shard_primary_host" $current_shard_primary_port)
-  for primary in $primaries; do
-    primary_host=$(echo "$primary" | cut -d':' -f1)
-    primary_port=$(echo "$primary" | cut -d':' -f2)
-    if ! check_node_in_cluster_with_retry "$primary_host" $primary_port "$candidate_pod"; then
-      echo "Error: Candidate $candidate_pod is not known by shard $primary" >&2
+  primaries=$(all_shard_primaries "${primary%:*}" "${primary##*:}") || return 1
+  while IFS= read -r primary; do
+    if ! node_known_by "${primary%:*}" "${primary##*:}" "$pod"; then
+      echo "Cannot confirm candidate $pod on primary $primary" >&2
       return 1
     fi
-  done
+  done <<< "$primaries"
 
-  # do switchover
-  echo "Starting switchover to $candidate_pod"
-  unset_xtrace_when_ut_mode_false
-  if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    result=$(redis-cli $REDIS_CLI_TLS_CMD -h "$candidate_pod_fqdn" -p $service_port cluster failover)
-  else
-    result=$(redis-cli $REDIS_CLI_TLS_CMD -h "$candidate_pod_fqdn" -p $service_port -a "$REDIS_DEFAULT_PASSWORD" cluster failover)
-  fi
-  if [ "$need_check" != "true" ]; then
-    return 0
-  fi
-  set_xtrace_when_ut_mode_false
-  if [ "$result" != "OK" ]; then
-    echo "Error: Cluster Failover command failed with result: $result" >&2
-    return 1
-  fi
-
-  # check switchover result
-  max_attempts=60
-  attempt=0
-  while [ $attempt -lt $max_attempts ]; do
-    role=$(check_redis_role "$candidate_pod_fqdn" $service_port)
-    if [ "$role" = "primary" ]; then
-      echo "Switchover successful: $candidate_pod is now primary"
+  reply=$(falkordb_cluster_cli "$host" "$port" CLUSTER FAILOVER) || return 1
+  [[ $reply == OK ]] || return 1
+  for ((attempt=0; attempt<60; attempt++)); do
+    sleep_when_ut_mode_false 2
+    if role=$(node_role "$host" "$port") && [[ $role == primary ]]; then
       return 0
     fi
-    sleep 2
-    ((attempt++))
   done
-
-  echo "Error: Switchover verification timeout" >&2
+  echo "Candidate $pod did not become primary" >&2
   return 1
 }
 
 switchover_without_candidate() {
-  candidate_pod=""
-  candidate_pod_fqdn=""
-  # check if the current node is removed from the cluster or not
-  cluster_nodes_info=$(get_cluster_nodes_info "$CURRENT_POD_IP" "$service_port")
-  status=$?
-  if [ $status -ne 0 ]; then
-    echo "Failed to get cluster nodes info " >&2
-    return 1
-  fi
-  #if current pod has been removed from cluster by falkordb-cluster-replica-member-leave.sh, and become an primary by dbctl, cluster nodes command return one line
-  if [ "$(echo "$cluster_nodes_info" | wc -l)" -le 1 ]; then
-    echo "this pos has been successfully removed replica from shard,no need to perform switch over."
-    return
-  fi
+  local nodes id addr flags master link self_id self_flags self_slots
+  local hostname pod ordinal best_ordinal candidate candidate_addr candidate_host endpoint port
+  nodes=$(read_cluster_nodes "$CURRENT_POD_IP" "${SERVICE_PORT:-6379}") || return 1
+  while read -r self_id _ self_flags _ _ _ _ _ self_slots; do
+    [[ ,$self_flags, == *,myself,* ]] && break
+  done <<< "$nodes"
+  # An isolated or already demoted node needs no failover, even if state is fail.
+  [[ $nodes == *$'\n'* && ,$self_flags, == *,master,* && -n $self_slots ]] || return 0
 
-  # get the one of secondary pod of current shard
-  # TODO: get the most suitable secondary pod which has the lowest latency
-  IFS=',' read -ra PODS <<< "$CURRENT_SHARD_POD_NAME_LIST"
-  for pod_name in "${PODS[@]}"; do
-    local pod_fqdn
-    pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$CURRENT_SHARD_POD_FQDN_LIST" "$pod_name") || {
-      echo "Failed to get FQDN for pod: $pod_name" >&2
-      return 1
-    }
-    role=$(check_redis_role "$pod_fqdn" $service_port)
-    if [ "$role" = "secondary" ]; then
-      candidate_pod=$pod_name
-      candidate_pod_fqdn=$pod_fqdn
-      break
+  while read -r id addr flags master _ _ _ link _; do
+    [[ $master == "$self_id" && ,$flags, == *,slave,* && $link == connected ]] || continue
+    [[ ! ,$flags, =~ ,(fail|fail\?|noaddr|handshake), ]] || continue
+
+    hostname=""
+    if [[ $addr == *,* ]]; then hostname=${addr#*,}; fi
+    hostname=${hostname%%,*}
+    pod=${hostname%%.*}
+    # Prefer lower pod ordinals. Fall back to a stable ID for unnumbered nodes.
+    ordinal=2147483648
+    if [[ $pod =~ -([0-9]+)$ ]]; then ordinal=$((10#${BASH_REMATCH[1]})); fi
+    if [[ -z $candidate ]] || ((ordinal < best_ordinal)) ||
+       { ((ordinal == best_ordinal)) && [[ ${pod:-$id} < $candidate ]]; }; then
+      best_ordinal=$ordinal
+      candidate=${pod:-$id}
+      candidate_host=$hostname
+      candidate_addr=$addr
     fi
-  done
-
-  if is_empty "$candidate_pod"; then
-    echo "Error: No eligible secondary found in pod list: $CURRENT_SHARD_POD_NAME_LIST" >&2
+  done <<< "$nodes"
+  if [[ -z $candidate ]]; then
+    echo "no eligible replica for $self_id" >&2
     return 1
   fi
-
-  # do switchover
-  do_switchover "$candidate_pod" "$candidate_pod_fqdn" "false" || return 1
+  if [[ -n $candidate_host ]]; then
+    port=$(get_pod_service_port_by_network_mode "$candidate") || return 1
+  else
+    endpoint=$(node_endpoint "$candidate_addr") || return 1
+    candidate_host=${endpoint%:*}
+    port=${endpoint##*:}
+  fi
+  do_switchover "$candidate" "$candidate_host" "$port"
 }
 
 switchover_with_candidate() {
-  # check KB_SWITCHOVER_CANDIDATE_FQDN and KB_SWITCHOVER_CANDIDATE_NAME are not empty
-  if is_empty "$KB_SWITCHOVER_CANDIDATE_FQDN" || is_empty "$KB_SWITCHOVER_CANDIDATE_NAME"; then
+  local port
+  if [[ -z $KB_SWITCHOVER_CANDIDATE_NAME || -z $KB_SWITCHOVER_CANDIDATE_FQDN ]]; then
     echo "KB_SWITCHOVER_CANDIDATE_NAME or KB_SWITCHOVER_CANDIDATE_FQDN is empty" >&2
     return 1
   fi
-
-  # do switchover
-  do_switchover "$KB_SWITCHOVER_CANDIDATE_NAME" "$KB_SWITCHOVER_CANDIDATE_FQDN" "true" || return 1
+  port=$(get_pod_service_port_by_network_mode "$KB_SWITCHOVER_CANDIDATE_NAME") || return 1
+  do_switchover "$KB_SWITCHOVER_CANDIDATE_NAME" "$KB_SWITCHOVER_CANDIDATE_FQDN" "$port"
 }
 
-# This is magic for shellspec ut framework.
-# Sometime, functions are defined in a single shell script.
-# You will want to test it. but you do not want to run the script.
-# When included from shellspec, __SOURCED__ variable defined and script
-# end here. The script path is assigned to the __SOURCED__ variable.
+cluster_switchover() {
+  [[ $KB_SWITCHOVER_ROLE == primary ]] || return 0
+  check_environment_exist || return 1
+  if [[ -z $KB_SWITCHOVER_CANDIDATE_FQDN ]]; then
+    switchover_without_candidate
+  else
+    switchover_with_candidate
+  fi || { echo "Cluster switchover failed" >&2; return 1; }
+}
+
+# Stop here when sourced by ShellSpec.
 ${__SOURCED__:+false} : || return 0
 
-# main
-load_redis_cluster_common_utils
-check_environment_exist || exit 1
-init_redis_cluster_service_port
-if is_empty "$KB_SWITCHOVER_CANDIDATE_FQDN"; then
-  switchover_without_candidate || exit 1
-else
-  switchover_with_candidate || exit 1
-fi
+load_redis_cluster_common_utils || exit 1
+cluster_switchover || exit 1
+exit 0

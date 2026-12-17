@@ -763,3 +763,24 @@ check_redis_role() {
     echo "unknown"
   fi
 }
+
+# Keep stderr separate. redis-cli can exit successfully on a RESP error.
+falkordb_cluster_cli() {
+  local host=$1 port=$2 reply first
+  local -a tls_args
+  shift 2
+  read -r -a tls_args <<< "${REDIS_CLI_TLS_CMD:-}"
+  set -- redis-cli "${tls_args[@]}" --raw --no-auth-warning -h "$host" -p "$port" "$@"
+  if [[ -n ${REDIS_DEFAULT_PASSWORD:-} ]]; then
+    reply=$(REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" timeout "${cli_timeout:-5}" "$@") || return 1
+  else
+    reply=$(unset REDISCLI_AUTH; timeout "${cli_timeout:-5}" "$@") || return 1
+  fi
+  reply=${reply//$'\r'/}
+  [[ -z $reply ]] || printf '%s\n' "$reply"
+  first=${reply%%$'\n'*}
+  if [[ $first != OK && $first =~ ^[A-Z][A-Z_]+(\ |$) ]]; then
+    return 2
+  fi
+  return 0
+}
