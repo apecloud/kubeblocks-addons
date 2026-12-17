@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034,SC1090
-# Exercise both entry points with real INFO/NODES parsing and a write log shared
-# by subprocesses (including sync_acl). Only redis-cli and Redis writes are mocked.
+# Exercise both entry points with real INFO/NODES parsing and a call log shared
+# by subprocesses (including sync_acl).
 if ! validate_shell_type_and_version "bash" 5 &>/dev/null; then
   echo "redis_cluster_post_provision_spec.sh requires Bash 5"
   exit 0
@@ -38,7 +38,7 @@ Describe "Redis Cluster postProvision"
     export ALL_SHARDS_POD_FQDN_LIST_2PK="$CURRENT_SHARD_POD_FQDN_LIST"
     export ALL_SHARDS_POD_FQDN_LIST_7M8=r-7m8-1.svc,r-7m8-0.svc
     export ALL_SHARDS_POD_FQDN_LIST_HS4=r-hs4-1.svc,r-hs4-0.svc
-    declare -gA views=() ids=() ips=()
+    declare -gA views=() ids=() ips=() replies=() statuses=()
     local n=0 pod
     for pod in r-2pk-0 r-2pk-1 r-7m8-0 r-7m8-1 r-hs4-0 r-hs4-1 r-stl-0 r-xq9-0 r-2pk-2; do
       n=$((n + 1))
@@ -52,7 +52,7 @@ Describe "Redis Cluster postProvision"
     donors=""
     acl_result=0 write_result=0 check_result=stable after_check=stable
     post_view="" confirm_replica=true
-    unset REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD ALL_SHARDS_ADVERTISED_PORT CURRENT_SHARD_ADVERTISED_PORT
+    unset SERVICE_VERSION REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD ALL_SHARDS_ADVERTISED_PORT CURRENT_SHARD_ADVERTISED_PORT
     unset ALL_SHARDS_LB_ADVERTISED_PORT CURRENT_SHARD_LB_ADVERTISED_PORT
     unset ALL_SHARDS_LB_ADVERTISED_HOST REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT REDIS_CLUSTER_HOST_NETWORK_PORT
   }
@@ -74,8 +74,18 @@ Describe "Redis Cluster postProvision"
       fi
       return 0
     fi
-    [[ $1 == -h && $3 == -p ]] || return 2
-    host=$2 pod=${2%%.*}
+    local port password="" tls=""
+    while (( $# )); do
+      case "$1" in
+        -h) host=$2; shift 2 ;;
+        -p) port=$2; shift 2 ;;
+        -a) password=$2; echo "Warning: Using a password" >&2; shift 2 ;;
+        --tls|--insecure) tls+="${tls:+ }$1"; shift ;;
+        *) break ;;
+      esac
+    done
+    [[ $password == "$REDIS_DEFAULT_PASSWORD" && $tls == "$REDIS_CLI_TLS_CMD" ]] || return 2
+    pod=${host%%.*}
     id=${ids[$pod]}
     [[ -n "$id" ]] || return 2
     read -r kind value open <<< "${views[$pod]:-fresh}"
@@ -85,6 +95,7 @@ Describe "Redis Cluster postProvision"
     fi
     case "$kind" in
       unknown) return 1 ;;
+      empty_state) state="" ;;
       fresh) state=fail known=1 assigned=0 size=0 epoch=0 ;;
       dirty) state=fail known=1 assigned=8172 size=1 epoch=1 ;;
       forming) state=fail known=2 assigned=0 size=0 ;;
@@ -97,9 +108,9 @@ Describe "Redis Cluster postProvision"
       imp) slots+=" [1-<-$old_id]" ;;
       mig) slots+=" [1->-$old_id]" ;;
     esac
-    case "${*:5}" in
+    case "$*" in
       "cluster info")
-        echo "info $host $4" >> "$reads"
+        echo "info $host $port" >> "$reads"
         printf 'cluster_state:%s\r\ncluster_known_nodes:%s\r\ncluster_slots_assigned:%s\r\ncluster_size:%s\r\ncluster_current_epoch:%s\r\n' \
           "$state" "$known" "$assigned" "$size" "$epoch"
         ;;
@@ -117,10 +128,32 @@ Describe "Redis Cluster postProvision"
         fi
         ;;
       "cluster replicate "*)
-        echo "replicate $host ${7}" >> "$calls"
+        echo "replicate $host $3" >> "$calls"
         [[ $write_result == 0 ]] || return 1
-        if [[ $confirm_replica == true ]]; then echo "$host ${7}" > "$calls.replica"; fi
+        if [[ $confirm_replica == true ]]; then echo "$host $3" > "$calls.replica"; fi
         echo OK
+        ;;
+      dbsize)
+        echo "dbsize $host $port" >> "$reads"
+        printf '%s\r\n' "${replies[$pod:dbsize]-0}"
+        return "${statuses[$pod:dbsize]:-0}"
+        ;;
+      "ACL "*)
+        local op=${2^^} reply=OK
+        echo "$op $host" >> "$calls"
+        case "$op" in
+          LIST) reply=$'user default on ~* +@all\r\nuser app on #rule-marker ~* &* +get' ;;
+          SETUSER)
+            if [[ $# != 8 || "$*" != 'ACL SETUSER app on #rule-marker ~* &* +get' ]]; then
+              echo "unexpected ACL arguments" >> "$calls"
+              return 2
+            fi
+            ;;
+          SAVE) ;;
+          *) return 2 ;;
+        esac
+        printf '%s\r\n' "${replies[$pod:$op]-$reply}"
+        return "${statuses[$pod:$op]:-0}"
         ;;
       *) echo "unexpected $*" >> "$calls"; return 2 ;;
     esac
@@ -141,11 +174,13 @@ Describe "Redis Cluster postProvision"
       [[ -n "${ips[${1%%.*}]}" && $2 == "${want_port:-6379}" ]] || return 1
       printf 'cluster-announce-ip\n%s\n' "${ips[${1%%.*}]}"
     }
-    sync_acl_for_redis_cluster_shard() {
-      echo acl >> "$calls"
-      if [[ $acl_result == exit ]]; then exit 1; fi
-      return "$acl_result"
-    }
+    if [[ $acl_result != real ]]; then
+      sync_acl_for_redis_cluster_shard() {
+        echo acl >> "$calls"
+        if [[ $acl_result == exit ]]; then exit 1; fi
+        return "$acl_result"
+      }
+    fi
     forget_fail_node_when_cluster_is_ok() { echo "forget $*" >> "$calls"; }
     fix_cluster_slots() { echo fix >> "$calls"; return 1; }
     create_redis_cluster() { echo "create $*" >> "$calls"; return "$write_result"; }
@@ -191,12 +226,150 @@ $old_id host master - 0 0 1 connected 5000-10460"
     post_view="master 2185"
   }
 
+  Context "unconfirmed primary DBSIZE"
+    Parameters:dynamic
+      for entry in 7 6; do
+        %data "$entry" 124 0
+        %data "$entry" 0 ''
+        %data "$entry" 0 'NOAUTH Authentication required'
+        %data "$entry" 0 '08'
+      done
+    End
+    It "Redis $1 waits on DBSIZE rc=$2 reply='$3' without creating"
+      statuses[r-7m8-0:dbsize]=$2
+      replies[r-7m8-0:dbsize]=$3
+      When call run_round "$1"
+      The status should eq 1
+      The output should include "step=3 action=wait"
+      The output should include "dbsize"
+      The contents of file "$calls" should be blank
+    End
+  End
+
+  Context "ACL sync through the real join condition"
+    setup_acl() {
+      acl_result=real members="$old_id"
+      views[r-7m8-0]="master 5461"
+    }
+    Before 'setup_acl'
+
+    Context "no usable ACL source"
+      Parameters:dynamic
+        for entry in 7 6; do
+          %data "$entry" 42 'user default on ~* +@all' transport
+          %data "$entry" 0 '' empty
+          %data "$entry" 0 'NOAUTH Authentication required' NOAUTH
+          %data "$entry" 0 '(error) LOADING' LOADING
+          %data "$entry" 0 $'user app on #rule-marker ~* &* +get\nERR truncated' partial
+        done
+      End
+      It "Redis $1 blocks join on ACL LIST failure ($4, rc=$2)"
+        SERVICE_VERSION="$1.0.0"
+        statuses[r-7m8-0:LIST]=$2
+        replies[r-7m8-0:LIST]=$3
+        When call run_round "$1"
+        The status should eq 1
+        The output should include "step=2 action=wait reason=acl_failed"
+        The contents of file "$calls" should eq "LIST r-7m8-0.svc"
+      End
+    End
+
+    Context "write failures"
+      Parameters:dynamic
+        for entry in 7 6; do
+          %data "$entry" SETUSER 1 OK
+          %data "$entry" SETUSER 0 'ERR user rejected'
+          %data "$entry" SAVE 1 OK
+          %data "$entry" SAVE 0 'NOAUTH Authentication required'
+        done
+      End
+      It "Redis $1 stops at the first ACL $2 failure (rc=$3) without forgetting or joining"
+        SERVICE_VERSION="$1.0.0"
+        statuses[r-2pk-1:$2]=$3
+        replies[r-2pk-1:$2]=$4
+        expected=$'LIST r-7m8-0.svc\nSETUSER r-2pk-1.svc'
+        if [[ $2 == SAVE ]]; then expected+=$'\nSAVE r-2pk-1.svc'; fi
+        When call run_round "$1"
+        The status should eq 1
+        The output should include "step=2 action=wait reason=acl_failed"
+        The contents of file "$calls" should eq "$expected"
+      End
+    End
+
+    It "skips ACL for Redis 5.0.12 on the legacy entry point"
+      SERVICE_VERSION=5.0.12
+      replies[r-7m8-0:LIST]='ERR unknown command'
+      When call run_round 6
+      The status should eq 1
+      The output should include "action=join"
+      The contents of file "$calls" should eq $'forget 10.0.0.3 30001\njoin 10.0.0.1:6379 10.0.0.3:30001'
+    End
+
+    Parameters
+      '7' '7/8' 'r-2pk-0.svc'
+      '6' '5/6' '10.0.0.1'
+    End
+
+    traced_join() (
+      load_manage "$1"
+      ut_mode=false REDIS_DEFAULT_PASSWORD=masked-test-password REDIS_CLI_TLS_CMD="--tls --insecure"
+      shopt -s nullglob
+      set -x
+      initialize_or_scale_out_redis_cluster
+    )
+
+    It "Redis $2 blocks join if the second local pod cannot persist ACLs even without SERVICE_VERSION"
+      unset SERVICE_VERSION
+      replies[r-2pk-0:SAVE]='ERR rule-marker'
+      When run traced_join "$1"
+      The status should eq 1
+      The output should include "reason=acl_failed"
+      The output should not include "rule-marker"
+      The stderr should include "ACL SAVE failed on r-2pk-0.svc"
+      The stderr should not include "masked-test-password"
+      The stderr should not include "rule-marker"
+      The contents of file "$calls" should eq $'LIST r-7m8-0.svc\nSETUSER r-2pk-1.svc\nSAVE r-2pk-1.svc\nSETUSER r-2pk-0.svc\nSAVE r-2pk-0.svc'
+    End
+
+    It "Redis $2 skips local, empty-state and failed pods and retries LIST on the next healthy donor"
+      views[r-hs4-1]=empty_state views[r-hs4-0]="master 5461"
+      replies[r-7m8-0:LIST]='ERR unavailable'
+      replies[r-hs4-0:LIST]='user default on ~* +@all'
+      expected=$'LIST r-7m8-0.svc\nLIST r-hs4-0.svc'
+      if [[ $1 == 6 ]]; then expected+=$'\nforget 10.0.0.3 30001'; fi
+      expected+=$'\n'"join $3:6379 10.0.0.3:30001"
+      expected_reads=$'info r-2pk-0.svc 6379\ninfo r-2pk-1.svc 6379\ninfo r-7m8-0.svc 6379'
+      expected_reads+=$'\ninfo r-7m8-1.svc 6379\ninfo r-7m8-0.svc 6379\ninfo r-hs4-1.svc 6379\ninfo r-hs4-0.svc 6379'
+      When call run_round "$1"
+      The status should eq 1
+      The output should include "action=join"
+      The contents of file "$calls" should eq "$expected"
+      The contents of file "$reads" should eq "$expected_reads"
+    End
+
+    It "Redis $2 copies literal ACL flags to both pods before joining and masks credentials under xtrace"
+      expected=$'LIST r-7m8-0.svc\nSETUSER r-2pk-1.svc\nSAVE r-2pk-1.svc\nSETUSER r-2pk-0.svc\nSAVE r-2pk-0.svc'
+      if [[ $1 == 6 ]]; then expected+=$'\nforget 10.0.0.3 30001'; fi
+      expected+=$'\n'"join $3:6379 10.0.0.3:30001"
+      When run traced_join "$1"
+      The status should eq 1
+      The output should include "action=join"
+      The output should not include "rule-marker"
+      The output should not include "masked-test-password"
+      The stderr should include "Warning: Using a password"
+      The stderr should include "sync_acl_for_redis_cluster_shard"
+      The stderr should not include "masked-test-password"
+      The stderr should not include "rule-marker"
+      The contents of file "$calls" should eq "$expected"
+    End
+  End
+
   # Exercise the real ACL helper separately from the state machine's write log.
   sync_acl_tls() (
     REDIS_DEFAULT_PASSWORD=$2 REDIS_CLI_TLS_CMD="--tls --insecure"
     SERVICE_PORT=1100 REDIS_CLUSTER_HOST_NETWORK_PORT=1100
-    # Skip the first shard: it has no entry in the advertised hostNetwork port table.
-    REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT="7m8:1101,hs4:1102"
+    # Skip local pods and the first remote shard (7m8), whose hostNetwork port is missing.
+    REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT="2pk:1100,hs4:1102"
     source_manage "$1"
     get_cluster_info_with_retry() {
       echo "info $*" >> "$reads"
@@ -206,6 +379,8 @@ $old_id host master - 0 0 1 connected 5000-10460"
       echo "$*" >> "$calls"
       if [[ "$*" == *"ACL LIST" ]]; then
         printf 'user default on\nuser app on +get\n'
+      else
+        echo OK
       fi
     }
     sync_acl_for_redis_cluster_shard
@@ -213,10 +388,10 @@ $old_id host master - 0 0 1 connected 5000-10460"
 
   expected_acl_calls() {
     local args="--tls --insecure$1"
-    echo "$args -p 1101 -h r-7m8-1.svc ACL LIST"
+    echo "$args -h r-hs4-1.svc -p 1102 ACL LIST"
     for pod in r-2pk-1.svc r-2pk-0.svc; do
       echo "$args -h $pod -p 1100 ACL SETUSER app on +get"
-      echo "$args -h $pod -p 1100 ACL save"
+      echo "$args -h $pod -p 1100 ACL SAVE"
     done
   }
 
@@ -247,8 +422,8 @@ $old_id host master - 0 0 1 connected 5000-10460"
     expected=$(expected_acl_calls " -a test-password")
     When call sync_acl_tls "$1" test-password
     The status should eq 0
-    The output should include "Sync ACL"
-    The contents of file "$reads" should eq "info r-7m8-1.svc 1101"
+    The output should be blank
+    The contents of file "$reads" should eq "info r-hs4-1.svc 1102"
     The contents of file "$calls" should eq "$expected"
   End
 
@@ -256,20 +431,33 @@ $old_id host master - 0 0 1 connected 5000-10460"
     expected=$(expected_acl_calls "")
     When call sync_acl_tls "$1" ""
     The status should eq 0
-    The output should include "Sync ACL"
-    The contents of file "$reads" should eq "info r-7m8-1.svc 1101"
+    The output should be blank
+    The contents of file "$reads" should eq "info r-hs4-1.svc 1102"
     The contents of file "$calls" should eq "$expected"
   End
 
-  It "Redis $2 selects only one primary per shard in order, probes each pod once and defers replicas"
+  It "Redis $2 checks DBSIZE only on the selected primaries before creating and defers replicas"
+    REDIS_DEFAULT_PASSWORD=test-password REDIS_CLI_TLS_CMD="--tls --insecure"
+    replies[r-7m8-1:dbsize]=42
     expected="create $3:6379 r-7m8-0.svc:6379 r-hs4-0.svc:6379"
     if [[ $1 == 6 ]]; then expected="create $3:6379 10.0.0.3:6379 10.0.0.5:6379"; fi
+    expected_reads=$'info r-2pk-0.svc 6379\ninfo r-2pk-1.svc 6379\ninfo r-7m8-0.svc 6379\ninfo r-7m8-1.svc 6379\ninfo r-hs4-0.svc 6379\ninfo r-hs4-1.svc 6379'
+    expected_reads+=$'\ndbsize r-2pk-0.svc 6379\ndbsize r-7m8-0.svc 6379\ndbsize r-hs4-0.svc 6379'
     When call run_round "$1"
     The status should eq 1
     The output should include "decision-input: shards=2pk,7m8,hs4 self=2pk leader=2pk N=3 T=5461 L=5350"
     The output should include "action=create"
     The contents of file "$calls" should eq "$expected"
-    The contents of file "$reads" should eq $'info r-2pk-0.svc 6379\ninfo r-2pk-1.svc 6379\ninfo r-7m8-0.svc 6379\ninfo r-7m8-1.svc 6379\ninfo r-hs4-0.svc 6379\ninfo r-hs4-1.svc 6379'
+    The contents of file "$reads" should eq "$expected_reads"
+  End
+
+  It "Redis $2 refuses to bootstrap when the last fresh primary has data"
+    replies[r-hs4-0:dbsize]=8
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "step=3 action=fail_closed"
+    The output should include "r-hs4-0"
+    The contents of file "$calls" should be blank
   End
 
   It "Redis $2 reports a failed create without attempting any replicas"
@@ -677,16 +865,33 @@ $old_id host master - 0 0 1 connected 5461-8736"
     The contents of file "$calls" should be blank
   End
 
-  It "Redis $2 holds xq9 behind an under-target 2pk"
+  It "Redis $2 holds xq9 behind a healthy zero-slot 2pk"
     five_shards
     CURRENT_SHARD_COMPONENT_SHORT_NAME=xq9 CURRENT_SHARD_COMPONENT_NAME=r-xq9
     CURRENT_SHARD_POD_FQDN_LIST=r-xq9-0.svc
-    views[r-xq9-0]="master 0" views[r-2pk-0]="master 3208"
+    views[r-xq9-0]="master 0" views[r-2pk-0]="master 0"
     When call run_round "$1"
     The status should eq 1
-    The output should include "2pk"
-    The output should include "action=wait"
+    The output should include "Waiting for shard 2pk"
+    The output should include "reason=queued"
     The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 lets xq9 start after 2pk has slots despite a skewed old primary and picks the largest surplus"
+    five_shards
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=xq9 CURRENT_SHARD_COMPONENT_NAME=r-xq9
+    CURRENT_SHARD_POD_FQDN_LIST=r-xq9-0.svc
+    views[r-xq9-0]="master 0" views[r-2pk-0]="master 3208" views[r-7m8-0]="master 1"
+    views[r-hs4-0]="master 6500" views[r-stl-0]="master 6675"
+    members="" post_view="master 3209"
+    donors="$mid host master - 0 0 1 connected 0-3207
+$old_id host master - 0 0 1 connected 3208
+${ids[r-hs4-0]} host master - 0 0 1 connected 3209-9708
+${ids[r-stl-0]} host master - 0 0 1 connected 9709-16383"
+    When call run_round "$1"
+    The status should eq 0
+    The output should include "action=reshard"
+    The contents of file "$calls" should eq "reshard 10.0.0.8:30001 ${ids[r-xq9-0]} 3209 ${ids[r-stl-0]}"
   End
 
   It "Redis $2 holds xq9 when no earlier primary is observable"
@@ -697,6 +902,18 @@ $old_id host master - 0 0 1 connected 5461-8736"
     When call run_round "$1"
     The status should eq 1
     The output should include "action=wait"
+    The contents of file "$calls" should be blank
+  End
+
+  It "Redis $2 holds xq9 when only a healthy replica is visible in 2pk"
+    five_shards
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=xq9 CURRENT_SHARD_COMPONENT_NAME=r-xq9
+    CURRENT_SHARD_POD_FQDN_LIST=r-xq9-0.svc
+    views[r-xq9-0]="master 0" views[r-2pk-0]=unknown
+    When call run_round "$1"
+    The status should eq 1
+    The output should include "Waiting for shard 2pk"
+    The output should include "reason=queued"
     The contents of file "$calls" should be blank
   End
 
