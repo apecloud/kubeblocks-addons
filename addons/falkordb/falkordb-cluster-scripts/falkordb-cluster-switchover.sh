@@ -131,10 +131,14 @@ do_switchover() {
   fi
   primaries=$(all_shard_primaries "${primary%:*}" "${primary##*:}") || return 1
   while IFS= read -r primary; do
-    if ! node_known_by "${primary%:*}" "${primary##*:}" "$pod"; then
-      echo "Cannot confirm candidate $pod on primary $primary" >&2
-      return 1
-    fi
+    for attempt in 1 2 3; do
+      node_known_by "${primary%:*}" "${primary##*:}" "$pod" && break
+      if ((attempt == 3)); then
+        echo "Cannot confirm candidate $pod on primary $primary" >&2
+        return 1
+      fi
+      sleep_when_ut_mode_false 2
+    done
   done <<< "$primaries"
 
   reply=$(falkordb_cluster_cli "$host" "$port" CLUSTER FAILOVER) || return 1

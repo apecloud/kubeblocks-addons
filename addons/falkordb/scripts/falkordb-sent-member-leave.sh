@@ -162,8 +162,22 @@ compare_sentinels() {
   if [[ $stale == false && ${#known[@]} == "${#expected[@]}" ]]; then converged=true; fi
 }
 
+sentinel_now() {
+  echo "$SECONDS"
+}
+
+compare_sentinels_before_deadline() {
+  local deadline=$3 cli_timeout
+  # sent_cli reads this local timeout only during the convergence probe.
+  cli_timeout=$((deadline - $(sentinel_now)))
+  ((cli_timeout > 0)) || return 1
+  if ((cli_timeout > 5)); then cli_timeout=5; fi
+  compare_sentinels "$1" "$2" || return 1
+  (( $(sentinel_now) < deadline ))
+}
+
 reset_stale_survivors() {
-  local i master reply attempt stale converged
+  local i master reply deadline stale converged
   for i in "${!survivor_hosts[@]}"; do
     while IFS= read -r master; do
       [[ -n $master ]] || continue
@@ -171,9 +185,10 @@ reset_stale_survivors() {
       [[ $stale == true ]] || continue
       reply=$(sent_cli "${survivor_hosts[i]}" "${survivor_ports[i]}" SENTINEL RESET "$master") || return 1
       [[ $reply =~ ^[0-9]+$ ]] || return 1
-      for ((attempt=0; attempt<sentinel_converge_timeout; attempt++)); do
+      deadline=$(( $(sentinel_now) + sentinel_converge_timeout ))
+      while (( $(sentinel_now) < deadline )); do
         sleep_when_ut_mode_false 1
-        compare_sentinels "$i" "$master" || return 1
+        compare_sentinels_before_deadline "$i" "$master" "$deadline" || return 1
         [[ $converged == true ]] && break
       done
       [[ $converged == true ]] || return 1
@@ -182,18 +197,19 @@ reset_stale_survivors() {
 }
 
 verify_survivors() {
-  local attempt i master stale converged agreed
-  for ((attempt=0; attempt<=sentinel_converge_timeout; attempt++)); do
-    if ((attempt > 0)); then sleep_when_ut_mode_false 1; fi
+  local deadline i master stale converged agreed
+  deadline=$(( $(sentinel_now) + sentinel_converge_timeout ))
+  while (( $(sentinel_now) < deadline )); do
     agreed=true
     for i in "${!survivor_hosts[@]}"; do
       while IFS= read -r master; do
         [[ -n $master ]] || continue
-        compare_sentinels "$i" "$master" || return 1
+        compare_sentinels_before_deadline "$i" "$master" "$deadline" || return 1
         if [[ $converged != true ]]; then agreed=false; fi
       done <<< "${survivor_masters[${survivor_hosts[i]}]}"
     done
     [[ $agreed == true ]] && return 0
+    sleep_when_ut_mode_false 1
   done
   return 1
 }

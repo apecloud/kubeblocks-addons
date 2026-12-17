@@ -30,6 +30,7 @@ Describe "FalkorDB Cluster switchover"
     other_id=cccccccccccccccccccccccccccccccccccccccc
     primary_row="$primary_id 2001:db8::1:9001@19001,a-1.svc myself,master - 0 0 1 connected 0-16383"
     replica_row="$candidate_id 2001:db8::2:9002@19002,a-2.svc slave $primary_id 0 0 1 connected"
+    remote_row="$other_id 192.0.2.3:9003@19003,d-0.svc master - 0 0 1 connected 8192-16383"
     scenario=normal
   }
   BeforeEach 'setup'
@@ -60,9 +61,16 @@ Describe "FalkorDB Cluster switchover"
             no_primaries) return 0 ;;
             nodes_error) return 124 ;;
             unknown) echo "$primary_row"; return 0 ;;
+            delayed|absent) printf '%s\n' "$primary_row" "$replica_row" "$remote_row"; return 0 ;;
             wrong_id) printf '%s\n' "$primary_row" "${replica_row/$candidate_id/$other_id}"; return 0 ;;
             truncated) printf '%s\n' "$primary_row" "$replica_row" "invalid"; return 0 ;;
           esac
+        elif [[ $endpoint == "192.0.2.3 9003" ]]; then
+          printf '%s\n' "${primary_row/myself,/}" "${remote_row/master/myself,master}"
+          if [[ $scenario == delayed && $(grep -c '192.0.2.3 9003 CLUSTER NODES' "$calls") -gt 1 ]]; then
+            echo "$replica_row"
+          fi
+          return 0
         else
           return 1
         fi
@@ -202,6 +210,41 @@ $other_id 192.0.2.2:9002@19002,a-2.svc slave $primary_id 0 0 1 connected"
     The status should be success
     The contents of file "$calls" should include "a-2.svc 7002 CLUSTER FAILOVER"
     The contents of file "$calls" should not include "192.0.2.1 6379"
+  End
+
+  Context "explicit candidate visibility on another primary"
+    use_explicit_candidate() {
+      KB_SWITCHOVER_CANDIDATE_NAME=a-2
+      KB_SWITCHOVER_CANDIDATE_FQDN=a-2.svc
+      primary_row=${primary_row/0-16383/0-8191}
+    }
+    BeforeEach 'use_explicit_candidate'
+
+    sleep_when_ut_mode_false() {
+      if ! grep -q FAILOVER "$calls"; then echo "sleep $1" >>"$calls"; fi
+    }
+
+    It "issues FAILOVER when the second probe finds the candidate"
+      scenario=delayed
+      When call cluster_switchover
+      The status should be success
+      The stderr should be blank
+      The value "$(grep -c '192.0.2.3 9003 CLUSTER NODES' "$calls")" should eq 2
+      The value "$(grep -c 'sleep 2' "$calls")" should eq 1
+      The contents of file "$calls" should not include "192.0.2.1 6379"
+      The contents of file "$calls" should include "a-2.svc 7002 CLUSTER FAILOVER"
+    End
+
+    It "stops after three failed probes without issuing FAILOVER"
+      scenario=absent
+      When call cluster_switchover
+      The status should eq 1
+      The stderr should include "Cannot confirm candidate a-2 on primary 192.0.2.3:9003"
+      The value "$(grep -c '192.0.2.3 9003 CLUSTER NODES' "$calls")" should eq 3
+      The value "$(grep -c 'sleep 2' "$calls")" should eq 2
+      The contents of file "$calls" should not include "192.0.2.1 6379"
+      The contents of file "$calls" should not include FAILOVER
+    End
   End
 
   It "requires OK from explicit candidate failovers too"

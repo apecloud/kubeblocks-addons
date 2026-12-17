@@ -14,6 +14,7 @@ Describe "FalkorDB Sentinel memberLeave"
   setup() {
     ut_mode=true
     calls=$(mktemp)
+    echo 0 >"$calls.clock"
     KB_LEAVE_MEMBER_POD_NAME=s-2
     KB_LEAVE_MEMBER_POD_FQDN=s-2.svc
     SENTINEL_POD_FQDN_LIST=s-0.svc,s-1.svc,s-2.svc
@@ -24,7 +25,13 @@ Describe "FalkorDB Sentinel memberLeave"
     scenario=clean
   }
   BeforeEach 'setup'
-  AfterEach 'rm -f "$calls"'
+  AfterEach 'rm -f "$calls" "$calls.clock"'
+
+  # Share simulated time with the CLI's command substitution.
+  sentinel_now() { echo "$(<"$calls.clock")"; }
+  sleep_when_ut_mode_false() {
+    echo "$(( $(sentinel_now) + $1 ))" >"$calls.clock"
+  }
 
   It "uses the default port for bare FQDNs and excludes the leaving pod by name"
     KB_LEAVE_MEMBER_POD_FQDN=s-2.other
@@ -115,6 +122,71 @@ Describe "FalkorDB Sentinel memberLeave"
       When call sent_cli s-0.svc 26379 SENTINEL MASTERS
       The status should eq 2
       The stdout should eq "NOPERM denied"
+    End
+  End
+
+  Describe "survivor convergence deadlines"
+    check_views() {
+      local -a survivor_hosts=(s-0.svc s-1.svc) survivor_ports=(26379 26379)
+      local -a survivor_runids=("$id0" "$id1")
+      local -A survivor_masters=([s-0.svc]=main [s-1.svc]=main)
+      "$@"
+    }
+
+    timeout() {
+      local limit=$1 host=$6 command=${10}
+      if [[ $command == RESET ]]; then
+        echo RESET >>"$calls"
+        echo 1
+        return 0
+      fi
+      if [[ $scenario == slow_reset && ! -s $calls ]]; then
+        printf 'runid\n%s\n' "$old"
+        return 0
+      fi
+
+      echo "$(sentinel_now) $host timeout $limit" >>"$calls"
+      if ((limit < delay)); then
+        sleep_when_ut_mode_false "$limit"
+        return 124
+      fi
+      sleep_when_ut_mode_false "$delay"
+      if (( $(sentinel_now) >= ${ready_at:-31} )); then
+        if [[ $host == s-0.svc ]]; then
+          printf 'runid\n%s\n' "$id1"
+        else
+          printf 'runid\n%s\n' "$id0"
+        fi
+      fi
+    }
+
+    It "bounds slow probes after RESET by the remaining time"
+      scenario=slow_reset
+      delay=3
+      When call check_views reset_stale_survivors
+      The status should eq 1
+      The value "$(sentinel_now)" should eq 30
+      The contents of file "$calls" should include "29 s-0.svc timeout 1"
+      The contents of file "$calls" should not include s-1.svc
+    End
+
+    It "shares one deadline across all survivors and rounds of final verification"
+      delay=5
+      When call check_views verify_survivors
+      The status should eq 1
+      The value "$(sentinel_now)" should eq 30
+      The contents of file "$calls" should include "0 s-0.svc timeout 5"
+      The contents of file "$calls" should include "27 s-1.svc timeout 3"
+    End
+
+    It "rejects a matching view returned at the deadline even if the CLI succeeds"
+      scenario=slow_reset
+      delay=4
+      ready_at=30
+      When call check_views reset_stale_survivors
+      The status should eq 1
+      The value "$(sentinel_now)" should eq 30
+      The contents of file "$calls" should not include s-1.svc
     End
   End
 
@@ -222,6 +294,7 @@ Describe "FalkorDB Sentinel memberLeave"
       The value "$(grep -c RESET "$calls")" should eq 1
       The value "$(grep -c 's-0.svc .*SENTINELS main' "$calls")" should eq 4
       The value "$(grep -c 's-2.svc .*MASTERS' "$calls")" should eq 2
+      The value "$(sentinel_now)" should eq 2
     End
 
     It "removes the runid of a survivor which no longer monitors this master"
