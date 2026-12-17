@@ -23,16 +23,10 @@ test || __() {
   set -ex;
 }
 
-# declare the global variables for initialize redis cluster
-declare -gA initialize_redis_cluster_primary_nodes
-declare -gA initialize_redis_cluster_secondary_nodes
-declare -gA initialize_pod_name_to_advertise_host_port_map
-
-# declare the global variables for scale out redis cluster shard
-declare -gA scale_out_shard_default_primary_node
-declare -gA scale_out_shard_default_other_nodes
+network_mode="default"
 
 init_environment(){
+  network_mode="default"
   if [[ -z "${CURRENT_SHARD_ADVERTISED_PORT}" ]]; then
     CURRENT_SHARD_ADVERTISED_PORT="${CURRENT_SHARD_LB_ADVERTISED_PORT}"
   fi
@@ -44,6 +38,12 @@ init_environment(){
   fi
   if [[ -z "${ALL_SHARDS_ADVERTISED_BUS_PORT}" ]]; then
     ALL_SHARDS_ADVERTISED_BUS_PORT="${ALL_SHARDS_LB_ADVERTISED_BUS_PORT}"
+  fi
+  # determine cluster network mode
+  if [[ -n "$ALL_SHARDS_ADVERTISED_PORT" ]]; then
+    network_mode="advertised_svc"
+  elif [[ -n "$REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT" ]]; then
+    network_mode="host_network"
   fi
   KB_CLUSTER_POD_NAME_LIST=$(get_all_shards_pods)
   KB_CLUSTER_POD_FQDN_LIST=$(get_all_shards_pod_fqdns)
@@ -72,19 +72,6 @@ load_redis_cluster_common_utils() {
   redis_cluster_common_library_file="/scripts/redis-cluster-common.sh"
   source "${kblib_common_library_file}"
   source "${redis_cluster_common_library_file}"
-}
-
-check_initialize_nodes_ready() {
-  local nodes=("$@")
-  for node in "${nodes[@]}"; do
-    local host port
-    host=$(echo "$node" | cut -d':' -f1)
-    port=$(echo "$node" | cut -d':' -f2)
-    if ! check_redis_server_ready_with_retry "$host" "$port"; then
-      return 1
-    fi
-  done
-  return 0
 }
 
 # initialize the other component and pods info
@@ -335,630 +322,93 @@ get_current_comp_nodes_for_scale_in() {
   echo "current_comp_other_nodes: ${current_comp_other_nodes[*]}"
 }
 
-# init the current shard component default primary and secondary nodes for scale out shard.
-# TODO: if advertised address is enable and instanceTemplate is specified, the pod service could not be parsed from the pod ordinal.
-init_current_comp_default_nodes_for_scale_out() {
-  # categorize the scale out node map
-  categorize_scale_out_node_map() {
-    local pod_name="$1"
-    local node_address="$2"
-    local pod_ordinal="$3"
-
-    if equals "$pod_ordinal" "$min_lexicographical_pod_ordinal"; then
-      scale_out_shard_default_primary_node["$pod_name"]="$node_address"
-    else
-      scale_out_shard_default_other_nodes["$pod_name"]="$node_address"
-    fi
-  }
-
-  # handle the advertised service network mode (currently only support NodePort service type
-  handle_advertised_svc_network_mode() {
-    local pod_fqdn="$1"
-    local pod_name_ordinal="$2"
-    local pod_name="${pod_fqdn%%.*}"
-
-    local old_ifs="$IFS"
-    IFS=','
-    set -f
-    read -ra advertised_infos <<< "$CURRENT_SHARD_ADVERTISED_PORT"
-    set +f
-    IFS="$old_ifs"
-
-    local found_advertised_port=false
-    for advertised_info in "${advertised_infos[@]}"; do
-      local advertised_svc advertised_port advertised_svc_ordinal
-      advertised_svc=$(echo "$advertised_info" | cut -d':' -f1)
-      advertised_port=$(echo "$advertised_info" | cut -d':' -f2)
-      advertised_svc_ordinal=$(extract_obj_ordinal "$advertised_svc")
-
-      if [ "$pod_name_ordinal" == "$advertised_svc_ordinal" ]; then
-        local pod_host_ip
-        lb_host=$(extract_lb_host_by_svc_name "${advertised_svc}")
-        if ! is_empty "$lb_host"; then
-            echo "Found load balancer host for svcName '$advertised_svc', value is '$lb_host'."
-            pod_host_ip="$lb_host"
-            advertised_port="6379"
-        else
-            pod_host_ip=$(redis_config_get "$pod_fqdn" "$SERVICE_PORT" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p')
-        fi
-        status=$?
-        if is_empty "$pod_host_ip" || [ $status -ne 0 ]; then
-          echo "Failed to get host ip of pod $pod_name" >&2
-          return 1
-        fi
-
-        categorize_scale_out_node_map "$pod_name" "$pod_host_ip:$advertised_port" "$pod_name_ordinal"
-        found_advertised_port=true
-        break
-      fi
-    done
-
-    if [ "$found_advertised_port" = false ]; then
-      echo "Advertised port not found for pod $pod_name" >&2
-      return 1
-    fi
-    return 0
-  }
-
-  # handle the host network mode
-  handle_host_network_mode() {
-    local pod_fqdn="$1"
-    local pod_name_ordinal="$2"
-    local pod_name="${pod_fqdn%%.*}"
-    local pod_host_ip
-    pod_host_ip=$(redis_config_get "$pod_fqdn" "$SERVICE_PORT" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p')
-    if is_empty "$pod_host_ip"; then
-      echo "Failed to get host ip of pod $pod_name in host network mode" >&2
-      return 1
-    fi
-
-    categorize_scale_out_node_map "$pod_name" "$pod_host_ip:$REDIS_CLUSTER_HOST_NETWORK_PORT" "$pod_name_ordinal"
-    return 0
-  }
-
-  # handle the default network mode
-  handle_default_network_mode() {
-    local pod_fqdn="$1"
-    local pod_name_ordinal="$2"
-    local pod_name="${pod_fqdn%%.*}"
-
-    pod_ip=$(redis_config_get "$pod_fqdn" "$SERVICE_PORT" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p')
-    if is_empty "$pod_ip"; then
-      echo "Error: Failed to get pod ip for pod $pod_name: $pod_fqdn " >&2
-      return 1
-    fi
-
-    categorize_scale_out_node_map "$pod_name" "$pod_ip:$SERVICE_PORT" "$pod_name_ordinal"
-    return 0
-  }
-
-  process_pod_by_network_mode() {
-    local network_mode="$1"
-    local pod_fqdn="$2"
-    local pod_name_ordinal="$3"
-
-    case "$network_mode" in
-      "advertised_svc")
-        handle_advertised_svc_network_mode "$pod_fqdn" "$pod_name_ordinal"
-        ;;
-      "host_network")
-        handle_host_network_mode "$pod_fqdn" "$pod_name_ordinal"
-        ;;
-      *)
-        handle_default_network_mode "$pod_fqdn" "$pod_name_ordinal"
-        ;;
-    esac
-    return $?
-  }
-
-  local min_lexicographical_pod_name
-  local min_lexicographical_pod_ordinal
-  min_lexicographical_pod_name=$(min_lexicographical_order_pod "$CURRENT_SHARD_POD_NAME_LIST")
-  min_lexicographical_pod_ordinal=$(extract_obj_ordinal "$min_lexicographical_pod_name")
-  if is_empty "$min_lexicographical_pod_ordinal"; then
-    echo "Failed to get the ordinal of the min lexicographical pod $min_lexicographical_pod_name in init_current_comp_default_nodes_for_scale_out" >&2
-    return 1
-  fi
-
-  # determine network mode
-  local network_mode="default"
-  if ! is_empty "$CURRENT_SHARD_ADVERTISED_PORT"; then
-    network_mode="advertised_svc"
-  elif ! is_empty "$REDIS_CLUSTER_HOST_NETWORK_PORT"; then
-    network_mode="host_network"
-  fi
-
-  for pod_fqdn in $(echo "$CURRENT_SHARD_POD_FQDN_LIST" | tr ',' ' '); do
-    local pod_name_ordinal
-    pod_name=${pod_fqdn%%.*}
-    pod_name_ordinal=$(extract_obj_ordinal "$pod_name")
-    process_pod_by_network_mode "$network_mode" "$pod_fqdn" "$pod_name_ordinal" || return 1
-  done
-  return 0
+get_pod_announce_endpoint() {
+  resolve_pod_announce_endpoint "$1" ip
 }
 
-# initialize the redis cluster primary and secondary nodes, use the min lexicographical pod of each shard as the primary nodes by default.
-gen_initialize_redis_cluster_node() {
-  local is_primary=$1
-
-  categorize_node_maps() {
-    local pod_name="$1"
-    local host="$2"
-    local port="$3"
-    local is_primary="$4"
-
-    local node_addr="$host:$port"
-
-    if equals "$is_primary" "true"; then
-      initialize_redis_cluster_primary_nodes["$pod_name"]="$node_addr"
-    else
-      initialize_redis_cluster_secondary_nodes["$pod_name"]="$node_addr"
-    fi
-    initialize_pod_name_to_advertise_host_port_map["$pod_name"]="$node_addr"
-  }
-
-  # determine if pod should be processed based on primary/secondary role
-  should_process_pod() {
-    local is_primary="$1"
-    local pod_ordinal="$2"
-    local min_pod_ordinal="$3"
-
-    if [ "$is_primary" = "true" ]; then
-      [ "$pod_ordinal" = "$min_pod_ordinal" ]
-    else
-      [ "$pod_ordinal" != "$min_pod_ordinal" ]
-    fi
-  }
-
-  # Initialize node with advertised service configuration
-  initialize_advertised_svc_node() {
-    local pod_fqdn="$1"
-    local pod_name_ordinal="$2"
-    local is_primary="$3"
-    local pod_name="${pod_fqdn%%.*}"
-    pod_service_port=$(get_pod_service_port_by_network_mode "${pod_name}") || {
-          echo "Failed to get service port for pod: $pod_name" >&2
-          return 1
-    }
-    pod_host_ip=$(redis_config_get "$pod_fqdn" "$pod_service_port" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p')
-    if is_empty "$pod_host_ip"; then
-      echo "Failed to get host IP for pod: $pod_name" >&2
-      return 1
-    fi
-    ## the value format of ALL_SHARDS_ADVERTISED_PORT is "shard-98x@redis-shard-98x-redis-advertised-0:32024,redis-shard-98x-redis-advertised-1:31318.shard-cq7@redis-shard-cq7-redis-advertised-0:31828,redis-shard-cq7-redis-advertised-1:32000"
-    local old_ifs="$IFS"
-    IFS='.'
-    set -f
-    local shards
-    read -ra shards <<< "$ALL_SHARDS_ADVERTISED_PORT"
-    set +f
-    IFS="$old_ifs"
-
-    local shard
-    for shard in "${shards[@]}"; do
-      local shard_name
-      shard_name=$(echo "$shard" | cut -d'@' -f1)
-
-      # skip if pod doesn't belong to current shard
-      if ! echo "$pod_name" | grep -q "$shard_name"; then
-        continue
-      fi
-
-      # shard_advertised_infos like "redis-shard-98x-redis-advertised-0:32024,redis-shard-98x-redis-advertised-1:31318"
-      local old_ifs="$IFS"
-      IFS=','
-      set -f
-      local shard_advertised_infos
-      read -ra shard_advertised_infos <<< "$(echo "$shard" | cut -d'@' -f2)"
-      set +f
-      IFS="$old_ifs"
-
-      local shard_advertised_info
-      for shard_advertised_info in "${shard_advertised_infos[@]}"; do
-        local shard_advertised_svc
-        local shard_advertised_port
-        local shard_advertised_svc_ordinal
-
-        shard_advertised_svc=$(echo "$shard_advertised_info" | cut -d':' -f1)
-        shard_advertised_port=$(echo "$shard_advertised_info" | cut -d':' -f2)
-        shard_advertised_svc_ordinal=$(extract_obj_ordinal "$shard_advertised_svc")
-
-        if [ "$pod_name_ordinal" = "$shard_advertised_svc_ordinal" ]; then
-          lb_host=$(extract_lb_host_by_svc_name "${shard_advertised_svc}")
-          if [ -n "$lb_host" ]; then
-            echo "Found load balancer host for svcName '$shard_advertised_svc', value is '$lb_host'."
-            pod_host_ip="$lb_host"
-            shard_advertised_port="6379"
-          fi
-          categorize_node_maps "$pod_name" "$pod_host_ip" "$shard_advertised_port" "$is_primary"
-          return 0
-        fi
-      done
-    done
-    return 0
-  }
-
-  # Initialize node with host network configuration
-  initialize_default_network_node() {
-    local pod_fqdn="$1"
-    local is_primary="$2"
-    local pod_name="${pod_fqdn%%.*}"
-
-    pod_service_port=$(get_pod_service_port_by_network_mode "${pod_name}") || {
-        echo "Failed to get service port for pod: $pod_name" >&2
-        return 1
-    }
-    pod_host_ip=$(redis_config_get "$pod_fqdn" "$pod_service_port" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p')
-    if is_empty "$pod_host_ip"; then
-      echo "Failed to get host IP for pod: $pod_name" >&2
-      return 1
-    fi
-    categorize_node_maps "$pod_name" "$pod_host_ip" "$pod_service_port" "$is_primary"
-    return 0
-  }
-
-  # determine cluster network mode
-  local network_mode="default"
-  if ! is_empty "$ALL_SHARDS_ADVERTISED_PORT"; then
-    network_mode="advertised_svc"
-  elif ! is_empty "$REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT"; then
-    network_mode="host_network"
-  fi
-
-  # get and validate the min lexicographical pod name and ordinal
-  local min_lexicographical_pod_name
-  local min_lexicographical_pod_ordinal
-  min_lexicographical_pod_name=$(min_lexicographical_order_pod "$KB_CLUSTER_POD_NAME_LIST")
-  min_lexicographical_pod_ordinal=$(extract_obj_ordinal "$min_lexicographical_pod_name")
-  if is_empty "$min_lexicographical_pod_ordinal"; then
-    echo "Failed to get the ordinal of the min lexicographical pod $min_lexicographical_pod_name in gen_initialize_redis_cluster_node" >&2
+join_redis_cluster_as_new_shard() {
+  local anchor="$1" pod fqdn port address
+  if [[ -z "$anchor" ]] || (( cur_count == 0 || cur_fresh != cur_count )); then
+    cluster_decision 2 wait local_pods_or_anchor_not_ready
     return 1
   fi
-
-  for pod_fqdn in $(echo "$KB_CLUSTER_POD_FQDN_LIST" | tr ',' ' '); do
-    local pod_name_ordinal
-    local pod_name="${pod_fqdn%%.*}"
-    pod_name_ordinal=$(extract_obj_ordinal "$pod_name") || continue
-
-    # skip pods based on primary/secondary role
-    if ! should_process_pod "$is_primary" "$pod_name_ordinal" "$min_lexicographical_pod_ordinal"; then
-      continue
-    fi
-    # initialize pod based on network mode
-    if [ "$network_mode" = "advertised_svc" ]; then
-       initialize_advertised_svc_node "$pod_fqdn" "$pod_name_ordinal" "$is_primary" || return 1
-    else
-      initialize_default_network_node "$pod_fqdn" "$is_primary" || return 1
-    fi
-  done
-  return 0
-}
-
-gen_initialize_redis_cluster_primary_node() {
-  gen_initialize_redis_cluster_node "true"
-}
-
-gen_initialize_redis_cluster_secondary_nodes() {
-  gen_initialize_redis_cluster_node "false"
-}
-
-initialize_redis_cluster() {
-  # generate primary and secondary nodes
-  gen_initialize_redis_cluster_primary_node
-  gen_initialize_redis_cluster_secondary_nodes
-
-  if [ ${#initialize_redis_cluster_primary_nodes[@]} -eq 0 ] || [ ${#initialize_redis_cluster_primary_nodes[@]} -lt 3 ]; then
-    echo "Failed to get primary nodes or the primary nodes count is less than 3" >&2
+  if ! current_shard_absent_from_anchor; then
+    cluster_decision 2 wait anchor_already_knows_shard
     return 1
   fi
-
-  # check all the primary nodes are ready
-  local primary_nodes=""
-  local primary_node_list=()
-  for pod_name in "${!initialize_redis_cluster_primary_nodes[@]}"; do
-    primary_nodes+="${initialize_redis_cluster_primary_nodes[$pod_name]} "
-    primary_node_list+=("${initialize_redis_cluster_primary_nodes[$pod_name]}")
-  done
-  if ! check_initialize_nodes_ready "${primary_node_list[@]}"; then
-    echo "Primary nodes health check failed" >&2
+  read -r pod fqdn port <<< "$cur_endpoints"
+  if ! address=$(get_pod_announce_endpoint "$fqdn"); then
+    cluster_decision 2 wait missing_primary_address
     return 1
   fi
-
-  # check all the secondary nodes are ready
-  if [ ${#initialize_redis_cluster_secondary_nodes[@]} -gt 0 ]; then
-    secondary_node_list=()
-    for pod_name in "${!initialize_redis_cluster_secondary_nodes[@]}"; do
-      secondary_node_list+=("${initialize_redis_cluster_secondary_nodes[$pod_name]}")
-    done
-    if ! check_initialize_nodes_ready "${secondary_node_list[@]}"; then
-      echo "Secondary nodes health check failed" >&2
-      return 1
-    fi
-  fi
-
-  # initialize all the primary nodes
-  if create_redis_cluster "$primary_nodes"; then
-    echo "Redis cluster initialized primary nodes successfully, cluster nodes: $primary_nodes"
-  else
-    echo "Failed to create redis cluster when initializing" >&2
+  if ! ( sync_acl_for_redis_cluster_shard ); then
+    cluster_decision 2 wait acl_failed
     return 1
   fi
-
-  # get the first primary node to check the cluster
-  first_primary_node=$(echo "$primary_nodes" | awk '{print $1}')
-  if check_slots_covered "$first_primary_node" "$SERVICE_PORT"; then
-    echo "Redis cluster check primary nodes slots covered successfully."
-  else
-    echo "Failed to create redis cluster when checking slots covered" >&2
+  cluster_decision 2 join "primary=$pod anchor=$anchor"
+  if ! forget_fail_node_when_cluster_is_ok "${anchor%%:*}" "${anchor##*:}"; then
+    cluster_decision 2 wait forget_failed
     return 1
   fi
-
-  # initialize all the secondary nodes
-  if [ ${#initialize_redis_cluster_secondary_nodes[@]} -eq 0 ]; then
-    echo "No secondary nodes to initialize"
-    return 0
+  if ! scale_out_shard_primary_join_cluster "$address" "$anchor"; then
+    cluster_decision 2 wait join_failed
   fi
-
-  all_secondaries_ready=true
-  for secondary_pod_name in "${!initialize_redis_cluster_secondary_nodes[@]}"; do
-    secondary_endpoint_with_port=${initialize_redis_cluster_secondary_nodes["$secondary_pod_name"]}
-    # shellcheck disable=SC2001
-    mapping_primary_pod_name=$(echo "$secondary_pod_name" | sed 's/-[0-9]*$/-0/')
-    mapping_primary_endpoint_with_port=${initialize_pod_name_to_advertise_host_port_map["$mapping_primary_pod_name"]}
-    if is_empty "$mapping_primary_endpoint_with_port"; then
-      echo "Failed to find the mapping primary node for secondary node: $secondary_pod_name" >&2
-      return 1
-    fi
-    mapping_primary_endpoint=$(echo "$mapping_primary_endpoint_with_port" | cut -d':' -f1)
-    mapping_primary_port=$(echo "$mapping_primary_endpoint_with_port" | cut -d':' -f2)
-    mapping_primary_cluster_id=$(get_cluster_id "$mapping_primary_endpoint" "$mapping_primary_port")
-    echo "mapping_primary_fqdn: $mapping_primary_endpoint, mapping_primary_endpoint_with_port: $mapping_primary_endpoint_with_port, mapping_primary_cluster_id: $mapping_primary_cluster_id"
-    if is_empty "$mapping_primary_cluster_id"; then
-      echo "Failed to get the cluster id from cluster nodes of the mapping primary node: $mapping_primary_endpoint_with_port" >&2
-      return 1
-    fi
-    replicated_output=$(secondary_replicated_to_primary "$secondary_endpoint_with_port" "$mapping_primary_endpoint_with_port" "$mapping_primary_cluster_id")
-    status=$?
-    if [ $status -ne 0 ] ; then
-      echo "Failed to initialize the secondary node $secondary_pod_name, secondary replicated output: $replicated_output" >&2
-      return 1
-    fi
-    echo "Redis cluster initialized secondary node $secondary_pod_name successfully"
-    # waiting for all nodes sync the information
-    sleep_when_ut_mode_false 5
-
-    # verify secondary node is already in all primary nodes
-    secondary_pod_ip=$(echo "$secondary_endpoint_with_port" | cut -d':' -f1)
-    if ! verify_secondary_in_all_primaries "$secondary_pod_ip" "${primary_node_list[@]}"; then
-      echo "Failed to verify secondary node $secondary_pod_ip in all primary nodes" >&2
-      all_secondaries_ready=false
-      continue
-    fi
-    echo "Secondary node $secondary_pod_ip successfully joined the cluster and verified in all primaries"
-  done
-
-  if [ "$all_secondaries_ready" = false ]; then
-    echo "Failed to initialize all secondary nodes" >&2
-    return 1
-  fi
-  echo "Redis cluster initialized all secondary nodes successfully"
-  return 0
-}
-
-verify_secondary_in_all_primaries() {
-  local secondary_pod_ip="$1"
-  local primary_nodes=("$@")
-  # Skip the first argument
-  shift
-  for primary_node in "$@"; do
-    local primary_host primary_port
-    primary_host=$(echo "$primary_node" | cut -d':' -f1)
-    primary_port=$(echo "$primary_node" | cut -d':' -f2)
-    retry_count=0
-    while ! check_node_in_cluster "$primary_host" "$primary_port" "$secondary_pod_ip" && [ $retry_count -lt 30 ]; do
-      sleep_when_ut_mode_false 3
-      ((retry_count++))
-    done
-    # shellcheck disable=SC2086
-    if [ $retry_count -eq 30 ]; then
-      echo "Secondary node $secondary_pod_ip not found in primary $primary_node after retry" >&2
-      return 1
-    fi
-  done
-  return 0
-}
-
-check_current_shard_other_nodes_are_joined() {
-  local current_primary_host="$1"
-  local service_port="$2"
-  cluster_nodes_info=$(get_cluster_nodes_info "$current_primary_host" "$service_port")
-  for secondary_pod_name in "${!scale_out_shard_default_other_nodes[@]}"; do
-    scale_out_shard_secondary_node="${scale_out_shard_default_other_nodes[$secondary_pod_name]}"
-    if ! contains "$cluster_nodes_info" "$scale_out_shard_secondary_node"; then
-      echo "Secondary node $secondary_pod_name not found in primary $current_primary_host, need to joined" >&2
-      return 1
-    fi
-  done
-  return 0
+  return 1
 }
 
 scale_out_redis_cluster_shard() {
-  if is_empty "$CURRENT_SHARD_COMPONENT_SHORT_NAME" || is_empty "$KB_CLUSTER_POD_FQDN_LIST"; then
-    echo "Error: Required environment variable CURRENT_SHARD_COMPONENT_SHORT_NAME, KB_CLUSTER_POD_FQDN_LIST are not set when scale out redis cluster shard" >&2
+  local host="$cur_master_view_host" port="$cur_master_view_port"
+  local selection donor surplus n line
+  local -A v
+  if ! is_my_reshard_turn "$CURRENT_SHARD_COMPONENT_SHORT_NAME"; then
+    cluster_decision 1 wait queued
     return 1
   fi
-
-  init_other_components_and_pods_info "$CURRENT_SHARD_COMPONENT_SHORT_NAME" "$KB_CLUSTER_POD_FQDN_LIST" "$KB_CLUSTER_COMPONENT_LIST"
-  if init_current_comp_default_nodes_for_scale_out; then
-    echo "Redis cluster scale out shard default primary and secondary nodes successfully"
-  else
-    echo "Failed to initialize the default primary and secondary nodes for scale out" >&2
+  if ! cluster_check_stable "$host" "$port"; then
+    cluster_decision 1 wait unstable_cluster >&2
     return 1
   fi
-
-  if [ ${#other_component_nodes[@]} -gt 0 ]; then
-    fix_unstable_cluster_and_defer "${other_component_nodes[0]}" || return 1
-  fi
-
-  # check the current component shard whether is already scaled out
-  if [ ${#scale_out_shard_default_primary_node[@]} -eq 0 ]; then
-    echo "Failed to generate primary nodes when scaling out" >&2
+  if ! selection=$(pick_reshard_donor "$host" "$port" "$target" "$cur_master_id"); then
+    cluster_decision 1 wait no_surplus_donor
     return 1
   fi
-  primary_node_with_port=$(echo "${scale_out_shard_default_primary_node[*]}" | awk '{print $1}')
-  primary_node_fqdn=$(echo "$primary_node_with_port" | awk -F ':' '{print $1}')
-  primary_node_port=$(echo "$primary_node_with_port" | awk -F ':' '{print $2}')
-  mapping_primary_cluster_id=$(get_cluster_id "$primary_node_fqdn" "$primary_node_port")
-  current_primary_joined=false
-  if check_slots_covered "$primary_node_with_port" "$SERVICE_PORT"; then
-    if check_current_shard_other_nodes_are_joined "$primary_node_fqdn" "$primary_node_port"; then
-      echo "The current component shard primary and replicas already joined the cluster."
-      current_primary_joined=true
-    else
-      current_primary_joined=true
-    fi
-  fi
-
-  # add the primary node for the current shard
-  if [ "$current_primary_joined" = "false" ]; then
-    # find the exist available node which is not in the current component
-    available_node=$(find_exist_available_node)
-    if is_empty "$available_node"; then
-      echo "No exist available node found or cluster status is not ok" >&2
-      return 1
-    fi
-
-    # Forget fail node when cluster is ok
-    forget_fail_node_when_cluster_is_ok "${available_node%%:*}" "${available_node##*:}"
-
-    local scale_out_shard_default_primary
-    for primary_pod_name in "${!scale_out_shard_default_primary_node[@]}"; do
-      scale_out_shard_default_primary="${scale_out_shard_default_primary_node[$primary_pod_name]}"
-      if scale_out_shard_primary_join_cluster "$scale_out_shard_default_primary" "$available_node"; then
-        echo "Redis cluster scale out shard primary node $primary_pod_name successfully"
-      else
-        echo "Failed to scale out shard primary node $primary_pod_name" >&2
-        return 1
-      fi
-    done
-  fi
-
-  # waiting for all nodes sync the information
-  sleep_when_ut_mode_false 5
-
-  # add the secondary nodes to replicate the primary node
-  local scale_out_shard_secondary_node
-  for secondary_pod_name in "${!scale_out_shard_default_other_nodes[@]}"; do
-    scale_out_shard_secondary_node="${scale_out_shard_default_other_nodes[$secondary_pod_name]}"
-    echo "primary_node_with_port: $primary_node_with_port, primary_node_fqdn: $primary_node_fqdn, mapping_primary_cluster_id: $mapping_primary_cluster_id"
-    if check_node_in_cluster "$primary_node_fqdn" "$primary_node_port" "$scale_out_shard_secondary_node"; then
-      echo "Secondary node $secondary_pod_name already joined the cluster, skip replicating to primary"
-      continue
-    fi
-    if secondary_replicated_to_primary "$scale_out_shard_secondary_node" "$primary_node_with_port" "$mapping_primary_cluster_id"; then
-      echo "Redis cluster scale out shard secondary node $secondary_pod_name successfully"
-    else
-      echo "Failed to scale out shard secondary node $secondary_pod_name" >&2
-      return 1
-    fi
-  done
-
-  # do the reshard
-  # TODO: optimize the number of reshard slots according to the cluster status
-  local total_slots
-  local current_comp_pod_count
-  local all_comp_pod_count
-  local shard_count
-  local slots_per_shard
-  local current_slots
-  local remaining_slots
-  total_slots=16384
-  current_comp_pod_count=$(echo "$CURRENT_SHARD_POD_NAME_LIST" | tr ',' '\n' | grep -c "^$CURRENT_SHARD_COMPONENT_NAME-")
-  all_comp_pod_count=$(echo "$KB_CLUSTER_POD_NAME_LIST" | tr ',' '\n' | grep -c ".*")
-  shard_count=$((all_comp_pod_count / current_comp_pod_count))
-  slots_per_shard=$((total_slots / shard_count))
-  current_slots=$(count_node_slots "$primary_node_fqdn" "$primary_node_port" "$mapping_primary_cluster_id")
-  status=$?
-  if [ $status -ne 0 ]; then
-    echo "Failed to count current shard primary slots before scale out reshard" >&2
+  read -r donor surplus <<< "$selection"
+  n=$((threshold - cur_master_slots))
+  if (( surplus < n )); then n=$surplus; fi
+  cluster_decision 1 reshard "donor=$donor slots=$n"
+  if ! scale_out_shard_reshard "$cur_master_announce" "$cur_master_id" "$n" "$donor"; then
+    cluster_decision 1 wait reshard_failed
     return 1
   fi
-  remaining_slots=$((slots_per_shard - current_slots))
-  if [ "$remaining_slots" -le 0 ]; then
-    if check_slots_covered "$primary_node_with_port" "$SERVICE_PORT"; then
-      echo "Redis cluster scale out shard already owns $current_slots slots and cluster is stable"
-      return 0
-    fi
-    fix_unstable_cluster_and_defer "$primary_node_with_port" || return 1
-  fi
-
-  if scale_out_shard_reshard "$primary_node_with_port" "$mapping_primary_cluster_id" "$remaining_slots"; then
-    echo "Redis cluster scale out shard reshard successfully"
-  else
-    echo "Failed to scale out shard reshard" >&2
+  if ! line=$(probe_cluster_node "$host" "$port"); then
+    cluster_decision 1 wait refresh_failed
     return 1
   fi
-
-  check_slots_covered "$primary_node_with_port" "$SERVICE_PORT"
+  read_node_view "$line" v
+  if [[ ${v[id]} != "$cur_master_id" || ${v[role]} != master || $(classify_node_view "$line") != healthy ||
+        ${v[imp]} != 0 || ${v[mig]} != 0 || ${v[slots]} -lt "$threshold" ]]; then
+    cluster_decision 1 wait "state=${v[state]} slots=${v[slots]} imp=${v[imp]} mig=${v[mig]}"
+    return 1
+  fi
+  # A donor can still be migrating even when the receiver has no open slots.
+  if ! cluster_check_stable "$host" "$port"; then
+    cluster_decision 1 wait unstable_after_reshard >&2
+    return 1
+  fi
+  cluster_decision 1 "done" reshard_complete
+  return 0
 }
 
 sync_acl_for_redis_cluster_shard() {
-  echo "Sync ACL rules for redis cluster shard..."
-  set +ex
-  redis_base_cmd="redis-cli $REDIS_CLI_TLS_CMD -a $REDIS_DEFAULT_PASSWORD"
-  if [ -z "$REDIS_DEFAULT_PASSWORD" ]; then
-     redis_base_cmd="redis-cli $REDIS_CLI_TLS_CMD"
+  # Redis 5 shares this entry point with Redis 6 but has no ACL support.
+  if [[ "${SERVICE_VERSION:-}" == 5.* ]]; then
+    return 0
   fi
-  is_ok=false
-  acl_list=""
-  # 1. get acl list from other pods
-  for pod_fqdn in $(echo "$KB_CLUSTER_POD_FQDN_LIST" | tr ',' ' '); do
-    pod_name=${pod_fqdn%%.*}
-    pod_service_port=$(get_pod_service_port_by_network_mode "$pod_name")
-    cluster_info=$(get_cluster_info_with_retry "$pod_fqdn" "$pod_service_port")
-    status=$?
-    if [ $status -ne 0 ]; then
-      continue
-    fi
-    cluster_state=$(echo "$cluster_info" | awk -F: '/cluster_state/{print $2}' | tr -d '[:space:]')
-    if is_empty "$cluster_state" || equals "$cluster_state" "ok"; then
-       acl_list=$($redis_base_cmd -p $pod_service_port -h "$pod_fqdn" ACL LIST)
-       is_ok=true
-       break
-    fi
-  done
-
-  if [ "$is_ok" = false ]; then
-      echo "Failed to get ACL LIST from other shard pods" >&2
-      exit 1
-  fi
-
-  if [ -z "$acl_list" ]; then
-      echo "No ACL rules found in other pods, skip synchronization" >&2
-      return
-  fi
-  # 2. apply acl list to current shard pods
-  set -e
-  while IFS= read -r user_rule; do
-      [[ -z "$user_rule" ]] && continue
-
-      if [[ "$user_rule" =~ ^user[[:space:]]+([^[:space:]]+) ]]; then
-          username="${BASH_REMATCH[1]}"
-      else
-        # skip invalid user rule
-        continue
-      fi
-
-      if [[ "$username" == "default" ]]; then
-          continue
-      fi
-      rule_part="${user_rule#user $username }"
-      for pod_fqdn in $(echo "$CURRENT_SHARD_POD_FQDN_LIST" | tr ',' '\n'); do
-         $redis_base_cmd -h $pod_fqdn -p $SERVICE_PORT ACL SETUSER "$username" $rule_part >&2
-         $redis_base_cmd -h $pod_fqdn -p $SERVICE_PORT ACL save >&2
-      done
-  done <<< "$acl_list"
+  local rc=0
+  unset_xtrace_when_ut_mode_false
+  copy_redis_cluster_acl || rc=$?
   set_xtrace_when_ut_mode_false
+  return "$rc"
 }
 
 scale_in_redis_cluster_shard() {
@@ -1015,29 +465,42 @@ scale_in_redis_cluster_shard() {
 }
 
 initialize_or_scale_out_redis_cluster() {
-  # TODO: remove random sleep, it's a workaround for the multi components initialization parallelism issue
-  sleep_random_second_when_ut_mode_false 10 1
+  local -a shards=()
+  local leader target threshold g_anchor_announce
+  local cur_endpoints cur_fresh cur_unknown cur_count
+  local cur_master_pod cur_master_id cur_master_slots cur_master_imp cur_master_mig
+  local cur_master_view_host cur_master_view_port cur_master_announce
+  prepare_cluster_round || return 1
 
-  # if the cluster is not initialized, initialize it
-  if ! check_cluster_initialized "$KB_CLUSTER_POD_FQDN_LIST"; then
-    echo "Redis Cluster not initialized, initializing..."
-    if initialize_redis_cluster; then
-      echo "Redis Cluster initialized successfully"
-    else
-      echo "Failed to initialize Redis Cluster" >&2
+  # 1. Resume a joined shard. Inspect all pods before making any changes.
+  inspect_current_shard || return 1
+  if [[ -n "$cur_master_pod" ]]; then
+    if ! ensure_current_shard_replicas "$cur_master_announce" "$cur_master_id"; then
+      cluster_decision 1 wait replicas_not_ready
       return 1
     fi
-  else
-    sync_acl_for_redis_cluster_shard
-    echo "Redis Cluster already initialized, scaling out the shard..."
-    if scale_out_redis_cluster_shard; then
-      echo "Redis Cluster scale out shard successfully"
-    else
-      echo "Failed to scale out Redis Cluster shard" >&2
+    if (( cur_master_slots < threshold )); then
+      scale_out_redis_cluster_shard || return 1
+      return 0
+    fi
+    if ! cluster_check_stable "$cur_master_view_host" "$cur_master_view_port"; then
+      cluster_decision 1 wait unstable_cluster >&2
       return 1
     fi
+    cluster_decision 1 "done" shard_ready
+    return 0
   fi
-  return 0
+
+  # 2. Only fresh/unknown shards get here. Keep the scan in this shell so
+  # step 3 can distinguish an empty cluster from a failed or partial probe.
+  if find_healthy_anchor "$CURRENT_SHARD_COMPONENT_SHORT_NAME" >/dev/null; then
+    join_redis_cluster_as_new_shard "$g_anchor_announce"
+    return 1
+  fi
+
+  # 3. Only the elected shard may create, and only if every pod was fresh.
+  bootstrap_redis_cluster_as_leader
+  return 1
 }
 
 # This is magic for shellspec ut framework.
