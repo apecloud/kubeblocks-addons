@@ -645,6 +645,159 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "copy_redis_cluster_acl()"
+    setup_acl() {
+      CURRENT_SHARD_POD_FQDN_LIST="new-0.ns,new-1.ns"
+      KB_CLUSTER_POD_FQDN_LIST="new-0.ns,new-1.ns,source"
+      SERVICE_PORT=6379
+      REDIS_DEFAULT_PASSWORD=""
+      REDIS_CLI_TLS_CMD=""
+      reply_mode=ok
+    }
+    Before "setup_acl"
+
+    get_cluster_info_with_retry() {
+      case "$1" in
+        new-0.ns|new-1.ns) echo "probed own pod" >&2 ;;
+        offline) return 1 ;;
+        no-state) echo "cluster_state:"; return 0 ;;
+        failed) echo "cluster_state:fail"; return 0 ;;
+      esac
+      printf 'cluster_state:ok\r\n'
+    }
+
+    redis-cli() {
+      local host port
+      if [[ -n "$REDIS_DEFAULT_PASSWORD" ]]; then
+        [[ "$*" == *"--tls --insecure"* && "$*" == *"-a $REDIS_DEFAULT_PASSWORD"* ]] || return 1
+        echo "Warning: using a password" >&2
+      fi
+      while (( $# )); do
+        case "$1" in
+          -h) host=$2; shift 2 ;;
+          -p) port=$2; shift 2 ;;
+          ACL) shift; break ;;
+          *) shift ;;
+        esac
+      done
+      echo "$1 $host:$port" >&2
+      case "$1" in
+        LIST)
+          case "$host" in
+            empty) return 0 ;;
+            mixed) printf 'user bob on\nERR rejected\n'; return 0 ;;
+            error) echo "user bob on"; return 1 ;;
+            only-default) echo "user default on"; return 0 ;;
+          esac
+          printf 'user default on\r\nuser bob on #rule_fixture ~* &* +@all\r\n'
+          ;;
+        SETUSER|SAVE)
+          if [[ "$1" == SETUSER && "$*" != 'SETUSER bob on #rule_fixture ~* &* +@all' ]]; then
+            echo "unexpected rule" >&2
+            return 1
+          fi
+          case "$reply_mode:$host" in
+            "$1-rc:new-1.ns") echo OK; return 1 ;;
+            "$1-err:new-1.ns") echo "ERR rejected" ;;
+            *) printf 'OK\r\n' ;;
+          esac
+          ;;
+        *) return 1 ;;
+      esac
+    }
+
+    It "selects an exact non-local source, checks all lines and saves on both pods"
+      KB_CLUSTER_POD_FQDN_LIST="$CURRENT_SHARD_POD_FQDN_LIST,offline,no-state,failed,empty,mixed,error,new-0.ns-old"
+      REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT=new-0:31001
+      shopt -s nullglob
+      When call copy_redis_cluster_acl
+      The status should eq 0
+      The stderr should eq $'LIST empty:6379\nLIST mixed:6379\nLIST error:6379\nLIST new-0.ns-old:31001\nSETUSER new-0.ns:6379\nSAVE new-0.ns:6379\nSETUSER new-1.ns:6379\nSAVE new-1.ns:6379'
+    End
+
+    It "accepts a valid default-only list without setting the default user"
+      KB_CLUSTER_POD_FQDN_LIST=only-default
+      When call copy_redis_cluster_acl
+      The status should eq 0
+      The stderr should eq $'LIST only-default:6379\nSAVE new-0.ns:6379\nSAVE new-1.ns:6379'
+    End
+
+    It "rejects an empty target list before probing sources"
+      CURRENT_SHARD_POD_FQDN_LIST=""
+      When call copy_redis_cluster_acl
+      The status should eq 1
+      The stderr should not include "LIST "
+    End
+
+    Context "when no valid source is available"
+      Parameters
+        "empty"
+        "mixed"
+        "error"
+        "no-state"
+        "failed"
+        "offline"
+      End
+
+      It "rejects $1 and makes no writes"
+        KB_CLUSTER_POD_FQDN_LIST="$CURRENT_SHARD_POD_FQDN_LIST,$1"
+        When call copy_redis_cluster_acl
+        The status should eq 1
+        The stderr should not include "SETUSER "
+        The stderr should not include "SAVE "
+        The stderr should not include "probed own pod"
+      End
+    End
+
+    Context "with TLS and a password under xtrace"
+      trace_acl() {
+        ut_mode=false
+        REDIS_CLI_TLS_CMD="--tls --insecure"
+        REDIS_DEFAULT_PASSWORD=auth_fixture
+        local result=0
+        set -x
+        copy_redis_cluster_acl || result=$?
+        [[ "$-" == *x* ]] || return 2
+        set +x
+        return "$result"
+      }
+      Parameters
+        ok 0
+        SETUSER-rc 1
+        SETUSER-err 1
+        SAVE-rc 1
+        SAVE-err 1
+      End
+
+      It "checks the command and reply for $1 and restores tracing safely"
+        reply_mode="$1"
+        When run trace_acl
+        The status should eq "$2"
+        The stderr should include "Warning: using a password"
+        The stderr should include "SETUSER new-1.ns:6379"
+        The stderr should not include "auth_fixture"
+        The stderr should not include "rule_fixture"
+        The stdout should be blank
+      End
+    End
+  End
+
+  It "keeps credentials off the trace through primary add-node and reshard"
+    timeout() { return 0; }
+    trace_scale_out() {
+      ut_mode=false
+      REDIS_DEFAULT_PASSWORD=trace_fixture
+      set -x
+      scale_out_shard_primary_join_cluster new:6379 old:6379 || return 1
+      scale_out_shard_reshard new:6379 id 4000 || return 1
+      set +x
+    }
+    When run trace_scale_out
+    The status should eq 0
+    The stderr should include "reshard command"
+    The stderr should not include "trace_fixture"
+  End
+
   Describe "build_acl_save_command()"
     Context "when REDIS_DEFAULT_PASSWORD is not set"
       setup() {

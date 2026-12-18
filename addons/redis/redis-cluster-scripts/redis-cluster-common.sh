@@ -666,6 +666,65 @@ check_initialize_nodes_empty() {
   return 0
 }
 
+copy_redis_cluster_acl() {
+  # Both the redis-cli arguments and ACL LIST output contain credentials.
+  local rc=0
+  unset_xtrace_when_ut_mode_false
+  copy_redis_cluster_acl_rules || rc=$?
+  set_xtrace_when_ut_mode_false
+  return "$rc"
+}
+
+copy_redis_cluster_acl_rules() {
+  local sources targets source target port info rules rule rule_args reply valid=false
+  [[ -n "$CURRENT_SHARD_POD_FQDN_LIST" ]] || return 1
+  IFS=, read -ra targets <<< "$CURRENT_SHARD_POD_FQDN_LIST"
+  IFS=, read -ra sources <<< "$KB_CLUSTER_POD_FQDN_LIST"
+  for source in "${sources[@]}"; do
+    [[ -n "$source" && ",$CURRENT_SHARD_POD_FQDN_LIST," != *",$source,"* ]] || continue
+    port=$(get_pod_service_port_by_network_mode "${source%%.*}") || continue
+    info=$(get_cluster_info_with_retry "$source" "$port") || continue
+    [[ $'\n'${info//$'\r'/}$'\n' == *$'\ncluster_state:ok\n'* ]] || continue
+    rules=$(redis_cluster_cli -h "$source" -p "$port" ACL LIST) || continue
+    rules=${rules//$'\r'/}
+    # Validate the entire reply before applying any rule, including on a zero CLI exit.
+    while IFS= read -r rule; do
+      [[ -n "$rule" ]] || continue
+      if [[ "$rule" != "user "?* ]]; then
+        valid=false
+        break
+      fi
+      valid=true
+    done <<< "$rules"
+    [[ "$valid" == true ]] && break
+  done
+  if [[ "$valid" != true ]]; then
+    echo "No valid ACL source found outside the current shard" >&2
+    return 1
+  fi
+
+  for target in "${targets[@]}"; do
+    [[ -n "$target" ]] || return 1
+    while IFS= read -r rule; do
+      [[ -n "$rule" ]] || continue
+      # Quoted array expansion keeps ACL patterns such as ~* and &* literal.
+      read -ra rule_args <<< "${rule#user }"
+      [[ "${rule_args[0]}" != default ]] || continue
+      if ! reply=$(redis_cluster_cli -h "$target" -p "$SERVICE_PORT" ACL SETUSER "${rule_args[@]}") ||
+         [[ "${reply//$'\r'/}" != OK ]]; then
+        echo "ACL SETUSER failed on $target" >&2
+        return 1
+      fi
+    done <<< "$rules"
+    if ! reply=$(redis_cluster_cli -h "$target" -p "$SERVICE_PORT" ACL SAVE) ||
+       [[ "${reply//$'\r'/}" != OK ]]; then
+      echo "ACL SAVE failed on $target" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
 build_redis_cluster_create_command() {
   local primary_nodes="$1"
   unset_xtrace_when_ut_mode_false
@@ -707,11 +766,11 @@ build_scale_out_shard_primary_join_command() {
     logging_mask_add_node_command="$add_node_command"
   else
     add_node_command="timeout ${cluster_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster add-node $scale_out_shard_default_primary_endpoint_with_port $exist_available_node -a $REDIS_DEFAULT_PASSWORD"
-    logging_mask_add_node_command="${add_node_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_add_node_command="${add_node_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "scale out shard primary add-node command: $logging_mask_add_node_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$add_node_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_reshard_command() {
@@ -724,11 +783,11 @@ build_reshard_command() {
     logging_mask_reshard_command="$reshard_command"
   else
     reshard_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster reshard $primary_node_with_port --cluster-from all --cluster-to $mapping_primary_cluster_id --cluster-slots $slots_per_shard -a $REDIS_DEFAULT_PASSWORD --cluster-yes"
-    logging_mask_reshard_command="${reshard_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_reshard_command="${reshard_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "scale out shard reshard command: $logging_mask_reshard_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$reshard_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_rebalance_to_zero_command() {
@@ -827,8 +886,7 @@ secondary_replicated_to_primary() {
 scale_out_shard_primary_join_cluster() {
   local scale_out_shard_default_primary_endpoint_with_port="$1"
   local exist_available_node="$2"
-  add_node_command=$(build_scale_out_shard_primary_join_command "$scale_out_shard_default_primary_endpoint_with_port" "$exist_available_node")
-  if ! $add_node_command; then
+  if ! run_redis_cluster_command build_scale_out_shard_primary_join_command "$scale_out_shard_default_primary_endpoint_with_port" "$exist_available_node"; then
     echo "Failed to add the node $scale_out_shard_default_primary_endpoint_with_port to the cluster when scale_out_shard_primary_join_cluster" >&2
     return 1
   fi
@@ -839,8 +897,7 @@ scale_out_shard_reshard() {
   local primary_node_with_port="$1"
   local mapping_primary_cluster_id="$2"
   local slots_per_shard="$3"
-  reshard_command=$(build_reshard_command "$primary_node_with_port" "$mapping_primary_cluster_id" "$slots_per_shard")
-  if ! $reshard_command; then
+  if ! run_redis_cluster_command build_reshard_command "$primary_node_with_port" "$mapping_primary_cluster_id" "$slots_per_shard"; then
     echo "Failed to reshard the cluster when scale_out_shard_reshard" >&2
     return 1
   fi

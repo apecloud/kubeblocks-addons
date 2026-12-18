@@ -1437,6 +1437,16 @@ Describe "Redis Cluster Manage Bash Script Tests"
     End
   End
 
+  It "fails the replica map when the advertised port is missing"
+    KB_CLUSTER_POD_NAME_LIST=redis-shard-a-0,redis-shard-a-1
+    KB_CLUSTER_POD_FQDN_LIST=redis-shard-a-0.ns,redis-shard-a-1.ns
+    ALL_SHARDS_ADVERTISED_PORT=shard-a@redis-shard-a-redis-advertised-0:31000
+    redis_config_get() { printf 'cluster-announce-ip\n10.0.0.1\n'; }
+    When call gen_initialize_redis_cluster_secondary_nodes
+    The status should eq 1
+    The stderr should include "Advertised port not found"
+  End
+
   Describe "initialize_redis_cluster_on_first_shard()"
     declare -gA initialize_redis_cluster_primary_nodes
     check_cluster_initialized() { actions+="probe "; return "$cluster_rc"; }
@@ -1460,6 +1470,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
     get_cluster_id() { echo "$id"; }
     count_node_slots() { echo "$mock_slots"; }
 
+    # Case, self, cluster status, DBSIZE, known nodes, ID, slots, join status, expected status and calls.
     Parameters
       "non-first"    shard-z 1 0     1     id 0   0 0 ""
       "uncertain"    shard-1 2 0     1     id 0   0 1 "probe "
@@ -1529,7 +1540,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
 
     check_node_in_cluster() {
       lookups+="$3 "
-      [[ "$scenario" == joined || "$lookups" == *" "*" "* ]]
+      [[ "$scenario" == joined || "$lookups" == "$3 $3 " ]]
     }
 
     Context "when a replica must not be added"
@@ -1573,7 +1584,14 @@ Describe "Redis Cluster Manage Bash Script Tests"
       esac
     }
     get_cluster_id() { [[ "$1" == missing ]] || echo id; }
-    count_node_slots() { if [[ "$1" == zero ]]; then echo 0; else echo 5; fi; }
+    count_node_slots() {
+      case "$1" in
+        zero) echo 0 ;;
+        error) echo 0; return 1 ;;
+        malformed) echo invalid ;;
+        *) echo 5 ;;
+      esac
+    }
     check_node_in_cluster() { checked+="$1 "; }
 
     Parameters
@@ -1582,6 +1600,8 @@ Describe "Redis Cluster Manage Bash Script Tests"
       "bad" 1
       "offline" 1
       "missing" 1
+      "error" 1
+      "malformed" 1
     End
 
     It "filters $1 only on confirmed state and stops on probe errors"
@@ -1590,6 +1610,94 @@ Describe "Redis Cluster Manage Bash Script Tests"
       The status should eq "$2"
       The variable checked should eq "active "
       The stderr should not include "after retry"
+    End
+  End
+
+  Describe "replica identity in CLUSTER NODES"
+    get_cluster_nodes_info() {
+      printf '%s\n' "p 10.0.0.1:31000@41000,redis-a-0.ns myself,master - 0 0 1 connected 0-5000" \
+        "r 10.0.0.1:31001@41001,redis-a-10.ns slave p 0 0 1 connected"
+    }
+    Parameters
+      "redis-a-10" 0
+      "redis-a-1" 1
+      "10.0.0.1:31001" 0
+      "10.0.0.1:3100" 1
+    End
+    It "checks the whole Pod name or advertised address for $1"
+      When call check_node_in_cluster 10.0.0.1 31000 "$1" strict
+      The status should eq "$2"
+    End
+  End
+
+  Describe "add_redis_cluster_shard()"
+    copy_redis_cluster_acl() { calls+=acl; return "$acl_status"; }
+    scale_out_redis_cluster_shard() { calls+=scale; return "$scale_status"; }
+
+    Parameters
+      "short-name" shard-new 0 0 1 ""
+      "acl-error" redis-shard-new 1 0 1 acl
+      "matched" redis-shard-new 0 0 0 aclscale
+      "unset" unset 0 0 0 aclscale
+      "scale-error" redis-shard-new 0 1 1 aclscale
+    End
+
+    It "handles $1 and preserves ACL-before-join ordering"
+      CURRENT_SHARD_COMPONENT_NAME=redis-shard-new
+      SERVICE_VERSION=7.2.7
+      KB_ADD_SHARD_NAME="$2"
+      [[ "$2" != unset ]] || unset KB_ADD_SHARD_NAME
+      calls="" acl_status="$3" scale_status="$4"
+      When call add_redis_cluster_shard
+      The status should eq "$5"
+      The variable calls should eq "$6"
+      The stderr should not include "command not found"
+    End
+  End
+
+  Describe "scale_out_redis_cluster_shard() retries without fixing slots"
+    init_current_comp_default_nodes_for_scale_out() {
+      declare -gA scale_out_shard_default_primary_node
+      scale_out_shard_default_primary_node[redis-new-0]=new:6379
+    }
+    get_cluster_id() {
+      [[ "$scenario" == no-id ]] || echo node
+      [[ "$scenario" != id-error ]]
+    }
+    check_slots_covered() {
+      checks=$((checks + 1))
+      [[ "$scenario" != no-anchor && ( "$scenario" != unstable || "$checks" == 1 ) ]]
+    }
+    find_exist_available_node() { return 0; }
+    check_current_shard_other_nodes_are_joined() { return 0; }
+    count_node_slots() { echo 4096; }
+    fix_unstable_cluster_and_defer() { writes+=fix; }
+    fix_cluster_slots() { writes+=fix; }
+    scale_out_shard_reshard() { writes+=reshard; }
+    scale_out_shard_primary_join_cluster() { writes+="join"; }
+
+    Parameters
+      "no-anchor" 1
+      "unstable" 1
+      "no-id" 1
+      "id-error" 1
+      "complete" 0
+    End
+
+    It "handles $1 with no fix, duplicate join or unnecessary reshard"
+      CURRENT_SHARD_COMPONENT_NAME=redis-new
+      CURRENT_SHARD_COMPONENT_SHORT_NAME=new
+      CURRENT_SHARD_POD_NAME_LIST=redis-new-0
+      KB_CLUSTER_POD_NAME_LIST=redis-a-0,redis-b-0,redis-c-0,redis-new-0
+      KB_CLUSTER_POD_FQDN_LIST="$KB_CLUSTER_POD_NAME_LIST"
+      KB_CLUSTER_COMPONENT_LIST=a,b,c,new
+      SERVICE_PORT=6379
+      checks=0 writes="" scenario="$1"
+      When call scale_out_redis_cluster_shard
+      The status should eq "$2"
+      The variable writes should eq ""
+      The stdout should include "scale out shard default primary"
+      The stderr should not include "cluster fix"
     End
   End
 End

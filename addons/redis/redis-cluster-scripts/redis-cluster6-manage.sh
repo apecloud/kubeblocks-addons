@@ -379,7 +379,7 @@ init_current_comp_default_nodes_for_scale_out() {
             pod_host_ip="$lb_host"
             advertised_port="6379"
         else
-            pod_host_ip=$(redis_config_get "$pod_fqdn" "$SERVICE_PORT" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p')
+            pod_host_ip=$(get_configured_announce_ip "$pod_fqdn" "$SERVICE_PORT")
         fi
         status=$?
         if is_empty "$pod_host_ip" || [ $status -ne 0 ]; then
@@ -406,7 +406,7 @@ init_current_comp_default_nodes_for_scale_out() {
     local pod_name_ordinal="$2"
     local pod_name="${pod_fqdn%%.*}"
     local pod_host_ip
-    pod_host_ip=$(redis_config_get "$pod_fqdn" "$SERVICE_PORT" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p')
+    pod_host_ip=$(get_configured_announce_ip "$pod_fqdn" "$SERVICE_PORT")
     if is_empty "$pod_host_ip"; then
       echo "Failed to get host ip of pod $pod_name in host network mode" >&2
       return 1
@@ -422,7 +422,7 @@ init_current_comp_default_nodes_for_scale_out() {
     local pod_name_ordinal="$2"
     local pod_name="${pod_fqdn%%.*}"
 
-    pod_ip=$(redis_config_get "$pod_fqdn" "$SERVICE_PORT" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p')
+    pod_ip=$(get_configured_announce_ip "$pod_fqdn" "$SERVICE_PORT")
     if is_empty "$pod_ip"; then
       echo "Error: Failed to get pod ip for pod $pod_name: $pod_fqdn " >&2
       return 1
@@ -570,12 +570,14 @@ gen_initialize_redis_cluster_node() {
             pod_host_ip="$lb_host"
             shard_advertised_port="6379"
           fi
+          [[ "$shard_advertised_port" =~ ^[0-9]+$ ]] || return 1
           categorize_node_maps "$pod_name" "$pod_host_ip" "$shard_advertised_port" "$is_primary"
           return 0
         fi
       done
     done
-    return 0
+    echo "Advertised port not found for pod $pod_name" >&2
+    return 1
   }
 
   # Initialize node with host network configuration
@@ -618,7 +620,7 @@ gen_initialize_redis_cluster_node() {
   for pod_fqdn in $(echo "$KB_CLUSTER_POD_FQDN_LIST" | tr ',' ' '); do
     local pod_name_ordinal
     local pod_name="${pod_fqdn%%.*}"
-    pod_name_ordinal=$(extract_obj_ordinal "$pod_name") || continue
+    pod_name_ordinal=$(extract_obj_ordinal "$pod_name") || return 1
 
     # skip pods based on primary/secondary role
     if ! should_process_pod "$is_primary" "$pod_name_ordinal" "$min_lexicographical_pod_ordinal"; then
@@ -794,10 +796,6 @@ scale_out_redis_cluster_shard() {
     return 1
   fi
 
-  if [ ${#other_component_nodes[@]} -gt 0 ]; then
-    fix_unstable_cluster_and_defer "${other_component_nodes[0]}" || return 1
-  fi
-
   # check the current component shard whether is already scaled out
   if [ ${#scale_out_shard_default_primary_node[@]} -eq 0 ]; then
     echo "Failed to generate primary nodes when scaling out" >&2
@@ -806,7 +804,8 @@ scale_out_redis_cluster_shard() {
   primary_node_with_port=$(echo "${scale_out_shard_default_primary_node[*]}" | awk '{print $1}')
   primary_node_fqdn=$(echo "$primary_node_with_port" | awk -F ':' '{print $1}')
   primary_node_port=$(echo "$primary_node_with_port" | awk -F ':' '{print $2}')
-  mapping_primary_cluster_id=$(get_cluster_id "$primary_node_fqdn" "$primary_node_port")
+  mapping_primary_cluster_id=$(get_cluster_id "$primary_node_fqdn" "$primary_node_port") || return 1
+  [[ -n "$mapping_primary_cluster_id" ]] || return 1
   current_primary_joined=false
   if check_slots_covered "$primary_node_with_port" "$SERVICE_PORT"; then
     if check_current_shard_other_nodes_are_joined "$primary_node_fqdn" "$primary_node_port"; then
@@ -820,7 +819,7 @@ scale_out_redis_cluster_shard() {
   # add the primary node for the current shard
   if [ "$current_primary_joined" = "false" ]; then
     # find the exist available node which is not in the current component
-    available_node=$(find_exist_available_node)
+    available_node=$(find_exist_available_node) || return 1
     if is_empty "$available_node"; then
       echo "No exist available node found or cluster status is not ok" >&2
       return 1
@@ -849,9 +848,11 @@ scale_out_redis_cluster_shard() {
   for secondary_pod_name in "${!scale_out_shard_default_other_nodes[@]}"; do
     scale_out_shard_secondary_node="${scale_out_shard_default_other_nodes[$secondary_pod_name]}"
     echo "primary_node_with_port: $primary_node_with_port, primary_node_fqdn: $primary_node_fqdn, mapping_primary_cluster_id: $mapping_primary_cluster_id"
-    if check_node_in_cluster "$primary_node_fqdn" "$primary_node_port" "$scale_out_shard_secondary_node"; then
+    if check_node_in_cluster "$primary_node_fqdn" "$primary_node_port" "$scale_out_shard_secondary_node" strict; then
       echo "Secondary node $secondary_pod_name already joined the cluster, skip replicating to primary"
       continue
+    elif [[ $? != 1 ]]; then
+      return 1
     fi
     if secondary_replicated_to_primary "$scale_out_shard_secondary_node" "$primary_node_with_port" "$mapping_primary_cluster_id"; then
       echo "Redis cluster scale out shard secondary node $secondary_pod_name successfully"
@@ -877,7 +878,7 @@ scale_out_redis_cluster_shard() {
   slots_per_shard=$((total_slots / shard_count))
   current_slots=$(count_node_slots "$primary_node_fqdn" "$primary_node_port" "$mapping_primary_cluster_id")
   status=$?
-  if [ $status -ne 0 ]; then
+  if [[ $status != 0 || ! "$current_slots" =~ ^[0-9]+$ ]]; then
     echo "Failed to count current shard primary slots before scale out reshard" >&2
     return 1
   fi
@@ -887,7 +888,8 @@ scale_out_redis_cluster_shard() {
       echo "Redis cluster scale out shard already owns $current_slots slots and cluster is stable"
       return 0
     fi
-    fix_unstable_cluster_and_defer "$primary_node_with_port" || return 1
+    echo "Shard reached its slot target but the cluster is unstable, retry later" >&2
+    return 1
   fi
 
   if scale_out_shard_reshard "$primary_node_with_port" "$mapping_primary_cluster_id" "$remaining_slots"; then
@@ -901,62 +903,17 @@ scale_out_redis_cluster_shard() {
 }
 
 sync_acl_for_redis_cluster_shard() {
-  echo "Sync ACL rules for redis cluster shard..."
-  set +ex
-  redis_base_cmd="redis-cli $REDIS_CLI_TLS_CMD -a $REDIS_DEFAULT_PASSWORD"
-  if [ -z "$REDIS_DEFAULT_PASSWORD" ]; then
-     redis_base_cmd="redis-cli $REDIS_CLI_TLS_CMD"
+  [[ "$SERVICE_VERSION" != 5.* ]] || return 0
+  copy_redis_cluster_acl
+}
+
+add_redis_cluster_shard() {
+  if [[ -n "${KB_ADD_SHARD_NAME+x}" && "$KB_ADD_SHARD_NAME" != "$CURRENT_SHARD_COMPONENT_NAME" ]]; then
+    echo "shardAdd target $KB_ADD_SHARD_NAME does not match $CURRENT_SHARD_COMPONENT_NAME" >&2
+    return 1
   fi
-  is_ok=false
-  acl_list=""
-  # 1. get acl list from other pods
-  for pod_fqdn in $(echo "$KB_CLUSTER_POD_FQDN_LIST" | tr ',' ' '); do
-    pod_name=${pod_fqdn%%.*}
-    pod_service_port=$(get_pod_service_port_by_network_mode "$pod_name")
-    cluster_info=$(get_cluster_info_with_retry "$pod_fqdn" "$pod_service_port")
-    status=$?
-    if [ $status -ne 0 ]; then
-      continue
-    fi
-    cluster_state=$(echo "$cluster_info" | awk -F: '/cluster_state/{print $2}' | tr -d '[:space:]')
-    if is_empty "$cluster_state" || equals "$cluster_state" "ok"; then
-       acl_list=$($redis_base_cmd -p $pod_service_port -h "$pod_fqdn" ACL LIST)
-       is_ok=true
-       break
-    fi
-  done
-
-  if [ "$is_ok" = false ]; then
-      echo "Failed to get ACL LIST from other shard pods" >&2
-      exit 1
-  fi
-
-  if [ -z "$acl_list" ]; then
-      echo "No ACL rules found in other pods, skip synchronization" >&2
-      return
-  fi
-  # 2. apply acl list to current shard pods
-  set -e
-  while IFS= read -r user_rule; do
-      [[ -z "$user_rule" ]] && continue
-
-      if [[ "$user_rule" =~ ^user[[:space:]]+([^[:space:]]+) ]]; then
-          username="${BASH_REMATCH[1]}"
-      else
-        # skip invalid user rule
-        continue
-      fi
-
-      if [[ "$username" == "default" ]]; then
-          continue
-      fi
-      rule_part="${user_rule#user $username }"
-      for pod_fqdn in $(echo "$CURRENT_SHARD_POD_FQDN_LIST" | tr ',' '\n'); do
-         $redis_base_cmd -h $pod_fqdn -p $SERVICE_PORT ACL SETUSER "$username" $rule_part >&2
-         $redis_base_cmd -h $pod_fqdn -p $SERVICE_PORT ACL save >&2
-      done
-  done <<< "$acl_list"
-  set_xtrace_when_ut_mode_false
+  sync_acl_for_redis_cluster_shard || return 1
+  scale_out_redis_cluster_shard || return 1
 }
 
 scale_in_redis_cluster_shard() {
@@ -1055,6 +1012,7 @@ if [ $# -eq 1 ]; then
     echo "Options:"
     echo "  --help                show help information"
     echo "  --post-provision      initialize Redis Cluster on the first shard"
+    echo "  --shard-add           add a shard to Redis Cluster"
     echo "  --pre-terminate       stop or scale in Redis Cluster Shard"
     exit 0
     ;;
@@ -1066,6 +1024,14 @@ if [ $# -eq 1 ]; then
       exit 1
     fi
     exit 0
+    ;;
+  --shard-add)
+    if add_redis_cluster_shard; then
+      echo "Redis Cluster shard added successfully"
+    else
+      echo "Failed to add Redis Cluster shard" >&2
+      exit 1
+    fi
     ;;
   --pre-terminate)
     if scale_in_redis_cluster_shard; then
