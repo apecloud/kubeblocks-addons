@@ -349,14 +349,6 @@ primary_internal_root_write_ready() {
   prestop_watchdog_log "primary-internal-root-write-ready label=${label} rc=1"
   return 1
 }
-primary_write_gates_ready() {
-  # Keep only the addon-owned local write probe as the chart-side
-  # gate. Syncer owns replicated heartbeat/binlog write verification
-  # after promotion; current syncer images do not provide the former
-  # write-check CLI, so the repair-path skip branch is obsolete.
-  local label="${1:-primary-write-gates-ready}"
-  primary_internal_root_write_ready "${label}" || return 1
-}
 fail_primary_read_write_gate() {
   local label="$1"
   local reason="$2"
@@ -371,8 +363,6 @@ fail_primary_read_write_gate() {
   prestop_watchdog_log "primary-read-write ${reason} rc=1"
 }
 set_primary_read_write() {
-  # accept label parameter for caller context and pass it through to
-  # primary_write_gates_ready. Default label preserves prior behavior.
   local label="${1:-primary-read-write}"
   if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
     prestop_watchdog_log "skip-primary-read-write reason=prestop-fence-started"
@@ -389,7 +379,7 @@ set_primary_read_write() {
     return 1
   fi
   if "${LOCAL[@]}" -e "SET GLOBAL read_only = 0;" 2>/dev/null; then
-    if ! primary_write_gates_ready "${label}"; then
+    if ! primary_internal_root_write_ready "${label}"; then
       fail_primary_read_write_gate "${label}" "write-gate"
       return 1
     fi
@@ -403,7 +393,7 @@ set_primary_read_write() {
     return 0
   fi
   if "${LOCAL[@]}" -e "SET GLOBAL read_only = 'OFF';" 2>/dev/null; then
-    if ! primary_write_gates_ready "${label}"; then
+    if ! primary_internal_root_write_ready "${label}"; then
       fail_primary_read_write_gate "${label}" "write-gate"
       return 1
     fi
@@ -740,11 +730,7 @@ ensure_internal_local_admin() {
   #   - IsMemberLagging / ReadCheck (manager.go) — SELECT on
   #     kubeblocks.kb_health_check
   #   - IsMemberHealthy leader-only WriteCheck — INSERT/UPDATE on
-  #     kubeblocks.kb_health_check (CREATE fallback handled by
-  #     primary_local_root_write_ready local bootstrap; cross-
-  #     pod path does not need CREATE because leader has pre-
-  #     created table during local primary bootstrap before role
-  #     publish)
+  #     kubeblocks.kb_health_check. Syncer owns this table.
   #   - setSemiSyncSourceTimeout (semi_sync.go), Follow secondary
   #     -> leader path — REPLICATION MASTER ADMIN required
   #     because `SET GLOBAL rpl_semi_sync_master_timeout = N`
@@ -754,8 +740,8 @@ ensure_internal_local_admin() {
   #   * REPLICATION CLIENT ON *.* (SHOW SLAVE/MASTER STATUS)
   #   * REPLICATION MASTER ADMIN ON *.* (SET GLOBAL
   #     rpl_semi_sync_master_timeout)
-  #   * SELECT, INSERT, UPDATE ON kubeblocks.kb_health_check
-  #     (ReadCheck + WriteCheck)
+  #   * SELECT, INSERT, UPDATE on the health table (now granted
+  #     on kubeblocks.* for ReadCheck and WriteCheck)
   #
   # Refined checkpoint #3 (Jack 15:58): no NEW net capability,
   # no read_only-bypass class. `REPLICATION MASTER ADMIN` is
@@ -769,49 +755,16 @@ ensure_internal_local_admin() {
   # Still forbidden on `kb_internal_root@'%'`: ALL PRIVILEGES /
   # SUPER / READ_ONLY ADMIN / CONNECTION ADMIN / BINLOG ADMIN /
   # REPLICATION SLAVE ADMIN / DELETE / DROP / CREATE USER /
-  # schema-wide DML / CREATE on kubeblocks.* (table is pre-
-  # created by primary_local_root_write_ready).
+  # CREATE on kubeblocks.*.
   #
-  # alpha.69 v1 (Jack 17:57 alpha.68 v2 install/script live-gate
-  # RED 3-evidence-chains closeout + 18:20 alpha.69 v1 design
-  # ACCEPT with runtime-acceptance tightening): the alpha.68 v2
-  # @'%' grant contract above was correct, but
-  # ensure_internal_local_admin had a bootstrap precondition
-  # gap. alpha.68 v2's `GRANT SELECT, INSERT, UPDATE ON
-  # kubeblocks.kb_health_check TO 'kb_internal_root'@'%'`
-  # assumed the table existed, but the function is called
-  # from `wait_for_internal_local_admin
-  # "startup-before-role-decision"` which runs BEFORE the
-  # role-decision branches that invoke
-  # primary_local_root_write_ready (the function that creates
-  # `kubeblocks.kb_health_check`). On a fresh boot the table
-  # therefore does not exist when the @'%' GRANT runs, the
-  # GRANT fails with Error 1146, ensure_internal_local_admin
-  # returns rc=1, wait_for_internal_local_admin loops forever,
-  # role decision never reaches expose_sql_listener_for_*_role,
-  # mariadbd stays bound to 127.0.0.1, and cross-pod TCP
-  # connections see Error 2002.
+  # Before role selection, ensure_internal_local_admin creates the
+  # kubeblocks database and the addon-owned kb_post_dcs_fence_probe
+  # and kb_addon_write_probe tables. The schema-level DML grant does
+  # not require syncer's kb_health_check table to exist. The later
+  # primary write probe uses only kb_addon_write_probe.
   #
-  # alpha.69 v1 changes:
-  #   - Add CREATE DATABASE IF NOT EXISTS kubeblocks BEFORE the
-  #     @'%' grant block (idempotent; ROOT_LOCAL via socket has
-  #     GRANT ALL PRIVILEGES locally so can CREATE).
-  #   - Add CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check
-  #     same area (idempotent). primary_local_root_write_ready
-  #     and primary_internal_root_write_ready still run later
-  #     post-role-decision — both are idempotent on the table.
-  #   - Add GRANT SELECT ON mysql.user TO 'kb_internal_root'@'%'
-  #     AFTER the existing three @'%' grants. syncer's connection
-  #     URL (engines/mysql/config.go line 71) includes `/mysql`
-  #     as the default database, so go-sql-driver issues
-  #     `init_db = mysql` during the handshake. alpha.68 v2
-  #     grants on @'%' are global (REPLICATION CLIENT +
-  #     REPLICATION MASTER ADMIN ON *.*) + table-specific on
-  #     kubeblocks.kb_health_check; the cross-pod init_db
-  #     handshake fails with Error 1044 because the @'%'
-  #     account has no privilege on the `mysql` schema. SELECT
-  #     ON mysql.user is the narrow table-specific privilege
-  #     that satisfies the init_db check.
+  # SELECT on mysql.user lets syncer connect with /mysql as the
+  # default database during the cross-pod handshake (Error 1044).
   #
   # Net attack-surface delta = 0 for SELECT ON mysql.user vs
   # root@'%' (alpha.64 v1 CMPD_EXPLICIT_PRIMARY_GRANT_BODY
@@ -1806,6 +1759,16 @@ syncer_dcs_leader_configmap_absent() {
   esac
   return 1
 }
+publish_default_pod0_primary() {
+  if expose_sql_listener_for_primary_role "default-pod0-primary"; then
+    mark_replication_ready
+    POD0_DCS_BOOTSTRAP_GRACE_UNTIL=$(( $(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS ))
+    echo "Starting as primary by default (index=0)"
+  else
+    mark_replication_pending
+    echo "Default pod-0 primary publish failed; entering runtime role reconcile loop"
+  fi
+}
 pod0_dcs_bootstrap_grace_active() {
   [ "${POD_INDEX}" = 0 ] || return 1
   [ ! -f "${DATA_DIR}/master.info" ] || return 1
@@ -2393,14 +2356,7 @@ else
   # reconcile loop observe the syncer/DCS decision: if another pod is
   # elected primary, this pod can configure replication and publish
   # secondary only after replica health is real.
-  if expose_sql_listener_for_primary_role "default-pod0-primary"; then
-    mark_replication_ready
-    POD0_DCS_BOOTSTRAP_GRACE_UNTIL=$(( $(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS ))
-    echo "Starting as primary by default (index=0)"
-  else
-    mark_replication_pending
-    echo "Default pod-0 primary publish failed; entering runtime role reconcile loop"
-  fi
+  publish_default_pod0_primary
 fi
 
 # Background: clear the semi-sync ACK receiver deadlock when detected.

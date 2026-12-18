@@ -7,7 +7,6 @@ Describe "MariaDB primary write publication during preStop"
     LOCAL=(open_writes)
     # Load only the promotion path, without starting MariaDB.
     eval "$(sed -n '
-      /^primary_write_gates_ready() {$/,/^}$/p
       /^fail_primary_read_write_gate() {$/,/^}$/p
       /^set_primary_read_write() {$/,/^}$/p
     ' "${SHELLSPEC_CWD:?}/addons/mariadb/scripts/replication-entrypoint.sh")"

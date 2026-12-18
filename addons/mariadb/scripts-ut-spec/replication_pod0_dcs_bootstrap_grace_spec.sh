@@ -12,27 +12,6 @@ Describe "MariaDB replication pod-0 DCS bootstrap grace"
     ' "$ENTRYPOINT"
   }
 
-  pod0_grace_order() {
-    awk '
-      /^POD0_DCS_BOOTSTRAP_GRACE_UNTIL=0$/ { init = NR; next }
-      /if expose_sql_listener_for_primary_role "default-pod0-primary"; then/ { publish = NR }
-      publish && /^    mark_replication_ready$/ { ready = NR }
-      /^[[:space:]]*POD0_DCS_BOOTSTRAP_GRACE_UNTIL=/ {
-        assignments++
-        if (index($0, "$(( $(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS ))")) deadline = NR
-      }
-      publish && !failure && /^  else$/ { failure = NR }
-      /^wait_for_mariadbd_with_role_reconcile$/ { runtime = NR }
-      END { exit !(init && init < publish && publish < ready && ready < deadline &&
-                   deadline < failure && failure < runtime && assignments == 1) }
-    ' "$ENTRYPOINT"
-  }
-
-  It "starts the grace period only after publishing the default pod-0 primary"
-    When call pod0_grace_order
-    The status should be success
-  End
-
   Describe "entrypoint functions"
     setup() {
       DATA_DIR=$(mktemp -d)
@@ -77,6 +56,61 @@ EOF
     It "requires rc=1 and an explicit missing ConfigMap on stdout or stderr"
       When call check_dcs_probe
       The status should be success
+    End
+
+    Describe "default pod-0 primary publication"
+      setup_publication() {
+        eval "$(entrypoint_function publish_default_pod0_primary)"
+        eval "$(entrypoint_function pod0_dcs_bootstrap_grace_active)"
+        POD_INDEX=0
+        POD0_DCS_BOOTSTRAP_GRACE_UNTIL=0
+        SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS=17
+        now=100
+        events=""
+      }
+      BeforeEach "setup_publication"
+
+      date() { echo "$now"; }
+      local_primary_role_published() { return 0; }
+      syncer_dcs_leader_configmap_absent() { return 0; }
+      expose_sql_listener_for_primary_role() {
+        events="$events$1:$POD0_DCS_BOOTSTRAP_GRACE_UNTIL"
+        return "$publish_rc"
+      }
+      mark_replication_ready() {
+        events="$events ready:$POD0_DCS_BOOTSTRAP_GRACE_UNTIL"
+        # Time spent publishing must not consume the grace period.
+        now=120
+      }
+      mark_replication_pending() {
+        events="$events pending:$POD0_DCS_BOOTSTRAP_GRACE_UNTIL"
+      }
+
+      check_publication() {
+        expect_rc 1 pod0_dcs_bootstrap_grace_active || return 1
+        publish_default_pod0_primary || return 1
+        expect_rc "$expected_grace_rc" pod0_dcs_bootstrap_grace_active
+      }
+
+      It "starts grace from readiness after successful publication"
+        publish_rc=0
+        expected_grace_rc=0
+        When call check_publication
+        The status should be success
+        The variable events should equal "default-pod0-primary:0 ready:0"
+        The variable POD0_DCS_BOOTSTRAP_GRACE_UNTIL should equal 137
+        The output should include "Starting as primary by default"
+      End
+
+      It "marks replication pending without starting grace when publication fails"
+        publish_rc=1
+        expected_grace_rc=1
+        When call check_publication
+        The status should be success
+        The variable events should equal "default-pod0-primary:0 pending:0"
+        The variable POD0_DCS_BOOTSTRAP_GRACE_UNTIL should equal 0
+        The output should include "Default pod-0 primary publish failed"
+      End
     End
 
     expect_replica_lock() {
