@@ -39,6 +39,30 @@ function create_databases() {
 	return 0
 }
 
+function drop_stale_replica() {
+	local pod_fqdn db table uuid row replica_table zk_path active
+	pod_fqdn="$1"
+	db="$2"
+	table="$3"
+	uuid="$4"
+	row=$(ch_query "$pod_fqdn" "SELECT table, zookeeper_path FROM system.replicas WHERE database='${db}' AND table IN ('${table}','.inner_id.${uuid}')") || return 1
+	if [[ -z "$row" || "$row" == *$'\n'* || "$row" == *$'\t'*$'\t'* ]]; then
+		echo "Expected one replica path for $db.$table"
+		return 1
+	fi
+	IFS=$'\t' read -r replica_table zk_path <<<"$row"
+	if [[ -z "$replica_table" || "$zk_path" != /* || "$zk_path" == *"'"* || "$zk_path" == *$'\t'* ]]; then
+		echo "Invalid replica path for $db.$table"
+		return 1
+	fi
+	active=$(ch_query "$pod_fqdn" "SELECT count() FROM system.zookeeper WHERE path='${zk_path}/replicas/${KB_JOIN_MEMBER_POD_NAME}' AND name='is_active'") || return 1
+	if [[ "$active" != 0 ]]; then
+		echo "Cannot confirm replica $KB_JOIN_MEMBER_POD_NAME is inactive for $db.$replica_table"
+		return 1
+	fi
+	ch_query "$pod_fqdn" "SYSTEM DROP REPLICA '${KB_JOIN_MEMBER_POD_NAME}' FROM TABLE \`${db}\`.\`${replica_table}\`" || return 1
+}
+
 function create_tables() {
 	pod_fqdn="$1"
 	echo "Creating tables..."
@@ -80,7 +104,7 @@ function create_tables() {
 				return 1
 			fi
 			echo "Replicas already exists, will drop the replica"
-			ch_query "$pod_fqdn" "SYSTEM DROP REPLICA '${KB_JOIN_MEMBER_POD_NAME}' FROM TABLE ${database}.${table}" || return 1
+			drop_stale_replica "$pod_fqdn" "$database" "$table" "$uuid" || return 1
 			ch_query "${KB_JOIN_MEMBER_POD_FQDN}" "$query;" || return 1
 		fi
 		target_has "$table_sql" || { echo "Table ${database}.${table} create failed"; return 1; }
