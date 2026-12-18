@@ -247,6 +247,7 @@ Describe "FalkorDB Cluster Manage Bash Script Tests"
         *) message=$third ;;
       esac
       {
+        echo ">>> Performing Cluster Check (using node $5)"
         echo "[OK] All nodes agree about slots configuration."
         echo ">>> Check for open slots..."
         echo "$message"
@@ -283,7 +284,11 @@ Describe "FalkorDB Cluster Manage Bash Script Tests"
       Parameters
         "Node a replied with error"
         "WRONGPASS invalid username-password pair"
-        "NOAUTH Authentication required"
+        "WRONGPASS: invalid username-password pair"
+        "NOAUTH"
+        "NOAUTH Authentication required."
+        "AUTH failed: WRONGPASS invalid username-password pair or user is disabled."
+        "Node x replied with error: NOAUTH Authentication required."
         "Could not negotiate a TLS connection"
         "SSL_connect failed"
         "SSL_CTX_new failed"
@@ -293,6 +298,7 @@ Describe "FalkorDB Cluster Manage Bash Script Tests"
         "TLS handshake failed"
         "SSL alert"
         "Error: unexpected reply"
+        "error:0A000086:SSL routines:unexpected reply"
         "Connection refused"
         "Connection timed out"
         "Server closed the connection"
@@ -318,12 +324,46 @@ Describe "FalkorDB Cluster Manage Bash Script Tests"
       End
     End
 
-    It "repairs open slots when TLS, SSL and error occur only in the node address"
-      first="[WARNING] Node fdb-tls-0.ssl-ns.svc-error:6379 has slots in importing state 5909."
-      second=$first
-      When call ensure_cluster_slots_stable seed:6379
-      The status should be success
-      The variable actions should eq " check check fix check"
+    Context "diagnostic words in node addresses"
+      get_cluster_info() {
+        printf 'cluster_state:ok\ncluster_known_nodes:6\ncluster_slots_assigned:16384\n'
+      }
+      get_cluster_nodes_info() {
+        echo "id $1:$2@16379 myself,master - 0 0 1 connected 0-16383"
+      }
+
+      Parameters
+        "fdb-noauth-shard-abc-0.default.svc"
+        "fdb-wrongpass.lb.example.com"
+        "NOAUTH.lb.example.com"
+        "fdb-WRONGPASS"
+        "NOAUTH"
+        "fdb-tls-0.ssl-ns.svc-error"
+        "tls-error.ssl.alert.connection-closed.svc"
+        "fdb-ssl_connect.ssl_ctx.example.com"
+        "error"
+      End
+      It "selects $1 as a healthy seed"
+        other_undeleted_component_nodes=("$1:6379")
+        When call find_exist_available_node
+        The status should be success
+        The output should eq "$1:6379"
+      End
+
+      It "accepts full coverage from $1"
+        first=""
+        When call check_slots_stable "$1:6379"
+        The status should be success
+        The variable actions should eq " check"
+      End
+
+      It "repairs repeated open slots on $1 and rechecks the same seed"
+        first="[WARNING] Node $1:6379 has slots in importing state 5909."
+        second=$first
+        When call ensure_cluster_slots_stable "$1:6379"
+        The status should be success
+        The variable actions should eq " check check fix check"
+      End
     End
 
     Context "other slot anomalies"

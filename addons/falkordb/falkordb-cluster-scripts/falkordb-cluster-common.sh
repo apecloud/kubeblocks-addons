@@ -461,11 +461,15 @@ get_open_slots_signature() {
   lines=$(awk '
     /\[OK\] All nodes agree about slots configuration/ { agree = 1 }
     /\[OK\] All 16384 slots covered/ { covered = 1 }
+    # Match Redis auth codes in their original case, excluding host labels and :port.
+    /(^|[^[:alnum:]_.-])(NOAUTH|WRONGPASS)([[:space:]]|:([^0-9]|$)|$)/ { bad = 1 }
     { line = tolower($0) }
     line ~ /\[err\]|slots are missing|not all 16384 slots|could not connect|unreachable/ { bad = 1 }
-    line ~ /replied with error|wrongpass|noauth|(^|[[:space:]])error:/ { bad = 1 }
+    # Keep OpenSSL error:<hex>: diagnostics distinct from a node named error.
+    line ~ /replied with error|(^|[[:space:]])error:([^0-9]|[[:xdigit:]]+:|$)/ { bad = 1 }
     line ~ /connection refused|connection timed out|server closed the connection|connection closed/ { bad = 1 }
-    line ~ /could not negotiate a tls|ssl_connect|ssl_ctx|certificate verify failed/ { bad = 1 }
+    line ~ /could not negotiate a tls|certificate verify failed/ { bad = 1 }
+    line ~ /(^|[^[:alnum:]_.-])ssl_(connect|ctx)(_[[:alnum:]_]+)?([[:space:](]|:([^0-9]|$)|$)/ { bad = 1 }
     line ~ /(tls|ssl)[[:space:]:]+(error|fail|handshake|alert)/ { bad = 1 }
     /The following slots are open:|has slots in (importing|migrating) state/ { print; next }
     /\[WARNING\]/ { bad = 1 }
