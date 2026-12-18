@@ -191,6 +191,14 @@ staticParameters:
   - loose_audit_log_file
   - loose_audit_log_buffer_size
   - loose_audit_log_strategy
+  - innodb_doublewrite_batch_size
+  - lc_messages_dir
+  - replicate-do-db
+  - replicate-do-table
+  - replicate-ignore-db
+  - replicate-ignore-table
+  - replicate-wild-do-table
+  - replicate-wild-ignore-table
 
 dynamicParameters:
   - activate_all_roles_on_login
@@ -284,7 +292,6 @@ dynamicParameters:
   - innodb_deadlock_detect
   - innodb_default_row_format
   - innodb_disable_sort_file_cache
-  - innodb_doublewrite_batch_size
   - innodb_fast_shutdown
   - innodb_file_per_table
   - innodb_fill_factor
@@ -363,7 +370,6 @@ dynamicParameters:
   - key_cache_division_limit
   - keyring_operations
   - lc_messages
-  - lc_messages_dir
   - lc_time_names
   - local_infile
   - lock_wait_timeout
@@ -456,12 +462,6 @@ dynamicParameters:
   - regexp_stack_limit
   - regexp_time_limit
   - relay_log_purge
-  - replicate-do-db
-  - replicate-do-table
-  - replicate-ignore-db
-  - replicate-ignore-table
-  - replicate-wild-do-table
-  - replicate-wild-ignore-table
   - require_secure_transport
   - resultset_metadata
   - rpl_read_size
