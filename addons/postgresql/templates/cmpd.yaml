@@ -37,7 +37,7 @@ spec:
             port: 6432
             targetPort: tcp-pgbouncer
       roleSelector: primary
-  updateStrategy: OrderedParallel
+  updateStrategy: BestEffortParallel
   podManagementPolicy: Parallel
   volumes:
     - name: data
@@ -45,11 +45,11 @@ spec:
   roles:
     - name: primary
       updatePriority: 2
-      participatesInQuorum: false
+      participatesInQuorum: true
       isExclusive: true
     - name: secondary
       updatePriority: 1
-      participatesInQuorum: false
+      participatesInQuorum: true
   available:
     withRole: primary
   logConfigs:

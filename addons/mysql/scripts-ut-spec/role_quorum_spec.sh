@@ -11,18 +11,18 @@ Describe "MySQL quorum roles"
   }
 
   Parameters
-    mysql80-mgr true
-    mysql84-mgr true
-    mysql57 false
-    mysql80 false
-    mysql84 false
-    mysql57-orc false
-    mysql80-orc false
+    mysql80-mgr
+    mysql84-mgr
+    mysql57
+    mysql80
+    mysql84
+    mysql57-orc
+    mysql80-orc
   End
-  It "sets quorum participation for both data roles in $1 to $2"
+  It "includes both data roles in the rolling update quorum for $1"
     When call render_quorum_roles "$1"
     The status should be success
-    The line 1 should eq "primary=$2"
-    The line 2 should eq "secondary=$2"
+    The line 1 should eq "primary=true"
+    The line 2 should eq "secondary=true"
   End
 End

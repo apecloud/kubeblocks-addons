@@ -82,6 +82,7 @@ kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
 provider: kubeblocks
 serviceKind: mysql
 description: mysql component definition for Kubernetes
+updateStrategy: BestEffortParallel
 podManagementPolicy: Parallel
 exporter:
   containerName: mysql-exporter
@@ -249,20 +250,18 @@ tls:
   caFile: ca.pem
   certFile: cert.pem
   keyFile: key.pem
+{{ include "mysql.spec.roles" . }}
 {{- end }}
 
-{{/* Both MGR roles vote in the group. Semisynchronous acknowledgements are not votes. */}}
 {{- define "mysql.spec.roles" -}}
-{{- $isMGR := eq . "mgr" -}}
-updateStrategy: {{ ternary "BestEffortParallel" "OrderedParallel" $isMGR }}
 roles:
   - name: primary
     updatePriority: 2
-    participatesInQuorum: {{ $isMGR }}
+    participatesInQuorum: true
     isExclusive: true
   - name: secondary
     updatePriority: 1
-    participatesInQuorum: {{ $isMGR }}
+    participatesInQuorum: true
 {{- end }}
 
 {{- define "mysql.spec.runtime.entrypoint" -}}

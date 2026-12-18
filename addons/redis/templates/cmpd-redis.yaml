@@ -58,17 +58,17 @@ spec:
             targetPort: redis
       podService: true
       disableAutoProvision: true
-  updateStrategy: OrderedParallel
+  updateStrategy: BestEffortParallel
   volumes:
     - name: data
       needSnapshot: true
   roles:
     - name: primary
       updatePriority: 2
-      participatesInQuorum: false
+      participatesInQuorum: true
     - name: secondary
       updatePriority: 1
-      participatesInQuorum: false
+      participatesInQuorum: true
   available:
     withRole: primary
   logConfigs:

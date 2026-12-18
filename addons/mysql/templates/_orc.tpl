@@ -2,7 +2,7 @@
 provider: kubeblocks
 description: mysql component definition for Kubernetes
 serviceKind: mysql
-updateStrategy: OrderedParallel
+updateStrategy: BestEffortParallel
 serviceRefDeclarations:
   - name: orchestrator
     serviceRefDeclarationSpecs:
@@ -67,14 +67,7 @@ tls:
   caFile: ca.pem
   certFile: cert.pem
   keyFile: key.pem
-roles:
-  - name: primary
-    updatePriority: 2
-    participatesInQuorum: false
-    isExclusive: true
-  - name: secondary
-    updatePriority: 1
-    participatesInQuorum: false
+{{ include "mysql.spec.roles" . }}
 vars:
   - name: ORC_TOPOLOGY_USER
     valueFrom:

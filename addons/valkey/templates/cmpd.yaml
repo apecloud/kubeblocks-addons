@@ -26,8 +26,8 @@ spec:
   # later pods replicate from it.
   podManagementPolicy: OrderedReady
 
-  # Wait for the secondaries to finish updating before restarting the primary.
-  updateStrategy: OrderedParallel
+  # BestEffortParallel updates the secondaries in batches before the primary.
+  updateStrategy: BestEffortParallel
 
   # ReCreate policy is safer than PreferInPlace for stateful processes:
   # a new pod gets a clean start rather than patching a running container.
@@ -60,11 +60,11 @@ spec:
   roles:
     - name: primary
       updatePriority: 2
-      participatesInQuorum: false
+      participatesInQuorum: true
       isExclusive: true
     - name: secondary
       updatePriority: 1
-      participatesInQuorum: false
+      participatesInQuorum: true
   available:
     withRole: primary
 
