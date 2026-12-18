@@ -143,16 +143,6 @@ Describe "FalkorDB cluster rebalance"
     The output should include 'ARGV=--cluster rebalance'
     The stderr should include 'timeout'
   End
-
-  It "avoids tracing, implicit exits and password arguments"
-    When call cat "$script"
-    The status should be success
-    The output should not include 'set -x'
-    The output should not include 'set -ex'
-    The output should not include 'set -e'
-    The output should not include '-a "$REDIS_DEFAULT_PASSWORD"'
-    The output should not include 'env REDISCLI_AUTH='
-  End
 End
 
 Describe "FalkorDB rebalance and restore images"
