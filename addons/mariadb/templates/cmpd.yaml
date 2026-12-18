@@ -141,3 +141,5 @@ spec:
     - name: data
       needSnapshot: true
   {{- include "mariadb.standalone.spec.systemAccounts" . | nindent 2 }}
+  lifecycleActions:
+    {{- include "mariadb.lifecycleActions.accountProvision" . | nindent 4 }}
