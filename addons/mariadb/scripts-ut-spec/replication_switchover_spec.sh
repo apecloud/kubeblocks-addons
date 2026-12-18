@@ -958,19 +958,6 @@ EOF
       The output should equal "1"
     End
 
-    It "Chart.yaml literal version is current (alpha.26 - replication merged topology)"
-      chart_yaml="${SHELLSPEC_CWD:?}/addons/mariadb/Chart.yaml"
-      When call grep -c '^version: 1.2.0-alpha.31$' "${chart_yaml}"
-      The output should equal "1"
-    End
-
-    It "Chart.yaml does not retain prior alpha.79 version line (no stale literal)"
-      chart_yaml="${SHELLSPEC_CWD:?}/addons/mariadb/Chart.yaml"
-      When call grep -c '^version: 1.1.1-alpha.79$' "${chart_yaml}"
-      The status should be failure
-      The output should equal "0"
-    End
-
     It "alpha.79 v1: prepare_current_primary_for_switchover does NOT call fence_local_remote_root_for_secondary [product-blocker]"
       # alpha.79 minimalist: prepare stage must NOT invoke any per-host
       # root@'%' fence. The race source is removed by deletion, not by
@@ -3225,15 +3212,6 @@ EOF
     }
     Before "setup_chart_alpha65_env"
 
-    It "alpha.65 v1: Chart.yaml chart bump pattern from alpha.64 due to CmpD immutability — current bumped further to alpha.26 [contract-no-regression]"
-      # alpha.65 v1 originally locked chart at alpha.65; subsequent alphas
-      # bumped further under the SAME CmpD immutability rule. Literal
-      # kept in sync with latest chart version.
-      When call grep -E "^version:" "${CHART_FILE}"
-      The status should be success
-      The output should equal "version: 1.2.0-alpha.31"
-    End
-
     It "alpha.65 v1: Chart.yaml appVersion still 11.4.10 (mariadb engine version unchanged; this bump is packaging-contract only)"
       When call grep -E "^appVersion:" "${CHART_FILE}"
       The status should be success
@@ -3286,15 +3264,6 @@ EOF
     Before "setup_chart_alpha66_env"
 
     Context "chart bump for CmpD immutability (per alpha.65 lesson)"
-      It "alpha.66 v1: Chart.yaml chart bump pattern locked — current bumped to alpha.26 [contract-no-regression]"
-        # Subsequent alphas all bumped further under the same CmpD
-        # immutability rule. Literal kept in sync with latest chart
-        # version.
-        When call grep -E "^version:" "${CHART_FILE}"
-        The status should be success
-        The output should equal "version: 1.2.0-alpha.31"
-      End
-
       It "alpha.66 v1: Chart.yaml appVersion still 11.4.10 (mariadb engine version unchanged) [contract-no-regression]"
         When call grep -E "^appVersion:" "${CHART_FILE}"
         The status should be success
@@ -3496,21 +3465,9 @@ EOF
   # immutability rule).
   Describe "alpha.67 v1 ensure_internal_local_admin write-site zero-priv enforcement"
     setup_chart_alpha67_env() {
-      export CHART_FILE="../Chart.yaml"
       export CMPD_SOURCE="../scripts/replication-entrypoint.sh"
     }
     Before "setup_chart_alpha67_env"
-
-    Context "chart bump alpha.66 → alpha.67 → alpha.68 (CmpD immutability rule)"
-      It "alpha.67 v1: Chart.yaml chart bump pattern locked — current bumped to alpha.26 [contract-no-regression]"
-        # Subsequent alphas all bumped further under the same CmpD
-        # immutability rule. Literal kept in sync with latest chart
-        # version.
-        When call grep -E "^version:" "${CHART_FILE}"
-        The status should be success
-        The output should equal "version: 1.2.0-alpha.31"
-      End
-    End
 
     Context "ensure_internal_local_admin write-site REVOKE step (per Jack 12:56 HOLD blocker)"
       It "alpha.67 v1: ensure_internal_local_admin body contains explicit REVOKE ALL PRIVILEGES, GRANT OPTION FROM kb_internal_root@'%' (zero-priv enforced at write site, not just declared; alpha.68 v2 still uses REVOKE before adding the cross-member grant allowlist) [product-blocker]"

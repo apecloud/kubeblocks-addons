@@ -31,6 +31,38 @@ Describe "alpha.86 reconfigureAction.persisted semisync gates"
   CMPD_GALERA="${ADDON_ROOT}/templates/cmpd-galera.yaml"
   SEMISYNC_CFG="${ADDON_ROOT}/config/mariadb-semisync.tpl"
   EFFECT_SCOPE="${ADDON_ROOT}/config/mariadb-config-effect-scope.yaml"
+  CHART="${ADDON_ROOT}/Chart.yaml"
+
+  Describe "ComponentDefinition names"
+    rendered_cmpd_names() {
+      helm template mariadb "$1" | awk '
+        /^---$/ { cmpd = 0 }
+        /^kind: ComponentDefinition$/ { cmpd = 1 }
+        cmpd && /^  name:/ { print $2; cmpd = 0 }
+      ' | LC_ALL=C sort
+    }
+
+    Parameters
+      "current"
+      "repackaged"
+    End
+
+    It "uses the $1 chart version for all three topologies"
+      chart="${ADDON_ROOT}"
+      version=$(awk '/^version:[[:space:]]/ { print $2; exit }' "${CHART}")
+      if [ "$1" = "repackaged" ]; then
+        version="${version}-test"
+        helm package "${chart}" --version "${version}" --destination "${SHELLSPEC_TMPBASE}" >/dev/null
+        chart="${SHELLSPEC_TMPBASE}/mariadb-${version}.tgz"
+      fi
+
+      When call rendered_cmpd_names "${chart}"
+      The status should be success
+      The output should equal "mariadb-${version}
+mariadb-galera-${version}
+mariadb-replication-merged-${version}"
+    End
+  End
 
   extract_persisted_helper_body() {
     awk '
@@ -692,6 +724,65 @@ Describe "alpha.86 reconfigureAction.persisted semisync gates"
       When call grep -c '^[[:space:]]*-[[:space:]]*long_query_time[[:space:]]*$' "${EFFECT_SCOPE}"
       The status should be success
       The output should equal "1"
+    End
+  End
+
+  Describe "Parameter effect-scope rejects params invalid for MariaDB"
+    # Runtime-confirmed on mariadb:11.4 (2026-07-06):
+    #   log_error_verbosity -> `unknown variable`, mariadbd exits rc=7 (MySQL-only)
+    #   secure_timestamp     -> `ERROR 1238 ... read only variable` (static, not dynamic)
+    param_section() {
+      # Print all matching section headers so duplicate classifications are visible.
+      awk -v want="$1" '
+        /^[A-Za-z].*:[[:space:]]*$/ { section = $1; sub(/:$/, "", section) }
+        $0 ~ "^[[:space:]]*-[[:space:]]*" want "[[:space:]]*$" { print section }
+      ' "${EFFECT_SCOPE}"
+    }
+
+    It "classifies log_error_verbosity as immutable so KB rejects it before config write/restart"
+      When call param_section "log_error_verbosity"
+      The output should equal "immutableParameters"
+    End
+
+    rendered_pd_immutable_owner() {
+      helm template mariadb "${ADDON_ROOT}" --show-only templates/paramsdef.yaml | awk -v want="$1" '
+        /^---[[:space:]]*$/ { kind=""; name=""; in_immutable=0; next }
+        /^kind:[[:space:]]+ParametersDefinition[[:space:]]*$/ { kind="ParametersDefinition"; next }
+        kind == "ParametersDefinition" && /^  name:[[:space:]]+/ && name == "" { name=$2; next }
+        kind == "ParametersDefinition" && /^  immutableParameters:[[:space:]]*$/ { in_immutable=1; next }
+        in_immutable && /^    -[[:space:]]+log_error_verbosity[[:space:]]*$/ {
+          if (name == want) { print "IMMUTABLE"; exit }
+        }
+        in_immutable && !/^    -[[:space:]]+/ { in_immutable=0 }
+      '
+    }
+
+    It "renders the standalone PD immutable deny before any reconfigure action"
+      When call rendered_pd_immutable_owner "mariadb-standalone-pd"
+      The status should be success
+      The output should equal "IMMUTABLE"
+    End
+
+    It "renders the replication PD immutable deny before any reconfigure action"
+      When call rendered_pd_immutable_owner "mariadb-replication-pd"
+      The status should be success
+      The output should equal "IMMUTABLE"
+    End
+
+    It "renders the Galera PD immutable deny before any reconfigure action"
+      When call rendered_pd_immutable_owner "mariadb-galera-pd"
+      The status should be success
+      The output should equal "IMMUTABLE"
+    End
+
+    It "classifies secure_timestamp as static, not dynamic (it is a read-only MariaDB variable)"
+      When call param_section "secure_timestamp"
+      The output should equal "staticParameters"
+    End
+
+    It "does not list secure_timestamp under dynamicParameters"
+      When call param_section "secure_timestamp"
+      The output should not include "dynamicParameters"
     End
   End
 End

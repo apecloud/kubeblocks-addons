@@ -250,14 +250,19 @@ tls:
   caFile: ca.pem
   certFile: cert.pem
   keyFile: key.pem
+{{- end }}
+
+{{/* Both MGR roles vote in the group. Semisynchronous acknowledgements are not votes. */}}
+{{- define "mysql.spec.roles" -}}
+{{- $participatesInQuorum := eq . "mgr" -}}
 roles:
   - name: primary
     updatePriority: 2
-    participatesInQuorum: false
+    participatesInQuorum: {{ $participatesInQuorum }}
     isExclusive: true
   - name: secondary
     updatePriority: 1
-    participatesInQuorum: false
+    participatesInQuorum: {{ $participatesInQuorum }}
 {{- end }}
 
 {{- define "mysql.spec.runtime.entrypoint" -}}

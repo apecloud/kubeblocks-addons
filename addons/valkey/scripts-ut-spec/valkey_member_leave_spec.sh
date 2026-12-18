@@ -1,11 +1,13 @@
 # shellcheck shell=bash
-# shellcheck disable=SC2034
+# ShellSpec calls hooks and mocks by name and reads the script's variables.
+# shellcheck disable=SC2034,SC2329
 
 if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
   echo "valkey_member_leave_spec.sh skip all cases because dependency bash version 4 or higher is not installed."
   exit 0
 fi
 
+# shellcheck source=/dev/null
 source ./utils.sh
 
 common_library_file="./common.sh"
@@ -32,6 +34,7 @@ Describe "Valkey Member-Leave Bash Script Tests"
   Describe "build_data_cli()"
     _build_data_cli_as_string() {
       build_data_cli "$@"
+      # shellcheck disable=SC2154
       printf '%s\n' "${_data_cli_cmd[*]}"
     }
 
@@ -73,6 +76,7 @@ Describe "Valkey Member-Leave Bash Script Tests"
   Describe "build_sentinel_cli()"
     _build_sentinel_cli_as_string() {
       build_sentinel_cli "$@"
+      # shellcheck disable=SC2154
       printf '%s\n' "${_sentinel_cli_cmd[*]}"
     }
 
@@ -97,196 +101,338 @@ Describe "Valkey Member-Leave Bash Script Tests"
     End
   End
 
-  Describe "member leave — no Sentinel"
-    Context "when SENTINEL_COMPONENT_NAME is empty"
-      setup() {
-        unset SENTINEL_COMPONENT_NAME
-        unset SENTINEL_POD_FQDN_LIST
-        export KB_LEAVE_MEMBER_POD_FQDN="valkey-1.headless.default.svc.cluster.local"
-        export KB_LEAVE_MEMBER_POD_NAME="valkey-1"
-      }
-      Before "setup"
+  Describe "member_leave_main()"
+    setup_cluster() {
+      unset VALKEY_DEFAULT_PASSWORD SENTINEL_PASSWORD VALKEY_CLI_TLS_ARGS
+      KB_LEAVE_MEMBER_POD_NAME="vk-1"
+      KB_LEAVE_MEMBER_POD_FQDN="vk-1.svc"
+      VALKEY_COMPONENT_NAME="vk"
+      VALKEY_POD_FQDN_LIST="vk-0.svc,vk-1.svc,vk-2.svc"
+      SENTINEL_COMPONENT_NAME=""
+      SENTINEL_POD_FQDN_LIST=""
+      mock_role=""
+      peer0_role=master
+      peer2_role=slave
+      reported_host=vk-1.svc
+      reported_id=id1
+      promoted_host=vk-0.svc
+      promoted_id=id0
+      failover_reply=OK
+      calls="${SHELLSPEC_TMPBASE}/member-leave-calls"
+      : > "$calls"
+    }
+    Before "setup_cluster"
 
-      teardown() {
-        unset KB_LEAVE_MEMBER_POD_FQDN
-        unset KB_LEAVE_MEMBER_POD_NAME
-      }
-      After "teardown"
+    getent() {
+      [ "$*" = "hosts vk-1.svc" ] || return 1
+      echo "10.0.0.1 vk-1.svc"
+    }
 
-      It "uses the no-Sentinel fail-closed safety check instead of a success-only early exit"
-        member_leave_script="../scripts/valkey-member-leave.sh"
-        no_sentinel_guard_contract() {
-          ! grep -F "No Sentinel component — nothing to do on member leave." "${member_leave_script}" >/dev/null &&
-            grep -F "no_sentinel_safety_check" "${member_leave_script}" >/dev/null
-        }
-        When call no_sentinel_guard_contract
+    sleep_when_ut_mode_false() {
+      echo "sleep $1" >> "$calls"
+      reported_host="$promoted_host"
+      reported_id="$promoted_id"
+    }
+
+    valkey-cli() {
+      local host="$3" node_role node_id
+      shift 5  # --no-auth-warning -h HOST -p PORT
+      echo "$host $*" >> "$calls"
+      case "$*" in
+        "INFO server replication")
+          case "$host" in
+            vk-1.svc|external.example) node_role="$mock_role"; node_id=id1 ;;
+            vk-0.svc) node_role="$peer0_role"; node_id=id0 ;;
+            vk-2.svc) node_role="$peer2_role"; node_id=id2 ;;
+            vk-10.svc) node_role=master; node_id=id10 ;;
+            *) return 1 ;;
+          esac
+          [ -n "$node_role" ] || return 1
+          printf '# Server\r\nrun_id:%s\r\n# Replication\r\nrole:%s\r\n' "$node_id" "$node_role"
+          ;;
+        PING)
+          [ "$host" != "offline.svc" ] || return 1
+          echo PONG
+          ;;
+        "SENTINEL masters")
+          if [ "$host" = "s-1.svc" ]; then
+            printf 'config-epoch\r\n8\r\n'
+          else
+            printf 'config-epoch\r\n3\r\n'
+          fi
+          ;;
+        "SENTINEL get-master-addr-by-name vk") printf '%s\r\n6379\r\n' "$reported_host" ;;
+        "SENTINEL MASTER vk") printf 'name\r\nvk\r\nrunid\r\n%s\r\nflags\r\nmaster\r\n' "$reported_id" ;;
+        "SENTINEL FAILOVER vk") echo "$failover_reply" ;;
+        *) return 1 ;;
+      esac
+    }
+
+    Context "without a Sentinel component"
+      It "L1 rejects a missing leaving FQDN"
+        KB_LEAVE_MEMBER_POD_FQDN=""
+        When call member_leave_main
+        The status should eq 1
+        The stderr should include "KB_LEAVE_MEMBER_POD_FQDN"
+        The contents of file "$calls" should eq ""
+      End
+
+      It "L2 accepts a confirmed replica without querying peers"
+        mock_role=slave
+        When call member_leave_main
         The status should be success
+        The stdout should include "role: slave"
+        The contents of file "$calls" should eq "vk-1.svc INFO server replication"
+      End
+
+      It "L3 refuses a primary even if another peer also reports master"
+        mock_role=master
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: master"
+        The stderr should include "master"
+        The contents of file "$calls" should eq "vk-1.svc INFO server replication"
+      End
+
+      It "L4 accepts replay with an unreachable member and one surviving primary"
+        When call member_leave_main
+        The status should be success
+        The stdout should include "role: unknown"
+        The value "$(grep -c '^vk-1.svc INFO' "$calls")" should eq 1
+        The contents of file "$calls" should include "vk-2.svc INFO server replication"
+      End
+
+      It "L4 clears the previous primary's role before probing an unreachable peer"
+        peer2_role=""
+        When call member_leave_main
+        The status should be success
+        The stdout should include "role: unknown"
+        The contents of file "$calls" should include "vk-2.svc INFO server replication"
+      End
+
+      It "L5 refuses replicas and unreachable peers without a primary"
+        peer0_role=slave
+        peer2_role=""
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: unknown"
+        The stderr should include "no surviving master"
+      End
+
+      It "L6 refuses multiple surviving primaries"
+        peer2_role=master
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: unknown"
+        The stderr should include "multiple surviving masters"
+      End
+
+      It "L7 refuses a list with only the leaving member"
+        VALKEY_POD_FQDN_LIST="$KB_LEAVE_MEMBER_POD_FQDN"
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: unknown"
+        The stderr should include "no surviving member"
+      End
+
+      It "L8 derives the name from FQDN and keeps vk-10 when vk-1 leaves"
+        unset KB_LEAVE_MEMBER_POD_NAME
+        VALKEY_POD_FQDN_LIST="vk-1.svc,vk-10.svc"
+        When call member_leave_main
+        The status should be success
+        The stdout should include "role: unknown"
+        The contents of file "$calls" should include "vk-10.svc INFO server replication"
+        The value "$(grep -c '^vk-1.svc INFO' "$calls")" should eq 1
+      End
+
+      It "L8b refuses an empty member list"
+        VALKEY_POD_FQDN_LIST=""
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: unknown"
+        The stderr should include "no surviving member"
       End
     End
-  End
 
-  Describe "member leave — role detection"
-    setup() {
-      export SENTINEL_COMPONENT_NAME="valkey-sentinel"
-      export SENTINEL_POD_FQDN_LIST="sentinel-0.headless.default.svc.cluster.local,sentinel-1.headless.default.svc.cluster.local"
-      export VALKEY_COMPONENT_NAME="mycluster-valkey"
-      unset VALKEY_DEFAULT_PASSWORD
-      unset SENTINEL_PASSWORD
-    }
-    Before "setup"
-
-    teardown() {
-      unset SENTINEL_COMPONENT_NAME
-      unset SENTINEL_POD_FQDN_LIST
-      unset KB_LEAVE_MEMBER_POD_FQDN
-      unset KB_LEAVE_MEMBER_POD_NAME
-      unset VALKEY_COMPONENT_NAME
-    }
-    After "teardown"
-
-    It "detects leaving pod is slave"
-      export KB_LEAVE_MEMBER_POD_FQDN="valkey-1.headless.default.svc.cluster.local"
-      export KB_LEAVE_MEMBER_POD_NAME="valkey-1"
-      valkey-cli() { printf "role:slave\r\n"; }
-      _detect_slave_role() {
-        build_data_cli "${KB_LEAVE_MEMBER_POD_FQDN}"
-        local leaving_role
-        leaving_role=$("${_data_cli_cmd[@]}" INFO replication 2>/dev/null \
-                       | grep "^role:" | tr -d '\r\n' | cut -d: -f2) || true
-        printf '%s' "${leaving_role}"
+    Context "with a Sentinel component"
+      setup_sentinel() {
+        SENTINEL_COMPONENT_NAME=sentinel
+        SENTINEL_POD_FQDN_LIST="s-0.svc,s-1.svc"
       }
-      When call _detect_slave_role
-      The stdout should eq "slave"
-    End
+      Before "setup_sentinel"
 
-    It "detects leaving pod is master"
-      export KB_LEAVE_MEMBER_POD_FQDN="valkey-0.headless.default.svc.cluster.local"
-      export KB_LEAVE_MEMBER_POD_NAME="valkey-0"
-      valkey-cli() { printf "role:master\r\n"; }
-      _detect_master_role() {
-        build_data_cli "${KB_LEAVE_MEMBER_POD_FQDN}"
-        local leaving_role
-        leaving_role=$("${_data_cli_cmd[@]}" INFO replication 2>/dev/null \
-                       | grep "^role:" | tr -d '\r\n' | cut -d: -f2) || true
-        printf '%s' "${leaving_role}"
-      }
-      When call _detect_master_role
-      The stdout should eq "master"
-    End
-  End
+      It "L9 rejects a missing leaving FQDN"
+        KB_LEAVE_MEMBER_POD_FQDN=""
+        When call member_leave_main
+        The status should eq 1
+        The stderr should include "KB_LEAVE_MEMBER_POD_FQDN"
+        The contents of file "$calls" should eq ""
+      End
 
-  Describe "SENTINEL RESET policy — never invoked from member-leave script"
-    # Background: previous version called `SENTINEL RESET <master-name>` on
-    # every sentinel after a master-leave FAILOVER. That call temporarily
-    # zeroed num-other-sentinels on each sentinel. Pub/sub HELLO re-discovery
-    # normally restored sentinel cross-registration within seconds, but in
-    # roughly 17% of master-removal scale-in runs the re-discovery did not
-    # complete in time. The stuck sentinel kept reporting the deleted
-    # (pre-failover) master, and any slave that queried it received a stale
-    # answer and bound to a non-existent address. Observed live in 12h smoke
-    # test as one slave stuck with master_host=<deleted-pod>, link=down,
-    # cluster topology unable to self-heal because the cascade self-heal
-    # daemon's PR #2615 remote-master-unreachable guard correctly skipped
-    # repair on a host that did not exist.
-    #
-    # The fix removes the `SENTINEL RESET` invocation from the script
-    # entirely. These tests assert the contract: no `SENTINEL RESET` token
-    # is reachable from the script source. Static contract is sufficient
-    # because the script's main body runs after the shellspec sourced-guard
-    # `${__SOURCED__:+false} : || return 0` and is therefore not directly
-    # exercisable as a function. Combined with the FAILOVER / role-detection
-    # / cli-builder unit tests above, the static contract gives full coverage
-    # of the policy change.
-    member_leave_script="../scripts/valkey-member-leave.sh"
+      It "L10 accepts a replica without failover"
+        mock_role=slave
+        When call member_leave_main
+        The status should be success
+        The stdout should include "role: slave"
+        The contents of file "$calls" should not include "FAILOVER"
+        The contents of file "$calls" should not include "SENTINEL RESET"
+      End
 
-    # Helper: count active (non-comment, non-blank) lines containing the
-    # given regex. Comment lines start with optional whitespace then `#`.
-    # Always returns success and prints the count (including "0" for no
-    # matches) so spec assertions can compare the count without grep's
-    # no-match exit code interfering.
-    active_lines_matching() {
-      local pattern="$1"
-      local count
-      count=$(grep -vE '^[[:space:]]*(#|$)' "${member_leave_script}" \
-                | grep -cE "${pattern}" 2>/dev/null || true)
-      printf "%s" "${count:-0}"
-    }
+      It "L11 fails over through the newest Sentinel and verifies the promoted member"
+        mock_role=master
+        When call member_leave_main
+        The status should be success
+        The stdout should include "role: master"
+        The contents of file "$calls" should include "s-1.svc SENTINEL FAILOVER vk"
+        The contents of file "$calls" should include "vk-0.svc INFO server replication"
+        The contents of file "$calls" should not include "SENTINEL RESET"
+        The value "$(grep -c '^sleep 3$' "$calls")" should eq 1
+      End
 
-    It "has no active code line invoking SENTINEL RESET"
-      When call active_lines_matching "SENTINEL[[:space:]]+RESET"
-      The status should be success
-      The stdout should eq "0"
-    End
+      It "L12 stops after ten three-second polls if the leaving master remains"
+        mock_role=master
+        promoted_host=vk-1.svc
+        promoted_id=id1
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: master"
+        The stderr should include "30s"
+        The value "$(grep -c '^sleep 3$' "$calls")" should eq 10
+        The value "$(grep -c 'SENTINEL MASTER vk' "$calls")" should eq 11
+        The value "$(grep -c 'SENTINEL FAILOVER' "$calls")" should eq 1
+      End
 
-    It "still has at least one active code line invoking SENTINEL FAILOVER"
-      When call active_lines_matching "SENTINEL[[:space:]]+FAILOVER"
-      The status should be success
-      The stdout should not eq "0"
-    End
+      It "L12 rejects an address change without a matching surviving master"
+        mock_role=master
+        promoted_id=stale
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: master"
+        The stderr should include "30s"
+        The value "$(grep -c '^sleep 3$' "$calls")" should eq 10
+      End
 
-    It "documents the no-RESET policy in a comment"
-      When call grep -E "never call SENTINEL RESET|SENTINEL RESET is intentionally NOT called|never called on member leave" "${member_leave_script}"
-      The status should be success
-      The stdout should not eq ""
-    End
-  End
+      It "L13 triggers failover on a matching IP even when the leaving role is unknown"
+        reported_host=10.0.0.1
+        reported_id=""
+        When call member_leave_main
+        The status should be success
+        The stdout should include "role: unknown"
+        The contents of file "$calls" should include "SENTINEL FAILOVER vk"
+        The contents of file "$calls" should include "vk-0.svc INFO server replication"
+      End
 
-  Describe "master memberLeave fail-closed contract"
-    member_leave_script="../scripts/valkey-member-leave.sh"
+      It "L14 accepts an unreachable member after verifying the surviving primary by run ID"
+        reported_host=lb.example
+        reported_id=id0
+        When call member_leave_main
+        The status should be success
+        The stdout should include "role: unknown"
+        The contents of file "$calls" should include "vk-0.svc INFO server replication"
+        The contents of file "$calls" should not include "FAILOVER"
+      End
 
-    It "treats a rejected SENTINEL FAILOVER as an error, not a warning-only success"
-      When call grep -F "ERROR: SENTINEL FAILOVER rejected" "${member_leave_script}"
-      The status should be success
-      The stdout should include "ERROR: SENTINEL FAILOVER rejected"
-    End
+      It "L15 refuses a run ID belonging to a replica"
+        reported_host=vk-2.svc
+        reported_id=id2
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: unknown"
+        The stderr should include "cannot verify"
+        The contents of file "$calls" should not include "FAILOVER"
+      End
 
-    It "refuses memberLeave success when no new master is confirmed"
-      When call grep -F "refusing memberLeave success while the leaving pod is still master" "${member_leave_script}"
-      The status should be success
-      The stdout should include "refusing memberLeave success"
-    End
+      It "L15 refuses an empty run ID for a different address"
+        reported_host=vk-0.svc
+        reported_id=""
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: unknown"
+        The stderr should include "cannot verify"
+      End
 
-    It "treats empty Sentinel master answers as unknown instead of already-safe"
-      export master_name="mycluster-valkey"
-      export KB_LEAVE_MEMBER_POD_NAME="valkey-0"
-      leaving_ip=""
-      s_cli=(valkey-cli)
-      valkey-cli() { printf "(nil)\n"; }
-      When call sentinel_master_state
-      The status should be success
-      The stdout should eq "unknown"
-    End
+      It "L15b skips failover when switchover already selected a verified primary"
+        mock_role=master
+        reported_host=vk-10.svc
+        reported_id=id10
+        VALKEY_POD_FQDN_LIST="vk-1.svc,vk-10.svc"
+        When call member_leave_main
+        The status should be success
+        The stdout should include "role: master"
+        The contents of file "$calls" should include "vk-10.svc INFO server replication"
+        The contents of file "$calls" should not include "FAILOVER"
+      End
 
-    It "has an explicit error for unknown Sentinel master while local role is master"
-      When call grep -F "Sentinel returned no concrete master" "${member_leave_script}"
-      The status should be success
-      The stdout should include "Sentinel returned no concrete master"
-    End
-  End
+      It "L15c detects the leaving master by run ID behind an advertised address"
+        mock_role=master
+        reported_host=external.example
+        When call member_leave_main
+        The status should be success
+        The stdout should include "role: master"
+        The contents of file "$calls" should include "SENTINEL FAILOVER vk"
+        The value "$(grep -c '^vk-1.svc INFO' "$calls")" should eq 1
+      End
 
-  Describe "no_sentinel_safety_check()"
-    It "returns 0 (success) for slave — confirmed replica is safe to leave"
-      When call no_sentinel_safety_check "slave"
-      The status should be success
-      The stderr should include "leaving pod is a confirmed replica"
-    End
+      It "L15d rejects a reachable alias of the leaving master with no matching survivor"
+        mock_role=master
+        reported_host=external.example
+        reported_id=unmatched
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: master"
+        The stderr should include "cannot verify"
+        The contents of file "$calls" should not include "external.example INFO"
+      End
 
-    It "returns 1 (failure) for master — cannot ensure safe failover"
-      When call no_sentinel_safety_check "master"
-      The status should be failure
-      The stderr should include "cannot ensure safe failover"
-    End
+      It "L16 refuses a nil address even when a run ID matches a peer"
+        reported_host="(nil)"
+        reported_id=id0
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: unknown"
+        The stderr should include "cannot verify"
+      End
 
-    It "returns 1 (failure) for unknown role — fail-closed"
-      When call no_sentinel_safety_check "unknown"
-      The status should be failure
-      The stderr should include "cannot ensure safe failover"
-    End
+      It "L17 refuses an unknown role without consulting survivors when Sentinel is down"
+        SENTINEL_POD_FQDN_LIST="offline.svc"
+        verify_surviving_primary() { echo "verify_surviving_primary" >> "$calls"; }
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: unknown"
+        The stderr should include "no reachable Sentinel"
+        The contents of file "$calls" should not include "verify_surviving_primary"
+        The contents of file "$calls" should not include "vk-0.svc INFO"
+      End
 
-    It "returns 1 (failure) for empty role — fail-closed"
-      When call no_sentinel_safety_check ""
-      The status should be failure
-      The stderr should include "cannot ensure safe failover"
+      It "L17 treats an empty Sentinel list as unreachable when the component exists"
+        SENTINEL_POD_FQDN_LIST=""
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: unknown"
+        The stderr should include "no reachable Sentinel"
+        The contents of file "$calls" should eq "vk-1.svc INFO server replication"
+      End
+
+      It "L17 still permits a confirmed replica when Sentinel is down"
+        mock_role=slave
+        SENTINEL_POD_FQDN_LIST="offline.svc"
+        When call member_leave_main
+        The status should be success
+        The stdout should include "role: slave"
+        The contents of file "$calls" should not include "FAILOVER"
+      End
+
+      It "L18 stops immediately on a rejected failover identified by pod name"
+        unset KB_LEAVE_MEMBER_POD_NAME
+        mock_role=master
+        reported_id=""
+        failover_reply="ERR no suitable replica"
+        When call member_leave_main
+        The status should eq 1
+        The stdout should include "role: master"
+        The stderr should include "SENTINEL FAILOVER rejected"
+        The contents of file "$calls" should not include "sleep"
+      End
     End
   End
 End

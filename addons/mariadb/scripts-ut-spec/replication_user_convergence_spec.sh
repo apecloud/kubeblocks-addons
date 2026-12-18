@@ -9,7 +9,6 @@
 #
 # Static gates protecting the semisync replication-user-path
 # convergence introduced in alpha.72 v1:
-#   1. Chart.yaml literal alpha.72.
 #   2a. cmpd-replication.yaml carries env MYSQL_REPLICATION_USER=
 #       kb_replicator + MARIADB_REPLICATION_USER=kb_replicator.
 #   2b. cmpd-replication.yaml is intentionally NOT extended with these
@@ -73,25 +72,10 @@
 
 Describe "alpha.72 v1 replication user path convergence (static gates)"
   ADDON_ROOT="${SHELLSPEC_CWD:?}/addons/mariadb"
-  CHART_YAML="${ADDON_ROOT}/Chart.yaml"
   CMPD_SEMISYNC="${ADDON_ROOT}/templates/cmpd-replication.yaml"
   CMPD_REPLICATION="${ADDON_ROOT}/templates/cmpd-replication.yaml"
   CMPD_ENTRYPOINT="${ADDON_ROOT}/scripts/replication-entrypoint.sh"
   MEMBER_JOIN="${ADDON_ROOT}/scripts/replication-member-join.sh"
-
-  Describe "Gate 1: Chart.yaml literal version"
-    It "is exactly 1.2.0-alpha.31 (alpha.26 bump: replication merged topology)"
-      When call grep -c '^version: 1.2.0-alpha.31$' "${CHART_YAML}"
-      The output should eq "1"
-      The status should be success
-    End
-
-    It "does not retain prior alpha.90 version line (no stale literal)"
-      When call grep -c '^version: 1.1.1-alpha.90$' "${CHART_YAML}"
-      The output should eq "0"
-      The status should be failure
-    End
-  End
 
   Describe "Gate 2: env present in both CmpDs"
     It "cmpd-replication.yaml declares MYSQL_REPLICATION_USER=kb_replicator (syncer reads)"
