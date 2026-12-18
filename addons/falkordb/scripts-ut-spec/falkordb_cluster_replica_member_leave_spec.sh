@@ -15,12 +15,12 @@ Describe "FalkorDB Cluster memberLeave"
   setup() {
     ut_mode=true
     calls=$(mktemp)
-    KB_LEAVE_MEMBER_POD_NAME=b-1
-    KB_LEAVE_MEMBER_POD_FQDN=b-1.svc
-    export ALL_SHARDS_POD_FQDN_LIST_A=b-1.other,isolated.svc,a-0.svc
+    KB_LEAVE_MEMBER_POD_NAME="b-1"
+    KB_LEAVE_MEMBER_POD_FQDN="b-1.svc"
+    export ALL_SHARDS_POD_FQDN_LIST_A="b-1.other,isolated.svc,a-0.svc"
     CURRENT_SHARD_POD_FQDN_LIST=isolated.svc,b-1.svc
     SERVICE_PORT=6379
-    REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT=a-0:7000,b-1:7001
+    REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT="a-0:7000,b-1:7001"
     a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
     c=cccccccccccccccccccccccccccccccccccccccc
@@ -45,6 +45,7 @@ Describe "FalkorDB Cluster memberLeave"
         case "$scenario" in
           unreachable|forgotten|late|late_owner) return 1 ;;
           myid_denied) echo "NOAUTH denied"; return 2 ;;
+          myid_budget) return 3 ;;
           invalid_id) echo bogus ;;
           *) echo "$b" ;;
         esac ;;
@@ -66,6 +67,7 @@ Describe "FalkorDB Cluster memberLeave"
         if [[ $1 == a-0.svc ]]; then
           case "$scenario" in
             seed_denied) return 2 ;;
+            seed_budget) return 3 ;;
             single|multi|bad_single) return 1 ;;
           esac
           echo "$seed_row"
@@ -80,10 +82,22 @@ Describe "FalkorDB Cluster memberLeave"
         else
           case "$scenario" in
             peer_denied) return 2 ;;
+            peer_budget) return 3 ;;
+            missing_rc) exit 0 ;;
+            wrong_peer) echo "$seed_row"; return 0 ;;
             malformed) echo "unexpected"; return 0 ;;
             minority|half) return 1 ;;
           esac
-          printf '%s\n' "${peer_row/ master / myself,master }" "${seed_row/myself,/}"
+          if [[ $scenario == demoted ]]; then
+            echo "${peer_row/ master / myself,slave }"
+          else
+            echo "${peer_row/ master / myself,master }"
+          fi
+          case "$scenario" in
+            missing_master) ;;
+            flagged) echo "${seed_row/myself,master/master,$flag}" ;;
+            *) echo "${seed_row/myself,/}" ;;
+          esac
         fi
         if [[ $(grep -Fc "$*" "$calls") -gt 1 ]]; then
           case "$scenario" in
@@ -99,7 +113,8 @@ Describe "FalkorDB Cluster memberLeave"
           dead) echo "$leaving_row"; echo "${dead_row/master,fail/slave,fail}" ;;
           minority|majority) echo "$leaving_row"; echo "${dead_row/fail/fail?} 8000" ;;
           no_slots) echo "$leaving_row"; echo "$dead_row" ;;
-          forgotten|unknown) return 0 ;;
+          forgotten|unknown|myid_only) return 0 ;;
+          master_down) echo "${leaving_row/$a/$d}"; echo "$dead_row 8000" ;;
           multiple)
             echo "$leaving_row"
             if [[ $1 != a-0.svc ]]; then echo "${leaving_row/$b/$d}"; fi ;;
@@ -111,6 +126,7 @@ Describe "FalkorDB Cluster memberLeave"
       "192.0.2.4 9004 CLUSTER NODES") return 1 ;;
       "b-1.svc 7001 ACL SAVE")
         if [[ $scenario == acl ]]; then return 2; fi
+        if [[ $scenario == acl_budget ]]; then return 3; fi
         echo OK ;;
       *" CLUSTER FORGET "*)
         case "$scenario" in
@@ -122,6 +138,7 @@ Describe "FalkorDB Cluster memberLeave"
         esac ;;
       "b-1.svc 7001 CLUSTER RESET SOFT")
         if [[ $scenario == reset ]]; then return 1; fi
+        if [[ $scenario == reset_budget ]]; then return 3; fi
         echo OK ;;
       *) return 2 ;;
     esac
@@ -152,7 +169,7 @@ Describe "FalkorDB Cluster memberLeave"
   End
 
   It "also finds seeds in the current shard list"
-    ALL_SHARDS_POD_FQDN_LIST_A=b-1.other,isolated.svc
+    ALL_SHARDS_POD_FQDN_LIST_A="b-1.other,isolated.svc"
     CURRENT_SHARD_POD_FQDN_LIST=isolated.svc,a-0.svc
     When call cluster_member_leave
     The status should be success
@@ -252,10 +269,163 @@ Describe "FalkorDB Cluster memberLeave"
     The contents of file "$calls" should include "CLUSTER RESET SOFT"
   End
 
+  Context "parallel peer discovery"
+    setup_peers() {
+      ALL_SHARDS_POD_FQDN_LIST_A="a-0.svc"
+      probe_root=$(mktemp -d) || return 1
+      TMPDIR=$probe_root
+      peers=17
+    }
+    BeforeEach 'setup_peers'
+    AfterEach 'rm -rf "$probe_root"'
+
+    falkordb_cluster_cli() {
+      local i
+      printf '%s\n' "$*" >>"$calls"
+      case "$*" in
+        "a-0.svc 7000 CLUSTER NODES")
+          echo "$seed_row"
+          if grep -q FORGET "$calls"; then return 0; fi
+          echo "$leaving_row"
+          for ((i=1; i<=peers; i++)); do
+            printf '%040x master-%d:6379 master - 0 0 1 connected %d\n' "$i" "$i" "$((8191+i))"
+            if [[ $scenario == seven ]]; then
+              printf '%040x replica-%d:6379 slave %040x 0 0 1 connected\n' "$((100+i))" "$i" "$i"
+            fi
+          done ;;
+        "b-1.svc 7001 CLUSTER MYID") echo "$b" ;;
+        "b-1.svc 7001 CLUSTER NODES") echo "${leaving_row/ slave / myself,slave }" ;;
+        master-*" CLUSTER NODES")
+          i=${1#master-}
+          printf '%040x master-%d:6379 myself,master - 0 0 1 connected %d\n' "$i" "$i" "$((8191+i))"
+          echo "${seed_row/myself,/}"
+          echo "done $i" >>"$calls" ;;
+        replica-*" CLUSTER NODES") sleep 1; return 1 ;;
+        *" CLUSTER FORGET "*|*" CLUSTER RESET SOFT"|*" ACL SAVE") echo OK ;;
+        *) return 2 ;;
+      esac
+    }
+
+    It "forgets on all seven masters in under four seconds despite six one-second replica timeouts"
+      scenario=seven
+      peers=6
+      cli_timeout=1
+      start=$SECONDS
+      When call cluster_member_leave
+      The status should be success
+      The stderr should include "not reachable"
+      The value "$((SECONDS - start < 4))" should eq 1
+      The value "$(grep -c '^replica-.* CLUSTER NODES' "$calls")" should eq 6
+      The value "$(grep "CLUSTER FORGET $b" "$calls" | sort -u | grep -c '^master-')" should eq 6
+      The contents of file "$calls" should include "a-0.svc 7000 CLUSTER FORGET $b"
+      The value "$(ls -A "$TMPDIR")" should be blank
+    End
+
+    It "waits for the first 16 before probing and aggregating the last peer"
+      When call cluster_member_leave
+      The status should be success
+      The value "$(awk '/^master-17 / {exit} /^done / {n++} END {print n}' "$calls")" should eq 16
+      The value "$(grep -c "CLUSTER FORGET $b" "$calls")" should eq 18
+      The value "$(grep -c '^master-17 6379 CLUSTER NODES' "$calls")" should eq 2
+      The value "$(ls -A "$TMPDIR")" should be blank
+    End
+
+    It "reuses the seed alone without leaking a trap or probe directory"
+      peers=0
+      previous_trap=$(trap -p EXIT)
+      When call cluster_member_leave
+      The status should be success
+      The value "$(grep -c "CLUSTER FORGET $b" "$calls")" should eq 1
+      The value "$(trap -p EXIT)" should eq "$previous_trap"
+      The value "$(ls -A "$TMPDIR")" should be blank
+    End
+
+    It "does not start another batch or FORGET when only two seconds remain"
+      budget_now() {
+        if grep -q '^done ' "$calls"; then echo 48; else echo 0; fi
+      }
+      When call cluster_member_leave
+      The status should eq 1
+      The stderr should include "action budget exhausted"
+      The value "$(grep -c '^done ' "$calls")" should eq 16
+      The contents of file "$calls" should not include "master-17"
+      The contents of file "$calls" should not include FORGET
+      The value "$(ls -A "$TMPDIR")" should be blank
+    End
+  End
+
+  Context "direct master"
+    It "rejects an unreachable master even with two of three slot owners reachable"
+      scenario=master_down
+      When call cluster_member_leave
+      The status should eq 1
+      The stderr should include "master $d"
+      The contents of file "$calls" should not include "ACL SAVE"
+      The contents of file "$calls" should not include FORGET
+    End
+
+    Context "health flags"
+      Parameters:value fail 'fail?' handshake noaddr
+      It "rejects a direct master marked $1 by another peer"
+        scenario=flagged
+        flag=$1
+        When call cluster_member_leave
+        The status should eq 1
+        The stderr should include "master $a"
+        The contents of file "$calls" should not include "ACL SAVE"
+        The contents of file "$calls" should not include FORGET
+      End
+    End
+
+    It "requires every survivor to see the direct master"
+      scenario=missing_master
+      When call cluster_member_leave
+      The status should eq 1
+      The stderr should include "master $a"
+      The contents of file "$calls" should not include FORGET
+    End
+
+    It "requires the direct master to report itself as master"
+      scenario=demoted
+      leaving_row=${leaving_row/$a/$c}
+      When call cluster_member_leave
+      The status should eq 1
+      The stderr should include "master $c"
+      The contents of file "$calls" should not include FORGET
+    End
+
+    It "accepts a healthy direct master without slots"
+      seed_row=${seed_row% *}
+      When call cluster_member_leave
+      The status should be success
+      The value "$(grep -c FORGET "$calls")" should eq 2
+    End
+
+    It "ignores the leaving replica's own master field when peers already forgot it"
+      scenario=myid_only
+      leaving_row=${leaving_row/$a/$d}
+      When call cluster_member_leave
+      The status should be success
+      The value "$(grep -c FORGET "$calls")" should eq 2
+    End
+  End
+
   Context "invalid discovery"
-    Parameters:value seed_denied myid_denied invalid_id peer_denied malformed
+    Parameters:value seed_denied myid_denied invalid_id peer_denied malformed wrong_peer missing_rc
     It "rejects errors before changing any peers ($1)"
       scenario=$1
+      When call cluster_member_leave
+      The status should eq 1
+      The stderr should not be blank
+      The contents of file "$calls" should not include FORGET
+    End
+  End
+
+  Context "budget exhaustion"
+    Parameters:value seed_budget myid_budget peer_budget acl_budget
+    It "stops before FORGET on rc=3 at $1"
+      scenario=$1
+      peer_row=${peer_row% *}
       When call cluster_member_leave
       The status should eq 1
       The stderr should not be blank
@@ -284,7 +454,7 @@ Describe "FalkorDB Cluster memberLeave"
   End
 
   Context "local cleanup"
-    Parameters:value acl reset
+    Parameters:value acl reset reset_budget
     It "treats $1 as best effort"
       scenario=$1
       When call cluster_member_leave

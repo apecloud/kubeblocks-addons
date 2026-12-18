@@ -468,6 +468,7 @@ spec:
       retryPolicy:
         maxRetries: 10
     memberLeave:
+      timeoutSeconds: 60
       exec:
         container: falkordb-cluster
         command:
@@ -478,6 +479,7 @@ spec:
       retryPolicy:
         maxRetries: 10
     switchover:
+      timeoutSeconds: 60
       exec:
         container: falkordb-cluster
         command:

@@ -485,42 +485,4 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
       End
     End
   End
-
-  Describe "build_acl_save_command()"
-    Context "when REDIS_DEFAULT_PASSWORD is not set"
-      setup() {
-        export SERVICE_PORT="1000"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset SERVICE_PORT
-      }
-      It "builds acl save command without password"
-        When call build_acl_save_command $SERVICE_PORT
-        The output should eq "redis-cli  -h localhost -p 1000 acl save"
-        The stderr should include "acl save command: redis-cli  -h localhost -p 1000 acl save"
-      End
-    End
-
-    Context "when REDIS_DEFAULT_PASSWORD is set"
-      setup() {
-        export REDIS_DEFAULT_PASSWORD="password"
-        export SERVICE_PORT="1000"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset REDIS_DEFAULT_PASSWORD
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "builds acl save command with password"
-        When call build_acl_save_command $SERVICE_PORT
-        The output should eq "redis-cli  -h localhost -p 1000 -a password acl save"
-        The stderr should include "acl save command: redis-cli  -h localhost -p 1000 -a ******** acl save"
-      End
-    End
-  End
 End

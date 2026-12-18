@@ -29,15 +29,16 @@ Describe "FalkorDB sharding lifecycle image contract"
     cat "$tmp_render"
   }
 
-  render_cluster_member_leave() {
-    tmp_render=$(mktemp -t falkordb-cluster-leave-render-XXXXXX)
+  render_action_field() {
+    tmp_render=$(mktemp -t falkordb-action-render-XXXXXX)
     helm template test "$(chart_path)" \
-      --show-only templates/cmpd-falkordb-cluster.yaml >"$tmp_render" || return $?
-    awk '
-      /^    memberLeave:$/ { leave = 1; next }
-      leave && /^      exec:$/ { capture = 1; next }
-      leave && /^ {0,6}[^ ]/ { exit }
-      capture && /^        targetPodSelector:/ { print $2 }
+      --show-only "templates/cmpd-falkordb-$1.yaml" >"$tmp_render" || return $?
+    awk -v action="$2" -v field="$3" '
+      $0 == "    " action ":" { found = 1; next }
+      found && /^ {0,4}[^ ]/ { exit }
+      found && /^      [^ ]/ { in_exec = ($1 == "exec:") }
+      found && field == "timeoutSeconds" && /^      timeoutSeconds:/ { print $2 }
+      in_exec && field == "targetPodSelector" && /^        targetPodSelector:/ { print $2 }
     ' "$tmp_render"
   }
 
@@ -63,8 +64,19 @@ Describe "FalkorDB sharding lifecycle image contract"
   End
 
   It "allows any cluster pod to execute memberLeave"
-    When call render_cluster_member_leave
+    When call render_action_field cluster memberLeave targetPodSelector
     The status should be success
     The output should eq "Any"
+  End
+
+  Parameters
+    sentinel memberLeave
+    cluster memberLeave
+    cluster switchover
+  End
+  It "gives $1 $2 a 60 second timeout"
+    When call render_action_field "$1" "$2" timeoutSeconds
+    The status should be success
+    The output should eq 60
   End
 End

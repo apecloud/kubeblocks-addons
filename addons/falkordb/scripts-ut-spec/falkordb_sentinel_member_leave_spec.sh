@@ -28,9 +28,9 @@ Describe "FalkorDB Sentinel memberLeave"
   AfterEach 'rm -f "$calls" "$calls.clock"'
 
   # Share simulated time with the CLI's command substitution.
-  sentinel_now() { echo "$(<"$calls.clock")"; }
+  budget_now() { echo "$(<"$calls.clock")"; }
   sleep_when_ut_mode_false() {
-    echo "$(( $(sentinel_now) + $1 ))" >"$calls.clock"
+    echo "$(( $(budget_now) + $1 ))" >"$calls.clock"
   }
 
   It "uses the default port for bare FQDNs and excludes the leaving pod by name"
@@ -72,7 +72,7 @@ Describe "FalkorDB Sentinel memberLeave"
 
   Describe "sent_cli"
     timeout() {
-      [[ $1 == 5 && $2 == redis-cli ]] || return 99
+      [[ $1 == 3 && $2 == redis-cli ]] || return 99
       shift
       "$@"
     }
@@ -125,68 +125,83 @@ Describe "FalkorDB Sentinel memberLeave"
     End
   End
 
-  Describe "survivor convergence deadlines"
-    check_views() {
-      local -a survivor_hosts=(s-0.svc s-1.svc) survivor_ports=(26379 26379)
-      local -a survivor_runids=("$id0" "$id1")
-      local -A survivor_masters=([s-0.svc]=main [s-1.svc]=main)
-      "$@"
-    }
-
+  Describe "shared action budget"
+    # Simulate three-second network calls without bypassing the real sent_cli.
     timeout() {
-      local limit=$1 host=$6 command=${10}
-      if [[ $command == RESET ]]; then
-        echo RESET >>"$calls"
-        echo 1
-        return 0
-      fi
-      if [[ $scenario == slow_reset && ! -s $calls ]]; then
-        printf 'runid\n%s\n' "$old"
-        return 0
-      fi
-
-      echo "$(sentinel_now) $host timeout $limit" >>"$calls"
-      if ((limit < delay)); then
-        sleep_when_ut_mode_false "$limit"
-        return 124
-      fi
-      sleep_when_ut_mode_false "$delay"
-      if (( $(sentinel_now) >= ${ready_at:-31} )); then
-        if [[ $host == s-0.svc ]]; then
-          printf 'runid\n%s\n' "$id1"
-        else
-          printf 'runid\n%s\n' "$id0"
-        fi
-      fi
+      local host=$6 command=${10}
+      printf '%s %s %s\n' "$(budget_now)" "$host" "$command" >>"$calls"
+      case "$host $command" in
+        "s-2.svc MASTERS")
+          if [[ $scenario == unreachable ]]; then
+            sleep_when_ut_mode_false "$1"
+            return 124
+          fi ;;
+        "s-0.svc MYID") echo "$id0" ;;
+        "s-1.svc MYID") echo "$id1" ;;
+        *" MASTERS") printf 'name\nmain\n' ;;
+        *" RESET") echo 1 ;;
+        *" SENTINELS")
+          if ! grep -q "$host RESET" "$calls"; then
+            printf 'runid\n%s\n' "$old"
+            return 0
+          fi
+          sleep_when_ut_mode_false "$1"
+          if [[ $host == s-0.svc ]] && (( $(budget_now) >= 24 )); then
+            printf 'runid\n%s\n' "$id1"
+          elif [[ $scenario == verify ]] && (( $(budget_now) >= 48 )); then
+            printf 'runid\n%s\n' "$id0"
+          fi ;;
+        *) return 1 ;;
+      esac
     }
 
-    It "bounds slow probes after RESET by the remaining time"
-      scenario=slow_reset
-      delay=3
-      When call check_views reset_stale_survivors
-      The status should eq 1
-      The value "$(sentinel_now)" should eq 30
-      The contents of file "$calls" should include "29 s-0.svc timeout 1"
-      The contents of file "$calls" should not include s-1.svc
+    It "does not start a command with less than three seconds left"
+      action_deadline=2
+      When call sent_cli s-0.svc 26379 SENTINEL MASTERS
+      The status should eq 3
+      The stderr should include "action budget exhausted"
+      The contents of file "$calls" should be blank
     End
 
-    It "shares one deadline across all survivors and rounds of final verification"
-      delay=5
-      When call check_views verify_survivors
+    It "leaves only the remaining action budget for the second survivor"
+      When call sentinel_member_leave
       The status should eq 1
-      The value "$(sentinel_now)" should eq 30
-      The contents of file "$calls" should include "0 s-0.svc timeout 5"
-      The contents of file "$calls" should include "27 s-1.svc timeout 3"
+      The stderr should include "action budget exhausted"
+      The stderr should include "Failed to reconcile"
+      The contents of file "$calls" should include "24 s-1.svc RESET"
+      The contents of file "$calls" should include "45 s-1.svc SENTINELS"
+      The value "$(budget_now)" should eq 49
     End
 
-    It "rejects a matching view returned at the deadline even if the CLI succeeds"
-      scenario=slow_reset
-      delay=4
-      ready_at=30
-      When call check_views reset_stale_survivors
+    It "does not restart the clock for final verification after two RESETs"
+      scenario=verify
+      When call sentinel_member_leave
       The status should eq 1
-      The value "$(sentinel_now)" should eq 30
-      The contents of file "$calls" should not include s-1.svc
+      The stderr should include "action budget exhausted"
+      The stderr should include "did not converge"
+      The value "$(grep -c RESET "$calls")" should eq 2
+      The value "$(budget_now)" should eq 48
+    End
+
+    It "stops retrying an unreachable leaving Sentinel when another call cannot fit"
+      scenario=unreachable
+      action_budget=10
+      When call sentinel_member_leave
+      The status should eq 1
+      The stderr should include "action budget exhausted"
+      The value "$(grep -c MASTERS "$calls")" should eq 2
+      The contents of file "$calls" should not include MYID
+      The value "$(budget_now)" should eq 8
+    End
+
+    It "does not sleep beyond the deadline after a transport failure"
+      scenario=unreachable
+      action_budget=7
+      When call sentinel_member_leave
+      The status should eq 1
+      The stderr should include "Failed to clear monitors"
+      The value "$(budget_now)" should eq 7
+      The value "$(grep -c MASTERS "$calls")" should eq 2
     End
   End
 
@@ -294,7 +309,7 @@ Describe "FalkorDB Sentinel memberLeave"
       The value "$(grep -c RESET "$calls")" should eq 1
       The value "$(grep -c 's-0.svc .*SENTINELS main' "$calls")" should eq 4
       The value "$(grep -c 's-2.svc .*MASTERS' "$calls")" should eq 2
-      The value "$(sentinel_now)" should eq 2
+      The value "$(budget_now)" should eq 2
     End
 
     It "removes the runid of a survivor which no longer monitors this master"

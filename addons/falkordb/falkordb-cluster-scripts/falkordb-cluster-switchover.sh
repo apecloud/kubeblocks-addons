@@ -41,7 +41,7 @@ check_environment_exist() {
 
 node_role() {
   local info
-  info=$(falkordb_cluster_cli "$1" "$2" INFO replication) || return 1
+  info=$(falkordb_cluster_cli "$1" "$2" INFO replication) || return $?
   case $'\n'$info$'\n' in
     *$'\nrole:master\n'*) echo primary ;;
     *$'\nrole:slave\n'*) echo secondary ;;
@@ -74,7 +74,7 @@ node_endpoint() {
 # a primary from the candidate checks.
 read_cluster_nodes() {
   local nodes id flags link found=false
-  nodes=$(falkordb_cluster_cli "$1" "$2" CLUSTER NODES) || return 1
+  nodes=$(falkordb_cluster_cli "$1" "$2" CLUSTER NODES) || return $?
   while read -r id _ flags _ _ _ _ link _; do
     [[ $id =~ ^[[:xdigit:]]{40}$ && ( $link == connected || $link == disconnected ) ]] || return 1
     [[ ,$flags, == *,myself,* ]] || continue
@@ -98,7 +98,7 @@ all_shard_primaries() {
 
 node_known_by() {
   local nodes id addr hostname
-  nodes=$(read_cluster_nodes "$1" "$2") || return 1
+  nodes=$(read_cluster_nodes "$1" "$2") || return $?
   [[ $nodes == *$'\n'* ]] || return 1
   while read -r id addr _; do
     # For replicas without a hostname the candidate is identified by node ID.
@@ -118,6 +118,27 @@ check_cluster_state_ok() {
      $'\n'$info$'\n' == *$'\ncluster_slots_ok:16384\n'* ]]
 }
 
+wait_for_promotion() {
+  local pod=$1 host=$2 port=$3 role attempt remaining
+  local deadline=$(( $(budget_now) + 15 ))
+  local cli_timeout=${cli_timeout:-3}
+  for ((attempt=0; attempt<15; attempt++)); do
+    remaining=$((deadline - $(budget_now)))
+    ((remaining > 0)) || break
+    # Bound the last INFO calls by the promotion window, including query time.
+    if ((remaining < cli_timeout)); then cli_timeout=$remaining; fi
+    if role=$(node_role "$host" "$port"); then
+      if [[ $role == primary ]] && (( $(budget_now) <= deadline )); then return 0; fi
+    elif [[ $? == 3 ]]; then
+      return 1
+    fi
+    (( $(budget_now) < deadline )) || break
+    budget_sleep 1 || return 1
+  done
+  echo "Candidate $pod did not become primary" >&2
+  return 1
+}
+
 do_switchover() {
   local pod=$1 host=$2 port=$3 role primary primaries reply attempt
   role=$(node_role "$host" "$port") || return 1
@@ -133,24 +154,19 @@ do_switchover() {
   while IFS= read -r primary; do
     for attempt in 1 2 3; do
       node_known_by "${primary%:*}" "${primary##*:}" "$pod" && break
+      [[ $? != 3 ]] || return 1
       if ((attempt == 3)); then
         echo "Cannot confirm candidate $pod on primary $primary" >&2
         return 1
       fi
-      sleep_when_ut_mode_false 2
+      budget_sleep 2 || return 1
     done
   done <<< "$primaries"
 
+  check_budget "$((15 + ${cli_timeout:-3}))" || return 1
   reply=$(falkordb_cluster_cli "$host" "$port" CLUSTER FAILOVER) || return 1
   [[ $reply == OK ]] || return 1
-  for ((attempt=0; attempt<60; attempt++)); do
-    sleep_when_ut_mode_false 2
-    if role=$(node_role "$host" "$port") && [[ $role == primary ]]; then
-      return 0
-    fi
-  done
-  echo "Candidate $pod did not become primary" >&2
-  return 1
+  wait_for_promotion "$pod" "$host" "$port"
 }
 
 switchover_without_candidate() {
@@ -206,7 +222,10 @@ switchover_with_candidate() {
   do_switchover "$KB_SWITCHOVER_CANDIDATE_NAME" "$KB_SWITCHOVER_CANDIDATE_FQDN" "$port"
 }
 
+action_budget=50
+
 cluster_switchover() {
+  local action_deadline=$(( $(budget_now) + action_budget ))
   [[ $KB_SWITCHOVER_ROLE == primary ]] || return 0
   check_environment_exist || return 1
   if [[ -z $KB_SWITCHOVER_CANDIDATE_FQDN ]]; then

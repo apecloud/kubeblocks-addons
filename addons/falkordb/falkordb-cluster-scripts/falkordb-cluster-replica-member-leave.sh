@@ -109,8 +109,61 @@ collect_target_ids() {
   done <<< "$1"
 }
 
+# Index results by position so every probe has a separate output and status.
+probe_cluster_nodes_batch() {
+  local first=$1 end=$2 k pid id rc view self failed=0
+  local -a pids=()
+  check_budget || return 3
+  for ((k=first; k<end; k+=3)); do
+    (
+      falkordb_cluster_cli "${nodes[k+1]}" "${nodes[k+2]}" CLUSTER NODES >"$probe_dir/$k.out"
+      echo $? >"$probe_dir/$k.rc"
+    ) &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
+  done
+  ((failed == 0)) || return 1
+
+  # Only the parent updates the shared views and the set of leaving IDs.
+  for ((k=first; k<end; k+=3)); do
+    id=${nodes[k]}
+    IFS= read -r rc <"$probe_dir/$k.rc" || return 1
+    case "$rc" in
+      0) ;;
+      1) echo "Warning: peer $id not reachable" >&2; continue ;;
+      3) return 3 ;;
+      *) return 1 ;;
+    esac
+    view=$(<"$probe_dir/$k.out") || return 1
+    self=$(myself_line "$view") || return 1
+    [[ ${self%% *} == "$id" ]] || return 1
+    peer_hosts[$id]=${nodes[k+1]}
+    peer_ports[$id]=${nodes[k+2]}
+    peer_views[$id]=$view
+    collect_target_ids "$view"
+  done
+}
+
+probe_cluster_nodes_parallel() {
+  local probe_batch=16 rc=0 start end
+  local -a nodes=("$@") # Repeated ID, host, port triples.
+  (($#)) || return 0
+  probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/fdb-ml.XXXXXX") || return 1
+  for ((start=0; start<$#; start=end)); do
+    end=$((start + probe_batch * 3))
+    if ((end > $#)); then end=$#; fi
+    probe_cluster_nodes_batch "$start" "$end" || { rc=$?; break; }
+  done
+  rm -rf "$probe_dir"
+  probe_dir=""
+  return "$rc"
+}
+
 collect_peer_views() {
-  local line id flags endpoint view self rc=0
+  local line id flags endpoint self rc=0
+  local -a peers=()
   collect_target_ids "$seed_view"
 
   leave_id=$(falkordb_cluster_cli "$leave_fqdn" "$leave_port" CLUSTER MYID) || rc=$?
@@ -132,18 +185,9 @@ collect_peer_views() {
     read -r id _ flags _ <<< "$line"
     [[ ! ,$flags, =~ ,(myself|handshake|noaddr), && -z ${target_ids[$id]} ]] || continue
     endpoint=$(node_endpoint "$line") || return 1
-    view=$(falkordb_cluster_cli "${endpoint%:*}" "${endpoint##*:}" CLUSTER NODES) || {
-      [[ $? == 1 ]] || return 1
-      echo "Warning: peer $id not reachable" >&2
-      continue
-    }
-    self=$(myself_line "$view") || return 1
-    [[ ${self%% *} == "$id" ]] || return 1
-    peer_hosts[$id]=${endpoint%:*}
-    peer_ports[$id]=${endpoint##*:}
-    peer_views[$id]=$view
-    collect_target_ids "$view"
+    peers+=("$id" "${endpoint%:*}" "${endpoint##*:}")
   done <<< "$seed_view"
+  probe_cluster_nodes_parallel "${peers[@]}"
 }
 
 check_reachable_quorum() {
@@ -177,11 +221,50 @@ guard_slot_owner() {
   done
 }
 
+guard_direct_master() {
+  local peer id flags master found
+  local -A masters=()
+  # A peer may only have been identified as a leaving node by a later view.
+  for peer in "${!peer_views[@]}"; do
+    [[ -z ${target_ids[$peer]} ]] || continue
+    while read -r id _ flags master _; do
+      [[ -n ${target_ids[$id]} && ,$flags, == *,slave,* && $master != - ]] || continue
+      masters[$master]=1
+    done <<< "${peer_views[$peer]}"
+  done
+
+  for master in "${!masters[@]}"; do
+    if [[ -z ${peer_views[$master]} || -n ${target_ids[$master]} ]]; then
+      echo "Direct master $master not reachable as a survivor" >&2
+      return 1
+    fi
+    for peer in "${!peer_views[@]}"; do
+      [[ -z ${target_ids[$peer]} ]] || continue
+      found=false
+      while read -r id _ flags _; do
+        [[ $id == "$master" ]] || continue
+        if [[ ,$flags, != *,master,* || ,$flags, =~ ,(fail|fail\?|handshake|noaddr), ||
+              ( $peer == "$master" && ,$flags, != *,myself,* ) ]]; then
+          echo "Direct master $master unhealthy in view of $peer (flags $flags)" >&2
+          return 1
+        fi
+        found=true
+      done <<< "${peer_views[$peer]}"
+      if [[ $found != true ]]; then
+        echo "Direct master $master missing from view of $peer" >&2
+        return 1
+      fi
+    done
+  done
+}
+
 acl_save_leaving_best_effort() {
-  local reply
+  local reply rc=0
   [[ -n $leave_id ]] || return 0
-  if ! reply=$(falkordb_cluster_cli "$leave_fqdn" "$leave_port" ACL SAVE) || [[ $reply != OK ]]; then
+  reply=$(falkordb_cluster_cli "$leave_fqdn" "$leave_port" ACL SAVE) || rc=$?
+  if [[ $rc != 0 || $reply != OK ]]; then
     echo "Warning: ACL SAVE failed on $leave_name" >&2
+    if ((rc == 3)); then return 1; fi
   fi
 }
 
@@ -237,7 +320,13 @@ reset_leaving_best_effort() {
   fi
 }
 
-cluster_member_leave() {
+action_budget=50
+
+# Scope the EXIT trap to this action and its private probe directory.
+cluster_member_leave() (
+  local action_deadline=$(( $(budget_now) + action_budget ))
+  local probe_dir=""
+  trap 'rm -rf "${probe_dir:-}"' EXIT
   local leave_name leave_fqdn leave_port leave_id leave_view seed_id seed_view
   local -A target_ids=() peer_hosts=() peer_ports=() peer_views=()
   parse_leave_env || return 1
@@ -254,12 +343,13 @@ cluster_member_leave() {
   collect_peer_views || { echo "Cannot establish cluster peer views" >&2; return 1; }
   check_reachable_quorum || return 1
   guard_slot_owner "${peer_views[@]}" "$leave_view" || return 1
-  acl_save_leaving_best_effort
+  guard_direct_master || return 1
+  acl_save_leaving_best_effort || return 1
   forget_on_peers || return 1
   verify_forgotten || { echo "Could not verify removal of $leave_name" >&2; return 1; }
   reset_leaving_best_effort || return 1
   return 0
-}
+)
 
 # Stop here when sourced by ShellSpec.
 ${__SOURCED__:+false} : || return 0

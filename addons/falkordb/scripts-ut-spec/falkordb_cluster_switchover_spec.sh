@@ -15,6 +15,7 @@ Describe "FalkorDB Cluster switchover"
   setup() {
     ut_mode=true
     calls=$(mktemp)
+    echo 0 >"$calls.clock"
     CURRENT_POD_IP=192.0.2.1
     SERVICE_PORT=6379
     COMPONENT_REPLICAS=1
@@ -34,10 +35,19 @@ Describe "FalkorDB Cluster switchover"
     scenario=normal
   }
   BeforeEach 'setup'
-  AfterEach 'rm -f "$calls"'
+  AfterEach 'rm -f "$calls" "$calls.clock"'
+
+  budget_now() { echo "$(<"$calls.clock")"; }
+  sleep_when_ut_mode_false() {
+    echo "$(( $(budget_now) + $1 ))" >"$calls.clock"
+    if ! grep -q FAILOVER "$calls"; then echo "sleep $1" >>"$calls"; fi
+  }
 
   timeout() {
-    [[ $1 == 5 && $2 == redis-cli ]] || return 99
+    [[ $2 == redis-cli ]] || return 99
+    if [[ $1 != 3 ]]; then
+      [[ $1 == 1 || $1 == 2 ]] && grep -q FAILOVER "$calls" || return 99
+    fi
     shift
     "$@"
   }
@@ -66,6 +76,7 @@ Describe "FalkorDB Cluster switchover"
             truncated) printf '%s\n' "$primary_row" "$replica_row" "invalid"; return 0 ;;
           esac
         elif [[ $endpoint == "192.0.2.3 9003" ]]; then
+          if [[ -n ${probe_cost:-} ]]; then echo "$probe_cost" >"$calls.clock"; fi
           printf '%s\n' "${primary_row/myself,/}" "${remote_row/master/myself,master}"
           if [[ $scenario == delayed && $(grep -c '192.0.2.3 9003 CLUSTER NODES' "$calls") -gt 1 ]]; then
             echo "$replica_row"
@@ -79,6 +90,10 @@ Describe "FalkorDB Cluster switchover"
           echo "$other_id 192.0.2.3:9003@19003,d-0.svc master,fail? - 0 0 1 disconnected"
         fi ;;
       "INFO replication")
+        if [[ $scenario == slow ]] && grep -q FAILOVER "$calls"; then
+          sleep_when_ut_mode_false 3
+          if (( $(budget_now) < 16 )); then echo "role:slave"; return 0; fi
+        fi
         if [[ $scenario == promoted ]] || { [[ $scenario != stuck ]] && grep -q FAILOVER "$calls" && [[ $(grep -c 'INFO replication' "$calls") -ge 5 ]]; }; then
           echo "role:master"
         else
@@ -194,13 +209,57 @@ $other_id 192.0.2.2:9002@19002,a-2.svc slave $primary_id 0 0 1 connected"
     End
   End
 
-  It "fails after 60 promotion probes without repeating FAILOVER"
+  It "returns rc=3 without invoking redis-cli when a full call will not fit"
+    action_deadline=2
+    When call falkordb_cluster_cli a-2.svc 7002 INFO replication
+    The status should eq 3
+    The stderr should include "action budget exhausted"
+    The contents of file "$calls" should be blank
+  End
+
+  It "does not issue FAILOVER with only 17 seconds left"
+    action_budget=17
+    When call cluster_switchover
+    The status should eq 1
+    The stderr should include "action budget exhausted"
+    The contents of file "$calls" should include "CLUSTER INFO"
+    The contents of file "$calls" should not include FAILOVER
+  End
+
+  It "allows FAILOVER with 18 seconds left and confirms promotion in the window"
+    action_budget=18
+    When call cluster_switchover
+    The status should be success
+    The value "$(grep -c 'CLUSTER FAILOVER' "$calls")" should eq 1
+    The value "$(budget_now)" should eq 2
+  End
+
+  It "fails after 15 one-second promotion probes without repeating FAILOVER"
     scenario=stuck
     When call cluster_switchover
     The status should eq 1
     The stderr should include "did not become primary"
-    The value "$(grep -c 'INFO replication' "$calls")" should eq 62
+    The value "$(grep -c 'INFO replication' "$calls")" should eq 17
+    The value "$(budget_now)" should eq 15
     The value "$(grep -c 'CLUSTER FAILOVER' "$calls")" should eq 1
+  End
+
+  It "counts slow INFO queries against the promotion window"
+    scenario=slow
+    When call cluster_switchover
+    The status should eq 1
+    The stderr should include "did not become primary"
+    The value "$(grep -c 'CLUSTER FAILOVER' "$calls")" should eq 1
+    The value "$(( $(budget_now) <= 15 ))" should eq 1
+  End
+
+  It "stops promotion polling immediately on rc=3"
+    action_deadline=2
+    When call wait_for_promotion a-2 a-2.svc 7002
+    The status should eq 1
+    The stderr should include "action budget exhausted"
+    The contents of file "$calls" should be blank
+    The value "$(budget_now)" should eq 0
   End
 
   It "checks the explicit candidate on its own network port"
@@ -220,9 +279,27 @@ $other_id 192.0.2.2:9002@19002,a-2.svc slave $primary_id 0 0 1 connected"
     }
     BeforeEach 'use_explicit_candidate'
 
-    sleep_when_ut_mode_false() {
-      if ! grep -q FAILOVER "$calls"; then echo "sleep $1" >>"$calls"; fi
-    }
+    It "stops immediately when the retry cannot fit another CLI call"
+      scenario=absent
+      action_budget=4
+      When call cluster_switchover
+      The status should eq 1
+      The stderr should include "action budget exhausted"
+      The value "$(grep -c '192.0.2.3 9003 CLUSTER NODES' "$calls")" should eq 1
+      The value "$(grep -c 'sleep 2' "$calls")" should eq 1
+      The contents of file "$calls" should not include FAILOVER
+    End
+
+    It "does not sleep two seconds outside the action budget"
+      scenario=absent
+      action_budget=3
+      probe_cost=2
+      When call cluster_switchover
+      The status should eq 1
+      The stderr should include "action budget exhausted"
+      The contents of file "$calls" should not include "sleep 2"
+      The contents of file "$calls" should not include FAILOVER
+    End
 
     It "issues FAILOVER when the second probe finds the candidate"
       scenario=delayed

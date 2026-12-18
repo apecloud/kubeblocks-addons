@@ -22,17 +22,40 @@ load_common_library() {
   source "${common_library_file}"
 }
 
+# Leave ten seconds of the 60s action for process startup and cleanup.
+action_budget=50
+cli_timeout=${cli_timeout:-3}
+
+budget_now() {
+  echo "$SECONDS"
+}
+
+# Only transport failures (rc=1) may be treated as an unreachable node.
+check_budget() {
+  local cost=${1:-$cli_timeout}
+  if [[ -n ${action_deadline:-} ]] && (( $(budget_now) + cost > action_deadline )); then
+    echo "action budget exhausted" >&2
+    return 3
+  fi
+}
+
+budget_sleep() {
+  check_budget "$1" || return 3
+  sleep_when_ut_mode_false "$1"
+}
+
 # Keep stderr separate. redis-cli can exit successfully on a RESP error.
 sent_cli() {
   local host=$1 port=$2 reply first
   local -a tls_args
+  check_budget || return 3
   shift 2
   read -r -a tls_args <<< "${REDIS_CLI_TLS_CMD:-}"
   set -- redis-cli "${tls_args[@]}" --raw --no-auth-warning -h "$host" -p "$port" "$@"
   if [[ -n ${SENTINEL_PASSWORD:-} ]]; then
-    reply=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout "${cli_timeout:-5}" "$@") || return 1
+    reply=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout "$cli_timeout" "$@") || return 1
   else
-    reply=$(unset REDISCLI_AUTH; timeout "${cli_timeout:-5}" "$@") || return 1
+    reply=$(unset REDISCLI_AUTH; timeout "$cli_timeout" "$@") || return 1
   fi
   reply=${reply//$'\r'/}
   [[ -z $reply ]] || printf '%s\n' "$reply"
@@ -42,8 +65,6 @@ sent_cli() {
   fi
   return 0
 }
-
-sentinel_converge_timeout=30
 
 parse_sentinel_env() {
   local var entry host port default_port=${SENTINEL_SERVICE_PORT:-26379}
@@ -110,7 +131,7 @@ leave_on_leaving_sentinel() {
       echo "Warning: leaving Sentinel $leave_name not reachable, checking survivors" >&2
       return 0
     fi
-    sleep_when_ut_mode_false 1
+    budget_sleep 1 || return 1
   done
 
   [[ -n $output ]] || return 0
@@ -162,22 +183,8 @@ compare_sentinels() {
   if [[ $stale == false && ${#known[@]} == "${#expected[@]}" ]]; then converged=true; fi
 }
 
-sentinel_now() {
-  echo "$SECONDS"
-}
-
-compare_sentinels_before_deadline() {
-  local deadline=$3 cli_timeout
-  # sent_cli reads this local timeout only during the convergence probe.
-  cli_timeout=$((deadline - $(sentinel_now)))
-  ((cli_timeout > 0)) || return 1
-  if ((cli_timeout > 5)); then cli_timeout=5; fi
-  compare_sentinels "$1" "$2" || return 1
-  (( $(sentinel_now) < deadline ))
-}
-
 reset_stale_survivors() {
-  local i master reply deadline stale converged
+  local i master reply stale converged
   for i in "${!survivor_hosts[@]}"; do
     while IFS= read -r master; do
       [[ -n $master ]] || continue
@@ -185,36 +192,32 @@ reset_stale_survivors() {
       [[ $stale == true ]] || continue
       reply=$(sent_cli "${survivor_hosts[i]}" "${survivor_ports[i]}" SENTINEL RESET "$master") || return 1
       [[ $reply =~ ^[0-9]+$ ]] || return 1
-      deadline=$(( $(sentinel_now) + sentinel_converge_timeout ))
-      while (( $(sentinel_now) < deadline )); do
-        sleep_when_ut_mode_false 1
-        compare_sentinels_before_deadline "$i" "$master" "$deadline" || return 1
-        [[ $converged == true ]] && break
+      while [[ $converged != true ]]; do
+        budget_sleep 1 || return 1
+        compare_sentinels "$i" "$master" || return 1
       done
-      [[ $converged == true ]] || return 1
     done <<< "${survivor_masters[${survivor_hosts[i]}]}"
   done
 }
 
 verify_survivors() {
-  local deadline i master stale converged agreed
-  deadline=$(( $(sentinel_now) + sentinel_converge_timeout ))
-  while (( $(sentinel_now) < deadline )); do
+  local i master stale converged agreed
+  while true; do
     agreed=true
     for i in "${!survivor_hosts[@]}"; do
       while IFS= read -r master; do
         [[ -n $master ]] || continue
-        compare_sentinels_before_deadline "$i" "$master" "$deadline" || return 1
+        compare_sentinels "$i" "$master" || return 1
         if [[ $converged != true ]]; then agreed=false; fi
       done <<< "${survivor_masters[${survivor_hosts[i]}]}"
     done
     [[ $agreed == true ]] && return 0
-    sleep_when_ut_mode_false 1
+    budget_sleep 1 || return 1
   done
-  return 1
 }
 
 sentinel_member_leave() {
+  local action_deadline=$(( $(budget_now) + action_budget ))
   local leave_name leave_fqdn sentinel_port
   local -a survivor_hosts survivor_ports survivor_runids
   local -A survivor_masters
