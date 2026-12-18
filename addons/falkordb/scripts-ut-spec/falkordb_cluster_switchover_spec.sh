@@ -22,7 +22,7 @@ Describe "FalkorDB Cluster switchover"
     CURRENT_SHARD_POD_NAME_LIST=a-1,a-2
     CURRENT_SHARD_POD_FQDN_LIST=a-1.svc,a-2.svc
     KB_SWITCHOVER_ROLE=primary
-    unset KB_SWITCHOVER_CANDIDATE_NAME KB_SWITCHOVER_CANDIDATE_FQDN REDISCLI_AUTH
+    unset CURRENT_POD_NAME KB_SWITCHOVER_CANDIDATE_NAME KB_SWITCHOVER_CANDIDATE_FQDN REDISCLI_AUTH
     REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT=a-2:7002,a-10:7010
     REDIS_DEFAULT_PASSWORD="test-$RANDOM"
     REDIS_CLI_TLS_CMD="--tls --insecure"
@@ -31,6 +31,8 @@ Describe "FalkorDB Cluster switchover"
     other_id=cccccccccccccccccccccccccccccccccccccccc
     primary_row="$primary_id 2001:db8::1:9001@19001,a-1.svc myself,master - 0 0 1 connected 0-16383"
     replica_row="$candidate_id 2001:db8::2:9002@19002,a-2.svc slave $primary_id 0 0 1 connected"
+    replica_1="dddddddddddddddddddddddddddddddddddddddd 192.0.2.11:9011@19011,a-1.svc slave $primary_id 0 0 1 connected"
+    replica_3="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee 192.0.2.13:9013@19013,a-3.svc slave $primary_id 0 0 1 connected"
     remote_row="$other_id 192.0.2.3:9003@19003,d-0.svc master - 0 0 1 connected 8192-16383"
     scenario=normal
   }
@@ -89,6 +91,14 @@ Describe "FalkorDB Cluster switchover"
         if [[ $scenario != multiple ]]; then
           echo "$other_id 192.0.2.3:9003@19003,d-0.svc master,fail? - 0 0 1 disconnected"
         fi ;;
+      "CLUSTER MYID")
+        [[ $endpoint == "a-2.svc 7002" ]] || return 1
+        case "$scenario" in
+          myid_denied) echo "NOPERM denied" ;;
+          myid_invalid) echo "invalid-id" ;;
+          myid_miss) echo "$other_id" ;;
+          *) echo "$candidate_id" ;;
+        esac ;;
       "INFO replication")
         if [[ $scenario == slow ]] && grep -q FAILOVER "$calls"; then
           sleep_when_ut_mode_false 3
@@ -127,11 +137,13 @@ Describe "FalkorDB Cluster switchover"
     The value "$(grep -c FAILOVER "$calls")" should eq 1
   End
 
-  It "preserves the IPv6 address and advertised port for a replica without hostname"
+  It "verifies a replica without hostname by MYID and uses its retained FQDN and network port"
     replica_row=${replica_row/,a-2.svc/}
     When call cluster_switchover
     The status should be success
-    The contents of file "$calls" should include "2001:db8::2 9002 CLUSTER FAILOVER"
+    The contents of file "$calls" should include "a-2.svc 7002 CLUSTER MYID"
+    The value "$(grep -c 'CLUSTER MYID' "$calls")" should eq 1
+    The contents of file "$calls" should include "a-2.svc 7002 CLUSTER FAILOVER"
   End
 
   It "requires the advertised ID for a hostname-less replica"
@@ -139,8 +151,49 @@ Describe "FalkorDB Cluster switchover"
     replica_row=${replica_row/,a-2.svc/}
     When call cluster_switchover
     The status should eq 1
-    The stderr should include "Cannot confirm candidate"
+    The stderr should include "Cannot confirm candidate $candidate_id"
+    The contents of file "$calls" should include "a-2.svc 7002 CLUSTER MYID"
     The contents of file "$calls" should not include FAILOVER
+  End
+
+  Context "hostname-less replicas"
+    Parameters:value myid_denied myid_invalid
+    It "stops on a MYID error even with another eligible replica ($1)"
+      scenario=$1
+      CURRENT_SHARD_POD_NAME_LIST=a-2,a-3
+      CURRENT_SHARD_POD_FQDN_LIST=a-2.svc,a-3.svc
+      replica_row="${replica_row/,a-2.svc/}
+$replica_3"
+      When call cluster_switchover
+      The status should eq 1
+      The stderr should include "Cluster switchover failed"
+      The contents of file "$calls" should include "a-2.svc 7002 CLUSTER MYID"
+      The contents of file "$calls" should not include FAILOVER
+    End
+  End
+
+  It "rejects a MYID outside the healthy replica set"
+    scenario=myid_miss
+    replica_row=${replica_row/,a-2.svc/}
+    When call cluster_switchover
+    The status should eq 1
+    The stderr should include "no eligible replica"
+    The contents of file "$calls" should include "a-2.svc 7002 CLUSTER MYID"
+    The contents of file "$calls" should not include FAILOVER
+  End
+
+  It "skips itself and retries MYID on the next retained pod after a transport failure"
+    CURRENT_POD_NAME=a-0
+    CURRENT_SHARD_POD_NAME_LIST=a-0,,a-1,a-2
+    CURRENT_SHARD_POD_FQDN_LIST=a-0.svc,a-1.svc,a-2.svc
+    primary_row=${primary_row/,a-1.svc/}
+    replica_row=${replica_row/,a-2.svc/,}
+    When call cluster_switchover
+    The status should be success
+    The contents of file "$calls" should not include "a-0.svc"
+    The contents of file "$calls" should include "a-1.svc 6379 CLUSTER MYID"
+    The contents of file "$calls" should include "a-2.svc 7002 CLUSTER MYID"
+    The contents of file "$calls" should include "a-2.svc 7002 CLUSTER FAILOVER"
   End
 
   It "prefers ordinal 2 over 10 even when 10 is listed first"
@@ -151,6 +204,51 @@ $other_id 192.0.2.2:9002@19002,a-2.svc slave $primary_id 0 0 1 connected"
     When call cluster_switchover
     The status should be success
     The contents of file "$calls" should include "a-2.svc 7002 CLUSTER FAILOVER"
+  End
+
+  It "orders the retained list by numeric ordinal before choosing a replica"
+    CURRENT_SHARD_POD_NAME_LIST=a-10,a-2
+    CURRENT_SHARD_POD_FQDN_LIST=a-10.svc,a-2.svc
+    replica_row="$replica_row
+${replica_3/a-3.svc/a-10.svc}"
+    When call cluster_switchover
+    The status should be success
+    The contents of file "$calls" should include "a-2.svc 7002 CLUSTER FAILOVER"
+    The contents of file "$calls" should not include MYID
+  End
+
+  Context "scaling down to ordinals 2 and 3"
+    retain_two_and_three() {
+      CURRENT_POD_NAME=a-0
+      CURRENT_SHARD_POD_NAME_LIST=a-2,a-3
+      CURRENT_SHARD_POD_FQDN_LIST=a-2.svc,a-3.svc
+      primary_row=${primary_row/a-1.svc/a-0.svc}
+    }
+    BeforeEach 'retain_two_and_three'
+
+    It "never contacts the lower ordinal replica being removed"
+      replica_row="$replica_1
+$replica_row
+$replica_3"
+      When call cluster_switchover
+      The status should be success
+      The contents of file "$calls" should include "a-2.svc 7002 CLUSTER FAILOVER"
+      The contents of file "$calls" should not include "a-1"
+      The contents of file "$calls" should not include MYID
+      The value "$(grep -c FAILOVER "$calls")" should eq 1
+    End
+
+    It "fails when one retained replica is unhealthy and the other is unreachable"
+      replica_row="$replica_1
+${replica_row/slave/slave,fail?}"
+      When call cluster_switchover
+      The status should eq 1
+      The stderr should include "no eligible replica for $primary_id among retained pods"
+      The contents of file "$calls" should include "a-3.svc 6379 CLUSTER MYID"
+      The contents of file "$calls" should not include "a-1"
+      The contents of file "$calls" should not include "a-2"
+      The contents of file "$calls" should not include FAILOVER
+    End
   End
 
   It "skips a secondary without reading topology"

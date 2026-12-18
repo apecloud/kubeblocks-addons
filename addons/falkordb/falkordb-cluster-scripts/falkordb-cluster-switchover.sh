@@ -171,7 +171,9 @@ do_switchover() {
 
 switchover_without_candidate() {
   local nodes id addr flags master link self_id self_flags self_slots
-  local hostname pod ordinal best_ordinal candidate candidate_addr candidate_host endpoint port
+  local hostname pod ordinal i candidate="" candidate_host fqdn port
+  local -A named=() healthy_by_pod=() healthy_by_id=()
+  local -a pods retained=() ordinals=()
   nodes=$(read_cluster_nodes "$CURRENT_POD_IP" "${SERVICE_PORT:-6379}") || return 1
   while read -r self_id _ self_flags _ _ _ _ _ self_slots; do
     [[ ,$self_flags, == *,myself,* ]] && break
@@ -180,34 +182,63 @@ switchover_without_candidate() {
   [[ $nodes == *$'\n'* && ,$self_flags, == *,master,* && -n $self_slots ]] || return 0
 
   while read -r id addr flags master _ _ _ link _; do
-    [[ $master == "$self_id" && ,$flags, == *,slave,* && $link == connected ]] || continue
-    [[ ! ,$flags, =~ ,(fail|fail\?|noaddr|handshake), ]] || continue
-
     hostname=""
     if [[ $addr == *,* ]]; then hostname=${addr#*,}; fi
     hostname=${hostname%%,*}
     pod=${hostname%%.*}
-    # Prefer lower pod ordinals. Fall back to a stable ID for unnumbered nodes.
-    ordinal=2147483648
-    if [[ $pod =~ -([0-9]+)$ ]]; then ordinal=$((10#${BASH_REMATCH[1]})); fi
-    if [[ -z $candidate ]] || ((ordinal < best_ordinal)) ||
-       { ((ordinal == best_ordinal)) && [[ ${pod:-$id} < $candidate ]]; }; then
-      best_ordinal=$ordinal
-      candidate=${pod:-$id}
-      candidate_host=$hostname
-      candidate_addr=$addr
+    # A known but ineligible pod must not be reconsidered via MYID.
+    [[ -n $pod ]] && named[$pod]=1
+    [[ $master == "$self_id" && ,$flags, == *,slave,* && $link == connected ]] || continue
+    [[ ! ,$flags, =~ ,(fail|fail\?|noaddr|handshake), ]] || continue
+    if [[ -n $pod ]]; then
+      healthy_by_pod[$pod]=$hostname
+    elif [[ -z $hostname ]]; then
+      healthy_by_id[$id]=1
     fi
   done <<< "$nodes"
+
+  # During scale-in the topology may still contain other pods being removed.
+  # Order only retained pods by numeric ordinal, then by name.
+  IFS=, read -r -a pods <<< "$CURRENT_SHARD_POD_NAME_LIST"
+  for pod in "${pods[@]}"; do
+    [[ -n $pod && $pod != "${CURRENT_POD_NAME:-}" ]] || continue
+    ordinal=2147483648
+    if [[ $pod =~ -([0-9]+)$ ]]; then ordinal=$((10#${BASH_REMATCH[1]})); fi
+    for ((i=${#retained[@]}; i>0; i--)); do
+      ((ordinal > ordinals[i-1])) && break
+      if ((ordinal == ordinals[i-1])) && [[ $pod > ${retained[i-1]} ]]; then break; fi
+      retained[i]=${retained[i-1]}
+      ordinals[i]=${ordinals[i-1]}
+    done
+    retained[i]=$pod
+    ordinals[i]=$ordinal
+  done
+
+  for pod in "${retained[@]}"; do
+    if [[ -n ${healthy_by_pod[$pod]:-} ]]; then
+      candidate=$pod
+      candidate_host=${healthy_by_pod[$pod]}
+      port=$(get_pod_service_port_by_network_mode "$pod") || return 1
+      break
+    fi
+    [[ -z ${named[$pod]:-} ]] || continue
+
+    # Match a missing hostname by ID, which other primaries can also verify.
+    fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$CURRENT_SHARD_POD_FQDN_LIST" "$pod") || continue
+    port=$(get_pod_service_port_by_network_mode "$pod") || return 1
+    id=$(falkordb_cluster_cli "$fqdn" "$port" CLUSTER MYID) || {
+      [[ $? == 1 ]] && continue
+      return 1
+    }
+    [[ $id =~ ^[0-9a-f]{40}$ ]] || return 1
+    [[ -n ${healthy_by_id[$id]:-} ]] || continue
+    candidate=$id
+    candidate_host=$fqdn
+    break
+  done
   if [[ -z $candidate ]]; then
-    echo "no eligible replica for $self_id" >&2
+    echo "no eligible replica for $self_id among retained pods" >&2
     return 1
-  fi
-  if [[ -n $candidate_host ]]; then
-    port=$(get_pod_service_port_by_network_mode "$candidate") || return 1
-  else
-    endpoint=$(node_endpoint "$candidate_addr") || return 1
-    candidate_host=${endpoint%:*}
-    port=${endpoint##*:}
   fi
   do_switchover "$candidate" "$candidate_host" "$port"
 }
