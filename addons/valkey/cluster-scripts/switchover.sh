@@ -1,0 +1,85 @@
+#!/bin/bash
+# An eligible candidate must replicate the current in-shard slot owner.
+# Re-read on the candidate itself before issuing CLUSTER FAILOVER.
+candidate_replicates_this_shard() {
+  local candidate=$1 current=$2 topology master id name
+  topology=$(read_view "$candidate") || return 1
+  master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST") || return 1
+  read -r id name _ <<< "$master"
+  [[ "$name" == "$current" ]] && replica_bound "$topology" "$candidate" "$id"
+}
+
+pick_candidate() {
+  local current=$1 candidate sorted
+  sorted=$(printf '%s\n' "${CURRENT_SHARD_POD_FQDN_LIST//,/$'\n'}" | LC_ALL=C sort)
+  while read -r candidate; do
+    [ "$candidate" != "$current" ] || continue
+    if candidate_replicates_this_shard "$candidate" "$current"; then
+      echo "$candidate"
+      return 0
+    fi
+  done <<< "$sorted"
+  classify candidate-pick yes "no healthy replica of $current available"
+}
+
+switchover_converged() {
+  local candidate=$1 current=$2 topology master id name
+  topology=$(read_view "$candidate") || return 1
+  master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST") || return 1
+  read -r id name _ <<< "$master"
+  [[ "$name" == "$candidate" ]] && replica_bound "$topology" "$current" "$id"
+}
+
+promote_replica() {
+  local candidate=$1 current=$2 deadline
+  if switchover_converged "$candidate" "$current"; then return 0; fi
+  if ! candidate_replicates_this_shard "$candidate" "$current"; then
+    classify candidate-state yes "$candidate is not a healthy replica of $current"
+    return 1
+  fi
+  command_ok "$candidate" CLUSTER FAILOVER || {
+    classify failover yes "FAILOVER rejected by $candidate"
+    return 1
+  }
+  # The command is asynchronous. Confirm both sides from one fresh view,
+  # leaving time within the action timeout for transient command failures.
+  deadline=$((SECONDS + ${SWITCHOVER_CONFIRM_BUDGET:-30}))
+  until switchover_converged "$candidate" "$current"; do
+    if (( SECONDS >= deadline )); then
+      classify failover-confirm yes "slot transfer to $candidate not yet confirmed"
+      return 1
+    fi
+  done
+}
+
+switchover() {
+  # Used by classify in roster.sh.
+  # shellcheck disable=SC2034
+  local action=switchover candidate="${KB_SWITCHOVER_CANDIDATE_FQDN:-}"
+  local current="${KB_SWITCHOVER_CURRENT_FQDN:-}"
+  if [[ "${KB_SWITCHOVER_ROLE:-}" != primary || -z "$current" ||
+        ",${CURRENT_SHARD_POD_FQDN_LIST:-}," != *",$current,"* ]]; then
+    classify env-contract no 'expected primary and current in-shard pod'
+    return 1
+  fi
+  if [ -z "$candidate" ]; then
+    # A timed-out automatic switch can be replayed with the old current
+    # pod. Confirm the observed promotion instead of choosing a new one.
+    local topology master owner
+    if topology=$(read_view "$current") && master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST"); then
+      read -r _ owner _ <<< "$master"
+      if [ "$owner" != "$current" ] && switchover_converged "$owner" "$current"; then return 0; fi
+    fi
+    candidate=$(pick_candidate "$current") || return 1
+  elif [[ "$current" == "$candidate" || ",$CURRENT_SHARD_POD_FQDN_LIST," != *",$candidate,"* ]]; then
+    classify candidate no "invalid in-shard candidate $candidate"
+    return 1
+  fi
+  promote_replica "$candidate" "$current"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  # shellcheck source=/dev/null
+  source /scripts/roster.sh
+  switchover
+fi

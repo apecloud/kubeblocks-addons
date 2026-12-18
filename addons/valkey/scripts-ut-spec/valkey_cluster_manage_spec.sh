@@ -1,0 +1,458 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034
+
+Describe "Valkey Cluster formation and shard membership"
+  Include ../cluster-scripts/roster.sh
+  Include ../cluster-scripts/manage.sh
+
+  select_shard() {
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=$1
+    CURRENT_POD_NAME="$1-${2:-0}"
+    CURRENT_SHARD_POD_FQDN_LIST=$(printf '%s\n' "$ALL_SHARDS_POD_FQDN_MAP" |
+      tr ';' '\n' | sed -n "s/^$1=//p")
+  }
+  add_shard() {
+    ALL_SHARDS_COMPONENT_SHORT_NAMES="$ALL_SHARDS_COMPONENT_SHORT_NAMES,$1:$1"
+    ALL_SHARDS_POD_FQDN_MAP="$ALL_SHARDS_POD_FQDN_MAP;$1=$1-0.h${2:-}"
+    select_shard "$1"
+  }
+  base_env() {
+    sandbox=$(mktemp -d)
+    changes="$sandbox/changes"
+    db="$sandbox/members"
+    : > "$changes"
+    # id, announced hostname, slot count, parent
+    printf 'a a-0.h 5461 -\nb b-0.h 5462 -\nc c-0.h 5461 -\n' > "$db"
+    SERVICE_PORT=6379
+    ALL_SHARDS_COMPONENT_SHORT_NAMES="b:b,c:c,a:a"
+    ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h;b=b-0.h"
+    select_shard a
+  }
+  teardown_cluster() { rm -rf "$sandbox"; }
+  Before 'base_env'
+  After 'teardown_cluster'
+
+  # Stateful CLI double. Persist successful writes even when a command is
+  # interrupted, so a second invocation has to re-read the current topology.
+  host_resolves() { [ "$1" != "${dns_missing:-}" ]; }
+  command_on() {
+    local host=$1
+    shift
+    host_resolves "$host" && [ "$host" != "${unreachable:-}" ] || return 1
+    case "$*" in
+      PING) echo PONG ;;
+      DBSIZE) if [ "$host" = "${nonempty:-}" ]; then echo 1; else echo 0; fi ;;
+      "CLUSTER INFO")
+        if [ "$host" = "${bad_info:-}" ]; then
+          printf 'cluster_state:fail\ncluster_slots_assigned:17000\ncluster_known_nodes:1\n'
+        elif grep -qF " $host " "$db"; then
+          printf 'cluster_state:%s\r\ncluster_slots_assigned:16384\r\ncluster_known_nodes:4\r\n' "${cluster_status:-ok}"
+        elif [ -f "$sandbox/partial.$host" ]; then
+          printf 'cluster_state:fail\ncluster_slots_assigned:5461\ncluster_known_nodes:1\n'
+        else
+          printf 'cluster_state:fail\ncluster_slots_assigned:0\ncluster_known_nodes:1\n'
+        fi ;;
+      "CLUSTER MYID") awk -v h="$host" '$2==h {print $1}' "$db" ;;
+      "CLUSTER NODES")
+        [ "$host" != "${broken_view:-}" ] || return 1
+        if ! grep -qF " $host " "$db"; then
+          echo "fresh $host:6379@16379 myself,master - 0 0 0 connected"
+          return
+        fi
+        awk -v me="$host" '
+          {
+            flags=($2==me ? "myself," : "") ($4=="-" ? "master" : "slave")
+            printf "%s 10.0.0.%s:6379@16379,%s %s %s 0 0 9 connected", $1, NR, $2, flags, $4
+            if ($3>0) printf " %d-%d", start, start+$3-1
+            start+=$3
+            print ""
+          }' "$db" ;;
+      "CLUSTER RESET HARD")
+        echo "reset $host" >> "$changes"
+        [ "$host" = "${stuck_reset:-}" ] || rm -f "$sandbox/partial.$host"
+        echo OK ;;
+      "CLUSTER FORGET "*)
+        echo "forget $host $3" >> "$changes"
+        awk -v id="$3" '$1!=id' "$db" > "$db.tmp" && mv "$db.tmp" "$db"
+        echo OK ;;
+      "CLUSTER REPLICATE "*)
+        echo "replicate $host $3" >> "$changes"
+        awk -v h="$host" -v p="$3" '$2==h {$4=p} {print}' "$db" > "$db.tmp" && mv "$db.tmp" "$db"
+        echo OK ;;
+      *) echo "unexpected command on $host: $*" >&2; return 1 ;;
+    esac
+  }
+
+  cluster_cli() {
+    local host parent from to count
+    case "$1" in
+      check)
+        if [ -f "$sandbox/open" ]; then
+          echo "[WARNING] The following slots are open: 17"
+          return 1
+        fi
+        echo "[OK] All 16384 slots covered."
+        return 0 ;;
+      fix)
+        echo fix >> "$changes"
+        [ -z "${fix_fails:-}" ] || return 1
+        rm -f "$sandbox/open" ;;
+      create)
+        echo "$*" >> "$changes"
+        printf 'a a-0.h 5461 -\nb b-0.h 5462 -\nc c-0.h 5461 -\n' > "$db" ;;
+      add-node)
+        host="${2%:*}"
+        parent=-
+        if [[ "$*" == *"--cluster-master-id "* ]]; then parent="${!#}"; fi
+        echo "add $host $parent" >> "$changes"
+        printf '%s %s 0 %s\n' "${host%%.*}" "$host" "$parent" >> "$db"
+        [ -z "${stop_after_add:-}" ] || return 1 ;;
+      reshard)
+        shift 2
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --cluster-from) from=$2; shift ;;
+            --cluster-to) to=$2; shift ;;
+            --cluster-slots) count=$2; shift ;;
+            --cluster-yes) ;;
+            *) return 1 ;;
+          esac
+          shift
+        done
+        echo "move $from $to $count" >> "$changes"
+        [ -z "${interrupt:-}" ] || count=3
+        awk -v f="$from" -v t="$to" -v n="$count" '
+          $1==f {$3-=n}
+          $1==t {$3+=n}
+          {print}' "$db" > "$db.tmp" && mv "$db.tmp" "$db"
+        if [ -n "${interrupt:-}" ]; then touch "$sandbox/open"; return 1; fi ;;
+      rebalance)
+        echo "$*" >> "$changes"
+        if [ -z "${drain_stuck:-}" ]; then
+          awk '$1=="a" {$3=5462} $1=="b" || $1=="c" {$3=5461} $1=="d-0" {$3=0} {print}' \
+            "$db" > "$db.tmp" && mv "$db.tmp" "$db"
+        fi ;;
+      *) echo "unexpected cluster command: $*" >&2; return 1 ;;
+    esac
+    echo OK
+  }
+
+  Describe "combined roster validation"
+    roster_clean() {
+      unset ALL_SHARDS_POD_FQDN_MAP
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-abc:shard-abc,shard-def:shard-def,shard-ghi:shard-ghi"
+    }
+    Before "roster_clean"
+
+    It "parse_shard_fqdn_map hard-fails when NO roster vars are present"
+      When call parse_shard_fqdn_map
+      The status should be failure
+      The stderr should include "phase=shard-roster"
+      The stderr should include "ALL_SHARDS_POD_FQDN_MAP"
+      The stderr should include "retry_safe=no"
+    End
+
+    It "parse_shard_fqdn_map hard-fails when a roster var is empty"
+      export ALL_SHARDS_POD_FQDN_MAP="shard-abc=vk-shard-abc-0.h.ns.svc;shard-def="
+      When call parse_shard_fqdn_map
+      The status should be failure
+      The stderr should include "shard-def"
+    End
+    It "emits sorted 'SHARD fqdns' lines when the roster is complete"
+      export ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-def:shard-def,shard-abc:shard-abc"
+      export ALL_SHARDS_POD_FQDN_MAP="shard-def=vk-shard-def-0.h.ns.svc;shard-abc=vk-shard-abc-0.h.ns.svc,vk-shard-abc-1.h.ns.svc"
+      When call parse_shard_fqdn_map
+      The status should be success
+      The line 1 of stdout should equal "shard-abc vk-shard-abc-0.h.ns.svc,vk-shard-abc-1.h.ns.svc"
+      The line 2 of stdout should equal "shard-def vk-shard-def-0.h.ns.svc"
+    End
+
+    It "rejects a map that omits one required shard"
+      export ALL_SHARDS_POD_FQDN_MAP="shard-abc=vk-shard-abc-0.h.ns.svc;shard-def=vk-shard-def-0.h.ns.svc"
+      When call parse_shard_fqdn_map
+      The status should be failure
+      The stderr should include "is incomplete"
+    End
+
+    It "rejects empty shard entries hidden by a trailing delimiter"
+      export ALL_SHARDS_POD_FQDN_MAP="shard-abc=vk-shard-abc-0.h.ns.svc;"
+      When call parse_shard_fqdn_map
+      The status should be failure
+      The stderr should include "empty shard entry"
+    End
+
+    It "rejects one FQDN assigned to two shards"
+      export ALL_SHARDS_POD_FQDN_MAP="shard-abc=vk-shared-0.h.ns.svc;shard-def=vk-shared-0.h.ns.svc"
+      When call parse_shard_fqdn_map
+      The status should be failure
+      The stderr should include "duplicate FQDN"
+    End
+  End
+
+
+  It "runs the coordinator on ordinal one, creates only ordinal zeros, then binds only its own replica"
+    : > "$db"
+    ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-1.h,a-0.h;b=b-0.h,b-1.h"
+    select_shard a 1
+    When call post_provision
+    The status should be success
+    The contents of file "$changes" should include "create a-0.h:6379 b-0.h:6379 c-0.h:6379"
+    The contents of file "$changes" should include "add a-1.h a"
+    The contents of file "$changes" should not include "b-1.h"
+    The contents of file "$changes" should not include "move"
+  End
+
+  It "does not depend on the order of current or combined FQDN lists"
+    ALL_SHARDS_POD_FQDN_MAP="b=b-0.h;c=c-0.h;a=a-0.h,a-1.h"
+    CURRENT_SHARD_POD_FQDN_LIST="a-1.h,a-0.h"
+    When call post_provision
+    The status should be success
+    The contents of file "$changes" should eq "add a-1.h a"
+  End
+
+  It "defers non-coordinator shards before creation"
+    : > "$db"
+    select_shard b
+    When call post_provision
+    The status should be failure
+    The stderr should include "retry_safe=yes"
+    The contents of file "$changes" should eq ""
+  End
+
+  It "requires every pod, including nonzero ordinals, before bootstrap"
+    : > "$db"
+    ALL_SHARDS_POD_FQDN_MAP="c=c-0.h,c-1.h;a=a-0.h;b=b-0.h"
+    unreachable=c-1.h
+    When call post_provision
+    The status should be failure
+    The stderr should include "retry_safe=yes"
+    The contents of file "$changes" should eq ""
+  End
+
+  It "never resets when slot evidence is outside the engine domain"
+    : > "$db"
+    bad_info=c-0.h
+    When call post_provision
+    The status should be failure
+    The stderr should include "retry_safe=yes"
+    The contents of file "$changes" should eq ""
+  End
+
+  It "resets interrupted ADDSLOTS before MEET and recreates the cluster"
+    : > "$db"
+    touch "$sandbox/partial.a-0.h"
+    When call post_provision
+    The status should be success
+    The contents of file "$changes" should include "reset a-0.h
+reset b-0.h
+reset c-0.h
+create"
+  End
+
+  It "does not recreate until all reset results are proven clean"
+    : > "$db"
+    touch "$sandbox/partial.a-0.h"
+    stuck_reset=a-0.h
+    When call post_provision
+    The status should be failure
+    The stderr should include "retry_safe=yes"
+    The contents of file "$changes" should not include "create"
+  End
+
+  It "refuses to reset or create when any pod has data"
+    : > "$db"
+    touch "$sandbox/partial.b-0.h"
+    ALL_SHARDS_POD_FQDN_MAP="c=c-0.h,c-1.h;a=a-0.h;b=b-0.h"
+    nonempty=c-1.h
+    When call post_provision
+    The status should be failure
+    The stderr should include "retry_safe=no"
+    The contents of file "$changes" should eq ""
+  End
+
+  It "never recreates a formed cluster during failover"
+    add_shard aa
+    cluster_status=fail
+    When call post_provision
+    The status should be failure
+    The stderr should include "retry_safe=yes"
+    The contents of file "$changes" should eq ""
+  End
+
+  It "finds an existing group via nonzero ordinals when a new shard sorts first"
+    ALL_SHARDS_POD_FQDN_MAP="c=c-0.h,c-1.h;a=a-0.h;b=b-0.h"
+    echo "cr c-1.h 0 c" >> "$db"
+    add_shard 0
+    unreachable=a-0.h
+    When call post_provision
+    The status should be success
+    The contents of file "$changes" should not include "create"
+    The contents of file "$changes" should include "add 0-0.h"
+  End
+
+  It "accepts a completed shard after switchover while later shards still await slots"
+    ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h,a-1.h;b=b-0.h"
+    printf 'a a-0.h 0 ar\nar a-1.h 5461 -\nb b-0.h 5462 -\nc c-0.h 5461 -\n' > "$db"
+    add_shard d
+    select_shard a
+    When call post_provision
+    The status should be success
+    The contents of file "$changes" should eq ""
+  End
+
+  It "expands against the actual owner after a nonzero ordinal took over"
+    ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h,a-1.h;b=b-0.h"
+    printf 'a a-0.h 0 ar\nar a-1.h 5461 -\nb b-0.h 5462 -\nc c-0.h 5461 -\n' > "$db"
+    add_shard d
+    When call post_provision
+    The status should be success
+    The contents of file "$changes" should include "move ar d-0 1365"
+    The contents of file "$changes" should not include "move a d-0"
+  End
+
+  It "continues after add-node committed, then resharding was interrupted"
+    add_shard d ,d-1.h
+    resume() {
+      stop_after_add=1
+      post_provision && return 1
+      unset stop_after_add
+      interrupt=1
+      post_provision && return 1
+      unset interrupt
+      post_provision && post_provision
+    }
+    When call resume
+    The status should be success
+    The stderr should include "retry_safe=yes"
+    The contents of file "$changes" should eq "add d-0.h -
+move b d-0 1366
+fix
+move a d-0 1365
+move c d-0 1365
+move b d-0 1363
+add d-1.h d-0"
+  End
+
+  It "repairs open slots before add-node and defers on failure"
+    add_shard d
+    touch "$sandbox/open"
+    fix_fails=1
+    When call post_provision
+    The status should be failure
+    The stderr should include "retry_safe=yes"
+    The contents of file "$changes" should eq "fix"
+  End
+
+  It "repairs open slots on removal before checking the drain"
+    add_shard d
+    post_provision
+    : > "$changes"
+    touch "$sandbox/open"
+    fix_fails=1
+    When call shard_remove
+    The status should be failure
+    The stderr should include "retry_safe=yes"
+    The contents of file "$changes" should eq "fix"
+  End
+
+  It "requires a readable remaining node table before any reset or forget"
+    add_shard d
+    post_provision
+    : > "$changes"
+    broken_view=b-0.h
+    When call shard_remove
+    The status should be failure
+    The stderr should include "retry_safe=yes"
+    The contents of file "$changes" should not include "reset"
+    The contents of file "$changes" should not include "forget"
+  End
+
+  It "does not skip a DNS-pending earlier shard"
+    add_shard d
+    add_shard e
+    dns_missing=d-0.h
+    When call post_provision
+    The status should be failure
+    The stderr should include "holder=d"
+    The contents of file "$changes" should eq ""
+  End
+
+  Context "replicas=1 concurrent expansion"
+    Parameters
+      e
+      f
+    End
+    It "blocks $1 behind a partially migrated shard, using that shard's own M"
+      add_shard d
+      add_shard e
+      if [ "$1" = f ]; then add_shard f; fi
+      printf 'a a-0.h 4097 -\nb b-0.h 4096 -\nc c-0.h 4096 -\nd-0 d-0.h 4095 -\n' > "$db"
+      When call post_provision
+      The status should be failure
+      The stderr should include "holder=d"
+      The contents of file "$changes" should eq ""
+    End
+  End
+
+  It "keeps 3 -> 4 -> 5 -> 6 balanced and never donates zero or to another master"
+    expand() {
+      add_shard d
+      add_shard e
+      add_shard f
+      local shard
+      for shard in d e f; do
+        select_shard "$shard"
+        post_provision || return 1
+        awk '{printf "%s ", $3} END{print "done"}' "$db"
+      done
+    }
+    When call expand
+    The status should be success
+    The stdout should eq "4096 4096 4096 4096 done
+3277 3277 3277 3277 3276 done
+2731 2731 2731 2731 2730 2730 done"
+    The contents of file "$changes" should not include "rebalance"
+    The contents of file "$changes" should not include " 0"
+  End
+
+  It "skips zero deltas and excludes its own partially filled master from donors"
+    add_shard d
+    printf 'a a-0.h 4096 -\nb b-0.h 4097 -\nc c-0.h 4096 -\nd-0 d-0.h 4095 -\n' > "$db"
+    When call post_provision
+    The status should be success
+    The contents of file "$changes" should eq "move b d-0 1"
+  End
+
+  It "requires a positive zero-slot observation before deleting a shard"
+    add_shard d
+    post_provision
+    : > "$changes"
+    drain_stuck=1
+    When call shard_remove
+    The status should be failure
+    The stderr should include "retry_safe=yes"
+    The contents of file "$changes" should include "--cluster-weight d-0=0"
+    The contents of file "$changes" should not include "forget"
+    The contents of file "$changes" should not include "reset"
+  End
+
+  It "uses a healthy nonzero ordinal for removal and permits expansion after draining"
+    add_shard d
+    remove_and_expand() {
+      post_provision || return 1
+      ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h,a-1.h;b=b-0.h;d=d-0.h"
+      echo 'ar a-1.h 0 a' >> "$db"
+      # A transient INFO failure on ordinal 0 must not disable another vantage.
+      bad_info=a-0.h
+      shard_remove || return 1
+      unset bad_info
+      post_provision
+    }
+    When call remove_and_expand
+    The status should be success
+    The contents of file "$changes" should include "rebalance a-1.h:6379 --cluster-weight d-0=0"
+    The contents of file "$changes" should not include "--cluster-threshold"
+    The contents of file "$changes" should include "forget c-0.h d-0"
+    The contents of file "$changes" should include "move a d-0 1366"
+  End
+End
