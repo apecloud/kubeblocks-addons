@@ -16,9 +16,12 @@ spec:
         databases:
           type: string
           description: "The databases to backup, separated by comma. For instance: test,test2"
+        databasePairs:
+          type: string
+          description: "Restore: comma-separated source:target database pairs used to rename databases during restore. Requires tables. For instance: test:test1,db2:db2_restore. Tables whose source database is not listed are restored to their original databases. Each pair is restored in a separate myloader run."
         tables:
           type: string
-          description: "The tables to backup, separated by comma. Table name must include database name. For instance: test.t1,test.t2"
+          description: "The tables to backup or restore, separated by comma. Table name must include database name. For instance: test.t1,test.t2. Required when databasePairs is set. When restoring, use the source database name from the backup, not the restored target database name."
         threads:
           type: number
           description: "The number of threads to use for the backup."
@@ -53,15 +56,16 @@ spec:
     withParameters:
       - threads
       - tables
-      - databases
+      - databasePairs
       - trx_tables
       - drop_table
+      - no_data
     postReady:
     - job:
         image: {{ include "mysql.mydumper.image" . }}
         runOnTargetPodNode: true
         command:
-        - sh
+        - bash
         - -c
         - |
           {{- .Files.Get "dataprotection/mysql-myloader.sh" | nindent 10 }}
