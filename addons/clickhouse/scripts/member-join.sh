@@ -8,6 +8,30 @@ function server_is_ok() {
 	return $?
 }
 
+# Decode a single TabSeparated field in place after splitting rows and columns.
+# Command substitution would strip trailing newlines from the decoded value.
+function ch_unescape_tsv() {
+	local _rest=${!1} _out='' _esc
+	[[ "$_rest" == *\\* ]] || return 0
+	while [[ "$_rest" == *\\* ]]; do
+		_out+=${_rest%%\\*}
+		_rest=${_rest#*\\}
+		_esc=${_rest:0:1}
+		case "$_esc" in
+			\\|\') _out+=$_esc ;;
+			t) _out+=$'\t' ;;
+			n) _out+=$'\n' ;;
+			r) _out+=$'\r' ;;
+			b) _out+=$'\b' ;;
+			f) _out+=$'\f' ;;
+			0) return 1 ;; # Bash cannot store NUL.
+			*) _out+="\\$_esc" ;;
+		esac
+		_rest=${_rest:1}
+	done
+	printf -v "$1" '%s' "$_out$_rest"
+}
+
 function ch_ident() {
 	local value=${1//\\/\\\\}
 	value=${value//\`/\\\`}
@@ -36,6 +60,7 @@ function create_databases() {
 	local dbs db db_sql create_query
 	dbs=$(ch_query "$pod_fqdn" "select name from system.databases WHERE name NOT IN ('system', 'INFORMATION_SCHEMA','information_schema')") || return 1
 	while IFS= read -r db <&3; do
+		ch_unescape_tsv db || return 1
 		[[ -n "$db" ]] || continue
 		db_sql="SELECT count() FROM system.databases WHERE name=$(ch_literal "$db")"
 		if target_has "$db_sql"; then
@@ -63,7 +88,9 @@ function drop_stale_replica() {
 		return 1
 	fi
 	IFS=$'\t' read -r replica_table zk_path <<<"$row"
-	if [[ -z "$replica_table" || "$zk_path" != /* || "$zk_path" == *"'"* || "$zk_path" == *$'\t'* ]]; then
+	ch_unescape_tsv replica_table || return 1
+	ch_unescape_tsv zk_path || return 1
+	if [[ -z "$replica_table" || "$zk_path" != /* || "$zk_path" == *"'"* || "$zk_path" == *$'\t'* || "$zk_path" == *$'\n'* ]]; then
 		echo "Invalid replica path for $db.$table"
 		return 1
 	fi
@@ -81,6 +108,9 @@ function create_tables() {
 	local rows database table uuid table_sql query inner_uuid
 	rows=$(ch_query "$pod_fqdn" "SELECT database,name, uuid FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA','information_schema') order by dependencies_table desc") || return 1
 	while IFS=$'\t' read -r database table uuid <&3; do
+		ch_unescape_tsv database || return 1
+		ch_unescape_tsv table || return 1
+		ch_unescape_tsv uuid || return 1
 		[[ -n "$database" ]] || continue
 		if [[ "$table" == *".inner_id."* ]] || [[ "$table" == *".inner."* ]]; then
 			echo "Skip inner table: $table"
