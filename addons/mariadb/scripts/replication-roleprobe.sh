@@ -414,6 +414,15 @@ primary_listener_ready() {
   esac
 }
 
+secondary_listener_ready() {
+  [ "${MARIADB_ROLEPROBE_REQUIRE_SQL_LISTENER_READY:-}" = "true" ] || return 0
+  [ -f "$(sql_listener_ready_file)" ] || return 1
+  if [ "${MARIADB_ROLEPROBE_SKIP_DB_READY:-}" = "true" ]; then
+    return 0
+  fi
+  mariadbd_listen_on_all_interfaces
+}
+
 primary_read_write_ready() {
   local read_only
   [ "${MARIADB_ROLEPROBE_REQUIRE_SQL_LISTENER_READY:-}" = "true" ] || return 0
@@ -441,6 +450,8 @@ pending_secondary_fail_closed_ready() {
     1|ON|NO_LOCK|NO_LOCK_NO_ADMIN) ;;
     *) return 1 ;;
   esac
+  # Replication can already be healthy on the bootstrap-only 127.0.0.1 listener.
+  mariadbd_listen_on_all_interfaces || return 1
   # alpha.10: r28 semisync VScale showed that read_only + semisync variable
   # shape is not enough to publish a secondary. A pod can hold
   # .replication-pending after a transient self-promotion/reset, have
@@ -671,6 +682,8 @@ check_role() {
     # MariaDB is unreachable or SHOW SLAVE STATUS cannot prove healthy
     # replication, keep the pod unpublished until rejoin truth closes.
     db_ready || { not_ready; return $?; }
+    # memberJoin can clear pending before the entrypoint exposes the SQL listener.
+    secondary_listener_ready || { not_ready; return $?; }
     if ! secondary_replication_ready; then
       # alpha.59: switchover action no longer waits for old-primary follow
       # convergence (kbagent enforces a 60s action ceiling). When the new
