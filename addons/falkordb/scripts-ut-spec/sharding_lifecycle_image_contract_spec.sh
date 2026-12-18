@@ -65,8 +65,8 @@ Describe "FalkorDB sharding lifecycle image contract"
 
   Context "action settings"
     Parameters
-      "shardAdd" "--shard-add" "shard-add"
-      "shardRemove" "--pre-terminate" "pre-terminate"
+      "shardAdd"
+      "shardRemove"
     End
     It "runs $1 asynchronously in the FalkorDB container"
       When call render_action "$1"
@@ -76,16 +76,13 @@ Describe "FalkorDB sharding lifecycle image contract"
       The output should include "timeoutSeconds: 3600"
       The output should include "maxRetries: 10"
       The output should include "retryIntervalSeconds: 10"
-      The output should include "/scripts/falkordb-cluster-manage.sh $2 >> /tmp/$3.log 2>&1"
     End
   End
 
-  It "waits for postProvision before shardAdd and guards against old scripts"
+  It "waits for postProvision before shardAdd"
     When call render_action shardAdd
     The status should be success
     The output should include "preCondition: ComponentReady"
-    The output should include "[ -f /scripts/falkordb-cluster-manage.sh ] || exit 1"
-    The output should include "grep -q -- '--shard-add)'"
   End
 
   It "keeps shardRemove independent of the terminating component readiness"

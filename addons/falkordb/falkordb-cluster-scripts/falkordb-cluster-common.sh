@@ -158,7 +158,8 @@ redis_cli_with_auth() (
   set +x
   local -a tls_args wrapper=()
   if [[ "$1" == --timeout ]]; then
-    wrapper=(timeout "$2")
+    # Keep redis-cli in the action process group so kbagent can stop it.
+    wrapper=(timeout --foreground "$2")
     shift 2
   fi
   read -r -a tls_args <<< "${REDIS_CLI_TLS_CMD:-}"
@@ -460,7 +461,12 @@ get_open_slots_signature() {
   lines=$(awk '
     /\[OK\] All nodes agree about slots configuration/ { agree = 1 }
     /\[OK\] All 16384 slots covered/ { covered = 1 }
-    /\[ERR\]|slots are missing|Not all 16384 slots|Could not connect|unreachable/ { bad = 1 }
+    { line = tolower($0) }
+    line ~ /\[err\]|slots are missing|not all 16384 slots|could not connect|unreachable/ { bad = 1 }
+    line ~ /replied with error|wrongpass|noauth|(^|[[:space:]])error:/ { bad = 1 }
+    line ~ /connection refused|connection timed out|server closed the connection|connection closed/ { bad = 1 }
+    line ~ /could not negotiate a tls|ssl_connect|ssl_ctx|certificate verify failed/ { bad = 1 }
+    line ~ /(tls|ssl)[[:space:]:]+(error|fail|handshake|alert)/ { bad = 1 }
     /The following slots are open:|has slots in (importing|migrating) state/ { print; next }
     /\[WARNING\]/ { bad = 1 }
     END { if (bad || !agree || !covered) exit 1 }
@@ -484,21 +490,49 @@ fix_cluster_slots() {
 }
 
 count_node_slots() {
-  awk -v id="$2" '
-    { sub(/\r$/, "") }
-    $1 == id {
-      found = 1
+  parse_node_slots "$1" "$2"
+}
+
+# Print the source ID and its positive surplus over the target.
+select_reshard_source() {
+  parse_node_slots "$1" "$2" "$3"
+}
+
+# Without a target, count the given node. With a target, compare other masters.
+parse_node_slots() {
+  awk -v id="$2" -v target="${3:-}" '
+    function slot_count(    i, range, total) {
       for (i = 9; i <= NF; i++) {
         if ($i ~ /^\[/) continue
         if ($i ~ /^[0-9]+$/) total++
         else if ($i ~ /^[0-9]+-[0-9]+$/) {
           split($i, range, "-")
-          if (range[1] + 0 > range[2] + 0) exit 1
+          if (range[1] + 0 > range[2] + 0) return -1
           total += range[2] - range[1] + 1
-        } else exit 1
+        } else return -1
+      }
+      return total + 0
+    }
+    { sub(/\r$/, "") }
+    target == "" {
+      if ($1 == id) {
+        count = slot_count()
+        if (count >= 0) result = count
+        exit
+      }
+      next
+    }
+    $1 != id {
+      flags = "," $3 ","
+      if (flags !~ /,master,/ || flags ~ /,(fail|fail\?|noaddr|handshake),/) next
+      count = slot_count()
+      if (count < 0) { bad = 1; exit }
+      if (count - target > surplus) {
+        surplus = count - target
+        result = $1 " " surplus
       }
     }
-    END { if (!found) exit 1; print total + 0 }
+    END { if (bad || result == "") exit 1; print result }
   ' <<< "$1"
 }
 
@@ -570,8 +604,12 @@ scale_out_shard_primary_join_cluster() {
 }
 
 scale_out_shard_reshard() {
+  scale_out_shard_reshard_from "$1" all "$2" "$3"
+}
+
+scale_out_shard_reshard_from() {
   run_redis_cli_cluster_op "$CLUSTER_DATA_OPERATION_TIMEOUT" reshard \
-    --cluster reshard "$1" --cluster-from all --cluster-to "$2" --cluster-slots "$3" --cluster-yes
+    --cluster reshard "$1" --cluster-from "$2" --cluster-to "$3" --cluster-slots "$4" --cluster-yes
 }
 
 scale_in_shard_rebalance_to_zero() {

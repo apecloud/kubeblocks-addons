@@ -904,6 +904,7 @@ scale_out_redis_cluster_shard() {
 
 shard_add_redis_cluster_shard() {
   local available_node nodes master_id target current round
+  local remaining selected from_id surplus amount
   local -a shards
   component_matches_shard_name "${KB_ADD_SHARD_NAME:-}" "$CURRENT_SHARD_COMPONENT_NAME" "$CURRENT_SHARD_COMPONENT_SHORT_NAME" || return 1
   available_node=$(get_scaling_seed) || return 1
@@ -914,14 +915,25 @@ shard_add_redis_cluster_shard() {
   (( ${#shards[@]} > 0 )) || return 1
   target=$((16384 / ${#shards[@]}))
 
-  # redis-cli rounds per source. Allow the initial move and three top-ups.
-  for ((round=0; round<4; round++)); do
+  # Round zero distributes the move across all sources. Allow at most one
+  # top-up per shard plus one, re-reading ownership after each move.
+  for ((round=0; round<=${#shards[@]}+1; round++)); do
     nodes=$(get_scaling_nodes "$available_node") || return 1
     master_id=$(get_current_shard_master_id "$nodes") || return 1
     [[ -n "$master_id" ]] || return 1
     current=$(count_node_slots "$nodes" "$master_id") || return 1
-    (( current < target )) || break
-    scale_out_shard_reshard "$available_node" "$master_id" "$((target-current))" || return 1
+    remaining=$((target - current))
+    (( remaining > 0 )) || break
+    if (( round == 0 )); then
+      scale_out_shard_reshard "$available_node" "$master_id" "$remaining" || return 1
+      continue
+    fi
+
+    # Avoid repeated per-source rounding without taking a donor below target.
+    selected=$(select_reshard_source "$nodes" "$master_id" "$target") || return 1
+    read -r from_id surplus <<< "$selected" || return 1
+    amount=$((remaining < surplus ? remaining : surplus))
+    scale_out_shard_reshard_from "$available_node" "$from_id" "$master_id" "$amount" || return 1
   done
 
   ensure_cluster_slots_stable "$available_node" || return 1

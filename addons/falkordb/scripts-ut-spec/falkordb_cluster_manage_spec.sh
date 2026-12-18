@@ -281,21 +281,58 @@ Describe "FalkorDB Cluster Manage Bash Script Tests"
 
     Context "non-repairable errors"
       Parameters
-        "connection refused"
+        "Node a replied with error"
+        "WRONGPASS invalid username-password pair"
+        "NOAUTH Authentication required"
+        "Could not negotiate a TLS connection"
+        "SSL_connect failed"
+        "SSL_CTX_new failed"
+        "certificate verify failed"
+        "TLS error"
+        "SSL:failure"
+        "TLS handshake failed"
+        "SSL alert"
+        "Error: unexpected reply"
+        "Connection refused"
+        "Connection timed out"
+        "Server closed the connection"
+        "Connection closed by server"
+        "Could not connect"
         "[ERR] unreachable"
         "incomplete"
       End
-      It "does not repair without an open slot signature for $1"
+      It "rejects $1 even when check returns success"
+        check_rc=0
         first=$1
+        When call ensure_cluster_slots_stable seed:6379
+        The status should eq 1
+        The variable actions should eq " check"
+      End
+
+      It "never repairs identical open slots alongside $1"
+        first+=$'\n'"$1"
+        second=$first
         When call ensure_cluster_slots_stable seed:6379
         The status should eq 1
         The variable actions should eq " check"
       End
     End
 
+    It "repairs open slots when TLS, SSL and error occur only in the node address"
+      first="[WARNING] Node fdb-tls-0.ssl-ns.svc-error:6379 has slots in importing state 5909."
+      second=$first
+      When call ensure_cluster_slots_stable seed:6379
+      The status should be success
+      The variable actions should eq " check check fix check"
+    End
+
     Context "other slot anomalies"
       Parameters
         "[WARNING] The following slots are open: 10449"
+        "Node b replied with error"
+        "NOAUTH Authentication required"
+        "TLS: handshake failure"
+        "Connection timed out"
         "[ERR] unreachable"
         "[WARNING] The following slots are missing: 1"
         "incomplete"
@@ -1247,6 +1284,11 @@ c c:6379@16379,fdb-shard-c-0.svc master - 0 0 3 connected 12288-16383"
       moved=4096
       return "${move_rc:-0}"
     }
+    scale_out_shard_reshard_from() {
+      operations+=" topup($2,$3,$4)"
+      slots=$((slots + $4))
+      return "${topup_rc:-0}"
+    }
     scale_in_shard_rebalance_to_zero() {
       operations+=" drain($2)"
       slots=${remaining:-0}
@@ -1355,16 +1397,104 @@ c c:6379@16379,fdb-shard-c-0.svc master - 0 0 3 connected 12288-16383"
 
       It "tops up a one slot rounding shortfall"
         moved=4095
+        others=${others/4096-8191/4095-8191}
         When call shard_add_redis_cluster_shard
         The status should be success
-        The variable operations should eq " stable move(id0,3648) move(id0,1) stable"
+        The variable operations should eq " stable move(id0,3648) topup(a,id0,1) stable"
       End
 
-      It "limits top-ups to three and fails when still below target"
-        scale_out_shard_reshard() { operations+=" move"; }
+      It "does not move more than the shortfall even with a larger surplus"
+        moved=4095
+        others=${others/4096-8191/4095-8192}
+        others=${others/8192-12287/8193-12287}
+        When call shard_add_redis_cluster_shard
+        The status should be success
+        The variable operations should eq " stable move(id0,3648) topup(a,id0,1) stable"
+      End
+
+      It "fails if no other master has a positive surplus"
+        moved=4095
         When call shard_add_redis_cluster_shard
         The status should eq 1
-        The variable operations should eq " stable move move move move stable"
+        The variable operations should eq " stable move(id0,3648)"
+      End
+
+      It "does not reuse a stale master when it disappears after the bulk move"
+        scale_out_shard_reshard() {
+          operations+=" move($2,$3)"
+          primary=""
+        }
+        When call shard_add_redis_cluster_shard
+        The status should eq 1
+        The variable operations should eq " stable move(id0,3648)"
+      End
+
+      It "limits single-source top-ups to the number of masters plus one"
+        moved=4095
+        others=${others/4096-8191/4095-8191}
+        scale_out_shard_reshard_from() { operations+=" topup"; }
+        When call shard_add_redis_cluster_shard
+        The status should eq 1
+        The variable operations should eq " stable move(id0,3648) topup topup topup topup topup stable"
+      End
+
+      It "converges from 57 to 58 shards in one action using the largest remaining surplus"
+        slots=0
+        topups=0
+        ALL_SHARDS_COMPONENT_LIST=shard-1
+        source_slots=()
+        for ((i=0; i<57; i++)); do
+          ALL_SHARDS_COMPONENT_LIST+=",shard-s$i"
+          source_slots[i]=$((287 + (i < 25)))
+        done
+
+        # Give each source a disjoint range after the new master's slots.
+        refresh_sources() {
+          local i offset=$slots flags=myself,master
+          others=""
+          for ((i=0; i<57; i++)); do
+            others+="s$i s$i:6379@16379,fdb-shard-s$i-0.svc $flags - 0 0 1 connected $offset-$((offset + source_slots[i] - 1))"$'\n'
+            offset=$((offset + source_slots[i]))
+            flags=master
+          done
+          (( offset == 16384 ))
+        }
+        refresh_sources
+
+        scale_out_shard_reshard() {
+          local i n
+          [[ "$*" == "$seed id0 282" && "$slots" == 0 ]] || return 1
+          for ((i=0; i<57; i++)); do
+            # redis-cli rounds only the first source up.
+            n=$(((source_slots[i] * $3 + (i == 0 ? 16383 : 0)) / 16384))
+            source_slots[i]=$((source_slots[i] - n))
+            slots=$((slots + n))
+          done
+          bulk_slots=$slots
+          refresh_sources
+        }
+        scale_out_shard_reshard_from() {
+          local count src n=$4
+          [[ "$1" == "$seed" && "$3" == id0 && "$2" =~ ^s([0-9]+)$ ]] || return 1
+          src=${BASH_REMATCH[1]}
+          (( src < 57 && n > 0 && n <= 282 - slots && n <= source_slots[src] - 282 )) || return 1
+          for count in "${source_slots[@]}"; do
+            (( count <= source_slots[src] )) || return 1
+          done
+          source_slots[src]=$((source_slots[src] - n))
+          slots=$((slots + n))
+          topups=$((topups + 1))
+          refresh_sources
+        }
+
+        When call shard_add_redis_cluster_shard
+        The status should be success
+        The variable bulk_slots should eq 229
+        The variable topups should eq 29
+        The variable slots should eq 282
+        for count in "${source_slots[@]}"; do
+          The value "$((count >= 282))" should eq 1
+        done
       End
 
       Context "reshard errors"
@@ -1377,6 +1507,14 @@ c c:6379@16379,fdb-shard-c-0.svc master - 0 0 3 connected 12288-16383"
           When call shard_add_redis_cluster_shard
           The status should eq 1
           The variable operations should eq " stable move(id0,3648)"
+        End
+        It "stops at the first single-source failure $1"
+          moved=4095
+          others=${others/4096-8191/4095-8191}
+          topup_rc=$1
+          When call shard_add_redis_cluster_shard
+          The status should eq 1
+          The variable operations should eq " stable move(id0,3648) topup(a,id0,1)"
         End
       End
 
@@ -1413,11 +1551,12 @@ c c:6379@16379,fdb-shard-c-0.svc master - 0 0 3 connected 12288-16383"
           operations+=" move($2,$3)"
           primary=1
           replica=0
-          if (( slots == 448 )); then slots=4095; else slots=4096; fi
+          slots=4095
+          others=${others/4096-8191/4095-8191}
         }
         When call shard_add_redis_cluster_shard
         The status should be success
-        The variable operations should eq " stable move(id0,3648) move(id1,1) stable"
+        The variable operations should eq " stable move(id0,3648) topup(a,id1,1) stable"
       End
 
       It "refuses an empty seed"

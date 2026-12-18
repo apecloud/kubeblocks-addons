@@ -303,7 +303,7 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
       operation_rc=7
       When call traced_add
       The status should eq 7
-      The output should include "120 redis-cli --tls --insecure --cluster add-node pod:6379 seed:6379 --cluster-slave --cluster-master-id node1"
+      The line 1 of output should eq "--foreground 120 redis-cli --tls --insecure --cluster add-node pod:6379 seed:6379 --cluster-slave --cluster-master-id node1"
       The output should include "node is not empty"
       The output should not include "test-only"
       The stderr should not include "test-only"
@@ -328,14 +328,14 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
       }
       When call scale_in_shard_del_node seed:6379 id1
       The status should be success
-      The output should eq "120 redis-cli --tls --insecure --cluster del-node seed:6379 id1"
+      The output should eq "--foreground 120 redis-cli --tls --insecure --cluster del-node seed:6379 id1"
     End
 
     It "reports data operation timeouts"
       operation_rc=124
       When call fix_cluster_slots seed:6379
       The status should eq 124
-      The output should include "1800 redis-cli --tls --insecure --cluster fix seed:6379 --cluster-yes"
+      The line 1 of output should eq "--foreground 1800 redis-cli --tls --insecure --cluster fix seed:6379 --cluster-yes"
       The stderr should include "timed out"
     End
 
@@ -350,17 +350,77 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
       The stderr should include "timeout"
     End
 
+    Context "GNU timeout"
+      missing_gnu_timeout() {
+        if command timeout --version 2>/dev/null | grep -q 'GNU coreutils' &&
+           command timeout --foreground 1 true; then
+          return 1
+        fi
+        [[ "$OSTYPE" == darwin* ]]
+      }
+      Skip if "GNU timeout is unavailable on macOS" missing_gnu_timeout
+
+      setup_cli() {
+        unset -f timeout
+        printf '%s\n' '#!/bin/sh' 'echo "$$" > "${0%/*}/redis.pid"' 'exec sleep 30' > "$CLUSTER_OP_LOG_DIR/redis-cli"
+        chmod +x "$CLUSTER_OP_LOG_DIR/redis-cli"
+        export PATH="$CLUSTER_OP_LOG_DIR:$PATH"
+      }
+      BeforeEach "setup_cli"
+
+      kill_action_group() (
+        local group child i pid_file="$CLUSTER_OP_LOG_DIR/redis.pid"
+        cleanup_action() {
+          kill -KILL -- "-$group" 2>/dev/null || true
+          if [[ -n "$child" ]]; then kill -KILL "$child" 2>/dev/null || true; fi
+        }
+        set -m
+        run_redis_cli_cluster_op 30 reshard --cluster reshard seed:6379 &
+        group=$!
+        set +m
+        trap cleanup_action EXIT
+        for ((i=0; i<100; i++)); do
+          [[ -s "$pid_file" ]] && break
+          sleep 0.02
+        done
+        read -r child < "$pid_file" || return 1
+        kill -0 "$child" || return 1
+        kill -KILL -- "-$group" || return 1
+        wait "$group" 2>/dev/null || true
+        for ((i=0; i<100; i++)); do
+          if ! kill -0 "$child" 2>/dev/null; then
+            trap - EXIT
+            return 0
+          fi
+          sleep 0.02
+        done
+        return 1
+      )
+
+      It "leaves no redis-cli process after the action group is killed"
+        When call kill_action_group
+        The status should be success
+      End
+
+      It "returns 124 on a real command timeout"
+        When call run_redis_cli_cluster_op 1 check --cluster check seed:6379
+        The status should eq 124
+        The stderr should include "timed out after 1s"
+      End
+    End
+
     Context "operation arguments"
       Parameters
         scale_out_shard_primary_join_cluster "120" "add-node pod:6379 seed:6379" pod:6379 seed:6379
         scale_out_shard_reshard "1800" "reshard seed:6379 --cluster-from all --cluster-to id --cluster-slots 3648 --cluster-yes" seed:6379 id 3648
+        scale_out_shard_reshard_from "1800" "reshard seed:6379 --cluster-from src --cluster-to id --cluster-slots 2 --cluster-yes" seed:6379 src id 2
         scale_in_shard_rebalance_to_zero "1800" "rebalance seed:6379 --cluster-weight id=0 --cluster-yes" seed:6379 id
         scale_in_shard_del_node "120" "del-node seed:6379 id" seed:6379 id
       End
       It "passes the correct arguments and timeout for $1"
         When call "$1" "${@:4}"
         The status should be success
-        The output should include "$2 redis-cli --tls --insecure --cluster $3"
+        The line 1 of output should eq "--foreground $2 redis-cli --tls --insecure --cluster $3"
       End
     End
 
@@ -389,6 +449,22 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
         The output should include "covered"
       End
 
+      It "accepts TLS, SSL and error in host names"
+        warning=">>> Performing Cluster Check (using node fdb-tls-0.ssl-ns.svc-error:6379)"
+        When call check_slots_stable seed:6379
+        The status should be success
+        The output should include "[OK] All 16384 slots covered."
+      End
+
+      It "rejects an error even on the open slot line and clears the previous signature"
+        warning="[WARNING] Node a has slots in migrating state 5909. SSL: Handshake failed"
+        open_slots_signature="previous"
+        When call check_slots_stable seed:6379
+        The status should eq 1
+        The variable open_slots_signature should be blank
+        The output should include "[OK] All 16384 slots covered."
+      End
+
       Context "strict checks"
         Parameters
           "[WARNING] The following slots are open: 5909"
@@ -397,6 +473,12 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
           "[ERR] Nodes disagree"
           "[WARNING] The following slots are missing: 5909"
           "Not all 16384 slots are covered by nodes."
+          "Node a replied with error"
+          "WRONGPASS invalid username-password pair"
+          "NOAUTH Authentication required."
+          "Could not negotiate a TLS connection"
+          "Connection refused"
+          "Error: unexpected reply"
         End
         It "rejects '$1' even with full coverage"
           warning=$1
@@ -434,6 +516,48 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
     It "does not confuse a missing ID with a zero slot count"
       When call count_node_slots "$nodes" id
       The status should eq 1
+    End
+  End
+
+  Describe "select_reshard_source()"
+    It "returns the largest surplus, counting single slots and ranges but not open slot markers"
+      nodes=$'a a:6379 master - 0 0 0 connected 0-5\nb b:6379 myself,master - 0 0 0 connected 6-10 12 14 [7->-a] [15-<-a]\r\nd d:6379 master - 0 0 0 connected 16-25'
+      When call select_reshard_source "$nodes" d 5
+      The status should be success
+      The output should eq "b 2"
+    End
+
+    Context "ineligible nodes"
+      Parameters
+        "slave"
+        "master,fail"
+        "fail?,master"
+        "master,noaddr"
+        "myself,master,handshake"
+      End
+      It "excludes $1 even with more slots"
+        nodes="a a:6379 $1 - 0 0 0 connected 0-9
+b b:6379 master - 0 0 0 connected 10-15"
+        When call select_reshard_source "$nodes" d 5
+        The status should be success
+        The output should eq "b 1"
+      End
+    End
+
+    It "fails without a positive surplus"
+      nodes="a a:6379 master - 0 0 0 connected 0-4
+b b:6379 master - 0 0 0 connected 5-8"
+      When call select_reshard_source "$nodes" d 5
+      The status should eq 1
+      The output should be blank
+    End
+
+    It "rejects invalid slot ranges even after finding a candidate"
+      nodes="a a:6379 master - 0 0 0 connected 0-9
+b b:6379 master - 0 0 0 connected 15-10"
+      When call select_reshard_source "$nodes" d 5
+      The status should eq 1
+      The output should be blank
     End
   End
 
