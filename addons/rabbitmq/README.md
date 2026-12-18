@@ -206,9 +206,15 @@ kubectl apply -f examples/rabbitmq/scale-in.yaml
 
 By default, scale-in stops the RabbitMQ application on the highest-numbered replica and removes that node from the cluster.
 
-- **Existing clusters** keep their current ComponentDefinition after an addon upgrade. Once a release includes the updated definition, explicitly set the RabbitMQ component's `spec.componentSpecs[].componentDef` to its new versioned name. Plan for a rolling restart.
-- **If scale-in stalls on an older definition** after the application stops, try running `rabbitmqctl start_app` in the departing Pod's `rabbitmq` container so the controller can retry. On older versions without lock expiry, if logs keep reporting “already running”, remove the stale `/tmp/member_leave.lock` from that Pod's `kbagent` container. Do not run `forget_cluster_node` manually first. Wait for the OpsRequest to finish and verify that the departing node is absent from `Disk Nodes` in `rabbitmqctl cluster_status` on a surviving Pod.
-- **Khepri (RabbitMQ 4.2+)** should run with at least three replicas. Scaling down to one replica may stall if the remaining node cannot form a Raft majority.
+**Existing clusters** keep their current ComponentDefinition after an addon upgrade. Once a release includes the updated definition, explicitly set the RabbitMQ component's `spec.componentSpecs[].componentDef` to the new versioned name. With `podUpdatePolicy: PreferInPlace`, switching definitions in tests did not restart any Pods when only a comment in the `memberLeave` script changed. A release that also changes the Pod template may trigger a rolling restart.
+
+**If scale-in stalls on an older definition after the application stops**, let the controller finish removing the node. Do not run `forget_cluster_node` manually first. A node the cluster has already forgotten may fail to rejoin.
+
+1. Run `rabbitmqctl start_app` in the departing Pod's `rabbitmq` container. This lets the old script read local cluster status and retry the removal.
+2. Leave `/tmp/member_leave.lock` in place if the script expires stale locks automatically. On older versions without lock expiry, remove the stale lock from that Pod's `kbagent` container only if the logs keep reporting “already running”.
+3. Wait for the OpsRequest to succeed. Run `rabbitmqctl cluster_status` on each surviving Pod and verify that the departing node is absent from both `Disk Nodes` and `Running Nodes`.
+
+**Khepri (RabbitMQ 4.2+)** clusters should keep at least three replicas for high availability. In tests, healthy clusters scaled from two or three replicas to one. If the cluster is degraded and loses its Raft majority during removal, scale-in may stall.
 
 #### Scale-in/out using Cluster API
 
