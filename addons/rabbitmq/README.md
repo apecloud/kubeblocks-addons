@@ -204,7 +204,11 @@ spec:
 kubectl apply -f examples/rabbitmq/scale-in.yaml
 ```
 
-On scale-in, the replica with the highest number (if not specified in particular) will be stopped, removed and be `forget_cluster_node` from the cluster.
+By default, scale-in stops the RabbitMQ application on the highest-numbered replica and removes that node from the cluster.
+
+- **Existing clusters** keep their current ComponentDefinition after an addon upgrade. Once a release includes the updated definition, explicitly set the RabbitMQ component's `spec.componentSpecs[].componentDef` to its new versioned name. Plan for a rolling restart.
+- **If scale-in stalls on an older definition** after the application stops, try running `rabbitmqctl start_app` in the departing Pod's `rabbitmq` container so the controller can retry. On older versions without lock expiry, if logs keep reporting “already running”, remove the stale `/tmp/member_leave.lock` from that Pod's `kbagent` container. Do not run `forget_cluster_node` manually first. Wait for the OpsRequest to finish and verify that the departing node is absent from `Disk Nodes` in `rabbitmqctl cluster_status` on a surviving Pod.
+- **Khepri (RabbitMQ 4.2+)** should run with at least three replicas. Scaling down to one replica may stall if the remaining node cannot form a Raft majority.
 
 #### Scale-in/out using Cluster API
 

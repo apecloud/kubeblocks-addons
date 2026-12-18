@@ -1,0 +1,61 @@
+Cluster status of node rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test ...
+[1mBasics[0m
+
+Cluster name: demo
+
+[1mDisk Nodes[0m
+
+rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test
+rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test
+rabbit@demo-rabbitmq-2.demo-rabbitmq-headless.test
+
+[1mRunning Nodes[0m
+
+rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test
+rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test
+rabbit@demo-rabbitmq-2.demo-rabbitmq-headless.test
+
+[1mVersions[0m
+
+rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test: RabbitMQ 3.8.34 on Erlang 24.3.4.1
+rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test: RabbitMQ 3.8.34 on Erlang 24.3.4.1
+rabbit@demo-rabbitmq-2.demo-rabbitmq-headless.test: RabbitMQ 3.8.34 on Erlang 24.3.4.1
+
+[1mMaintenance status[0m
+
+Node: rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test, status: not under maintenance
+Node: rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test, status: not under maintenance
+Node: rabbit@demo-rabbitmq-2.demo-rabbitmq-headless.test, status: not under maintenance
+
+[1mAlarms[0m
+
+(none)
+
+[1mNetwork Partitions[0m
+
+(none)
+
+[1mListeners[0m
+
+Node: rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test, interface: [::], port: 15672, protocol: http, purpose: HTTP API
+Node: rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test, interface: [::], port: 15692, protocol: http/prometheus, purpose: Prometheus exporter API over HTTP
+Node: rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test, interface: [::], port: 25672, protocol: clustering, purpose: inter-node and CLI tool communication
+Node: rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test, interface: [::], port: 5672, protocol: amqp, purpose: AMQP 0-9-1 and AMQP 1.0
+Node: rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test, interface: [::], port: 15672, protocol: http, purpose: HTTP API
+Node: rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test, interface: [::], port: 15692, protocol: http/prometheus, purpose: Prometheus exporter API over HTTP
+Node: rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test, interface: [::], port: 25672, protocol: clustering, purpose: inter-node and CLI tool communication
+Node: rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test, interface: [::], port: 5672, protocol: amqp, purpose: AMQP 0-9-1 and AMQP 1.0
+Node: rabbit@demo-rabbitmq-2.demo-rabbitmq-headless.test, interface: [::], port: 25672, protocol: clustering, purpose: inter-node and CLI tool communication
+Node: rabbit@demo-rabbitmq-2.demo-rabbitmq-headless.test, interface: [::], port: 15672, protocol: http, purpose: HTTP API
+Node: rabbit@demo-rabbitmq-2.demo-rabbitmq-headless.test, interface: [::], port: 15692, protocol: http/prometheus, purpose: Prometheus exporter API over HTTP
+Node: rabbit@demo-rabbitmq-2.demo-rabbitmq-headless.test, interface: [::], port: 5672, protocol: amqp, purpose: AMQP 0-9-1 and AMQP 1.0
+
+[1mFeature flags[0m
+
+Flag: drop_unroutable_metric, state: enabled
+Flag: empty_basic_get_metric, state: enabled
+Flag: implicit_default_bindings, state: enabled
+Flag: maintenance_mode_status, state: enabled
+Flag: quorum_queue, state: enabled
+Flag: user_limits, state: enabled
+Flag: virtual_host_metadata, state: enabled
