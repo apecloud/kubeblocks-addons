@@ -468,15 +468,18 @@ spec:
       retryPolicy:
         maxRetries: 10
     memberLeave:
+      timeoutSeconds: 60
       exec:
         container: falkordb-cluster
         command:
           - /bin/bash
           - -c
           - /scripts/falkordb-cluster-replica-member-leave.sh > /tmp/member-leave.log 2>&1
+        targetPodSelector: Any
       retryPolicy:
         maxRetries: 10
     switchover:
+      timeoutSeconds: 60
       exec:
         container: falkordb-cluster
         command:

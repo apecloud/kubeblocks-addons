@@ -362,20 +362,6 @@ get_cluster_info_with_retry() {
   return 0
 }
 
-get_cluster_nodes_info_with_retry() {
-  local cluster_node="$1"
-  local cluster_node_port="$2"
-  # call the get_cluster_nodes_info function with call_func_with_retry function and get the output
-  cluster_nodes_info=$(call_func_with_retry $retry_times $retry_delay_second get_cluster_nodes_info "$cluster_node" "$cluster_node_port")
-  status=$?
-  if [ $status -ne 0 ]; then
-    echo "Failed to get the cluster nodes info of the cluster node $cluster_node:$cluster_node_port after retry" >&2
-    return 1
-  fi
-  echo "$cluster_nodes_info"
-  return 0
-}
-
 get_cluster_id_with_retry() {
   local cluster_node="$1"
   local cluster_node_port="$2"
@@ -613,21 +599,6 @@ build_del_node_command() {
   echo "$del_node_command"
 }
 
-build_acl_save_command() {
-  local service_port="$1"
-  unset_xtrace_when_ut_mode_false
-  if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    acl_save_command="redis-cli $REDIS_CLI_TLS_CMD -h localhost -p $service_port -a $REDIS_DEFAULT_PASSWORD acl save"
-    logging_mask_acl_save_command="${acl_save_command/$REDIS_DEFAULT_PASSWORD/********}"
-  else
-    acl_save_command="redis-cli $REDIS_CLI_TLS_CMD -h localhost -p $service_port acl save"
-    logging_mask_acl_save_command="$acl_save_command"
-  fi
-  echo "acl save command: $logging_mask_acl_save_command" >&2
-  set_xtrace_when_ut_mode_false
-  echo "$acl_save_command"
-}
-
 create_redis_cluster() {
   local primary_nodes="$1"
   initialize_command=$(build_redis_cluster_create_command "$primary_nodes")
@@ -698,68 +669,44 @@ scale_in_shard_del_node() {
   return 0
 }
 
-secondary_member_leave_del_node() {
-  local available_node="$1"
-  local node_to_del_cluster_id="$2"
-  local do_forget_node="$3"
-  del_node_command=$(build_del_node_command "$available_node" "$node_to_del_cluster_id" "$do_forget_node")
-  if ! $del_node_command; then
-    echo "Failed to delete the node $available_node from the cluster when secondary_member_leave_del_node" >&2
-    return 1
-  fi
-  return 0
+cli_timeout=${cli_timeout:-3}
+
+budget_now() {
+  echo "$SECONDS"
 }
 
-secondary_member_leave_del_node_with_retry() {
-  local available_node="$1"
-  local node_to_del_cluster_id="$2"
-  local do_forget_node="$3"
-  check_result=$(call_func_with_retry $check_ready_times $retry_delay_second secondary_member_leave_del_node "$available_node" "$node_to_del_cluster_id" "$do_forget_node")
-  status=$?
-  if [ $status -ne 0 ]; then
-    echo "Failed to remove replica when member leave after retry" >&2
-    return 1
+# Only transport failures (rc=1) may be treated as an unreachable node.
+check_budget() {
+  local cost=${1:-$cli_timeout}
+  if [[ -n ${action_deadline:-} ]] && (( $(budget_now) + cost > action_deadline )); then
+    echo "action budget exhausted" >&2
+    return 3
   fi
-  return 0
 }
 
-execute_acl_save() {
-  local service_port="$1"
-  acl_save_command=$(build_acl_save_command "$service_port")
-  if ! $acl_save_command; then
-    echo "Failed to execute acl save command" >&2
-    return 1
-  fi
-  return 0
+budget_sleep() {
+  check_budget "$1" || return 3
+  sleep_when_ut_mode_false "$1"
 }
 
-execute_acl_save_with_retry() {
-  local service_port="$1"
-  check_result=$(call_func_with_retry $check_ready_times $retry_delay_second execute_acl_save $service_port)
-  status=$?
-  if [ $status -ne 0 ]; then
-    echo "Failed to execute acl save command after retry" >&2
-    return 1
-  fi
-  return 0
-}
-
-check_redis_role() {
-  local host=$1
-  local port=$2
-  unset_xtrace_when_ut_mode_false
-  if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    role_info=$(redis-cli $REDIS_CLI_TLS_CMD -h $host -p $port info replication)
+# Keep stderr separate. redis-cli can exit successfully on a RESP error.
+falkordb_cluster_cli() {
+  local host=$1 port=$2 reply first
+  local -a tls_args
+  check_budget || return 3
+  shift 2
+  read -r -a tls_args <<< "${REDIS_CLI_TLS_CMD:-}"
+  set -- redis-cli "${tls_args[@]}" --raw --no-auth-warning -h "$host" -p "$port" "$@"
+  if [[ -n ${REDIS_DEFAULT_PASSWORD:-} ]]; then
+    reply=$(REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" timeout "$cli_timeout" "$@") || return 1
   else
-    role_info=$(redis-cli $REDIS_CLI_TLS_CMD -h $host -p $port -a "$REDIS_DEFAULT_PASSWORD" info replication)
+    reply=$(unset REDISCLI_AUTH; timeout "$cli_timeout" "$@") || return 1
   fi
-  set_xtrace_when_ut_mode_false
-
-  if echo "$role_info" | grep -q "^role:master"; then
-    echo "primary"
-  elif echo "$role_info" | grep -q "^role:slave"; then
-    echo "secondary"
-  else
-    echo "unknown"
+  reply=${reply//$'\r'/}
+  [[ -z $reply ]] || printf '%s\n' "$reply"
+  first=${reply%%$'\n'*}
+  if [[ $first != OK && $first =~ ^[A-Z][A-Z_]+(\ |$) ]]; then
+    return 2
   fi
+  return 0
 }
