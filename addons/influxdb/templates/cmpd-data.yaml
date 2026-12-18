@@ -137,6 +137,9 @@ spec:
           tcpSocket:
             port: http
         volumeMounts:
+          - name: internal-tls
+            mountPath: /etc/pki/internal-tls
+            readOnly: true
           - name: peer-ca
             mountPath: /etc/pki/peer-ca
             readOnly: true
