@@ -121,7 +121,7 @@ Describe "Redis Cluster Common Bash Script Tests"
 
       When call check_redis_server_ready "redis-0" "6379"
       The status should eq 1
-      The stderr should include "Failed to execute the check ready command"
+      The stderr should include "Redis PING failed for redis-0:6379 (exit status 42)"
     End
 
     It "discards cluster info when redis-cli fails"
@@ -140,6 +140,97 @@ Describe "Redis Cluster Common Bash Script Tests"
       The status should eq 1
       The stdout should be blank
       The stderr should include "Failed to execute the get cluster nodes info command"
+    End
+  End
+
+  Describe "logging with glob characters in a password"
+    setup_logging() {
+      REDIS_DEFAULT_PASSWORD='p[a]ss*?w'
+      SERVICE_PORT=6379
+    }
+    Before "setup_logging"
+
+    with_trace() {
+      local trace="$1" rc=0
+      shift
+      if [[ "$trace" == on ]]; then
+        ut_mode=false
+        set -x
+      fi
+      "$@" || rc=$?
+      set +x
+      return "$rc"
+    }
+
+    Context "when PING fails"
+      redis-cli() { echo "$ping_reply"; return "$ping_rc"; }
+      Parameters
+        off 42 PONG
+        off 0 LOADING
+        on 42 PONG
+        on 0 LOADING
+      End
+
+      It "reports only the endpoint and exit status for $3 with tracing $1"
+        ping_rc="$2" ping_reply="$3"
+        When run with_trace "$1" check_redis_server_ready redis-0 6379
+        The status should eq 1
+        The stdout should be blank
+        The stderr should include "redis-0:6379 (exit status $2)"
+        The stderr should not include "redis-cli"
+        The stderr should not include "$ping_reply"
+        The stderr should not include "$REDIS_DEFAULT_PASSWORD"
+      End
+    End
+
+    # Exercise the callers too. Builders return an authenticated command on
+    # stdout for execution, which must stay out of the caller's trace.
+    timeout() { shift; "$@"; }
+    redis-cli() {
+      [[ " $* " == *" -a $REDIS_DEFAULT_PASSWORD "* ]] || return 1
+      return "${cli_rc:-0}"
+    }
+
+    Context "commands logged to stdout"
+      Parameters
+        send_cluster_meet redis-0 6379 10.0.0.2 6379 16379
+        forget_cluster_node redis-0:6379 oldid
+      End
+
+      It "masks the password in $1 even with tracing enabled"
+        When run with_trace on "$@"
+        The status should eq 0
+        The stdout should include "-a ********"
+        The stdout should not include "$REDIS_DEFAULT_PASSWORD"
+        The stderr should not include "$REDIS_DEFAULT_PASSWORD"
+      End
+    End
+
+    Context "commands logged to stderr"
+      Parameters
+        fix_cluster_slots redis-0:6379 6379
+        scale_in_shard_rebalance_to_zero redis-0:6379 oldid
+        scale_in_shard_del_node redis-0:6379 oldid
+        secondary_member_leave_del_node redis-0:6379 oldid true
+        execute_acl_save 6379
+      End
+
+      It "masks the password through command construction and execution in $1"
+        When run with_trace on "$@"
+        The status should eq 0
+        The stdout should be blank
+        The stderr should include "-a ********"
+        The stderr should not include "$REDIS_DEFAULT_PASSWORD"
+      End
+
+      It "still returns failure when redis-cli fails in $1"
+        cli_rc=42
+        When run with_trace on "$@"
+        The status should eq 1
+        The stdout should be blank
+        The stderr should include "Failed to"
+        The stderr should not include "$REDIS_DEFAULT_PASSWORD"
+      End
     End
   End
 
