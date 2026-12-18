@@ -3,7 +3,7 @@
 # Declare variables to be passed into your templates.
 
 image:
-  registry:  docker.io
+  registry:  apecloud-registry-vpc.cn-zhangjiakou.cr.aliyuncs.com
   repository: mysql
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
@@ -25,8 +25,8 @@ image:
     repository: apecloud/wal-g-mysql
     tag: 3.0.0-ubuntu
   mydumper:
-    repository: mydumper/mydumper
-    tag: v0.21.3-2
+    repository: apecloud/mydumper
+    tag: v1.0.19-1
 
 ## MySQL Cluster parameters
 cluster:
