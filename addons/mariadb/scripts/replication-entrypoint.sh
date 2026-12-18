@@ -1,6 +1,7 @@
 #!/bin/bash
 # shellcheck disable=SC2034
 DATA_DIR="${MARIADB_DATADIR:-/var/lib/mysql}"
+PRIV_HARDENED_MARKER="${DATA_DIR}/.kb-priv-hardened"
 
 mkdir -p ${DATA_DIR}/{log,binlog,tmp}
 chown -R mysql:mysql ${DATA_DIR}
@@ -204,6 +205,22 @@ POD0_DCS_BOOTSTRAP_GRACE_UNTIL=0
 ROOT_LOCAL=(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -S "${SOCK}" -N -s)
 INTERNAL_LOCAL=(mariadb "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -S "${SOCK}" -N -s)
 LOCAL=("${ROOT_LOCAL[@]}")
+refuse_restart_after_prestop() {
+  mkdir -p ${DATA_DIR}/log 2>/dev/null || true
+  {
+    printf 'timestamp=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    printf 'pod_name=%s\n' "${POD_NAME:-unknown}"
+    printf 'decision=refuse-restart-after-prestop\n'
+    printf 'reason=prestop-fence-started marker exists in this container lifecycle\n'
+    printf '\n'
+  } >> ${DATA_DIR}/log/startup-fence.log 2>/dev/null || true
+  rm -f ${DATA_DIR}/.replication-ready
+  touch ${DATA_DIR}/.replication-pending
+  echo "preStop fence marker exists; refusing to restart mariadbd in terminating pod"
+  while true; do
+    sleep 3600
+  done
+}
 LIFECYCLE_MARKER="/tmp/.mariadb-startup-lifecycle"
 if [ ! -f "${LIFECYCLE_MARKER}" ]; then
   touch "${LIFECYCLE_MARKER}" 2>/dev/null || true
@@ -233,20 +250,7 @@ if [ ! -f "${LIFECYCLE_MARKER}" ]; then
     ${DATA_DIR}/.primary-read-write-ready \
     ${DATA_DIR}/.replication-ready
 elif [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-  mkdir -p ${DATA_DIR}/log 2>/dev/null || true
-  {
-    printf 'timestamp=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-    printf 'pod_name=%s\n' "${POD_NAME:-unknown}"
-    printf 'decision=refuse-restart-after-prestop\n'
-    printf 'reason=prestop-fence-started marker exists in this container lifecycle\n'
-    printf '\n'
-  } >> ${DATA_DIR}/log/startup-fence.log 2>/dev/null || true
-  rm -f ${DATA_DIR}/.replication-ready
-  touch ${DATA_DIR}/.replication-pending
-  echo "preStop fence marker exists; refusing to restart mariadbd in terminating pod"
-  while true; do
-    sleep 3600
-  done
+  refuse_restart_after_prestop
 fi
 HAS_EXISTING_DATA=false
 if [ -d "${DATA_DIR}/mysql" ] || \
@@ -1011,10 +1015,22 @@ wait_for_internal_local_admin() {
   local label="${1:-internal-local-admin-ready}"
   local sleep_seconds="${2:-2}"
   local log_every_seconds="${3:-30}"
+  local timeout_seconds="${4:-}"
   local start now elapsed next_log
   start="$(date +%s)"
   next_log=0
   while true; do
+    # Only the offline fallback supplies a deadline. Normal startup keeps retrying.
+    if [ -n "$timeout_seconds" ]; then
+      if ! kill -0 "$MARIADB_PID" 2>/dev/null; then
+        prestop_watchdog_log "internal-local-admin-wait label=${label} reason=mariadbd-exited"
+        return 1
+      fi
+      if ! [ "$(( $(date +%s) - start ))" -lt "$timeout_seconds" ]; then
+        prestop_watchdog_log "internal-local-admin-wait label=${label} reason=timeout"
+        return 1
+      fi
+    fi
     if ensure_internal_local_admin "${label}" && probe_internal_local_admin && internal_local_admin_has_required_privileges; then
       LOCAL=("${INTERNAL_LOCAL[@]}")
       now="$(date +%s)"
@@ -1562,6 +1578,10 @@ wait_for_mariadb_local() {
 start_mariadbd_process() {
   local bind_address="$1"
   local label="$2"
+  local network_arg="--bind-address=${bind_address}"
+  if [ "${bind_address}" = skip-networking ]; then
+    network_arg="--skip-networking"
+  fi
   prestop_watchdog_log "start-mariadbd label=${label} bind_address=${bind_address}"
   # alpha.86 v1 (Helen) — --defaults-extra-file must be the
   # FIRST mariadbd option (MariaDB requires --defaults-* args
@@ -1640,7 +1660,7 @@ start_mariadbd_process() {
     --read-only=ON \
     --thread-cache-size=100 \
     --rpl-semi-sync-master-wait-point=AFTER_SYNC \
-    --bind-address="${bind_address}" &
+    "${network_arg}" &
   MARIADB_PID=$!
   prestop_fence_watchdog &
   PRESTOP_WATCHDOG_PID=$!
@@ -1668,6 +1688,98 @@ stop_mariadbd_process() {
     kill -KILL ${pids} 2>/dev/null || true
   fi
   wait ${MARIADB_PID} 2>/dev/null || true
+}
+install_priv_hardening_initdb_hook() {
+  local dir="${KB_PRIV_HARDEN_INITDB_DIR:-/docker-entrypoint-initdb.d}"
+  local hook="${dir}/00-kb-priv-hardening.sh"
+  export KB_PRIV_HARDEN_REMOTE_GRANT_BODY="${CMPD_SECONDARY_FENCE_GRANT_BODY}" \
+    KB_PRIV_HARDEN_MARKER="${PRIV_HARDENED_MARKER}" KB_PRIV_HARDEN_SOCKET="${SOCK}"
+  # The image runs executable initdb hooks on the temporary socket-only server.
+  # Keep credentials in the environment until the hook runs.
+  mkdir -p "${dir}" || return 1
+  cat > "${hook}" <<'INITDB_EOF' || return 1
+#!/bin/bash
+set -eu
+case "${MARIADB_ROOT_HOST:-%}" in
+  localhost|127.0.0.1|::1)
+    touch "$KB_PRIV_HARDEN_MARKER"
+    exit 0
+    ;;
+esac
+host=$(printf '%s' "${MARIADB_ROOT_HOST:-%}" | sed -e 's/\\/\\\\/g' -e "s/'/''/g")
+mariadb -S "$KB_PRIV_HARDEN_SOCKET" -u root -p"$MARIADB_ROOT_PASSWORD" <<SQL
+SET SESSION sql_log_bin=0;
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'root'@'${host}';
+GRANT ${KB_PRIV_HARDEN_REMOTE_GRANT_BODY} ON *.* TO 'root'@'${host}';
+FLUSH PRIVILEGES;
+SET SESSION sql_log_bin=1;
+SQL
+touch "$KB_PRIV_HARDEN_MARKER"
+INITDB_EOF
+  chmod 0755 "${hook}"
+}
+remote_root_has_no_bypass_privileges() {
+  local root_host="${1-${MARIADB_ROOT_HOST:-%}}" user host grants global_grants
+  case "$root_host" in
+    localhost|127.0.0.1|::1) return 0 ;;
+  esac
+  user=$(sql_quote "$MARIADB_ROOT_USER") || return 1
+  host=$(sql_quote "$root_host") || return 1
+  grants=$("${INTERNAL_LOCAL[@]}" -e "SHOW GRANTS FOR '${user}'@'${host}';" 2>/dev/null) || return 1
+  global_grants=$(printf '%s\n' "$grants" | grep -F 'ON *.* TO') || return 1
+  [ -n "$global_grants" ] && ! grep -Eiq 'ALL PRIVILEGES|SUPER|READ_ONLY ADMIN' <<< "$global_grants"
+}
+harden_restored_remote_roots() {
+  local user configured rows row host
+  user=$(sql_quote "$MARIADB_ROOT_USER") || return 1
+  configured=$(sql_quote "${MARIADB_ROOT_HOST:-%}") || return 1
+  # The configured account is already fenced. A backup may also contain
+  # root@% or other remote hosts. Prefix each row to preserve an empty Host.
+  rows=$("${INTERNAL_LOCAL[@]}" --raw -e "SELECT CONCAT('@', Host) FROM mysql.user
+    WHERE User = '${user}' AND Host NOT IN ('localhost', '127.0.0.1', '::1', '${configured}');" 2>/dev/null) || return 1
+  [ -n "$rows" ] || return 0
+  while IFS= read -r row; do
+    [[ "$row" = @* ]] || return 1
+    host=$(sql_quote "${row#@}") || return 1
+    # Apply the LOCK grants without changing legacy credentials or unlocking accounts.
+    "${INTERNAL_LOCAL[@]}" -e "
+      SET SESSION sql_log_bin=0;
+      REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${user}'@'${host}';
+      GRANT ${CMPD_SECONDARY_FENCE_GRANT_BODY} ON *.* TO '${user}'@'${host}';
+      FLUSH PRIVILEGES;
+      SET SESSION sql_log_bin=1;
+    " >/dev/null 2>&1 || return 1
+    remote_root_has_no_bypass_privileges "${row#@}" || return 1
+  done <<< "$rows"
+}
+harden_existing_datadir_offline_once() {
+  local label=priv-hardening-fallback
+  [ -d "${DATA_DIR}/mysql" ] && [ ! -f "${PRIV_HARDENED_MARKER}" ] || return 0
+  prestop_watchdog_log "priv-hardening-fallback-begin"
+  if ! start_mariadbd_process "skip-networking" "${label}"; then
+    prestop_watchdog_log "priv-hardening-fallback-failed step=start"
+    exit 1
+  fi
+  if ! wait_for_mariadb_local; then
+    prestop_watchdog_log "priv-hardening-fallback-failed step=connect"
+    wait "${MARIADB_PID}"
+    exit $?
+  fi
+  if wait_for_internal_local_admin "${label}" 2 30 "${MARIADB_PRIV_HARDEN_ADMIN_TIMEOUT_SECONDS:-120}" &&
+     lock_remote_root_writes "${label}" && lock_local_root_writes "${label}" &&
+     remote_root_has_no_bypass_privileges && harden_restored_remote_roots &&
+     touch "${PRIV_HARDENED_MARKER}" && chown mysql:mysql "${PRIV_HARDENED_MARKER}"; then
+    stop_mariadbd_process "${label}"
+    prestop_watchdog_log "priv-hardening-fallback-complete"
+  else
+    rm -f "${PRIV_HARDENED_MARKER}"
+    prestop_watchdog_log "priv-hardening-fallback-failed step=harden"
+    stop_mariadbd_process "${label}"
+    exit 1
+  fi
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    refuse_restart_after_prestop
+  fi
 }
 expose_sql_listener_for_safe_role() {
   # alpha.64 v2 (Jack 10:32 HOLD blocker 1): Tier B required path.
@@ -2120,11 +2232,15 @@ if [ -r /scripts/reconcile-runtime-overrides.sh ]; then
   sh /scripts/reconcile-runtime-overrides.sh || true
 fi
 
+install_priv_hardening_initdb_hook || exit 1
+[ -d "${DATA_DIR}/mysql" ] || rm -f "${PRIV_HARDENED_MARKER}" || exit 1
+[ -z "${HA_STARTUP_GATE_FILE}" ] || rm -f "${HA_STARTUP_GATE_FILE}"
+harden_existing_datadir_offline_once
+
 # Start local-only until the pod has a safe role. During replacement
 # startup, read_only does not block privileged root writes in MariaDB,
 # so root write privileges are fenced until the pod is a confirmed
 # primary or a healthy replica.
-[ -z "${HA_STARTUP_GATE_FILE}" ] || rm -f "${HA_STARTUP_GATE_FILE}"
 start_mariadbd_process "127.0.0.1" "bootstrap-local-only"
 
 # Wait for MariaDB to accept connections

@@ -154,4 +154,361 @@ Describe "MariaDB replication startup and SQL listener"
       The path "$DATA_DIR/.replication-ready" should not be exist
     End
   End
+
+  Describe "first initialization"
+    prepare_hook() {
+      load_functions install_priv_hardening_initdb_hook sql_quote || return 1
+      eval "$(grep '^CMPD_SECONDARY_FENCE_GRANT_BODY=' "$ENTRYPOINT")"
+      KB_PRIV_HARDEN_INITDB_DIR="$DATA_DIR/initdb"
+      PRIV_HARDENED_MARKER="$DATA_DIR/.kb-priv-hardened"
+      SOCK="$DATA_DIR/test.sock"
+      hook="$KB_PRIV_HARDEN_INITDB_DIR/00-kb-priv-hardening.sh"
+      export MARIADB_ROOT_PASSWORD="test-initdb-password"
+      cat > "$DATA_DIR/mariadb" <<'EOF'
+#!/bin/sh
+[ "$1" = -S ] && [ "$2" = "$KB_PRIV_HARDEN_SOCKET" ] && [ "$3" = -u ] &&
+  [ "$4" = root ] && [ "$5" = "-p$MARIADB_ROOT_PASSWORD" ] || exit 2
+[ ! -e "$KB_PRIV_HARDEN_MARKER" ] || exit 3
+cat > "$KB_PRIV_HARDEN_MARKER.sql"
+exit "${SQL_RC:-0}"
+EOF
+      chmod +x "$DATA_DIR/mariadb"
+      install_priv_hardening_initdb_hook
+    }
+    BeforeEach "prepare_hook"
+
+    check_hook() {
+      local host="a'b\\%" escaped sql="$PRIV_HARDENED_MARKER.sql"
+      [ -x "$hook" ] && [ "$KB_PRIV_HARDEN_SOCKET" = "$SOCK" ] || return 1
+      if grep -qF "$MARIADB_ROOT_PASSWORD" "$hook"; then return 1; fi
+      bash -n "$hook" || return 1
+      PATH="$DATA_DIR:$PATH" MARIADB_ROOT_HOST="$host" "$hook" || return 1
+      escaped=$(sql_quote "$host")
+      grep -qF "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'root'@'$escaped';" "$sql" &&
+        grep -qF "GRANT $CMPD_SECONDARY_FENCE_GRANT_BODY ON *.* TO 'root'@'$escaped';" "$sql" &&
+        awk '
+          /SET SESSION sql_log_bin=0;/ { off = NR }
+          /REVOKE ALL/ { revoke = NR }
+          /GRANT .* ON/ { grant = NR }
+          /FLUSH PRIVILEGES;/ { flush = NR }
+          /SET SESSION sql_log_bin=1;/ { on = NR }
+          END { exit !(off && off < revoke && revoke < grant && grant < flush && flush < on) }
+        ' "$sql"
+    }
+
+    It "runs the socket-only grant change before marking the datadir, with no embedded password"
+      When call check_hook
+      The status should be success
+      The file "$PRIV_HARDENED_MARKER" should be exist
+    End
+
+    fail_hook_sql() { PATH="$DATA_DIR:$PATH" MARIADB_ROOT_HOST=% SQL_RC=4 "$hook"; }
+    It "does not mark a failed SQL grant"
+      When call fail_hook_sql
+      The status should equal 4
+      The path "$PRIV_HARDENED_MARKER" should not be exist
+    End
+
+    check_local_hosts() {
+      local host
+      for host in localhost 127.0.0.1 ::1; do
+        PATH="$DATA_DIR:$PATH" MARIADB_ROOT_HOST="$host" "$hook" || return 1
+        [ -f "$PRIV_HARDENED_MARKER" ] && [ ! -e "$PRIV_HARDENED_MARKER.sql" ] || return 1
+        rm "$PRIV_HARDENED_MARKER"
+      done
+    }
+    It "marks local-only root hosts without running SQL"
+      When call check_local_hosts
+      The status should be success
+    End
+  End
+
+  Describe "grant verification"
+    grant_query() {
+      [ "$1" = -e ] && [ "$2" = "SHOW GRANTS FOR 'root'@'%';" ] || return 2
+      printf '%s\n' "$GRANTS"
+      return "${QUERY_RC:-0}"
+    }
+
+    check_grants() {
+      load_functions remote_root_has_no_bypass_privileges sql_quote || return 1
+      local INTERNAL_LOCAL=(grant_query) MARIADB_ROOT_USER=root MARIADB_ROOT_HOST=% grant
+      local db_grant='GRANT ALL PRIVILEGES ON `super_db`.* TO root@%'
+      GRANTS="GRANT SELECT ON *.* TO root@%
+$db_grant" remote_root_has_no_bypass_privileges || return 1
+      for grant in 'ALL PRIVILEGES' SUPER 'READ_ONLY ADMIN'; do
+        GRANTS="GRANT $grant ON *.* TO root@%" remote_root_has_no_bypass_privileges && return 1
+      done
+      GRANTS="$db_grant" remote_root_has_no_bypass_privileges && return 1
+      GRANTS="" remote_root_has_no_bypass_privileges && return 1
+      QUERY_RC=1 GRANTS="GRANT SELECT ON *.* TO root@%" remote_root_has_no_bypass_privileges && return 1
+      MARIADB_ROOT_HOST=localhost QUERY_RC=1 remote_root_has_no_bypass_privileges
+    }
+    It "rejects missing or unsafe global grants and ignores database-level grants"
+      When call check_grants
+      The status should be success
+    End
+  End
+
+  Describe "offline hardening of existing datadirs"
+    prepare_fallback() {
+      PRIV_HARDENED_MARKER="$DATA_DIR/.kb-priv-hardened"
+      load_functions harden_existing_datadir_offline_once refuse_restart_after_prestop
+    }
+    BeforeEach "prepare_fallback"
+    start_mariadbd_process() { echo "start $*" >> "$DATA_DIR/events"; }
+    wait_for_mariadb_local() { [ "$FAIL" != connect ]; }
+    wait() { return 7; }
+    wait_for_internal_local_admin() { echo "admin $1" >> "$DATA_DIR/events"; }
+    lock_remote_root_writes() { [ "$FAIL" != remote ]; }
+    lock_local_root_writes() { [ "$FAIL" != local ]; }
+    remote_root_has_no_bypass_privileges() { [ "$FAIL" != grants ]; }
+    harden_restored_remote_roots() { :; }
+    chown() { [ "$*" = "mysql:mysql $PRIV_HARDENED_MARKER" ] && [ "$FAIL" != chown ]; }
+    stop_mariadbd_process() {
+      echo "stop $1" >> "$DATA_DIR/events"
+      if [ "$FAIL" = prestop ]; then touch "$DATA_DIR/.prestop-fence-started"; fi
+    }
+    sleep() { [ "$1" = 3600 ] && exit 8; exit 9; }
+
+    skip_fallback() {
+      harden_existing_datadir_offline_once || return 1
+      mkdir "$DATA_DIR/mysql"
+      touch "$PRIV_HARDENED_MARKER"
+      harden_existing_datadir_offline_once
+    }
+    It "skips an empty datadir and an already hardened one"
+      When call skip_fallback
+      The status should be success
+      The path "$DATA_DIR/events" should not be exist
+    End
+
+    harden_twice() {
+      mkdir "$DATA_DIR/mysql"
+      harden_existing_datadir_offline_once || return 1
+      harden_existing_datadir_offline_once
+    }
+    It "uses one offline start, marks the datadir and stops once"
+      When call harden_twice
+      The status should be success
+      The file "$PRIV_HARDENED_MARKER" should be exist
+      The contents of file "$DATA_DIR/events" should equal "start skip-networking priv-hardening-fallback
+admin priv-hardening-fallback
+stop priv-hardening-fallback"
+      The contents of file "$DATA_DIR/watchdog.log" should include "priv-hardening-fallback-complete"
+    End
+
+    failed_fallback() {
+      local FAIL="$1"
+      mkdir "$DATA_DIR/mysql"
+      harden_existing_datadir_offline_once
+      echo "unexpected network start"
+    }
+    Context "when hardening fails"
+      Parameters
+        remote
+        local
+        grants
+        chown
+      End
+      It "stops before exposing an unverified datadir on $1 failure"
+        When run failed_fallback "$1"
+        The status should equal 1
+        The output should be blank
+        The path "$PRIV_HARDENED_MARKER" should not be exist
+        The contents of file "$DATA_DIR/events" should include "stop priv-hardening-fallback"
+        The contents of file "$DATA_DIR/watchdog.log" should include "priv-hardening-fallback-failed"
+      End
+    End
+
+    It "propagates the process status if the offline socket never becomes ready"
+      When run failed_fallback connect
+      The status should equal 7
+      The output should be blank
+      The path "$PRIV_HARDENED_MARKER" should not be exist
+    End
+
+    It "refuses the network start if preStop intervenes during the offline start"
+      When run failed_fallback prestop
+      The status should equal 8
+      The output should include "refusing to restart"
+      The path "$DATA_DIR/.replication-pending" should be exist
+      The contents of file "$DATA_DIR/log/startup-fence.log" should include "refuse-restart-after-prestop"
+    End
+
+    Context "when a restored backup has additional remote root accounts"
+      restored_sql() {
+        local sql="${!#}" host
+        case "$sql" in
+          *"FROM mysql.user"*)
+            [ "$FAIL" != inventory ] || return 1
+            [[ "$sql" = *"User = 'root'"* && "$sql" = *"'localhost', '127.0.0.1', '::1'"* ]] || return 2
+            printf '@%%\n@192.168.%%\n' ;;
+          *"REVOKE ALL PRIVILEGES"*)
+            for host in % 10.% 192.168.%; do
+              [[ "$sql" = *"FROM 'root'@'$host';"* ]] || continue
+              [ "$FAIL" != revoke ] || return 1
+              [[ "$sql" = *"SET SESSION sql_log_bin=0;"*"REVOKE ALL PRIVILEGES, GRANT OPTION"*"GRANT $CMPD_SECONDARY_FENCE_GRANT_BODY ON *.* TO 'root'@'$host';"*"FLUSH PRIVILEGES;"*"SET SESSION sql_log_bin=1;"* ]] || return 2
+              touch "$DATA_DIR/locked-$host"
+              return 0
+            done
+            return 2 ;;
+          "SHOW GRANTS FOR "*)
+            for host in % 10.% 192.168.%; do
+              [ "$sql" = "SHOW GRANTS FOR 'root'@'$host';" ] || continue
+              touch "$DATA_DIR/checked-$host"
+              if [ ! -f "$DATA_DIR/locked-$host" ] || { [ "$FAIL" = leftover ] && [ "$host" = % ]; }; then
+                echo "GRANT ALL PRIVILEGES ON *.* TO 'root'@'$host'"
+              else
+                echo "GRANT SELECT ON *.* TO 'root'@'$host'"
+              fi
+              return 0
+            done
+            return 2 ;;
+          *) return 2 ;;
+        esac
+      }
+      restore_with_host() {
+        local MARIADB_ROOT_USER=root MARIADB_ROOT_HOST="$1" FAIL="$2"
+        local INTERNAL_LOCAL=(restored_sql)
+        eval "$(grep '^CMPD_SECONDARY_FENCE_GRANT_BODY=' "$ENTRYPOINT")"
+        load_functions sql_quote lock_remote_root_writes set_remote_root_account_state \
+          remote_root_has_no_bypass_privileges harden_restored_remote_roots || return 2
+        grant_optional_remote_root_privileges() { :; }
+        mkdir "$DATA_DIR/mysql"
+        harden_existing_datadir_offline_once
+      }
+      Context "when locking and verification succeed"
+        Parameters
+          localhost
+          10.%
+        End
+        It "locks and verifies the old wildcard and subnet accounts with rootHost=$1"
+          When run restore_with_host "$1"
+          The status should be success
+          The path "$DATA_DIR/locked-%" should be exist
+          The path "$DATA_DIR/checked-%" should be exist
+          The path "$DATA_DIR/locked-192.168.%" should be exist
+          The path "$DATA_DIR/checked-192.168.%" should be exist
+          The file "$PRIV_HARDENED_MARKER" should be exist
+        End
+      End
+      It "also verifies the configured remote account"
+        When run restore_with_host 10.%
+        The status should be success
+        The path "$DATA_DIR/locked-10.%" should be exist
+        The path "$DATA_DIR/checked-10.%" should be exist
+      End
+      Context "when an account cannot be hardened"
+        Parameters
+          inventory
+          revoke
+          leftover
+        End
+        It "stops without a marker on $1 failure"
+          When run restore_with_host localhost "$1"
+          The status should equal 1
+          The path "$PRIV_HARDENED_MARKER" should not be exist
+          The contents of file "$DATA_DIR/events" should include "stop priv-hardening-fallback"
+        End
+      End
+    End
+
+    Context "when the offline admin cannot become ready"
+      run_admin_wait() {
+        local MARIADB_PID=1234 MARIADB_PRIV_HARDEN_ADMIN_TIMEOUT_SECONDS=4 clock_now=100
+        local dead_after="$1"
+        load_functions wait_for_internal_local_admin || return 2
+        date() { echo "$clock_now"; }
+        kill() { [ "$*" = "-0 1234" ] && [ "$clock_now" -lt "$dead_after" ]; }
+        ensure_internal_local_admin() { echo "probe $clock_now" >> "$DATA_DIR/events"; return 1; }
+        mark_replication_pending() { :; }
+        set_fail_closed_read_only() { :; }
+        sleep() {
+          clock_now=$((clock_now + $1))
+          [ "$clock_now" -le 106 ] || exit 9
+        }
+        mkdir "$DATA_DIR/mysql"
+        harden_existing_datadir_offline_once
+        echo "unexpected network start"
+      }
+      It "bounds retries on a live process and fails closed when the deadline expires"
+        When run run_admin_wait 200
+        The status should equal 1
+        The output should be blank
+        The contents of file "$DATA_DIR/events" should equal "start skip-networking priv-hardening-fallback
+probe 100
+probe 102
+stop priv-hardening-fallback"
+        The contents of file "$DATA_DIR/watchdog.log" should include "reason=timeout"
+        The path "$PRIV_HARDENED_MARKER" should not be exist
+      End
+      It "detects mariadbd exiting between attempts before the deadline"
+        When run run_admin_wait 102
+        The status should equal 1
+        The output should be blank
+        The contents of file "$DATA_DIR/events" should equal "start skip-networking priv-hardening-fallback
+probe 100
+stop priv-hardening-fallback"
+        The contents of file "$DATA_DIR/watchdog.log" should include "reason=mariadbd-exited"
+        The path "$PRIV_HARDENED_MARKER" should not be exist
+      End
+    End
+
+    normal_admin_wait() {
+      local MARIADB_PRIV_HARDEN_ADMIN_TIMEOUT_SECONDS=1 clock_now=100
+      load_functions wait_for_internal_local_admin || return 2
+      date() { echo "$clock_now"; }
+      kill() { return 1; }
+      sleep() { clock_now=$((clock_now + $1)); [ "$clock_now" -le 102 ] || exit 9; }
+      ensure_internal_local_admin() { [ "$clock_now" -eq 102 ]; }
+      probe_internal_local_admin() { :; }
+      internal_local_admin_has_required_privileges() { :; }
+      mark_replication_pending() { :; }
+      set_fail_closed_read_only() { :; }
+      wait_for_internal_local_admin startup-before-role-decision
+    }
+    It "keeps normal startup independent of the offline process check and deadline"
+      When run normal_admin_wait
+      The status should be success
+      The contents of file "$DATA_DIR/watchdog.log" should include "internal-local-admin-ready label=startup-before-role-decision elapsed=2s"
+    End
+  End
+
+  check_launch_flags() {
+    local SERVICE_ID=1 POD_NAME=test
+    load_functions start_mariadbd_process || return 1
+    docker-entrypoint.sh() { printf '%s\n' "$@" > "$DATA_DIR/argv"; }
+    prestop_fence_watchdog() { :; }
+    start_mariadbd_process "$1" test
+    wait "$MARIADB_PID" && wait "$PRESTOP_WATCHDOG_PID" || return 1
+    awk -v flag="$2" -v loader="--defaults-extra-file=$DATA_DIR/runtime-overrides.cnf" '
+      NR == 1 && $0 == "mariadbd" { cmd = 1 }
+      NR == 2 && $0 == loader { first = 1 }
+      /^--skip-networking|^--bind-address=/ { net++ }
+      /^--read-only=ON$/ { ro = 1 }
+      /^--skip-slave-start=ON$/ { skip = 1 }
+      END { exit !(cmd && first && ro && skip && net == 1 && $0 == flag) }
+    ' "$DATA_DIR/argv"
+  }
+  It "runs the fallback with only a socket and honors the defaults file first"
+    When call check_launch_flags skip-networking --skip-networking
+    The status should be success
+  End
+  It "keeps the explicit bind address for network starts"
+    When call check_launch_flags 0.0.0.0 --bind-address=0.0.0.0
+    The status should be success
+  End
+
+  restore_resets_marker() {
+    awk '
+      /mariadb-backup --copy-back/ { copy = NR }
+      index($0, "&& rm -f ${DATA_DIR}/.kb-priv-hardened") { clear = NR }
+      END { exit !(copy && clear == copy + 1) }
+    ' "$CHART/templates/actionset.yaml"
+  }
+  It "invalidates the PVC marker immediately after backup copy-back"
+    When call restore_resets_marker
+    The status should be success
+  End
 End

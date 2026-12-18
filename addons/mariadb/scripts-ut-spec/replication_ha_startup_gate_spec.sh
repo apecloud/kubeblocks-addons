@@ -34,12 +34,12 @@ Describe "MariaDB replication HA startup gate"
     awk '
       /^HA_STARTUP_GATE_FILE=/ && index($0, "${KB_MARIADB_HA_STARTUP_GATE_FILE:-}") { env = NR }
       index($0, "rm -f \"${HA_STARTUP_GATE_FILE}\"") { reset = NR }
-      /^start_mariadbd_process "127.0.0.1" "bootstrap-local-only"/ { start = NR; exit }
-      END { exit !(env && env < reset && reset < start) }
+      /^harden_existing_datadir_offline_once$/ { fallback = NR; exit }
+      END { exit !(env && env < reset && reset < fallback) }
     ' "$ENTRYPOINT"
   }
 
-  It "clears the gate before the first local-only bootstrap"
+  It "clears the gate before offline privilege hardening can start mariadbd"
     When call reset_before_bootstrap
     The status should be success
   End
