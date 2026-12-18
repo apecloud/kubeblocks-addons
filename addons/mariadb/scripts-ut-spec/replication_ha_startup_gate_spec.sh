@@ -106,6 +106,27 @@ Describe "MariaDB replication HA startup gate"
     The status should equal 1
   End
 
+  pod0_grace_order() {
+    awk '
+      /^POD0_DCS_BOOTSTRAP_GRACE_UNTIL=0$/ { init = NR; next }
+      /if expose_sql_listener_for_primary_role "default-pod0-primary"; then/ { publish = NR }
+      publish && /^    mark_replication_ready$/ { ready = NR }
+      /^[[:space:]]*POD0_DCS_BOOTSTRAP_GRACE_UNTIL=/ {
+        assignments++
+        if (index($0, "$(( $(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS ))")) deadline = NR
+      }
+      publish && !failure && /^  else$/ { failure = NR }
+      /^wait_for_mariadbd_with_role_reconcile$/ { runtime = NR }
+      END { exit !(init && init < publish && publish < ready && ready < deadline &&
+                   deadline < failure && failure < runtime && assignments == 1) }
+    ' "$ENTRYPOINT"
+  }
+
+  It "starts the grace period only after publishing the default pod-0 primary"
+    When call pod0_grace_order
+    The status should be success
+  End
+
   Describe "entrypoint functions"
     setup() {
       DATA_DIR=$(mktemp -d)
@@ -175,6 +196,80 @@ EOF
       The status should be success
       The file "$HA_STARTUP_GATE_FILE" should be exist
       The output should equal "ha-startup-gate-open reason=local-health-check-schema-present"
+    End
+
+    setup_dcs_probe() {
+      eval "$(entrypoint_function syncer_dcs_leader_configmap_absent)"
+      SYNCERCTL_BIN="$DATA_DIR/syncerctl"
+      cat > "$SYNCERCTL_BIN" <<'EOF'
+#!/bin/sh
+[ "$1" = dcs-leader-status ] || exit 2
+: > "$0.called"
+if [ "$STDERR_ONLY" = 1 ]; then exec >&2; fi
+echo "${DCS_MESSAGE:-Leader configmap is not found.}"
+exit "${DCS_RC:-1}"
+EOF
+      chmod +x "$SYNCERCTL_BIN"
+    }
+
+    check_dcs_probe() {
+      setup_dcs_probe
+      expect_rc 0 syncer_dcs_leader_configmap_absent &&
+        DCS_MESSAGE="Leader configmap exists but leader is empty." expect_rc 1 syncer_dcs_leader_configmap_absent &&
+        DCS_RC=0 expect_rc 1 syncer_dcs_leader_configmap_absent &&
+        DCS_RC=2 expect_rc 1 syncer_dcs_leader_configmap_absent &&
+        DCS_RC=124 expect_rc 1 syncer_dcs_leader_configmap_absent &&
+        SYNCERCTL_BIN="$DATA_DIR/missing" expect_rc 1 syncer_dcs_leader_configmap_absent &&
+        ( set -e; STDERR_ONLY=1 syncer_dcs_leader_configmap_absent )
+    }
+
+    It "requires rc=1 and an explicit missing ConfigMap on stdout or stderr"
+      When call check_dcs_probe
+      The status should be success
+    End
+
+    expect_replica_lock() {
+      locked=no
+      expect_rc 1 reconcile_sql_listener_for_syncer_secondary_once && [ "$locked" = yes ]
+    }
+
+    check_pod0_grace() {
+      setup_dcs_probe
+      eval "$(entrypoint_function pod0_dcs_bootstrap_grace_active)"
+      eval "$(entrypoint_function reconcile_sql_listener_for_syncer_secondary_once)"
+      query_local_syncer_role() { echo secondary; }
+      local_primary_role_published() { [ "${PUBLISHED:-yes}" = yes ]; }
+      date() { echo 100; }
+      # Stop at the lock and verify the existing failure path still propagates its rc.
+      set_replica_read_only() { locked=yes; return 1; }
+      mark_replication_pending() { :; }
+
+      POD_INDEX=0
+      POD0_DCS_BOOTSTRAP_GRACE_UNTIL=101
+      locked=no
+      expect_rc 0 reconcile_sql_listener_for_syncer_secondary_once || return 1
+      [ "$locked" = no ] && [ -f "$SYNCERCTL_BIN.called" ] || return 1
+
+      rm -f "$SYNCERCTL_BIN.called"
+      POD0_DCS_BOOTSTRAP_GRACE_UNTIL=100 expect_replica_lock || return 1
+      POD0_DCS_BOOTSTRAP_GRACE_UNTIL=99 expect_replica_lock || return 1
+      POD_INDEX=1 expect_replica_lock || return 1
+      PUBLISHED=no expect_replica_lock || return 1
+      touch "$DATA_DIR/master.info"
+      expect_replica_lock || return 1
+      rm -f "$DATA_DIR/master.info"
+      [ ! -f "$SYNCERCTL_BIN.called" ] || return 1
+
+      DCS_RC=0 DCS_MESSAGE="Leader is pod-0" expect_replica_lock &&
+        DCS_MESSAGE="Leader configmap exists but leader is empty." expect_replica_lock &&
+        DCS_RC=2 expect_replica_lock
+    }
+
+    It "defers the secondary lock only for a newly published pod-0 with no leader ConfigMap"
+      When call check_pod0_grace
+      The status should be success
+      The output should equal "runtime-secondary-listener-reconcile-defer reason=fresh-pod0-dcs-bootstrap-grace"
+      The contents of file "$DATA_DIR/watchdog.log" should include "runtime-secondary-listener-reconcile-defer reason=fresh-pod0-dcs-bootstrap-grace"
     End
   End
 End

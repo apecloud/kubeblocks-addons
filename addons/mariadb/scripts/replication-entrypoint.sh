@@ -192,6 +192,8 @@ HA_STARTUP_GATE_FILE="${KB_MARIADB_HA_STARTUP_GATE_FILE:-}"
 # later pod accepts a local syncer primary role.
 SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS="${MARIADB_SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS:-45}"
 SYNCER_PRIMARY_BOOTSTRAP_GRACE_UNTIL="$(($(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS))"
+# Pod-0's own window starts only when its default primary role is published.
+POD0_DCS_BOOTSTRAP_GRACE_UNTIL=0
 # alpha.80 v1 (Helen): the alpha.76 `switchover_fence_active_is_fresh`
 # function + `SWITCHOVER_FENCE_MARKER_MAX_AGE_SECONDS` env are
 # removed. alpha.79 v1 minimalist deleted the marker writer in
@@ -1821,6 +1823,22 @@ local_primary_role_published() {
   [ -f "${DATA_DIR}/.sql-listener-ready" ] && \
   mariadbd_listen_on_all_interfaces
 }
+syncer_dcs_leader_configmap_absent() {
+  local out rc=0
+  out=$(timeout 3 "${SYNCERCTL_BIN:-/tools/syncerctl}" dcs-leader-status 2>&1) || rc=$?
+  # An existing ConfigMap with an empty leader also returns 1.
+  [ "${rc}" -eq 1 ] && case "${out}" in
+    *" is not found."*) return 0 ;;
+  esac
+  return 1
+}
+pod0_dcs_bootstrap_grace_active() {
+  [ "${POD_INDEX}" = 0 ] || return 1
+  [ ! -f "${DATA_DIR}/master.info" ] || return 1
+  local_primary_role_published || return 1
+  [ "$(date +%s)" -lt "${POD0_DCS_BOOTSTRAP_GRACE_UNTIL:-0}" ] || return 1
+  syncer_dcs_leader_configmap_absent
+}
 local_user_table_count() {
   "${LOCAL[@]}" -e "
     SELECT COUNT(*)
@@ -1998,6 +2016,14 @@ reconcile_sql_listener_for_syncer_secondary_once() {
   [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 0
   role="$(query_local_syncer_role || true)"
   [ "${role}" = "secondary" ] || return 0
+  # Before the first lease, getrole reports secondary even on pod-0.
+  # InitializeDCS needs to observe it writable to create the leader ConfigMap.
+  if pod0_dcs_bootstrap_grace_active; then
+    local message="runtime-secondary-listener-reconcile-defer reason=fresh-pod0-dcs-bootstrap-grace"
+    echo "${message}"
+    prestop_watchdog_log "${message}"
+    return 0
+  fi
   set_replica_read_only "runtime-secondary-reconcile"
   slave_rejoin_rc=$?
   if [ "${slave_rejoin_rc}" -eq 2 ]; then
@@ -2400,6 +2426,7 @@ else
   # secondary only after replica health is real.
   if expose_sql_listener_for_primary_role "default-pod0-primary"; then
     mark_replication_ready
+    POD0_DCS_BOOTSTRAP_GRACE_UNTIL=$(( $(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS ))
     echo "Starting as primary by default (index=0)"
   else
     mark_replication_pending
