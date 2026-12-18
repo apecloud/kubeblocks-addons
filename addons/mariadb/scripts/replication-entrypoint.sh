@@ -186,6 +186,7 @@ CMPD_SECONDARY_FENCE_GRANT_BODY_LOCAL="${CMPD_SECONDARY_FENCE_GRANT_BODY}, BINLO
 # inline quoted list at callsites:
 #   for privilege in "BINLOG MONITOR" "SLAVE MONITOR"; do ...; done
 CMPD_OPTIONAL_MONITOR_PRIVS="BINLOG MONITOR SLAVE MONITOR"
+HA_STARTUP_GATE_FILE="${KB_MARIADB_HA_STARTUP_GATE_FILE:-}"
 # Fresh bootstrap keeps pod-0 as the deterministic first primary.
 # Give its roleProbe/Endpoint publish path a bounded window before a
 # later pod accepts a local syncer primary role.
@@ -573,6 +574,37 @@ prestop_watchdog_log() {
   mkdir -p ${DATA_DIR}/log 2>/dev/null || true
   printf '%s prestop-watchdog %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$*" \
     >> ${DATA_DIR}/log/prestop-watchdog.log 2>/dev/null || true
+}
+open_ha_startup_gate() {
+  if [ -z "${HA_STARTUP_GATE_FILE}" ] || [ -f "${HA_STARTUP_GATE_FILE}" ]; then
+    return 0
+  fi
+  local message="ha-startup-gate-open reason=$1"
+  touch "${HA_STARTUP_GATE_FILE}" || return 1
+  echo "${message}"
+  prestop_watchdog_log "${message}"
+}
+local_health_check_schema_present() {
+  local count
+  count=$(timeout 3 "${INTERNAL_LOCAL[@]}" -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='kubeblocks' AND TABLE_NAME='kb_health_check';" 2>/dev/null) || return 1
+  [ "${count//[[:space:]]/}" = "1" ]
+}
+ha_startup_gate_watch_once() {
+  # Follow can advance the heartbeat GTID past the DDL on a fresh replica.
+  local_health_check_schema_present || return 1
+  open_ha_startup_gate local-health-check-schema-present
+}
+start_ha_startup_gate_watcher() {
+  [ -n "${HA_STARTUP_GATE_FILE}" ] || return 0
+  (
+    i=0
+    while [ ! -f "${HA_STARTUP_GATE_FILE}" ] && kill -0 $$ 2>/dev/null; do
+      ha_startup_gate_watch_once && break
+      i=$((i + 1))
+      [ $((i % 30)) -eq 0 ] && echo "ha-startup-gate waiting: local kubeblocks.kb_health_check absent"
+      sleep 1
+    done
+  ) &
 }
 sql_quote() {
   # Escape backslashes first, then single quotes. MariaDB's default sql_mode
@@ -1726,6 +1758,8 @@ expose_sql_listener_for_primary_role() {
     mark_replication_pending
     return 1
   fi
+  # The primary needs syncer Promote to create the heartbeat table.
+  open_ha_startup_gate "primary-path-${label}"
   # alpha.107 (Doc B Rule 6): gate reconciled-existing fast path on
   # direct mariadbd bind verify. Without this, a stale
   # `.sql-listener-ready` marker (reaper bug, PVC residue, etc.)
@@ -2041,6 +2075,7 @@ fi
 # startup, read_only does not block privileged root writes in MariaDB,
 # so root write privileges are fenced until the pod is a confirmed
 # primary or a healthy replica.
+[ -z "${HA_STARTUP_GATE_FILE}" ] || rm -f "${HA_STARTUP_GATE_FILE}"
 start_mariadbd_process "127.0.0.1" "bootstrap-local-only"
 
 # Wait for MariaDB to accept connections
@@ -2067,6 +2102,10 @@ PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASS
 # Check for existing slave config.
 # Use tabular SHOW SLAVE STATUS (not \G) because -N suppresses field names in \G format.
 SLAVE_STATUS=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)
+
+# A restarting node may already have the table. Finish the startup locks and
+# role probes first so a promotion cannot race the wait-primary entry lock.
+start_ha_startup_gate_watcher
 
 if [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; then
   # Primary service routes to us — we are the current primary.

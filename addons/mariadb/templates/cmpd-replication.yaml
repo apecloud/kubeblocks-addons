@@ -313,6 +313,9 @@ spec:
             value: "$(MARIADB_ROOT_PASSWORD)"
           - name: KB_SERVICE_CHARACTER_TYPE
             value: mariadb
+          # Keep the syncer/entrypoint handshake file inside the container, off the PVC.
+          - name: KB_MARIADB_HA_STARTUP_GATE_FILE
+            value: "/tmp/.syncer-ha-ready"
           - name: CLUSTER_DOMAIN
             value: {{ .Values.clusterDomain | quote }}
           - name: MARIADB_ROOT_HOST
