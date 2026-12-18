@@ -15,22 +15,17 @@ switchover_with_candidate() {
   current_endpoint=$(get_endpoint_adapt_lb "$PEER_ENDPOINT" "$current_pod_name" "$KB_SWITCHOVER_CURRENT_FQDN")
   candidate_endpoint=$(get_endpoint_adapt_lb "$PEER_ENDPOINT" "$candidate_pod_name" "$KB_SWITCHOVER_CANDIDATE_FQDN")
 
-  local current_is_leader=false candidate_is_leader=false
-  is_leader "$current_endpoint:2379" && current_is_leader=true
-  is_leader "$candidate_endpoint:2379" && candidate_is_leader=true
-
-  if [[ "$current_is_leader" == "false" ]]; then
-    if [[ "$candidate_is_leader" == "true" ]]; then
-      log "Leader has already changed to candidate, no switchover needed"
-      return 0
-    fi
-    error_exit "Current ($current_pod_name) is not leader and candidate ($candidate_pod_name) is not leader either"
+  if ! is_leader "$current_endpoint:2379"; then
+    is_leader "$candidate_endpoint:2379" ||
+      error_exit "Current ($current_pod_name) is not leader and candidate ($candidate_pod_name) is not leader either"
+    log "Leader has already changed to candidate, no switchover needed"
+    return 0
   fi
 
   candidate_id=$(get_member_id_hex "$candidate_endpoint:2379")
   exec_etcdctl "$current_endpoint:2379" move-leader "$candidate_id"
 
-  ! is_leader "$candidate_endpoint:2379" && error_exit "Candidate is not leader after move-leader"
+  is_leader "$candidate_endpoint:2379" || error_exit "Candidate is not leader after move-leader"
   log "Switchover to candidate $KB_SWITCHOVER_CANDIDATE_FQDN completed successfully"
 }
 
@@ -54,9 +49,8 @@ switchover_without_candidate() {
 }
 
 switchover() {
-  local current_pod_name="${KB_SWITCHOVER_CURRENT_FQDN%%.*}"
-  if [[ "$HOSTNAME" != "$current_pod_name" ]]; then
-    log "This pod ($HOSTNAME) is not the switchover current ($current_pod_name). Skipping."
+  if [[ "$KB_SWITCHOVER_ROLE" != "leader" ]]; then
+    log "Switchover not triggered for leader (role: ${KB_SWITCHOVER_ROLE:-unknown}). Skipping."
     exit 0
   fi
 

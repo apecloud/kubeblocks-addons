@@ -112,14 +112,22 @@ parse_endpoint_field() {
   echo "$field_value"
 }
 
+# Returns 0 if leader, 1 if not. Exits the script when the status is unknown, so
+# callers inside if/&&/! (where set -e is off) cannot mistake a failure for leadership.
+# Do not call it inside $(...): exit would only leave the subshell.
 is_leader() {
   local contact_point="$1"
-  local member_id leader_id
+  local status ids
 
-  member_id=$(parse_endpoint_field "$contact_point" "MemberID")
-  leader_id=$(parse_endpoint_field "$contact_point" "Leader")
+  status=$(exec_etcdctl "$contact_point" endpoint status -w fields) ||
+    error_exit "Failed to get endpoint status from $contact_point"
+  ids=$(echo "$status" | awk -F': ' '
+    $1 ~ /"MemberID"/ { gsub(/[^0-9]/, "", $2); member = $2 }
+    $1 ~ /"Leader"/ { gsub(/[^0-9]/, "", $2); leader = $2 }
+    END { if (member != "" && leader != "") print member, leader }')
+  [ -n "$ids" ] || error_exit "Failed to extract MemberID/Leader from $contact_point"
 
-  [ "$member_id" = "$leader_id" ]
+  [ "${ids% *}" = "${ids#* }" ]
 }
 
 get_member_and_leader_id() {
@@ -138,6 +146,6 @@ get_member_id() {
 
 get_member_id_hex() {
   local endpoint="$1"
-  member_id=$(parse_endpoint_field "$endpoint" "MemberID")
+  member_id=$(parse_endpoint_field "$endpoint" "MemberID") || return 1
   printf "%x" "$member_id"
 }
