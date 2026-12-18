@@ -19,6 +19,7 @@ acquire_lock() {
 }
 
 # RabbitMQ 3.8 uses ANSI-bold headings. Blank lines do not delimit sections.
+# Require the next heading because EOF can hide a node even on CLI success.
 cluster_status_section_nodes() {
     LC_ALL=C awk -v title="$1" '
         {
@@ -28,9 +29,9 @@ cluster_status_section_nodes() {
         }
         !found { if ($0 == title) found = 1; next }
         /^$/ { next }
-        !/^rabbit@/ { exit }
+        !/^rabbit@/ { complete = 1; exit }
         /^rabbit@[^[:space:]:]+$/ { print }
-        END { if (!found) exit 1 }
+        END { if (!complete) exit 1 }
     '
 }
 

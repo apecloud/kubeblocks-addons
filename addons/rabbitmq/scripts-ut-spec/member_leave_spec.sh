@@ -16,7 +16,7 @@ $p2"
   KB_LEAVE_MEMBER_POD_NAME=demo-rabbitmq-2
 
   table() {
-    printf 'Disk Nodes\n\n%s\n\nRunning Nodes\n\n%s\n' "$1" "$2"
+    printf 'Disk Nodes\n\n%s\n\nRunning Nodes\n\n%s\n\nVersions\n' "$1" "$2"
   }
 
   # ML09 captures, with only the cluster and namespace replaced. Pod 2's
@@ -46,6 +46,14 @@ $p2"
       When call check_version "$1"
       The status should be success
     End
+  End
+
+  It 'rejects EOF inside Disk Nodes even after reading valid nodes'
+    read_disk() {
+      cluster_status_section_nodes 'Disk Nodes' < cluster_status_truncated.txt >/dev/null
+    }
+    When call read_disk
+    The status should eq 1
   End
 
   It 'rejects a partition under a bold heading with trailing whitespace'
@@ -102,6 +110,9 @@ $p2"
     healthy=$(<cluster_status_3.8.34_baseline_0.txt)
     stopped=$(<cluster_status_3.8.34_precondition_0.txt)
     truncated=$(<cluster_status_truncated.txt)
+    # Line 21 is p2 in Running Nodes. Also simulate a view with p2 gone from Disk.
+    truncated_running=$(head -n 20 cluster_status_4.3.1_baseline_0.txt)
+    truncated_removed=${truncated_running/"$p2"/}
     removed=$(table "$survivors" "$survivors")
     local_view=$healthy
     peer_view=$healthy
@@ -338,11 +349,28 @@ not_a_cluster_node
       The output should include Unknown
     End
 
+    Context 'initial query with EOF inside Running Nodes'
+      Parameters
+        "present" "$truncated_running"
+        "absent" "$truncated_removed"
+      End
+      It "rejects the incomplete view with the leaving node $1 in Disk Nodes"
+        local_view=$2
+        peer_view=$2
+        When call main
+        The status should eq 1
+        The stderr should not include stop_app
+        The stderr should not include forget_cluster_node
+        The output should include Unknown
+      End
+    End
+
     It 'rejects a missing Disk heading even if a query node is running'
       local_view="No Disk Nodes
 $p0
 Running Nodes
-$survivors"
+$survivors
+Versions"
       peer_view=$local_view
       When call main
       The status should eq 1
@@ -378,9 +406,21 @@ $survivors"
       The output should include Unknown
     End
 
+    It 'does not forget after a failed stop_app and EOF inside Running Nodes'
+      stop_rc=124
+      after_stop=$truncated_running
+      When call main
+      The status should eq 1
+      The stderr should eq "8 $query
+8 -n $p2 stop_app
+8 -n $p0 $query"
+      The output should include Unknown
+    End
+
     Context 'failed verification'
       Parameters
         "truncated"
+        "truncated-running"
         "stopped"
         "error"
       End
@@ -388,6 +428,7 @@ $survivors"
         local_view=$stopped
         case "$1" in
           truncated) after_forget=$truncated ;;
+          truncated-running) after_forget=$truncated_removed ;;
           stopped) after_forget=$stopped ;;
           error) recheck_rc=124 ;;
         esac
