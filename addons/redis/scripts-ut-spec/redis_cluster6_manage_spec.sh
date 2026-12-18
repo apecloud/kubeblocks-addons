@@ -419,6 +419,49 @@ Describe "Redis Cluster6 Manage Script Tests"
     End
   End
 
+  Describe "Redis 6 shardAdd forgets a failed node"
+    copy_redis_cluster_acl() { return 0; }
+    init_current_comp_default_nodes_for_scale_out() {
+      declare -gA scale_out_shard_default_primary_node=([redis-new-0]=10.0.0.4:6379)
+    }
+    get_cluster_id() { echo newnode; }
+    check_slots_covered() { [[ "$joined" == true ]]; }
+    find_exist_available_node() { echo 10.0.0.1:6379; }
+    get_cluster_info_with_retry() { echo "cluster_state:ok"; }
+    get_cluster_nodes_info() { echo "dead 10.0.0.2:6379@16379 master,fail - 0 0 1 disconnected"; }
+    timeout() { shift; "$@"; }
+    redis-cli() {
+      [[ "$*" == "-p 6379 --cluster call 10.0.0.1:6379 cluster forget dead -a $REDIS_DEFAULT_PASSWORD" ]] && echo OK
+    }
+    scale_out_shard_primary_join_cluster() { joined=true; }
+    count_node_slots() { echo 0; }
+    scale_out_shard_reshard() { return 0; }
+
+    Parameters
+      redis
+      cluster
+    End
+
+    It "masks the authentication argument in the forget log with $1"
+      CURRENT_SHARD_COMPONENT_NAME=redis-new
+      CURRENT_SHARD_COMPONENT_SHORT_NAME=new
+      KB_ADD_SHARD_NAME=redis-new
+      CURRENT_SHARD_POD_NAME_LIST=redis-new-0
+      KB_CLUSTER_POD_NAME_LIST=redis-a-0,redis-b-0,redis-c-0,redis-new-0
+      KB_CLUSTER_POD_FQDN_LIST="$KB_CLUSTER_POD_NAME_LIST"
+      KB_CLUSTER_COMPONENT_LIST=a,b,c,new
+      SERVICE_PORT=6379 SERVICE_VERSION=6.0.20
+      REDIS_DEFAULT_PASSWORD="$1" REDIS_CLI_TLS_CMD="" joined=false
+      When call add_redis_cluster_shard
+      The status should eq 0
+      The stdout should include "forget node command: timeout"
+      The stdout should include "--cluster call 10.0.0.1:6379 cluster forget dead -a ********"
+      The stdout should include "OK"
+      The stdout should not include "-a $1"
+      The stderr should not include "-a $1"
+    End
+  End
+
   Describe "scale_out_redis_cluster_shard() retries without fixing slots"
     init_current_comp_default_nodes_for_scale_out() {
       declare -gA scale_out_shard_default_primary_node

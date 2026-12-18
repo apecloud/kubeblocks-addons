@@ -225,7 +225,7 @@ send_cluster_meet() {
     logging_mask_meet_command="$meet_command"
   else
     meet_command="redis-cli $REDIS_CLI_TLS_CMD -h $primary_endpoint -p $primary_port -a $REDIS_DEFAULT_PASSWORD cluster meet $announce_ip $announce_port $announce_bus_port"
-    logging_mask_meet_command="${meet_command/"$REDIS_DEFAULT_PASSWORD"/********}"
+    logging_mask_meet_command="${meet_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "check and correct other primary nodes meet command: $logging_mask_meet_command"
   if ! $meet_command
@@ -517,7 +517,7 @@ fix_cluster_slots() {
     logging_mask_fix_command="$fix_command"
   else
     fix_command="redis-cli $REDIS_CLI_TLS_CMD --cluster fix $node_endpoint_with_port -p $cluster_service_port --cluster-yes -a $REDIS_DEFAULT_PASSWORD"
-    logging_mask_fix_command="${fix_command/"$REDIS_DEFAULT_PASSWORD"/********}"
+    logging_mask_fix_command="${fix_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   fix_yes_input=""
   fix_yes_count=0
@@ -800,7 +800,7 @@ build_rebalance_to_zero_command() {
     logging_mask_rebalance_command="$rebalance_command"
   else
     rebalance_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster rebalance $node_with_port --cluster-weight $node_cluster_id=0 --cluster-yes -a $REDIS_DEFAULT_PASSWORD"
-    logging_mask_rebalance_command="${rebalance_command/"$REDIS_DEFAULT_PASSWORD"/********}"
+    logging_mask_rebalance_command="${rebalance_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "set current component slot to 0 by rebalance command: $logging_mask_rebalance_command" >&2
   echo "$rebalance_command"
@@ -823,7 +823,7 @@ build_del_node_command() {
     if [[ "$do_forget_node" == "true" ]]; then
       del_node_command="timeout ${cluster_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD -p $SERVICE_PORT --cluster call $available_node cluster forget $node_to_del_cluster_id -a $REDIS_DEFAULT_PASSWORD"
     fi
-    logging_mask_del_node_command="${del_node_command/"$REDIS_DEFAULT_PASSWORD"/********}"
+    logging_mask_del_node_command="${del_node_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "del node command: $logging_mask_del_node_command" >&2
   echo "$del_node_command"
@@ -835,7 +835,7 @@ build_acl_save_command() {
   unset_xtrace_when_ut_mode_false
   if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
     acl_save_command="redis-cli $REDIS_CLI_TLS_CMD -h localhost -p $service_port -a $REDIS_DEFAULT_PASSWORD acl save"
-    logging_mask_acl_save_command="${acl_save_command/"$REDIS_DEFAULT_PASSWORD"/********}"
+    logging_mask_acl_save_command="${acl_save_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   else
     acl_save_command="redis-cli $REDIS_CLI_TLS_CMD -h localhost -p $service_port acl save"
     logging_mask_acl_save_command="$acl_save_command"
@@ -1046,7 +1046,7 @@ forget_cluster_node() {
   if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
     forget_command="${forget_command} -a ${REDIS_DEFAULT_PASSWORD}"
   fi
-  logging_mask_forget_command=${forget_command/"$REDIS_DEFAULT_PASSWORD"/********}
+  logging_mask_forget_command="${forget_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   echo "forget node command: $logging_mask_forget_command"
   forget_output=$($forget_command 2>&1) || true
   set_xtrace_when_ut_mode_false

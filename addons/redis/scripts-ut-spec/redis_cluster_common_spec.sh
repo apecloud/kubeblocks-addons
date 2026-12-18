@@ -143,7 +143,7 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
-  Describe "logging with glob characters in a password"
+  Describe "password masking in command logs"
     setup_logging() {
       REDIS_DEFAULT_PASSWORD='p[a]ss*?w'
       SERVICE_PORT=6379
@@ -190,6 +190,32 @@ Describe "Redis Cluster Common Bash Script Tests"
       [[ " $* " == *" -a $REDIS_DEFAULT_PASSWORD "* ]] || return 1
       return "${cli_rc:-0}"
     }
+
+    Context "when the password matches part of the command"
+      capture_command_log() { "$@" 2>&1; }
+
+      Parameters:dynamic
+        for password in redis cluster; do
+          %data "$password" "cluster meet" send_cluster_meet host 6379 10.0.0.2 6379 16379
+          %data "$password" "--cluster fix" fix_cluster_slots host:6379 6379
+          %data "$password" "--cluster rebalance" scale_in_shard_rebalance_to_zero host:6379 oldid
+          %data "$password" "--cluster del-node" scale_in_shard_del_node host:6379 oldid
+          %data "$password" "acl save" execute_acl_save 6379
+          %data "$password" "--cluster call host:6379 cluster forget" forget_cluster_node host:6379 oldid
+        done
+      End
+
+      It "preserves the command and masks only the authentication argument in $3 with $1"
+        REDIS_DEFAULT_PASSWORD="$1"
+        When run capture_command_log "${@:3}"
+        The status should eq 0
+        The stdout should include "redis-cli "
+        The stdout should include " $2"
+        The stdout should include "-a ********"
+        The stdout should not include "-a $1"
+        The stderr should be blank
+      End
+    End
 
     Context "commands logged to stdout"
       Parameters
