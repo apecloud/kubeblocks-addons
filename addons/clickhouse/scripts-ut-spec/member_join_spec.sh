@@ -26,9 +26,12 @@ Describe 'ClickHouse memberJoin schema sync'
     create_db='target:CREATE DATABASE db1;'
     create_table="target:CREATE TABLE db1.events ENGINE = ReplicatedMergeTree('/table-id', '{replica}');"
     create_mv="target:CREATE MATERIALIZED VIEW db1.mv UUID 'mv-id' TO INNER UUID 'inner-id' AS SELECT * FROM db1.events;"
-    drop="donor:SYSTEM DROP REPLICA 'ch-2' FROM TABLE db1.events"
+    locate="donor:SELECT table, zookeeper_path FROM system.replicas WHERE database='db1' AND table IN ('events','.inner_id.table-id')"
+    check_active="donor:SELECT count() FROM system.zookeeper WHERE path='/table-id/replicas/ch-2' AND name='is_active'"
+    drop="donor:SYSTEM DROP REPLICA 'ch-2' FROM TABLE \`db1\`.\`events\`"
     db_sync=$(printf '%s\n' "$list_dbs" "$check_db" "$show_db" "$create_db" "$check_db")
     table_sync=$(printf '%s\n' "$list_tables" "$check_table" "$show_table" "$create_table" "$check_table")
+    through_drop=$(printf '%s\n' "$table_sync" "$locate" "$check_active" "$drop")
 
     databases=db1
     tables=$'db1\tevents\ttable-id'
@@ -68,6 +71,8 @@ Describe 'ClickHouse memberJoin schema sync'
         fi
         table_exists=$after_retry
         return "$retry_rc" ;;
+      "$locate") echo $'events\t/table-id' ;;
+      "$check_active") echo 0 ;;
       "$drop") return 0 ;;
       "$check_space"|"$check_archive") echo 0 ;;
       "$show_space"|"$show_archive") return 62 ;;
@@ -176,9 +181,9 @@ Describe 'ClickHouse memberJoin schema sync'
       create_rc=253 after_create=$1 retry_rc=$2 after_retry=$3
       case "$5" in
         recheck) expected=$table_sync ;;
-        drop_failure) fail_query=$drop; expected=$(printf '%s\n' "$table_sync" "$drop") ;;
-        retry_failure) expected=$(printf '%s\n' "$table_sync" "$drop" "$create_table") ;;
-        verify) expected=$(printf '%s\n' "$table_sync" "$drop" "$create_table" "$check_table") ;;
+        drop_failure) fail_query=$drop; expected=$through_drop ;;
+        retry_failure) expected=$(printf '%s\n' "$through_drop" "$create_table") ;;
+        verify) expected=$(printf '%s\n' "$through_drop" "$create_table" "$check_table") ;;
       esac
       When call create_tables donor
       The status should equal "$4"
