@@ -34,11 +34,94 @@ Describe "FalkorDB sharding lifecycle image contract"
   }
   AfterEach 'cleanup_render'
 
-  It "shares FalkorDB container resources without a custom exec image"
+  render_action() {
+    tmp_render=$(mktemp -t falkordb-action-XXXXXX)
+    helm template test "$(chart_path)" --show-only templates/shardingdefinition.yaml >"$tmp_render" || return $?
+    awk -v name="$1:" '
+      /^    [a-zA-Z]+:/ { action = ($1 == name) }
+      action { print }
+    ' "$tmp_render"
+  }
+
+  It "allows in-place sharding upgrades without a custom image"
     When call render_sharding_definition
     The status should be success
-    The output should include "container: falkordb-cluster"
+    The output should include 'apps.kubeblocks.io/skip-immutable-check: "true"'
     The output should not include "image:"
+  End
+
+  Context "action settings"
+    Parameters
+      "shardAdd" "--shard-add" "shard-add"
+      "shardRemove" "--pre-terminate" "pre-terminate"
+    End
+    It "runs $1 asynchronously in the FalkorDB container"
+      When call render_action "$1"
+      The status should be success
+      The output should include "container: falkordb-cluster"
+      The output should include "nonBlocking: true"
+      The output should include "timeoutSeconds: 3600"
+      The output should include "maxRetries: 10"
+      The output should include "retryIntervalSeconds: 10"
+      The output should include "/scripts/falkordb-cluster-manage.sh $2 >> /tmp/$3.log 2>&1"
+    End
+  End
+
+  It "waits for postProvision before shardAdd and guards against old scripts"
+    When call render_action shardAdd
+    The status should be success
+    The output should include "preCondition: ComponentReady"
+    The output should include "[ -f /scripts/falkordb-cluster-manage.sh ] || exit 1"
+    The output should include "grep -q -- '--shard-add)'"
+  End
+
+  It "keeps shardRemove independent of the terminating component readiness"
+    When call render_action shardRemove
+    The status should be success
+    The output should not include "preCondition:"
+  End
+
+  Describe "mixed-version shardAdd"
+    setup_guard() { guard_dir=$(mktemp -d); }
+    cleanup_guard() { rm -rf "$guard_dir"; }
+    BeforeEach "setup_guard"
+    AfterEach "cleanup_guard"
+
+    run_guard() {
+      render_action shardAdd > "$guard_dir/action" || return 1
+      sed -n '/^          - |$/,/^      retryPolicy:/p' "$guard_dir/action" |
+        sed -e '1d' -e '$d' -e "s|/scripts/|$guard_dir/|g" -e "s|/tmp/shard-add.log|$guard_dir/shard-add.log|g" > "$guard_dir/guard"
+      case "$1" in
+        invalid) : > "$guard_dir/falkordb-cluster-manage.sh" ;;
+        legacy) echo '# --post-provision)' > "$guard_dir/falkordb-cluster-manage.sh" ;;
+        current)
+          printf '%s\n' '#!/bin/bash' '# --shard-add)' 'exit 7' > "$guard_dir/falkordb-cluster-manage.sh"
+          chmod +x "$guard_dir/falkordb-cluster-manage.sh"
+          ;;
+      esac
+      bash "$guard_dir/guard"
+    }
+
+    It "fails on a missing script"
+      When call run_guard missing
+      The status should eq 1
+    End
+
+    It "fails on an empty or unrecognized script"
+      When call run_guard invalid
+      The status should eq 1
+    End
+
+    It "skips only the legacy script and logs the decision"
+      When call run_guard legacy
+      The status should be success
+      The contents of file "$guard_dir/shard-add.log" should include "legacy"
+    End
+
+    It "propagates the current script's exit status"
+      When call run_guard current
+      The status should eq 7
+    End
   End
 
   It "keeps lifecycle action images versioned by ComponentVersion"

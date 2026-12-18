@@ -50,21 +50,21 @@ component_list_contains_exact() {
   return 1
 }
 
-component_matches_remove_shard_name() {
-  local remove_shard_name="$1"
+component_matches_shard_name() {
+  local shard_name="$1"
   local component_name="$2"
   local component_short_name="$3"
 
-  if [[ -z "$remove_shard_name" || -z "$component_name" ]]; then
+  if [[ -z "$shard_name" || -z "$component_name" ]]; then
     return 1
   fi
-  if [[ "$remove_shard_name" == "$component_name" ]]; then
+  if [[ "$shard_name" == "$component_name" ]]; then
     return 0
   fi
-  if [[ -n "$component_short_name" && "$remove_shard_name" == "$component_short_name" ]]; then
+  if [[ -n "$component_short_name" && "$shard_name" == "$component_short_name" ]]; then
     return 0
   fi
-  if [[ "$component_name" == *-"$remove_shard_name" ]]; then
+  if [[ "$component_name" == *-"$shard_name" ]]; then
     return 0
   fi
   return 1
@@ -121,7 +121,7 @@ init_environment(){
   CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="${CURRENT_SHARD_POD_NAME_LIST:-}"
   CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="${CURRENT_SHARD_POD_FQDN_LIST:-}"
 
-  if component_matches_remove_shard_name "${KB_REMOVE_SHARD_NAME:-}" "${CURRENT_SHARD_COMPONENT_NAME:-}" "${CURRENT_SHARD_COMPONENT_SHORT_NAME:-}"; then
+  if component_matches_shard_name "${KB_REMOVE_SHARD_NAME:-}" "${CURRENT_SHARD_COMPONENT_NAME:-}" "${CURRENT_SHARD_COMPONENT_SHORT_NAME:-}"; then
     ALL_SHARDS_DELETING_COMPONENT_LIST="${ALL_SHARDS_DELETING_COMPONENT_LIST:-$CURRENT_SHARD_COMPONENT_SHORT_NAME}"
     if component_list_contains_exact "$ALL_SHARDS_UNDELETED_COMPONENT_LIST" "$CURRENT_SHARD_COMPONENT_SHORT_NAME"; then
       ALL_SHARDS_UNDELETED_COMPONENT_LIST=$(component_list_without_exact "$ALL_SHARDS_UNDELETED_COMPONENT_LIST" "$CURRENT_SHARD_COMPONENT_SHORT_NAME")
@@ -180,21 +180,21 @@ init_other_components_and_pods_info() {
   IFS=',' read -ra deleting_components <<< "$all_deleting_component_list"
   IFS=',' read -ra undeleted_components <<< "$all_undeleted_component_list"
   for comp in "${components[@]}"; do
-    if contains "$comp" "$current_component"; then
+    if [[ "$comp" == "$current_component" ]]; then
       echo "skip the component $comp as it is the current component"
       continue
     fi
     other_components+=("$comp")
   done
   for comp in "${deleting_components[@]}"; do
-    if contains "$comp" "$current_component"; then
+    if [[ "$comp" == "$current_component" ]]; then
       echo "skip the component $comp as it is the current component"
       continue
     fi
     other_deleting_components+=("$comp")
   done
   for comp in "${undeleted_components[@]}"; do
-    if contains "$comp" "$current_component"; then
+    if [[ "$comp" == "$current_component" ]]; then
       echo "skip the component $comp as it is the current component"
       continue
     fi
@@ -232,28 +232,49 @@ init_other_components_and_pods_info() {
   echo "other_undeleted_component_nodes: ${other_undeleted_component_nodes[*]}"
 }
 
+# Prefer a healthy seed, but keep a reachable, initialized cluster eligible
+# for repair even when --cluster check would reject open slots.
 find_exist_available_node() {
-  local node_ip
-  local node_port
+  local node info state known assigned nodes address best="" best_assigned=0
   for node in "${other_undeleted_component_nodes[@]}"; do
-    # the $node is the headless address by default, we should get the real node address from cluster nodes
-    node_ip=$(echo "$node" | cut -d':' -f1)
-    node_port=$(echo "$node" | cut -d':' -f2)
-    if check_slots_covered "$node" "$node_port"; then
-      # the $node is the headless address by default, we should get the real node address from cluster nodes
-      cluster_nodes_info=$(get_cluster_nodes_info "$node_ip" "$node_port")
-      status=$?
-      if [ $status -ne 0 ]; then
-        echo "Failed to get cluster nodes info in find_exist_available_node" >&2
-        exit 1
-      fi
-      # grep my self node and return the nodeIp:port(it may be the announceIp and announcePort, for example when cluster enable NodePort/LoadBalancer service)
-      available_node_with_port=$(echo "$cluster_nodes_info" | grep "myself" | awk '{print $2}' | cut -d'@' -f1)
-      echo "$available_node_with_port"
-      return
+    info=$(get_cluster_info "${node%:*}" "${node##*:}") || continue
+    read -r state known assigned < <(awk -F: '
+      { sub(/\r$/, "") }
+      $1 == "cluster_state" { state = $2 }
+      $1 == "cluster_known_nodes" { known = $2 }
+      $1 == "cluster_slots_assigned" { assigned = $2 }
+      END { print state, known, assigned }
+    ' <<< "$info")
+    [[ "$state" == ok || "$state" == fail ]] || continue
+    [[ "$known" =~ ^[0-9]+$ && "$assigned" =~ ^[0-9]+$ ]] || continue
+    (( known > 1 && assigned > 0 )) || continue
+    nodes=$(get_cluster_nodes_info "${node%:*}" "${node##*:}") || continue
+    address=$(awk '("," $3 ",") ~ /,myself,/ { split($2, addr, "@"); print addr[1]; exit }' <<< "$nodes")
+    [[ "$address" =~ ^.+:[0-9]+$ ]] || continue
+    if [[ "$state" == ok ]]; then
+      echo "$address"
+      return 0
+    fi
+    if (( assigned > best_assigned )); then
+      best=$address
+      best_assigned=$assigned
     fi
   done
-  echo ""
+  [[ -n "$best" ]] || return 1
+  echo "$best"
+}
+
+ensure_cluster_slots_stable() {
+  local node="$1" open_slots_signature first_signature
+  check_slots_stable "$node" && return 0
+  first_signature=$open_slots_signature
+  [[ -n "$first_signature" ]] || return 1
+
+  sleep_when_ut_mode_false "$SLOT_FIX_QUIESCE_SECONDS" || return 1
+  check_slots_stable "$node" && return 0
+  [[ "$open_slots_signature" == "$first_signature" ]] || return 1
+  fix_cluster_slots "$node" || return 1
+  check_slots_stable "$node"
 }
 
 extract_pod_name_prefix() {
@@ -278,120 +299,52 @@ extract_lb_host_by_svc_name() {
   done
 }
 
-# get the current component primary node and other nodes for scale in
-get_current_comp_nodes_for_scale_in() {
+# Never treat a failed or incomplete CLUSTER NODES read as an empty shard.
+# All network modes announce the pod FQDN after the bus port.
+get_scaling_nodes() {
+  local nodes
+  nodes=$(get_cluster_nodes_info "${1%:*}" "${1##*:}") || return 1
+  awk '
+    { sub(/\r$/, "") }
+    NF {
+      split($2, addr, ",")
+      if (NF < 8 || !addr[2] || $8 != "connected" || seen[$1]++) exit 1
+      if (("," $3 ",") ~ /,myself,/) self++
+      count++
+      print
+    }
+    END { if (self != 1 || count < 2) exit 1 }
+  ' <<< "$nodes"
+}
 
-  parse_node_line_info() {
-    local line="$1"
+get_current_shard_master_id() {
+  awk -v prefix="$CURRENT_SHARD_COMPONENT_NAME-" '
+    {
+      split($2, addr, ",")
+      flags = "," $3 ","
+      if (index(addr[2], prefix) == 1 && flags ~ /,master,/ && flags !~ /,fail\?,|,fail,/) {
+        master = $1
+        count++
+      }
+    }
+    END {
+      if (count > 1) exit 1
+      if (count == 1) print master
+    }
+  ' <<< "$1"
+}
 
-    local node_ip_port_fields
-    # 10.42.0.227:6379@16379,falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc.cluster.local
-    node_ip_port_fields=$(echo "$line" | awk '{print $2}')
-
-    local node_ip_port
-    # ip:port without bus port
-    node_ip_port=$(echo "$node_ip_port_fields" | awk -F '@' '{print $1}')
-
-    local node_ip
-    node_ip=$(echo "$node_ip_port" | cut -d':' -f1)
-
-    local node_port
-    node_port=$(echo "$node_ip_port" | cut -d':' -f2)
-
-    local node_fqdn
-    # falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc
-    node_fqdn=$(echo "$line" | awk '{print $2}' | awk -F ',' '{print $2}')
-
-    local node_role
-    node_role=$(echo "$line" | awk '{print $3}')
-
-    echo "$node_ip $node_port $node_fqdn $node_role"
-  }
-
-  get_node_address_by_network_mode() {
-    local network_mode="$1"
-    local node_ip="$2"
-    local node_port="$3"
-    local node_fqdn="$4"
-
-    case "$network_mode" in
-      "advertised_svc")
-        echo "$node_ip:$node_port"
-        ;;
-      "host_network")
-        echo "$node_ip:$REDIS_CLUSTER_HOST_NETWORK_PORT"
-        ;;
-      *)
-        # shellcheck disable=SC2153
-        echo "$node_fqdn:$SERVICE_PORT"
-        ;;
-    esac
-  }
-
-  categorize_node() {
-    local node_address="$1"
-    local node_fqdn="$2"
-    local node_role="$3"
-
-    if [[ "$node_fqdn" =~ "$CURRENT_SHARD_COMPONENT_NAME"* ]]; then
-      if [[ "$node_role" =~ "master" && ! "$node_role" =~ "fail" ]]; then
-        current_comp_primary_node+=("$node_address")
-      else
-        current_comp_other_nodes+=("$node_address")
-      fi
-    fi
-  }
-
-  local cluster_node="$1"
-  local cluster_node_port="$2"
-  cluster_nodes_info=$(get_cluster_nodes_info "$cluster_node" "$cluster_node_port")
-  status=$?
-  if [ $status -ne 0 ]; then
-    echo "Failed to get cluster nodes info in get_current_comp_nodes_for_scale_in" >&2
-    return 1
-  fi
-
-  current_comp_primary_node=()
-  current_comp_other_nodes=()
-
-  # if the cluster_nodes_info contains only one line, it means that the cluster not be initialized
-  if [ "$(echo "$cluster_nodes_info" | wc -l)" -eq 1 ]; then
-    echo "Cluster nodes info contains only one line, returning..."
-    return
-  fi
-
-  # determine network mode
-  local network_mode="default"
-  if ! is_empty "$CURRENT_SHARD_ADVERTISED_PORT"; then
-    network_mode="advertised_svc"
-  elif ! is_empty "$REDIS_CLUSTER_HOST_NETWORK_PORT"; then
-    network_mode="host_network"
-  fi
-
-  # the output of line is like:
-  # 1. using the pod fqdn as the nodeAddr
-  # 4958e6dca033cd1b321922508553fab869a29d 10.42.0.227:6379@16379,falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc.cluster.local master - 0 1711958289570 4 connected 0-1364 5461-6826 10923-12287
-  # 2. using the nodeport or lb ip as the nodeAddr
-  # 4958e6dca033cd1b321922508553fab869a29d 172.10.0.1:31000@31888,falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc.cluster.local master master - 0 1711958289570 4 connected 0-1364 5461-6826 10923-12287
-  # 3. using the host network ip as the nodeAddr
-  # 4958e6dca033cd1b321922508553fab869a29d 172.10.0.1:1050@1051,falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc.cluster.local master - 0 1711958289570 4 connected 0-1364 5461-6826 10923-12287
-  while read -r line; do
-    local node_info
-    node_info=$(parse_node_line_info "$line")
-    read -r node_ip node_port node_fqdn node_role <<< "$node_info"
-
-    local node_address
-    node_address=$(get_node_address_by_network_mode "$network_mode" "$node_ip" "$node_port" "$node_fqdn")
-    categorize_node "$node_address" "$node_fqdn" "$node_role"
-  done <<< "$cluster_nodes_info"
-
-  echo "current_comp_primary_node: ${current_comp_primary_node[*]}"
-  echo "current_comp_other_nodes: ${current_comp_other_nodes[*]}"
+get_configured_announce_ip() {
+  local response
+  response=$(redis_config_get "$1" "$2" cluster-announce-ip) || return 1
+  sed -n '2p' <<< "$response"
 }
 
 # init the current shard component default primary and secondary nodes for scale out shard.
 # TODO: if advertised address is enable and instanceTemplate is specified, the pod service could not be parsed from the pod ordinal.
 init_current_comp_default_nodes_for_scale_out() {
+  scale_out_shard_default_primary_node=()
+  scale_out_shard_default_other_nodes=()
   if is_empty "$CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE" || is_empty "$CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE"; then
     echo "Error: Required environment variable CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE and CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE are not set when initializing current shard default nodes" >&2
     return 1
@@ -422,7 +375,7 @@ init_current_comp_default_nodes_for_scale_out() {
       echo "Failed to get service port for pod: $pod_name" >&2
       return 1
     }
-    pod_host_ip=$(redis_config_get "$pod_fqdn" "$pod_service_port" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p')
+    pod_host_ip=$(get_configured_announce_ip "$pod_fqdn" "$pod_service_port")
     if is_empty "$pod_host_ip"; then
       echo "Failed to get host ip of pod $pod_name" >&2
       return 1
@@ -480,7 +433,7 @@ init_current_comp_default_nodes_for_scale_out() {
       echo "Failed to get service port for pod: $pod_name" >&2
       return 1
     }
-    pod_host_ip=$(redis_config_get "$pod_fqdn" "$pod_service_port" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p')
+    pod_host_ip=$(get_configured_announce_ip "$pod_fqdn" "$pod_service_port")
     if is_empty "$pod_host_ip"; then
       echo "Failed to get host ip of pod $pod_name in host network mode" >&2
       return 1
@@ -604,7 +557,7 @@ gen_initialize_redis_cluster_node() {
       echo "Failed to get service port for pod: $pod_name" >&2
       return 1
     }
-    pod_host_ip=$(redis_config_get "$pod_fqdn" "$pod_service_port" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p') || {
+    pod_host_ip=$(get_configured_announce_ip "$pod_fqdn" "$pod_service_port") || {
       echo "Failed to get host IP for pod: $pod_name" >&2
       return 1
     }
@@ -678,7 +631,7 @@ gen_initialize_redis_cluster_node() {
       echo "Failed to get service port for pod: $pod_name" >&2
       return 1
     }
-    pod_host_ip=$(redis_config_get "$pod_fqdn" "$service_port" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p') || {
+    pod_host_ip=$(get_configured_announce_ip "$pod_fqdn" "$service_port") || {
       echo "Failed to get host IP for pod: $pod_name" >&2
       return 1
     }
@@ -772,8 +725,8 @@ initialize_redis_cluster() {
   fi
 
   # generate primary and secondary nodes
-  gen_initialize_redis_cluster_primary_node
-  gen_initialize_redis_cluster_secondary_nodes
+  gen_initialize_redis_cluster_primary_node || return 1
+  gen_initialize_redis_cluster_secondary_nodes || return 1
 
   if [ ${#initialize_redis_cluster_primary_nodes[@]} -eq 0 ] || [ ${#initialize_redis_cluster_primary_nodes[@]} -lt 3 ]; then
     echo "Failed to get primary nodes or the primary nodes count is less than 3" >&2
@@ -895,228 +848,175 @@ verify_secondary_in_all_primaries() {
   return 0
 }
 
-check_current_shard_other_nodes_are_joined() {
-  local current_primary_host="$1"
-  local service_port="$2"
-  cluster_nodes_info=$(get_cluster_nodes_info "$current_primary_host" "$service_port")
-  for secondary_pod_name in "${!scale_out_shard_default_other_nodes[@]}"; do
-    if ! contains "$cluster_nodes_info" "$secondary_pod_name"; then
-      echo "Secondary node $secondary_pod_name not found in primary $current_primary_host, need to joined" >&2
-      return 1
+get_scaling_seed() {
+  if [[ -z "$CURRENT_SHARD_COMPONENT_NAME" || -z "$CURRENT_SHARD_COMPONENT_SHORT_NAME" ||
+        -z "$ALL_SHARDS_POD_FQDN_LIST_COMBINED" ]]; then
+    echo "Missing CURRENT_SHARD_COMPONENT_NAME, CURRENT_SHARD_COMPONENT_SHORT_NAME or shard pod list" >&2
+    return 1
+  fi
+  init_other_components_and_pods_info "$CURRENT_SHARD_COMPONENT_SHORT_NAME" "$ALL_SHARDS_POD_FQDN_LIST_COMBINED" \
+    "$ALL_SHARDS_COMPONENT_LIST" "$ALL_SHARDS_DELETING_COMPONENT_LIST" "$ALL_SHARDS_UNDELETED_COMPONENT_LIST" >&2 || return 1
+  local available_node
+  available_node=$(find_exist_available_node) || return 1
+  [[ -n "$available_node" ]] || return 1
+  echo "$available_node"
+}
+
+# Both postProvision and shardAdd can be replayed after a failover or rebuild.
+ensure_shard_membership() {
+  local available_node="$1" nodes master_id pod endpoint checked=false
+  init_current_comp_default_nodes_for_scale_out || return 1
+  [[ ${#scale_out_shard_default_primary_node[@]} == 1 ]] || return 1
+
+  nodes=$(get_scaling_nodes "$available_node") || return 1
+  master_id=$(get_current_shard_master_id "$nodes") || return 1
+  if [[ -z "$master_id" ]]; then
+    ensure_cluster_slots_stable "$available_node" || return 1
+    checked=true
+    scale_out_shard_primary_join_cluster "${scale_out_shard_default_primary_node[@]}" "$available_node" || return 1
+    sleep_when_ut_mode_false 5
+    nodes=$(get_scaling_nodes "$available_node") || return 1
+    master_id=$(get_current_shard_master_id "$nodes") || return 1
+    [[ -n "$master_id" ]] || return 1
+  fi
+
+  # Include pod-0: it may have been rebuilt after a replica was promoted.
+  for pod in "${!scale_out_shard_default_primary_node[@]}" "${!scale_out_shard_default_other_nodes[@]}"; do
+    if check_node_in_cluster "${available_node%:*}" "${available_node##*:}" "$pod"; then
+      continue
+    else
+      [[ $? == 1 ]] || return 1
     fi
+    if [[ "$checked" == false ]]; then
+      ensure_cluster_slots_stable "$available_node" || return 1
+      checked=true
+    fi
+    endpoint=${scale_out_shard_default_primary_node[$pod]:-${scale_out_shard_default_other_nodes[$pod]}}
+    secondary_replicated_to_primary "$endpoint" "$available_node" "$master_id" || return 1
   done
-  return 0
 }
 
 scale_out_redis_cluster_shard() {
-  if is_empty "$CURRENT_SHARD_COMPONENT_SHORT_NAME" || is_empty "$ALL_SHARDS_POD_NAME_LIST_COMBINED" || is_empty "$ALL_SHARDS_POD_FQDN_LIST_COMBINED" || is_empty "$CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE" || is_empty "$CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE"; then
-    echo "Error: Required environment variable CURRENT_SHARD_COMPONENT_SHORT_NAME, ALL_SHARDS_POD_NAME_LIST_COMBINED, ALL_SHARDS_POD_FQDN_LIST_COMBINED, CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE and CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE are not set when scale out redis cluster shard" >&2
-    return 1
-  fi
-
-  init_other_components_and_pods_info "$CURRENT_SHARD_COMPONENT_SHORT_NAME" "$ALL_SHARDS_POD_FQDN_LIST_COMBINED" "$ALL_SHARDS_COMPONENT_LIST" "$ALL_SHARDS_DELETING_COMPONENT_LIST" "$ALL_SHARDS_UNDELETED_COMPONENT_LIST"
-  if init_current_comp_default_nodes_for_scale_out; then
-    echo "FalkorDB cluster scale out shard default primary and secondary nodes successfully"
-  else
-    echo "Failed to initialize the default primary and secondary nodes for scale out" >&2
-    return 1
-  fi
-
-  # check the current component shard whether is already scaled out
-  if [ ${#scale_out_shard_default_primary_node[@]} -eq 0 ]; then
-    echo "Failed to generate primary nodes when scaling out" >&2
-    return 1
-  fi
-  primary_node_with_port=$(echo "${scale_out_shard_default_primary_node[*]}" | awk '{print $1}')
-  primary_node_fqdn=$(echo "$primary_node_with_port" | awk -F ':' '{print $1}')
-  primary_node_port=$(echo "$primary_node_with_port" | awk -F ':' '{print $2}')
-  mapping_primary_cluster_id=$(get_cluster_id "$primary_node_fqdn" "$primary_node_port")
-  current_primary_joined=false
-  if check_slots_covered "$primary_node_with_port" "$SERVICE_PORT"; then
-    if check_current_shard_other_nodes_are_joined "$primary_node_fqdn" "$primary_node_port"; then
-      echo "The current component shard is already scaled out, no need to scale out again."
-      return 0
-    fi
-    current_primary_joined=true
-  fi
-
-  # find the exist available node which is not in the current component
-  available_node=$(find_exist_available_node)
-  if is_empty "$available_node"; then
-    echo "No exist available node found or cluster status is not ok" >&2
-    return 1
-  fi
-
-  # add the primary node for the current shard
-  if [ "$current_primary_joined" = false ]; then
-    local scale_out_shard_default_primary
-    for primary_pod_name in "${!scale_out_shard_default_primary_node[@]}"; do
-      scale_out_shard_default_primary="${scale_out_shard_default_primary_node[$primary_pod_name]}"
-      if scale_out_shard_primary_join_cluster "$scale_out_shard_default_primary" "$available_node"; then
-        echo "FalkorDB cluster scale out shard primary node $primary_pod_name successfully"
-      else
-        echo "Failed to scale out shard primary node $primary_pod_name" >&2
-        return 1
-      fi
-    done
-  fi
-
-  # waiting for all nodes sync the information
-  sleep_when_ut_mode_false 5
-
-  # add the secondary nodes to replicate the primary node
-  local scale_out_shard_secondary_node
-  for secondary_pod_name in "${!scale_out_shard_default_other_nodes[@]}"; do
-    scale_out_shard_secondary_node="${scale_out_shard_default_other_nodes[$secondary_pod_name]}"
-    echo "primary_node_with_port: $primary_node_with_port, primary_node_fqdn: $primary_node_fqdn, mapping_primary_cluster_id: $mapping_primary_cluster_id"
-    if check_node_in_cluster "$primary_node_fqdn" "$primary_node_with_port" "$secondary_pod_name"; then
-      echo "Secondary node $secondary_pod_name already joined the cluster, skip replicating to primary"
-      continue
-    fi
-    if secondary_replicated_to_primary "$scale_out_shard_secondary_node" "$primary_node_with_port" "$mapping_primary_cluster_id"; then
-      echo "FalkorDB cluster scale out shard secondary node $secondary_pod_name successfully"
-    else
-      echo "Failed to scale out shard secondary node $secondary_pod_name" >&2
-      return 1
-    fi
-  done
-
-  # do the reshard
-  # TODO: optimize the number of reshard slots according to the cluster status
-  local total_slots
-  local current_comp_pod_count
-  local all_comp_pod_count
-  local shard_count
-  local slots_per_shard
-  total_slots=16384
-  current_comp_pod_count=$(echo "$CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE" | tr ',' '\n' | grep -c "^$CURRENT_SHARD_COMPONENT_NAME-")
-  all_comp_pod_count=$(echo "$ALL_SHARDS_POD_NAME_LIST_COMBINED" | tr ',' '\n' | grep -c ".*")
-  shard_count=$((all_comp_pod_count / current_comp_pod_count))
-  slots_per_shard=$((total_slots / shard_count))
-  if scale_out_shard_reshard "$primary_node_with_port" "$mapping_primary_cluster_id" "$slots_per_shard"; then
-    echo "FalkorDB cluster scale out shard reshard successfully"
-  else
-    echo "Failed to scale out shard reshard" >&2
-    return 1
-  fi
-
-  # TODO: rebalance the cluster
-  return 0
+  local available_node
+  available_node=$(get_scaling_seed) || return 1
+  ensure_shard_membership "$available_node"
 }
 
-sync_acl_for_redis_cluster_shard() {
-  echo "Sync ACL rules for redis cluster shard..."
+shard_add_redis_cluster_shard() {
+  local available_node nodes master_id target current round
+  local -a shards
+  component_matches_shard_name "${KB_ADD_SHARD_NAME:-}" "$CURRENT_SHARD_COMPONENT_NAME" "$CURRENT_SHARD_COMPONENT_SHORT_NAME" || return 1
+  available_node=$(get_scaling_seed) || return 1
+  ensure_shard_membership "$available_node" || return 1
+  # A previous migration may have stopped after membership was complete.
+  ensure_cluster_slots_stable "$available_node" || return 1
+  IFS=',' read -r -a shards <<< "$ALL_SHARDS_COMPONENT_LIST"
+  (( ${#shards[@]} > 0 )) || return 1
+  target=$((16384 / ${#shards[@]}))
+
+  # redis-cli rounds per source. Allow the initial move and three top-ups.
+  for ((round=0; round<4; round++)); do
+    nodes=$(get_scaling_nodes "$available_node") || return 1
+    master_id=$(get_current_shard_master_id "$nodes") || return 1
+    [[ -n "$master_id" ]] || return 1
+    current=$(count_node_slots "$nodes" "$master_id") || return 1
+    (( current < target )) || break
+    scale_out_shard_reshard "$available_node" "$master_id" "$((target-current))" || return 1
+  done
+
+  ensure_cluster_slots_stable "$available_node" || return 1
+  nodes=$(get_scaling_nodes "$available_node") || return 1
+  master_id=$(get_current_shard_master_id "$nodes") || return 1
+  [[ -n "$master_id" ]] || return 1
+  current=$(count_node_slots "$nodes" "$master_id") || return 1
+  (( current >= target ))
+}
+
+# A subshell restores both errexit and xtrace even on early returns. Never
+# print ACL replies: error messages can include the rejected rule itself.
+sync_acl_for_redis_cluster_shard() (
   set +ex
-  redis_base_cmd="redis-cli $REDIS_CLI_TLS_CMD -p $SERVICE_PORT -a $REDIS_DEFAULT_PASSWORD"
-  if [ -z "$REDIS_DEFAULT_PASSWORD" ]; then
-     redis_base_cmd="redis-cli $REDIS_CLI_TLS_CMD -p $SERVICE_PORT"
-  fi
-  is_ok=false
-  acl_list=""
-  # 1. get acl list from other pods
-  for pod_fqdn in $(echo "$ALL_SHARDS_POD_FQDN_LIST_COMBINED" | tr ',' ' '); do
-    pod_name=${pod_fqdn%%.*}
-    pod_service_port=$(get_pod_service_port_by_network_mode "$pod_name")
-    cluster_info=$(get_cluster_info_with_retry "$pod_fqdn" "$pod_service_port")
-    status=$?
-    if [ $status -ne 0 ]; then
-      continue
-    fi
-    cluster_state=$(echo "$cluster_info" | awk -F: '/cluster_state/{print $2}' | tr -d '[:space:]')
-    if is_empty "$cluster_state" || equals "$cluster_state" "ok"; then
-       acl_list=$($redis_base_cmd -h "$pod_fqdn" -p "$pod_service_port" ACL LIST)
-       is_ok=true
-       break
-    fi
-  done
-
-  if [ "$is_ok" = false ]; then
-      echo "Failed to get ACL LIST from other shard pods" >&2
-      exit 1
-  fi
-
-  if [ -z "$acl_list" ]; then
-      echo "No ACL rules found in other pods, skip synchronization" >&2
-      return
-  fi
-  # 2. apply acl list to current shard pods
-  set -e
-  while IFS= read -r user_rule; do
-      [[ -z "$user_rule" ]] && continue
-
-      if [[ "$user_rule" =~ ^user[[:space:]]+([^[:space:]]+) ]]; then
-          username="${BASH_REMATCH[1]}"
-      else
-        # skip invalid user rule
-        continue
-      fi
-
-      if [[ "$username" == "default" ]]; then
-          continue
-      fi
-      rule_part="${user_rule#user $username }"
-      for pod_fqdn in $(echo "$CURRENT_SHARD_POD_FQDN_LIST" | tr ',' '\n'); do
-         $redis_base_cmd -h $pod_fqdn ACL SETUSER "$username" $rule_part >&2
-         $redis_base_cmd -h $pod_fqdn ACL save >&2
+  local fqdn pod_fqdn port info acl_list line username reply
+  local -a sources targets rules
+  IFS=',' read -ra sources <<< "$ALL_SHARDS_POD_FQDN_LIST_COMBINED"
+  IFS=',' read -ra targets <<< "$CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE"
+  (( ${#targets[@]} > 0 )) || return 1
+  for fqdn in "${sources[@]}"; do
+    port=$(get_pod_service_port_by_network_mode "${fqdn%%.*}") || return 1
+    info=$(get_cluster_info_with_retry "$fqdn" "$port") || continue
+    grep -q '^cluster_state:ok[[:space:]]*$' <<< "$info" || continue
+    acl_list=$(redis_cli_with_auth -h "$fqdn" -p "$port" ACL LIST 2>/dev/null) || return 1
+    [[ -n "$acl_list" ]] || return 0
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      read -r -a rules <<< "$line"
+      [[ "${rules[0]}" == user && ${#rules[@]} -gt 2 ]] || return 1
+      username=${rules[1]}
+      [[ "$username" == default ]] && continue
+      for pod_fqdn in "${targets[@]}"; do
+        reply=$(redis_cli_with_auth -h "$pod_fqdn" -p "$SERVICE_PORT" ACL SETUSER "$username" "${rules[@]:2}" 2>/dev/null) || return 1
+        [[ "$reply" == OK ]] || return 1
+        reply=$(redis_cli_with_auth -h "$pod_fqdn" -p "$SERVICE_PORT" ACL SAVE 2>/dev/null) || return 1
+        [[ "$reply" == OK ]] || return 1
       done
-  done <<< "$acl_list"
-  set_xtrace_when_ut_mode_false
-}
+    done <<< "$acl_list"
+    return 0
+  done
+  return 1
+)
 
 scale_in_redis_cluster_shard() {
-  if is_empty "$CURRENT_SHARD_COMPONENT_SHORT_NAME" || is_empty "$ALL_SHARDS_POD_NAME_LIST_COMBINED" || is_empty "$ALL_SHARDS_POD_FQDN_LIST_COMBINED" || is_empty "$CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE" || is_empty "$CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE"; then
-    echo "Error: Required environment variable CURRENT_SHARD_COMPONENT_SHORT_NAME, ALL_SHARDS_POD_NAME_LIST_COMBINED, ALL_SHARDS_POD_FQDN_LIST_COMBINED, CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE and CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE are not set when scale in redis cluster shard" >&2
-    return 1
+  local available_node nodes id addr flags rest hostname count removed owners=0
+  local -a masters=() replicas=()
+  available_node=$(get_scaling_seed) || return 1
+  ensure_cluster_slots_stable "$available_node" || return 1
+  nodes=$(get_scaling_nodes "$available_node") || return 1
+
+  # Work from one snapshot. Never query a departing pod to rediscover its ID.
+  while read -r id addr flags rest; do
+    hostname=${addr#*,}
+    if [[ "$hostname" == "$CURRENT_SHARD_COMPONENT_NAME-"* ]]; then
+      if [[ ",$flags," == *,master,* ]]; then
+        masters+=("$id")
+      elif [[ ",$flags," == *,slave,* ]]; then
+        replicas+=("$id")
+      else
+        return 1
+      fi
+    elif [[ ",$flags," == *,master,* && ",$flags," != *,fail,* && ",$flags," != *,fail\?,* ]]; then
+      count=$(count_node_slots "$nodes" "$id") || return 1
+      if (( count > 0 )); then owners=$((owners+1)); fi
+    fi
+  done <<< "$nodes"
+
+  if (( ${#masters[@]} + ${#replicas[@]} == 0 )); then
+    check_slots_stable "$available_node"
+    return $?
   fi
+  (( owners >= 3 )) || return 1
 
-  # init information for the other components and pods
-  init_other_components_and_pods_info "$CURRENT_SHARD_COMPONENT_SHORT_NAME" "$ALL_SHARDS_POD_FQDN_LIST_COMBINED" "$ALL_SHARDS_COMPONENT_LIST" "$ALL_SHARDS_DELETING_COMPONENT_LIST" "$ALL_SHARDS_UNDELETED_COMPONENT_LIST"
-  available_node=$(find_exist_available_node)
-  available_node_fqdn=$(echo "$available_node" | awk -F ':' '{print $1}')
-  available_node_port=$(echo "$available_node" | awk -F ':' '{print $2}')
-  get_current_comp_nodes_for_scale_in "$available_node_fqdn" "$available_node_port"
-
-  # Check if the number of shards in the cluster is less than 3 after scaling down.
-  current_comp_pod_count=0
-  for pod_name in $(echo "$CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE" | tr ',' ' '); do
-    if [[ "$pod_name" == "$CURRENT_SHARD_COMPONENT_NAME"* ]]; then
-      current_comp_pod_count=$((current_comp_pod_count + 1))
-    fi
-  done
-  shard_count=$((${#other_undeleted_component_nodes[@]} / current_comp_pod_count))
-  if [ $shard_count -lt 3 ]; then
-    echo "The number of shards in the cluster is less than 3 after scaling in, please check." >&2
-    return 1
-  fi
-
-  # set the current shard component slot to 0 by rebalance command
-  for primary_node in "${current_comp_primary_node[@]}"; do
-    primary_node_fqdn=$(echo "$primary_node" | awk -F ':' '{print $1}')
-    primary_node_port=$(echo "$primary_node" | awk -F ':' '{print $2}')
-    primary_node_cluster_id=$(get_cluster_id "$primary_node_fqdn" "$primary_node_port")
-    if scale_in_shard_rebalance_to_zero "$primary_node" "$primary_node_cluster_id"; then
-      echo "FalkorDB cluster scale in shard rebalance to zero successfully"
-    else
-      echo "Failed to rebalance the cluster for the current component when scaling in" >&2
-      return 1
+  for id in "${masters[@]}"; do
+    count=$(count_node_slots "$nodes" "$id") || return 1
+    if (( count > 0 )); then
+      scale_in_shard_rebalance_to_zero "$available_node" "$id" || return 1
+      nodes=$(get_scaling_nodes "$available_node") || return 1
+      count=$(count_node_slots "$nodes" "$id") || return 1
+      (( count == 0 )) || return 1
     fi
   done
 
-  sleep_when_ut_mode_false 5
-
-  # delete the current shard component nodes from the cluster
-  for node_to_del in "${current_comp_primary_node[@]}" "${current_comp_other_nodes[@]}"; do
-    node_to_del_fqdn=$(echo "$node_to_del" | awk -F ':' '{print $1}')
-    node_to_del_port=$(echo "$node_to_del" | awk -F ':' '{print $2}')
-    node_to_del_cluster_id=$(get_cluster_id "$node_to_del_fqdn" "$node_to_del_port")
-    if scale_in_shard_del_node "$available_node" "$node_to_del_cluster_id"; then
-      echo "FalkorDB cluster scale in shard delete node $node_to_del successfully"
-    else
-      echo "Failed to delete the node $node_to_del from the cluster when scaling in" >&2
-      return 1
-    fi
+  # Removing a master first would reparent its replicas and trigger a full sync.
+  for id in "${replicas[@]}" "${masters[@]}"; do
+    scale_in_shard_del_node "$available_node" "$id" || return 1
   done
-  return 0
+  nodes=$(get_scaling_nodes "$available_node") || return 1
+  while read -r id addr flags rest; do
+    [[ "${addr#*,}" != "$CURRENT_SHARD_COMPONENT_NAME-"* ]] || return 1
+    for removed in "${replicas[@]}" "${masters[@]}"; do
+      [[ "$id" != "$removed" ]] || return 1
+    done
+  done <<< "$nodes"
+  check_slots_stable "$available_node"
 }
 
 initialize_or_scale_out_redis_cluster() {
@@ -1129,7 +1029,9 @@ initialize_or_scale_out_redis_cluster() {
   fi
 
   # if the cluster is not initialized, initialize it
-  if ! check_cluster_initialized "$ALL_SHARDS_POD_FQDN_LIST_COMBINED"; then
+  local rc=0
+  check_cluster_initialized "$ALL_SHARDS_POD_FQDN_LIST_COMBINED" || rc=$?
+  if (( rc == 1 )); then
     echo "FalkorDB Cluster not initialized, initializing..."
     if initialize_redis_cluster; then
       echo "FalkorDB Cluster initialized successfully"
@@ -1138,7 +1040,11 @@ initialize_or_scale_out_redis_cluster() {
       return 1
     fi
   else
-    sync_acl_for_redis_cluster_shard
+    (( rc == 0 )) || return 1
+    if ! sync_acl_for_redis_cluster_shard; then
+      echo "Failed to sync shard ACLs" >&2
+      return 1
+    fi
     echo "FalkorDB Cluster already initialized, scaling out the shard..."
     if scale_out_redis_cluster_shard; then
       echo "FalkorDB Cluster scale out shard successfully"
@@ -1166,7 +1072,8 @@ if [ $# -eq 1 ]; then
     echo "Usage: $0 [options]"
     echo "Options:"
     echo "  --help                show help information"
-    echo "  --post-provision      initialize or scale out FalkorDB Cluster Shard"
+    echo "  --post-provision      initialize the cluster or join shard members"
+    echo "  --shard-add           migrate slots to the added shard"
     echo "  --pre-terminate       stop or scale in FalkorDB Cluster Shard"
     exit 0
     ;;
@@ -1178,6 +1085,12 @@ if [ $# -eq 1 ]; then
       exit 1
     fi
     exit 0
+    ;;
+  --shard-add)
+    if ! shard_add_redis_cluster_shard; then
+      echo "Failed to migrate slots to $CURRENT_SHARD_COMPONENT_NAME" >&2
+      exit 1
+    fi
     ;;
   --pre-terminate)
     if scale_in_redis_cluster_shard; then
