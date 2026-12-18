@@ -190,3 +190,52 @@ schedulingPolicy:
   {{- include "valkey-cluster.sentinelResources" . | nindent 2 }}
   {{- include "valkey-cluster.sentinelStorages" . | nindent 2 }}
 {{- end }}
+
+{{- define "valkey-cluster.validateClusterMode" -}}
+{{- if not .Values.cluster -}}
+{{- fail "mode=cluster requires the .cluster block (cluster.shards, cluster.replicas)" -}}
+{{- end -}}
+{{- if not .Values.cluster.shards -}}
+{{- fail "mode=cluster requires cluster.shards (3..32)" -}}
+{{- end -}}
+{{- if or (lt (int .Values.cluster.shards) 3) (gt (int .Values.cluster.shards) 32) -}}
+{{- fail (printf "cluster.shards=%v out of the supported range 3..32" .Values.cluster.shards) -}}
+{{- end -}}
+{{- if not .Values.cluster.replicas -}}
+{{- fail "mode=cluster requires cluster.replicas (pods per shard, 1..5)" -}}
+{{- end -}}
+{{- if or (lt (int .Values.cluster.replicas) 1) (gt (int .Values.cluster.replicas) 5) -}}
+{{- fail (printf "cluster.replicas=%v out of the supported range 1..5" .Values.cluster.replicas) -}}
+{{- end -}}
+{{- if not (regexMatch "^9[.][0-9]+([.][0-9]+)?$" (toString .Values.version)) -}}
+{{- fail (printf "mode=cluster supports Valkey 9 only, got version %v" .Values.version) -}}
+{{- end -}}
+{{- if or .Values.nodePortEnabled .Values.loadBalancerEnabled -}}
+{{- fail "mode=cluster supports in-cluster networking only: nodePortEnabled/loadBalancerEnabled are not supported" -}}
+{{- end -}}
+{{- if .Values.tlsEnable -}}
+{{- fail "mode=cluster does not support TLS; tlsEnable must be false" -}}
+{{- end -}}
+{{- if or .Values.customSecretName .Values.customSecretNamespace -}}
+{{- fail "mode=cluster does not support customSecretName/customSecretNamespace" -}}
+{{- end -}}
+{{- $prometheus := .Values.prometheus | default dict -}}
+{{- $extra := .Values.extra | default dict -}}
+{{- if or $prometheus.enabled (and (hasKey $extra "disableExporter") (not $extra.disableExporter)) -}}
+{{- fail "mode=cluster does not support metrics export. Disable prometheus.enabled and set extra.disableExporter=true" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "valkey-cluster.shardSchedulingPolicy" }}
+schedulingPolicy:
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - podAffinityTerm:
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/instance: {{ include "kblib.clusterName" . | quote }}
+                app.kubernetes.io/component: "valkey-cluster-shard"
+            topologyKey: kubernetes.io/hostname
+          weight: 100
+{{- end }}

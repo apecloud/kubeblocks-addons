@@ -97,3 +97,15 @@ reconfigure:
   retryPolicy:
     maxRetries: 10
 {{- end -}}
+
+{{- define "valkey.clusterConfigTemplate" -}}
+valkey-cluster-config-template
+{{- end -}}
+
+{{- define "valkey.clusterScriptsTemplate" -}}
+valkey-cluster-scripts-template-{{ .Chart.Version }}
+{{- end -}}
+
+{{- define "valkeyCluster.cmpdRegexpPattern" -}}
+^valkey-cluster-[0-9]+$
+{{- end -}}

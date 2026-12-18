@@ -1,0 +1,36 @@
+apiVersion: apps.kubeblocks.io/v1
+kind: ShardingDefinition
+metadata:
+  name: valkey-cluster
+  labels:
+    {{- include "valkey.labels" . | nindent 4 }}
+  annotations:
+    {{- include "valkey.annotations" . | nindent 4 }}
+spec:
+  template:
+    compDef: {{ include "valkeyCluster.cmpdRegexpPattern" . }}
+  shardsLimit:
+    minShards: 3
+    maxShards: 32
+  provisionStrategy: Parallel
+  updateStrategy: Serial
+  systemAccounts:
+    - name: default
+      shared: true
+  lifecycleActions:
+    shardRemove:
+      exec:
+        container: valkey-cluster
+        command:
+          - /bin/bash
+          - -c
+          - /scripts/manage.sh --shard-remove
+        env:
+          - name: CURRENT_POD_NAME
+            valueFrom:
+              fieldRef:
+                apiVersion: v1
+                fieldPath: metadata.name
+      retryPolicy:
+        maxRetries: 20
+        retryInterval: 5

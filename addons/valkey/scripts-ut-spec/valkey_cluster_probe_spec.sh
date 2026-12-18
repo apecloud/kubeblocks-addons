@@ -1,0 +1,144 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034
+
+Describe 'Valkey Cluster local probes'
+  Include ../cluster-scripts/check-role.sh
+  Include ../cluster-scripts/ready.sh
+
+  setup_probe() {
+    SERVICE_PORT=6380
+    VALKEY_DEFAULT_PASSWORD=example
+    sample=$(mktemp)
+    pong=PONG
+    nodes=""
+    peer="p 10.0.0.1:6380@16380 master - 0 0 19 connected 0-5460"
+  }
+  cleanup_probe() { rm -f "$sample"; }
+  Before 'setup_probe'
+  After 'cleanup_probe'
+
+  valkey-cli() {
+    case "$*" in
+      *" PING") echo "$pong" ;;
+      *" CLUSTER NODES") echo nodes >> "$sample"; printf '%s\r\n' "$nodes"; return "${nodes_rc:-0}" ;;
+      *) echo "unexpected probe call" >&2; return 1 ;;
+    esac
+  }
+
+  Context "input cases"
+    Parameters
+      isolated 's addr myself,master - 0 0 0 connected'
+      met 's addr myself,master - 0 0 4 connected\np addr master - 0 0 5 connected 1-10'
+      joining 's addr myself,master - 0 0 7 connected [1-<-p]'
+      drained 's addr myself,master - 0 0 15 connected [123->-p]'
+      empty_parent 's addr myself,slave p 0 0 2 connected\np addr master - 0 0 8 connected'
+      missing_parent 's addr myself,slave p 0 0 3 connected'
+      handshake 's addr myself,slave p 0 0 3 connected\np addr master,handshake - 0 0 1 connected 77'
+      noaddr 's addr myself,slave p 0 0 3 connected\np addr master,noaddr - 0 0 9 connected 77'
+      no_self 's addr master - 0 0 2 connected 1'
+      ambiguous 's addr myself,master - 0 0 4 connected 8\nt addr myself,master - 0 0 5 connected 9'
+      mixed_flags 's addr myself,master,nofailover,slave - 0 0 21 connected 0-1'
+      invalid_flags 's addr myself,notmaster - 0 0 2 connected 1'
+      malformed_epoch 's addr myself,master - 0 0 -1 connected 1'
+      overflow 's addr myself,master - 0 0 18446744073709551616 connected 1'
+      invalid_parent 's addr myself,slave p 0 0 3 connected\np addr master - 0 0 nan connected 1'
+      bad_range 's addr myself,master - 0 0 2 connected 16-4'
+      out_of_range 's addr myself,master - 0 0 2 connected 16384'
+      loading 'LOADING data'
+    End
+    It "fails without publishing a role for $1"
+      printf -v nodes '%b' "$2"
+      When call probe_cluster_role
+      The status should be failure
+      The stdout should eq ""
+      The stderr should include "retry_safe=yes"
+      The contents of file "$sample" should eq "nodes"
+    End
+  End
+
+  It "rejects a failed query even if the CLI emitted a partial view"
+    nodes='s addr myself,master - 0 0 2 connected 3'
+    nodes_rc=1
+    When call probe_cluster_role
+    The status should be failure
+    The stdout should eq ""
+    The stderr should include "phase="
+  End
+
+  Context "input cases"
+    Parameters
+      0 0
+      9 '0-5460'
+      9223372036854775808 '16383'
+      18446744073709551615 '[1-<-a] 12 13-20'
+    End
+    It "reports a slot owner with uint64 epoch $1"
+      nodes="s addr myself,master - 0 0 $1 connected $2"
+      When call probe_cluster_role
+      The status should be success
+      The stdout should eq "primary $1"
+      The contents of file "$sample" should eq "nodes"
+    End
+  End
+
+  Context "input cases"
+    Parameters
+      master connected
+      master,fail disconnected
+      'master,fail?' connected
+    End
+    It "takes the epoch from the slot owner during $1"
+      nodes="s addr myself,slave p 0 0 77 connected
+  p addr $1 - 0 0 21 $2 10-15"
+      When call probe_cluster_role
+      The status should be success
+      The stdout should eq "secondary 21"
+      The contents of file "$sample" should eq "nodes"
+    End
+  End
+
+  It "keeps the former primary's stale epoch until demotion to the new epoch"
+    replay() {
+      nodes="s addr myself,master - 0 0 5 connected 0-20"
+      probe_cluster_role && echo
+      nodes="$peer
+s addr myself,slave p 0 0 5 connected"
+      probe_cluster_role
+    }
+    When call replay
+    The status should be success
+    The stdout should eq "primary 5
+secondary 19"
+  End
+
+  It "is ready on a local slot owner despite a remote pfail"
+    nodes="s addr myself,master - 0 0 5 connected 0-20
+r addr master,fail? - 0 0 7 disconnected 21-40"
+    When call check_ready
+    The status should be success
+    The stdout should eq ""
+  End
+
+  It "is ready on a replica bound to a slot owner"
+    nodes="$peer
+s addr myself,slave p 0 0 77 connected"
+    When call check_ready
+    The status should be success
+  End
+
+  Context "input cases"
+    Parameters
+      PONG 's addr myself,master - 0 0 7 connected'
+      PONG 's addr myself,slave absent 0 0 77 connected'
+      LOADING 's addr myself,master - 0 0 7 connected 5'
+      NOAUTH 's addr myself,master - 0 0 7 connected 5'
+    End
+    It "rejects incomplete local readiness ($1, $2)"
+      pong=$1
+      nodes=$2
+      When call check_ready
+      The status should be failure
+      The stderr should include "retry_safe=yes"
+    End
+  End
+End
