@@ -41,9 +41,11 @@ Describe "FalkorDB Cluster memberLeave"
       "isolated.svc 6379 CLUSTER NODES") echo "${dead_row/master,fail/myself,master}" ;;
       "failed.svc 6379 CLUSTER NODES")
         printf '%s\n' "${dead_row/master,fail/myself,master,fail}" "$peer_row" ;;
+      "invalid.svc 6379 CLUSTER NODES")
+        printf '%s\n' "$seed_row" "${peer_row/connected/bogus}" ;;
       "b-1.svc 7001 CLUSTER MYID")
         case "$scenario" in
-          unreachable|forgotten|late|late_owner) return 1 ;;
+          unreachable|forgotten|late*) return 1 ;;
           myid_denied) echo "NOAUTH denied"; return 2 ;;
           myid_budget) return 3 ;;
           invalid_id) echo bogus ;;
@@ -51,9 +53,12 @@ Describe "FalkorDB Cluster memberLeave"
         esac ;;
       "b-1.svc 7001 CLUSTER NODES")
         case "$scenario" in
-          unreachable|forgotten|late|late_owner) return 1 ;;
+          unreachable|forgotten|late*) return 1 ;;
           single|unknown) echo "$b 192.0.2.2:7001@17001 myself,master - 0 0 1 connected" ;;
           bad_single) echo "invalid" ;;
+          other_became_owner)
+            echo "${leaving_row/ slave / myself,slave }"
+            if grep -q FORGET "$calls"; then echo "$dead_row 42"; fi ;;
           became_owner)
             if grep -q FORGET "$calls"; then
               echo "$b 192.0.2.2:7001@17001 myself,master - 0 0 1 connected 42"
@@ -64,6 +69,10 @@ Describe "FalkorDB Cluster memberLeave"
           *) printf '%s\n' "${leaving_row/ slave / myself,slave }" "${seed_row/myself,/}" ;;
         esac ;;
       "a-0.svc 7000 CLUSTER NODES"|"2001:db8::3 9003 CLUSTER NODES")
+        if [[ $scenario == verify_wrong_peer ]] && grep -q FORGET "$calls"; then
+          echo "${dead_row/master,fail/myself,master}"
+          return 0
+        fi
         if [[ $1 == a-0.svc ]]; then
           case "$scenario" in
             seed_denied) return 2 ;;
@@ -96,13 +105,21 @@ Describe "FalkorDB Cluster memberLeave"
           case "$scenario" in
             missing_master) ;;
             flagged) echo "${seed_row/myself,master/master,$flag}" ;;
+            late_master) echo "${seed_row/myself,master/master,fail?}" ;;
             *) echo "${seed_row/myself,/}" ;;
+          esac
+          case "$scenario" in
+            duplicate) echo "${seed_row/myself,/}" ;;
+            short_row) echo "${dead_row% *}" ;;
+            bad_link) echo "${dead_row/disconnected/unknown}" ;;
+            upper_id) echo "${dead_row/$d/${d^^}}" ;;
           esac
         fi
         if [[ $(grep -Fc "$*" "$calls") -gt 1 ]]; then
           case "$scenario" in
             verify_dead) return 1 ;;
             verify_bad) echo "truncated" ;;
+            verify_two_self) echo "${dead_row/master,fail/myself,master}" ;;
             residual_id) echo "${leaving_row/,b-1.svc/}" ;;
             residual_name) echo "${leaving_row/$b/$d}" ;;
           esac
@@ -115,14 +132,24 @@ Describe "FalkorDB Cluster memberLeave"
           no_slots) echo "$leaving_row"; echo "$dead_row" ;;
           forgotten|unknown|myid_only) return 0 ;;
           master_down) echo "${leaving_row/$a/$d}"; echo "$dead_row 8000" ;;
-          multiple)
+          multiple|other_became_owner)
             echo "$leaving_row"
             if [[ $1 != a-0.svc ]]; then echo "${leaving_row/$b/$d}"; fi ;;
-          late|late_owner)
+          late_master)
+            # Only the earlier seed linked this target to a.
+            if [[ $1 != a-0.svc ]]; then echo "${leaving_row/slave $a/master -}"; fi ;;
+          late*)
             if [[ $1 != a-0.svc ]]; then echo "$leaving_row"; fi ;;
           *) echo "$leaving_row" ;;
         esac ;;
-      "192.0.2.2 9001 CLUSTER NODES") echo "$b 192.0.2.2:9001@19001 myself,slave $a 0 0 3 connected" ;;
+      "192.0.2.2 9001 CLUSTER NODES")
+        case "$scenario" in
+          late_excluded)
+            echo "$b 192.0.2.2:9001@19001 myself,slave $d 0 0 3 connected"
+            echo "${seed_row/myself,master/master,fail}" ;;
+          late_self_owner) echo "$b 192.0.2.2:9001@19001 myself,master - 0 0 3 connected 42" ;;
+          *) echo "$b 192.0.2.2:9001@19001 myself,slave $a 0 0 3 connected" ;;
+        esac ;;
       "192.0.2.4 9004 CLUSTER NODES") return 1 ;;
       "b-1.svc 7001 ACL SAVE")
         if [[ $scenario == acl ]]; then return 2; fi
@@ -145,6 +172,22 @@ Describe "FalkorDB Cluster memberLeave"
   }
 
   Context "node hostname"
+    check_hostname() {
+      local -A target_ids=() slot_owner_any=() row=()
+      local leave_name=${2%%.*} seed_id=$a
+      local view="$b $1 myself,slave $a 0 0 3 connected"
+      parse_view_lines index "$b" "$view" || return 1
+      [[ ${target_ids[$b]} == 1 ]] || return 1
+      # Verify by name alone, without a known target ID.
+      target_ids=()
+      leave_name=$KB_LEAVE_MEMBER_POD_NAME
+      if [[ -n $2 ]]; then
+        ! parse_view_lines verify "$b" "$view"
+      else
+        parse_view_lines verify "$b" "$view"
+      fi
+    }
+
     Parameters
       "no comma" "192.0.2.2:9001@19001" ""
       "trailing comma" "192.0.2.2:9001@19001," ""
@@ -152,11 +195,44 @@ Describe "FalkorDB Cluster memberLeave"
       "short hostname" "192.0.2.2:9001@19001,b-1,extra" "b-1"
       "FQDN" "2001:db8::3:9003@19003,b-1.svc,extra" "b-1.svc"
     End
-    It "sets the caller's hostname from the second comma-separated field ($1)"
-      hostname=previous
-      When call node_hostname "$b $2 myself,slave $a 0 0 3 connected" hostname
+    It "matches only the short name from the second comma-separated field ($1)"
+      When call check_hostname "$2" "$3"
       The status should be success
-      The variable hostname should eq "$3"
+    End
+  End
+
+  Context "invalid view"
+    Parameters:value empty blank_line missing_self missing_role
+    It "rejects $1 when parsing text"
+      case "$1" in
+        empty) view="" ;;
+        blank_line) view="$seed_row"$'\n\n'"$peer_row" ;;
+        missing_self) view="$peer_row" ;;
+        missing_role) view=${seed_row/myself,master/myself} ;;
+      esac
+      When call parse_view_lines self "" "$view"
+      The status should eq 1
+    End
+  End
+
+  Context "migrating slots"
+    parse_migration() (
+      local pv_self_slots slot_dir
+      slot_dir=$(mktemp -d) || return 1
+      trap 'rm -rf "$slot_dir"' EXIT
+      cd "$slot_dir" || return 1
+      set +f
+      shopt -s nullglob
+      if [[ $1 == match ]]; then touch 1; fi
+      parse_view_lines self "" "${seed_row% *} [1234->-$b]" || return 1
+      [[ $- != *f* ]] || return 1
+      printf '%s\n' "$pv_self_slots"
+    )
+    Parameters:value match no_match
+    It "preserves the literal slot even with nullglob and $1"
+      When call parse_migration "$1"
+      The status should be success
+      The output should eq "[1234->-$b]"
     End
   End
 
@@ -201,6 +277,14 @@ Describe "FalkorDB Cluster memberLeave"
     The contents of file "$calls" should include "a-0.svc 7000 CLUSTER FORGET $b"
   End
 
+  It "skips a malformed seed and tries the next candidate"
+    ALL_SHARDS_POD_FQDN_LIST_A=invalid.svc,a-0.svc
+    When call cluster_member_leave
+    The status should be success
+    The contents of file "$calls" should include "invalid.svc 6379 CLUSTER NODES"
+    The contents of file "$calls" should include "a-0.svc 7000 CLUSTER FORGET $b"
+  End
+
   It "forgets all IDs for the leaving hostname on every reachable peer"
     scenario=multiple
     When call cluster_member_leave
@@ -210,7 +294,7 @@ Describe "FalkorDB Cluster memberLeave"
   End
 
   Context "slot ownership"
-    Parameters:value owner local_owner late_owner
+    Parameters:value owner local_owner late_owner late_self_owner
     It "blocks slot owners including migrating slots and IDs discovered later ($1)"
       scenario=$1
       When call cluster_member_leave
@@ -371,6 +455,24 @@ Describe "FalkorDB Cluster memberLeave"
   End
 
   Context "direct master"
+    It "uses the earlier slave row when a later view identifies the target and marks its master fail?"
+      scenario=late_master
+      When call cluster_member_leave
+      The status should eq 1
+      The stderr should include "master $a unhealthy in view of $c"
+      The contents of file "$calls" should not include FORGET
+    End
+
+    It "ignores both master claims and health flags from a peer later identified as leaving"
+      scenario=late_excluded
+      When call cluster_member_leave
+      The status should be success
+      The stderr should include "not reachable"
+      The contents of file "$calls" should include "192.0.2.2 9001 CLUSTER NODES"
+      The contents of file "$calls" should not include "192.0.2.2 9001 CLUSTER FORGET"
+      The value "$(grep -c "CLUSTER FORGET $b" "$calls")" should eq 2
+    End
+
     It "rejects an unreachable master even with two of three slot owners reachable"
       scenario=master_down
       When call cluster_member_leave
@@ -427,7 +529,7 @@ Describe "FalkorDB Cluster memberLeave"
   End
 
   Context "invalid discovery"
-    Parameters:value seed_denied myid_denied invalid_id peer_denied malformed wrong_peer missing_rc
+    Parameters:value seed_denied myid_denied invalid_id peer_denied malformed wrong_peer missing_rc duplicate short_row bad_link upper_id
     It "rejects errors before changing any peers ($1)"
       scenario=$1
       When call cluster_member_leave
@@ -450,7 +552,7 @@ Describe "FalkorDB Cluster memberLeave"
   End
 
   Context "failed removal"
-    Parameters:value forbidden bad_reply forget_dead verify_dead verify_bad residual_id residual_name
+    Parameters:value forbidden bad_reply forget_dead verify_dead verify_bad residual_id residual_name verify_two_self verify_wrong_peer
     It "does not reset after a failed FORGET or verification ($1)"
       scenario=$1
       When call cluster_member_leave
@@ -466,6 +568,15 @@ Describe "FalkorDB Cluster memberLeave"
     When call cluster_member_leave
     The status should eq 1
     The stderr should include "switchover"
+    The contents of file "$calls" should not include RESET
+  End
+
+  It "checks every target for slot ownership in the fresh local view before RESET"
+    scenario=other_became_owner
+    When call cluster_member_leave
+    The status should eq 1
+    The stderr should include "Node $d still owns slots"
+    The contents of file "$calls" should include "CLUSTER FORGET $d"
     The contents of file "$calls" should not include RESET
   End
 

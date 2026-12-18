@@ -39,43 +39,77 @@ parse_leave_env() {
   leave_port=$(get_pod_service_port_by_network_mode "$leave_name") || return 1
 }
 
-# Write into the caller's variable to avoid a subshell per topology row.
-node_hostname() {
-  local addr
-  read -r _ addr _ <<< "$1"
-  if [[ $addr == *,* ]]; then
-    addr=${addr#*,}
+# Parse a CLUSTER NODES view in the calling shell. Keep facts from every
+# indexed view: a later peer may be the first to name a leaving ID.
+parse_view_lines() {
+  local -
+  set -f
+  local IFS=$' \t\n' LC_ALL=C
+  local mode=$1 owner=$2 line id flags hostname addr self_id=""
+  local -a lines f
+  local -A seen=()
+  if [[ $3 == --file ]]; then
+    mapfile -t lines <"$4" || return 1
   else
-    addr=""
+    # IFS splitting would silently discard empty rows.
+    [[ $3 != $'\n'* && $3 != *$'\n\n'* ]] || return 1
+    IFS=$'\n'
+    # shellcheck disable=SC2206
+    lines=($3)
+    IFS=$' \t\n'
   fi
-  printf -v "$2" '%s' "${addr%%,*}"
-}
 
-node_endpoint() {
-  local addr
-  read -r _ addr _ <<< "$1"
-  addr=${addr%%,*}
-  addr=${addr%@*}
-  [[ $addr =~ ^.+:[0-9]+$ ]] || return 1
-  echo "$addr"
-}
+  for line in "${lines[@]}"; do
+    # shellcheck disable=SC2206
+    f=($line)
+    ((${#f[@]} >= 8)) || return 1
+    id=${f[0]}
+    flags=${f[2]}
+    [[ ${#id} == 40 && $id != *[!0-9a-f]* &&
+       ( ${f[7]} == connected || ${f[7]} == disconnected ) ]] || return 1
+    [[ -z ${seen[$id]} ]] || return 1
+    seen[$id]=1
+    if [[ ,$flags, == *,myself,* ]]; then
+      [[ -z $self_id && ( ,$flags, == *,master,* || ,$flags, == *,slave,* ) ]] || return 1
+      self_id=$id
+      printf -v pv_self_flags '%s' "$flags"
+      printf -v pv_self_slots '%s' "${f[*]:8}"
+    fi
 
-# Require a real CLUSTER NODES view, including exactly one local node.
-myself_line() {
-  local line id flags link self
-  while IFS= read -r line; do
-    read -r id _ flags _ _ _ _ link _ <<< "$line"
-    [[ $id =~ ^[[:xdigit:]]{40}$ && ( $link == connected || $link == disconnected ) ]] || return 1
-    [[ ,$flags, == *,myself,* ]] || continue
-    [[ -z $self && ,$flags, =~ ,(master|slave), ]] || return 1
-    self=$line
-  done <<< "$1"
-  [[ -n $self ]] || return 1
-  echo "$self"
+    if [[ $mode == index || $mode == verify ]]; then
+      hostname=""
+      if [[ ${f[1]} == *,* ]]; then
+        hostname=${f[1]#*,}
+        hostname=${hostname%%,*}
+      fi
+      if [[ $mode == verify ]]; then
+        [[ -z ${target_ids[$id]} && ${hostname%%.*} != "$leave_name" ]] || return 1
+        continue
+      fi
+      if [[ ${hostname%%.*} == "$leave_name" ]]; then target_ids[$id]=1; fi
+      row["$owner $id"]="$flags ${f[3]}"
+      if [[ $owner == "$seed_id" ]]; then
+        addr=${f[1]%%,*}
+        seed_rows+=("$id" "$flags" "$((${#f[@]} > 8))" "${addr%@*}")
+      fi
+    fi
+
+    if ((${#f[@]} > 8)) && [[ ,$flags, == *,master,* ]]; then
+      if [[ $mode == index || $mode == slot ]]; then
+        slot_owner_any[$id]=1
+      elif [[ $mode == self && -n $owner && -n ${target_ids[$id]} ]]; then
+        # Before RESET check all targets, but only in this fresh local view.
+        printf -v reset_slot_owner '%s' "$id"
+      fi
+    fi
+  done
+  [[ -n $self_id && ( $mode != verify || $self_id == "$owner" ) ]] || return 1
+  printf -v pv_self_id '%s' "$self_id"
+  printf -v pv_lines '%d' "${#lines[@]}"
 }
 
 select_seed() {
-  local all host pod port view self flags
+  local all host pod port view
   local -a candidates
   local -A seen=()
   all=$(get_all_shards_pod_fqdns) || return 1
@@ -89,33 +123,23 @@ select_seed() {
       [[ $? == 1 ]] && continue
       return 1
     }
-    [[ $view == *$'\n'* ]] || continue
-    self=$(myself_line "$view") || continue
-    read -r seed_id _ flags _ <<< "$self"
-    [[ ! ,$flags, =~ ,(fail|fail\?), ]] || continue
-    seed_view=$view
+    parse_view_lines self "" "$view" || continue
+    ((pv_lines > 1)) || continue
+    [[ ! ,$pv_self_flags, =~ ,(fail|fail\?), ]] || continue
+    seed_id=$pv_self_id
+    parse_view_lines index "$seed_id" "$view" || return 1
     peer_hosts[$seed_id]=$host
     peer_ports[$seed_id]=$port
-    peer_views[$seed_id]=$view
+    peer_views[$seed_id]=1
     return 0
   done
   # No eligible seed. Only an isolated leaving node can prove completion.
   seed_id=""
 }
 
-collect_target_ids() {
-  local line hostname
-  while IFS= read -r line; do
-    node_hostname "$line" hostname
-    if [[ ${hostname%%.*} == "$leave_name" ]]; then
-      target_ids[${line%% *}]=1
-    fi
-  done <<< "$1"
-}
-
 # Index results by position so every probe has a separate output and status.
 probe_cluster_nodes_batch() {
-  local first=$1 end=$2 k pid id rc view self failed=0
+  local first=$1 end=$2 k pid id rc failed=0
   local -a pids=()
   check_budget || return 3
   for ((k=first; k<end; k+=3)); do
@@ -140,13 +164,11 @@ probe_cluster_nodes_batch() {
       3) return 3 ;;
       *) return 1 ;;
     esac
-    view=$(<"$probe_dir/$k.out") || return 1
-    self=$(myself_line "$view") || return 1
-    [[ ${self%% *} == "$id" ]] || return 1
+    parse_view_lines index "$id" --file "$probe_dir/$k.out" || return 1
+    [[ $pv_self_id == "$id" ]] || return 1
     peer_hosts[$id]=${nodes[k+1]}
     peer_ports[$id]=${nodes[k+2]}
-    peer_views[$id]=$view
-    collect_target_ids "$view"
+    peer_views[$id]=1
   done
 }
 
@@ -166,44 +188,47 @@ probe_cluster_nodes_parallel() {
 }
 
 collect_peer_views() {
-  local line id flags endpoint self rc=0
+  local k id flags endpoint leave_view rc=0
   local -a peers=()
-  collect_target_ids "$seed_view"
 
   leave_id=$(falkordb_cluster_cli "$leave_fqdn" "$leave_port" CLUSTER MYID) || rc=$?
   if ((rc == 1)); then
     echo "Warning: leaving node $leave_name not reachable" >&2
     leave_id=""
-  elif ((rc == 0)) && [[ $leave_id =~ ^[[:xdigit:]]{40}$ ]]; then
+  elif ((rc == 0)) && [[ ${#leave_id} == 40 && $leave_id != *[!0-9a-f]* ]]; then
     target_ids[$leave_id]=1
     leave_view=$(falkordb_cluster_cli "$leave_fqdn" "$leave_port" CLUSTER NODES) || return 1
-    self=$(myself_line "$leave_view") || return 1
-    [[ ${self%% *} == "$leave_id" ]] || return 1
+    parse_view_lines slot "$leave_id" "$leave_view" || return 1
+    [[ $pv_self_id == "$leave_id" ]] || return 1
   else
     return 1
   fi
 
   # The seed is already reachable via its pod FQDN. Its announced address
   # (for example an external NodePort) need not be reachable from this pod.
-  while IFS= read -r line; do
-    read -r id _ flags _ <<< "$line"
+  for ((k=0; k<${#seed_rows[@]}; k+=4)); do
+    id=${seed_rows[k]}
+    flags=${seed_rows[k+1]}
     [[ ! ,$flags, =~ ,(myself|handshake|noaddr), && -z ${target_ids[$id]} ]] || continue
-    endpoint=$(node_endpoint "$line") || return 1
+    endpoint=${seed_rows[k+3]}
+    [[ $endpoint =~ ^.+:[0-9]+$ ]] || return 1
     peers+=("$id" "${endpoint%:*}" "${endpoint##*:}")
-  done <<< "$seed_view"
+  done
   probe_cluster_nodes_parallel "${peers[@]}"
 }
 
 check_reachable_quorum() {
-  local id flags slots total=0 reachable=0
+  local k id flags total=0 reachable=0
   # An isolated node may mark every other slot owner fail? or fail. Keep
   # those owners in the denominator, unlike old masters with no slots.
-  while read -r id _ flags _ _ _ _ _ slots; do
-    [[ -z ${target_ids[$id]} && ,$flags, == *,master,* && -n $slots ]] || continue
+  for ((k=0; k<${#seed_rows[@]}; k+=4)); do
+    id=${seed_rows[k]}
+    flags=${seed_rows[k+1]}
+    [[ -z ${target_ids[$id]} && ,$flags, == *,master,* && ${seed_rows[k+2]} == 1 ]] || continue
     [[ ! ,$flags, =~ ,(handshake|noaddr), ]] || continue
     ((total+=1))
     if [[ -n ${peer_views[$id]} ]]; then ((reachable+=1)); fi
-  done <<< "$seed_view"
+  done
   if ((total == 0 || reachable * 2 <= total)); then
     echo "Cannot reach a majority of slot owners ($reachable/$total)" >&2
     return 1
@@ -212,29 +237,30 @@ check_reachable_quorum() {
 }
 
 guard_slot_owner() {
-  local view id flags slots
-  # A later view can identify a target that had no hostname in earlier views.
-  for view in "$@"; do
-    [[ -n $view ]] || continue
-    while read -r id _ flags _ _ _ _ _ slots; do
-      if [[ -n ${target_ids[$id]} && ,$flags, == *,master,* && -n $slots ]]; then
-        echo "Node $id still owns slots, complete switchover first" >&2
-        return 1
-      fi
-    done <<< "$view"
+  local id
+  for id in "${!target_ids[@]}"; do
+    if [[ -n ${slot_owner_any[$id]} ]]; then
+      echo "Node $id still owns slots, complete switchover first" >&2
+      return 1
+    fi
   done
 }
 
 guard_direct_master() {
-  local peer id flags master found
+  local peer id flags master entry
   local -A masters=()
   # A peer may only have been identified as a leaving node by a later view.
   for peer in "${!peer_views[@]}"; do
     [[ -z ${target_ids[$peer]} ]] || continue
-    while read -r id _ flags master _; do
-      [[ -n ${target_ids[$id]} && ,$flags, == *,slave,* && $master != - ]] || continue
+    for id in "${!target_ids[@]}"; do
+      entry=${row["$peer $id"]}
+      [[ -n $entry ]] || continue
+      flags=${entry% *}
+      master=${entry#* }
+      [[ ,$flags, == *,slave,* && $master != - ]] || continue
+      [[ ${#master} == 40 && $master != *[!0-9a-f]* ]] || return 1
       masters[$master]=1
-    done <<< "${peer_views[$peer]}"
+    done
   done
 
   for master in "${!masters[@]}"; do
@@ -244,18 +270,15 @@ guard_direct_master() {
     fi
     for peer in "${!peer_views[@]}"; do
       [[ -z ${target_ids[$peer]} ]] || continue
-      found=false
-      while read -r id _ flags _; do
-        [[ $id == "$master" ]] || continue
-        if [[ ,$flags, != *,master,* || ,$flags, =~ ,(fail|fail\?|handshake|noaddr), ||
-              ( $peer == "$master" && ,$flags, != *,myself,* ) ]]; then
-          echo "Direct master $master unhealthy in view of $peer (flags $flags)" >&2
-          return 1
-        fi
-        found=true
-      done <<< "${peer_views[$peer]}"
-      if [[ $found != true ]]; then
+      entry=${row["$peer $master"]}
+      if [[ -z $entry ]]; then
         echo "Direct master $master missing from view of $peer" >&2
+        return 1
+      fi
+      flags=${entry% *}
+      if [[ ,$flags, != *,master,* || ,$flags, =~ ,(fail|fail\?|handshake|noaddr), ||
+            ( $peer == "$master" && ,$flags, != *,myself,* ) ]]; then
+        echo "Direct master $master unhealthy in view of $peer (flags $flags)" >&2
         return 1
       fi
     done
@@ -291,33 +314,29 @@ forget_on_peers() {
 }
 
 verify_forgotten() {
-  local peer view self line hostname id
+  local peer view
   for peer in "${!peer_views[@]}"; do
     [[ -z ${target_ids[$peer]} ]] || continue
     view=$(falkordb_cluster_cli "${peer_hosts[$peer]}" "${peer_ports[$peer]}" CLUSTER NODES) || return 1
-    self=$(myself_line "$view") || return 1
-    [[ ${self%% *} == "$peer" ]] || return 1
-    while IFS= read -r line; do
-      id=${line%% *}
-      node_hostname "$line" hostname
-      [[ -z ${target_ids[$id]} && ${hostname%%.*} != "$leave_name" ]] || return 1
-    done <<< "$view"
+    parse_view_lines verify "$peer" "$view" || return 1
   done
 }
 
 reset_leaving_best_effort() {
-  local view self id flags slots reply
+  local view reply reset_slot_owner=""
   [[ -n $leave_id ]] || return 0
   # Recheck the local role after FORGET, before resetting the leaving node.
   if ! view=$(falkordb_cluster_cli "$leave_fqdn" "$leave_port" CLUSTER NODES) ||
-     ! self=$(myself_line "$view"); then
+     ! parse_view_lines self "$leave_id" "$view"; then
     echo "Warning: cannot check $leave_name before RESET SOFT" >&2
     return 0
   fi
-  guard_slot_owner "$view" || return 1
-  read -r id _ flags _ _ _ _ _ slots <<< "$self"
-  [[ $id == "$leave_id" ]] || return 0
-  if [[ ,$flags, == *,slave,* || ( ,$flags, == *,master,* && -z $slots ) ]]; then
+  if [[ -n $reset_slot_owner ]]; then
+    echo "Node $reset_slot_owner still owns slots, complete switchover first" >&2
+    return 1
+  fi
+  [[ $pv_self_id == "$leave_id" ]] || return 0
+  if [[ ,$pv_self_flags, == *,slave,* || ( ,$pv_self_flags, == *,master,* && -z $pv_self_slots ) ]]; then
     if ! reply=$(falkordb_cluster_cli "$leave_fqdn" "$leave_port" CLUSTER RESET SOFT) || [[ $reply != OK ]]; then
       echo "Warning: RESET SOFT failed on $leave_name" >&2
     fi
@@ -331,13 +350,16 @@ cluster_member_leave() (
   local action_deadline=$(( $(budget_now) + action_budget ))
   local probe_dir=""
   trap 'rm -rf "${probe_dir:-}"' EXIT
-  local leave_name leave_fqdn leave_port leave_id leave_view seed_id seed_view
+  local leave_name leave_fqdn leave_port leave_id leave_view seed_id
+  local pv_self_id pv_self_flags pv_self_slots pv_lines
+  local -a seed_rows=() # Repeated ID, flags, slot presence, endpoint.
+  local -A row=() slot_owner_any=()
   local -A target_ids=() peer_hosts=() peer_ports=() peer_views=()
   parse_leave_env || return 1
   select_seed || { echo "Cluster seed lookup failed" >&2; return 1; }
   if [[ -z $seed_id ]]; then
     if leave_view=$(falkordb_cluster_cli "$leave_fqdn" "$leave_port" CLUSTER NODES) &&
-       [[ $leave_view != *$'\n'* ]] && myself_line "$leave_view" >/dev/null; then
+       parse_view_lines self "" "$leave_view" && ((pv_lines == 1)); then
       return 0
     fi
     echo "No eligible seed and cannot confirm $leave_name is isolated" >&2
@@ -346,7 +368,7 @@ cluster_member_leave() (
 
   collect_peer_views || { echo "Cannot establish cluster peer views" >&2; return 1; }
   check_reachable_quorum || return 1
-  guard_slot_owner "${peer_views[@]}" "$leave_view" || return 1
+  guard_slot_owner || return 1
   guard_direct_master || return 1
   acl_save_leaving_best_effort || return 1
   forget_on_peers || return 1
