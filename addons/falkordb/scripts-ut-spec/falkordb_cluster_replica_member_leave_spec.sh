@@ -144,6 +144,22 @@ Describe "FalkorDB Cluster memberLeave"
     esac
   }
 
+  Context "node hostname"
+    Parameters
+      "no comma" "192.0.2.2:9001@19001" ""
+      "trailing comma" "192.0.2.2:9001@19001," ""
+      "empty hostname" "192.0.2.2:9001@19001,,b-1.svc" ""
+      "short hostname" "192.0.2.2:9001@19001,b-1,extra" "b-1"
+      "FQDN" "2001:db8::3:9003@19003,b-1.svc,extra" "b-1.svc"
+    End
+    It "sets the caller's hostname from the second comma-separated field ($1)"
+      hostname=previous
+      When call node_hostname "$b $2 myself,slave $a 0 0 3 connected" hostname
+      The status should be success
+      The variable hostname should eq "$3"
+    End
+  End
+
   Context "environment"
     Parameters:value KB_LEAVE_MEMBER_POD_NAME KB_LEAVE_MEMBER_POD_FQDN
     It "rejects missing $1 before connecting"

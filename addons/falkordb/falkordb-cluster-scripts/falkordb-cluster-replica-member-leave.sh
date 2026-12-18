@@ -39,12 +39,16 @@ parse_leave_env() {
   leave_port=$(get_pod_service_port_by_network_mode "$leave_name") || return 1
 }
 
+# Write into the caller's variable to avoid a subshell per topology row.
 node_hostname() {
   local addr
   read -r _ addr _ <<< "$1"
-  [[ $addr == *,* ]] || return 0
-  addr=${addr#*,}
-  echo "${addr%%,*}"
+  if [[ $addr == *,* ]]; then
+    addr=${addr#*,}
+  else
+    addr=""
+  fi
+  printf -v "$2" '%s' "${addr%%,*}"
 }
 
 node_endpoint() {
@@ -102,7 +106,7 @@ select_seed() {
 collect_target_ids() {
   local line hostname
   while IFS= read -r line; do
-    hostname=$(node_hostname "$line")
+    node_hostname "$line" hostname
     if [[ ${hostname%%.*} == "$leave_name" ]]; then
       target_ids[${line%% *}]=1
     fi
@@ -295,7 +299,7 @@ verify_forgotten() {
     [[ ${self%% *} == "$peer" ]] || return 1
     while IFS= read -r line; do
       id=${line%% *}
-      hostname=$(node_hostname "$line")
+      node_hostname "$line" hostname
       [[ -z ${target_ids[$id]} && ${hostname%%.*} != "$leave_name" ]] || return 1
     done <<< "$view"
   done
