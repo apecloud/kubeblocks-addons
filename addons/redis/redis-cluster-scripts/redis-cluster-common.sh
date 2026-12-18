@@ -48,17 +48,6 @@ if ! command -v timeout >/dev/null 2>&1; then
   }
 fi
 
-# usage: sleep_random_second_when_ut_mode_false <max_time> <min_time>
-sleep_random_second_when_ut_mode_false() {
-  if [ "false" == "$ut_mode" ]; then
-    local max_time="$1"
-    local min_time="$2"
-    local random_time=$((RANDOM % (max_time - min_time + 1) + min_time))
-    echo "Sleeping for $random_time seconds"
-    sleep "$random_time"
-  fi
-}
-
 ## the component names of all shard
 ## the value format of ALL_SHARDS_COMPONENT_SHORT_NAMES is like "shard-98x:shard-98x,shard-cq7:shard-cq7,shard-hy7:shard-hy7"
 ## return the component names of all shards with the format "shard-98x,shard-cq7,shard-hy7"
@@ -76,6 +65,15 @@ get_all_shards_components() {
   all_shards_components="${all_shards_components#,}"
   echo "$all_shards_components"
   return 0
+}
+
+get_first_shard_component() {
+  local components sorted first
+  components=$(get_all_shards_components) || return 1
+  sorted=$(LC_ALL=C sort <<< "${components//,/$'\n'}") || return 1
+  first=${sorted%%$'\n'*}
+  [[ -n "$first" ]] || return 1
+  echo "$first"
 }
 
 ## the pod names of all shard, there are some environment variables name prefix with "ALL_SHARDS_POD_NAME_LIST" and
@@ -153,14 +151,15 @@ check_redis_server_ready() {
   if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
     check_ready_cmd="redis-cli $REDIS_CLI_TLS_CMD -h $host -p $port -a $REDIS_DEFAULT_PASSWORD ping"
   fi
-  logging_check_ready_cmd=${check_ready_cmd/$REDIS_DEFAULT_PASSWORD/********}
-  output=$($check_ready_cmd)
-  status=$?
-  set_xtrace_when_ut_mode_false
-  if [ $status -ne 0 ] || [ "$output" != "PONG" ] ; then
-    echo "Failed to execute the check ready command: $logging_check_ready_cmd" >&2
+  local output status=0
+  output=$($check_ready_cmd) || status=$?
+  if [ "$status" -ne 0 ] || [ "$output" != "PONG" ]; then
+    echo "Redis PING failed for $host:$port (exit status $status)" >&2
+    set_xtrace_when_ut_mode_false
     return 1
   fi
+  set_xtrace_when_ut_mode_false
+  return 0
 }
 
 parse_advertised_svc_and_port() {
@@ -226,7 +225,7 @@ send_cluster_meet() {
     logging_mask_meet_command="$meet_command"
   else
     meet_command="redis-cli $REDIS_CLI_TLS_CMD -h $primary_endpoint -p $primary_port -a $REDIS_DEFAULT_PASSWORD cluster meet $announce_ip $announce_port $announce_bus_port"
-    logging_mask_meet_command="${meet_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_meet_command="${meet_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "check and correct other primary nodes meet command: $logging_mask_meet_command"
   if ! $meet_command
@@ -342,13 +341,23 @@ check_node_in_cluster() {
   local cluster_node="$1"
   local cluster_node_port="$2"
   local node_name="$3"
-  cluster_nodes_info=$(get_cluster_nodes_info "$cluster_node" "$cluster_node_port")
-  status=$?
-  if [ $status -ne 0 ]; then
+  local cluster_nodes_info
+  # Lifecycle callers must distinguish absence (1) from an inconclusive probe (2).
+  if ! cluster_nodes_info=$(get_cluster_nodes_info "$cluster_node" "$cluster_node_port") ||
+     [[ -z "$cluster_nodes_info" ]]; then
     echo "Failed to get cluster nodes info in check_node_in_cluster" >&2
+    [[ "${4:-}" == strict ]] && return 2
     return 1
   fi
-  # if the cluster_nodes_info contains multiple lines and the node_name is in the cluster_nodes_info, return true
+  if [[ "${4:-}" == strict ]]; then
+    [[ "$cluster_nodes_info" == *$'\n'* && "$cluster_nodes_info" == *myself* ]] || return 2
+    if [[ "$node_name" == *:* ]]; then
+      [[ "$cluster_nodes_info" == *" $node_name@"* ]]
+    else
+      [[ "$cluster_nodes_info" == *",$node_name."* || "$cluster_nodes_info" == *",$node_name "* ]]
+    fi
+    return $?
+  fi
   if [ "$(echo "$cluster_nodes_info" | wc -l)" -gt 1 ] && echo "$cluster_nodes_info" | grep -q "$node_name"; then
     return 0
   else
@@ -508,7 +517,7 @@ fix_cluster_slots() {
     logging_mask_fix_command="$fix_command"
   else
     fix_command="redis-cli $REDIS_CLI_TLS_CMD --cluster fix $node_endpoint_with_port -p $cluster_service_port --cluster-yes -a $REDIS_DEFAULT_PASSWORD"
-    logging_mask_fix_command="${fix_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_fix_command="${fix_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   fix_yes_input=""
   fix_yes_count=0
@@ -530,6 +539,7 @@ count_node_slots() {
   local cluster_node="$1"
   local cluster_node_port="$2"
   local node_cluster_id="$3"
+  [[ -n "$node_cluster_id" ]] || return 1
   local cluster_nodes_info
   cluster_nodes_info=$(get_cluster_nodes_info "$cluster_node" "$cluster_node_port")
   status=$?
@@ -538,53 +548,182 @@ count_node_slots() {
     return 1
   fi
 
-  echo "$cluster_nodes_info" | awk -v node_id="$node_cluster_id" '
+  awk -v node_id="$node_cluster_id" '
     $1 == node_id {
+      if (NF < 8 || found) exit 1
       count = 0
       for (i = 9; i <= NF; i++) {
         if ($i ~ /^[0-9]+$/) {
+          if ($i >= 16384) exit 1
           count += 1
         } else if ($i ~ /^[0-9]+-[0-9]+$/) {
           split($i, range, "-")
+          if (range[1] > range[2] || range[2] >= 16384) exit 1
           count += range[2] - range[1] + 1
+        } else if ($i !~ /^\[[0-9]+(->-|-<-)[0-9a-fA-F]+\]$/) {
+          exit 1
         }
       }
       print count
       found = 1
     }
     END {
-      if (!found) {
-        exit 1
-      }
-    }'
+      if (!found) exit 1
+    }' <<< "${cluster_nodes_info//$'\r'/}"
 }
 
-# check if the cluster has been initialized
+# 0: a healthy cluster exists, 1: all pods are fresh, 2: unsafe to create.
 check_cluster_initialized() {
-  local cluster_pod_fqdn_list="$1"
-  if is_empty "$cluster_pod_fqdn_list"; then
-    echo "Error: Required environment variable cluster_pod_fqdn_list is not set." >&2
+  local pods pod port info key value state known assigned size epoch
+  local fresh=0 uncertain=0
+  IFS=, read -ra pods <<< "$1"
+  for pod in "${pods[@]}"; do
+    if [[ -z "$pod" ]] || ! port=$(get_pod_service_port_by_network_mode "${pod%%.*}") ||
+       ! info=$(get_cluster_info_with_retry "$pod" "$port"); then
+      echo "Cannot probe Redis Cluster pod $pod" >&2
+      uncertain=1
+      continue
+    fi
+    state="" known="" assigned="" size="" epoch=""
+    while IFS=: read -r key value; do
+      case "$key" in
+        cluster_state) state=$value ;;
+        cluster_known_nodes) known=$value ;;
+        cluster_slots_assigned) assigned=$value ;;
+        cluster_size) size=$value ;;
+        cluster_current_epoch) epoch=$value ;;
+      esac
+    done <<< "${info//$'\r'/}"
+
+    if [[ "$state" =~ ^(ok|fail)$ && "$known" =~ ^[0-9]+$ && "$assigned" =~ ^[0-9]+$ &&
+          "$size" =~ ^[0-9]+$ && "$epoch" =~ ^[0-9]+$ ]]; then
+      if [[ "$state" == ok && "$assigned" == 16384 ]] && (( 10#$size >= 3 )); then
+        echo "Redis Cluster already initialized on $pod"
+        return 0
+      fi
+      if [[ "$known" == 1 && "$assigned" == 0 && "$epoch" == 0 ]]; then
+        echo "Fresh Redis Cluster pod $pod" >&2
+        fresh=1
+        continue
+      fi
+    fi
+    echo "Uncertain Redis Cluster state on $pod" >&2
+    uncertain=1
+  done
+  if (( fresh && !uncertain )); then
+    return 1
+  fi
+  return 2
+}
+
+# Only a confirmed standalone or zero-slot primary belongs to shardAdd.
+# Print its ID if it owns slots, nothing if it should be skipped. Fail on probe errors.
+get_joined_primary_id() {
+  local host="$1" port="$2" info key value known="" node_id slots
+  info=$(get_cluster_info_with_retry "$host" "$port") || return 1
+  while IFS=: read -r key value; do
+    if [[ "$key" == cluster_known_nodes ]]; then
+      known=$value
+    fi
+  done <<< "${info//$'\r'/}"
+  [[ "$known" =~ ^[0-9]+$ ]] || return 1
+  (( 10#$known > 1 )) || return 0
+  node_id=$(get_cluster_id "$host" "$port") || return 1
+  if [[ -z "$node_id" ]]; then
+    echo "Failed to get the cluster id from cluster nodes of the mapping primary node: $host:$port" >&2
+    return 1
+  fi
+  slots=$(count_node_slots "$host" "$port" "$node_id") || return 1
+  [[ "$slots" =~ ^[0-9]+$ ]] || return 1
+  if (( 10#$slots > 0 )); then
+    echo "$node_id"
+  fi
+  return 0
+}
+
+# Call with xtrace disabled. Keep redis-cli warnings on stderr, separate from the reply.
+redis_cluster_cli() {
+  local -a options
+  read -ra options <<< "$REDIS_CLI_TLS_CMD"
+  if [[ -n "$REDIS_DEFAULT_PASSWORD" ]]; then
+    options+=(-a "$REDIS_DEFAULT_PASSWORD")
+  fi
+  redis-cli "${options[@]}" "$@"
+}
+
+check_initialize_nodes_empty() {
+  local node reply rc
+  (( $# > 0 )) || return 1
+  for node in "$@"; do
+    unset_xtrace_when_ut_mode_false
+    rc=0
+    reply=$(redis_cluster_cli -h "${node%:*}" -p "${node##*:}" DBSIZE) || rc=$?
+    set_xtrace_when_ut_mode_false
+    if [[ "$rc" != 0 || "${reply//$'\r'/}" != 0 ]]; then
+      echo "Cannot confirm an empty database on $node" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+copy_redis_cluster_acl() {
+  # Both the redis-cli arguments and ACL LIST output contain credentials.
+  local rc=0
+  unset_xtrace_when_ut_mode_false
+  copy_redis_cluster_acl_rules || rc=$?
+  set_xtrace_when_ut_mode_false
+  return "$rc"
+}
+
+copy_redis_cluster_acl_rules() {
+  local sources targets source target port info rules rule rule_args reply valid=false
+  [[ -n "$CURRENT_SHARD_POD_FQDN_LIST" ]] || return 1
+  IFS=, read -ra targets <<< "$CURRENT_SHARD_POD_FQDN_LIST"
+  IFS=, read -ra sources <<< "$KB_CLUSTER_POD_FQDN_LIST"
+  for source in "${sources[@]}"; do
+    [[ -n "$source" && ",$CURRENT_SHARD_POD_FQDN_LIST," != *",$source,"* ]] || continue
+    port=$(get_pod_service_port_by_network_mode "${source%%.*}") || continue
+    info=$(get_cluster_info_with_retry "$source" "$port") || continue
+    [[ $'\n'${info//$'\r'/}$'\n' == *$'\ncluster_state:ok\n'* ]] || continue
+    rules=$(redis_cluster_cli -h "$source" -p "$port" ACL LIST) || continue
+    rules=${rules//$'\r'/}
+    # Validate the entire reply before applying any rule, including on a zero CLI exit.
+    while IFS= read -r rule; do
+      [[ -n "$rule" ]] || continue
+      if [[ "$rule" != "user "?* ]]; then
+        valid=false
+        break
+      fi
+      valid=true
+    done <<< "$rules"
+    [[ "$valid" == true ]] && break
+  done
+  if [[ "$valid" != true ]]; then
+    echo "No valid ACL source found outside the current shard" >&2
     return 1
   fi
 
-  local service_port
-  for pod_fqdn in $(echo "$cluster_pod_fqdn_list" | tr ',' ' '); do
-    pod_name=${pod_fqdn%%.*}
-    service_port=$(get_pod_service_port_by_network_mode "${pod_name}")
-    cluster_info=$(get_cluster_info_with_retry "$pod_fqdn" "$service_port")
-    status=$?
-    if [ $status -ne 0 ]; then
-      echo "Failed to get cluster info in check_cluster_initialized" >&2
+  for target in "${targets[@]}"; do
+    [[ -n "$target" ]] || return 1
+    while IFS= read -r rule; do
+      [[ -n "$rule" ]] || continue
+      # Quoted array expansion keeps ACL patterns such as ~* and &* literal.
+      read -ra rule_args <<< "${rule#user }"
+      [[ "${rule_args[0]}" != default ]] || continue
+      if ! reply=$(redis_cluster_cli -h "$target" -p "$SERVICE_PORT" ACL SETUSER "${rule_args[@]}") ||
+         [[ "${reply//$'\r'/}" != OK ]]; then
+        echo "ACL SETUSER failed on $target" >&2
+        return 1
+      fi
+    done <<< "$rules"
+    if ! reply=$(redis_cluster_cli -h "$target" -p "$SERVICE_PORT" ACL SAVE) ||
+       [[ "${reply//$'\r'/}" != OK ]]; then
+      echo "ACL SAVE failed on $target" >&2
       return 1
     fi
-    cluster_state=$(echo "$cluster_info" | awk -F: '/cluster_state/{print $2}' | tr -d '[:space:]')
-    if is_empty "$cluster_state" || equals "$cluster_state" "ok"; then
-      echo "Redis Cluster already initialized"
-      return 0
-    fi
   done
-  echo "Redis Cluster not initialized" >&2
-  return 1
+  return 0
 }
 
 build_redis_cluster_create_command() {
@@ -595,11 +734,11 @@ build_redis_cluster_create_command() {
     logging_mask_initialize_command="$initialize_command"
   else
     initialize_command="timeout ${cluster_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster create $primary_nodes -a $REDIS_DEFAULT_PASSWORD --cluster-yes"
-    logging_mask_initialize_command="${initialize_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_initialize_command="${initialize_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "initialize cluster command: $logging_mask_initialize_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$initialize_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_secondary_replicated_command() {
@@ -612,11 +751,11 @@ build_secondary_replicated_command() {
     logging_mask_replicated_command="$replicated_command"
   else
     replicated_command="timeout ${cluster_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster add-node $secondary_endpoint_with_port $mapping_primary_endpoint_with_port --cluster-slave --cluster-master-id $mapping_primary_cluster_id -a $REDIS_DEFAULT_PASSWORD"
-    logging_mask_replicated_command="${replicated_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_replicated_command="${replicated_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "initialize cluster secondary add-node command: $logging_mask_replicated_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$replicated_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_scale_out_shard_primary_join_command() {
@@ -628,11 +767,11 @@ build_scale_out_shard_primary_join_command() {
     logging_mask_add_node_command="$add_node_command"
   else
     add_node_command="timeout ${cluster_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster add-node $scale_out_shard_default_primary_endpoint_with_port $exist_available_node -a $REDIS_DEFAULT_PASSWORD"
-    logging_mask_add_node_command="${add_node_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_add_node_command="${add_node_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "scale out shard primary add-node command: $logging_mask_add_node_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$add_node_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_reshard_command() {
@@ -645,11 +784,11 @@ build_reshard_command() {
     logging_mask_reshard_command="$reshard_command"
   else
     reshard_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster reshard $primary_node_with_port --cluster-from all --cluster-to $mapping_primary_cluster_id --cluster-slots $slots_per_shard -a $REDIS_DEFAULT_PASSWORD --cluster-yes"
-    logging_mask_reshard_command="${reshard_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_reshard_command="${reshard_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "scale out shard reshard command: $logging_mask_reshard_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$reshard_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_rebalance_to_zero_command() {
@@ -661,11 +800,11 @@ build_rebalance_to_zero_command() {
     logging_mask_rebalance_command="$rebalance_command"
   else
     rebalance_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster rebalance $node_with_port --cluster-weight $node_cluster_id=0 --cluster-yes -a $REDIS_DEFAULT_PASSWORD"
-    logging_mask_rebalance_command="${rebalance_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_rebalance_command="${rebalance_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "set current component slot to 0 by rebalance command: $logging_mask_rebalance_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$rebalance_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_del_node_command() {
@@ -684,11 +823,11 @@ build_del_node_command() {
     if [[ "$do_forget_node" == "true" ]]; then
       del_node_command="timeout ${cluster_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD -p $SERVICE_PORT --cluster call $available_node cluster forget $node_to_del_cluster_id -a $REDIS_DEFAULT_PASSWORD"
     fi
-    logging_mask_del_node_command="${del_node_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_del_node_command="${del_node_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   fi
   echo "del node command: $logging_mask_del_node_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$del_node_command"
+  set_xtrace_when_ut_mode_false
 }
 
 build_acl_save_command() {
@@ -696,20 +835,31 @@ build_acl_save_command() {
   unset_xtrace_when_ut_mode_false
   if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
     acl_save_command="redis-cli $REDIS_CLI_TLS_CMD -h localhost -p $service_port -a $REDIS_DEFAULT_PASSWORD acl save"
-    logging_mask_acl_save_command="${acl_save_command/$REDIS_DEFAULT_PASSWORD/********}"
+    logging_mask_acl_save_command="${acl_save_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   else
     acl_save_command="redis-cli $REDIS_CLI_TLS_CMD -h localhost -p $service_port acl save"
     logging_mask_acl_save_command="$acl_save_command"
   fi
   echo "acl save command: $logging_mask_acl_save_command" >&2
-  set_xtrace_when_ut_mode_false
   echo "$acl_save_command"
+  set_xtrace_when_ut_mode_false
+}
+
+# Command builders return an authenticated command. Protect its capture and execution too.
+run_redis_cluster_command() {
+  local cmd rc=0
+  unset_xtrace_when_ut_mode_false
+  cmd=$("$@") || rc=1
+  if (( rc == 0 )); then
+    $cmd || rc=$?
+  fi
+  set_xtrace_when_ut_mode_false
+  return "$rc"
 }
 
 create_redis_cluster() {
   local primary_nodes="$1"
-  initialize_command=$(build_redis_cluster_create_command "$primary_nodes")
-  if ! $initialize_command; then
+  if ! run_redis_cluster_command build_redis_cluster_create_command "$primary_nodes"; then
     echo "Failed to create Redis Cluster" >&2
     return 1
   fi
@@ -720,9 +870,8 @@ secondary_replicated_to_primary() {
   local secondary_endpoint_with_port="$1"
   local mapping_primary_endpoint_with_port="$2"
   local mapping_primary_cluster_id="$3"
-  replicated_command=$(build_secondary_replicated_command "$secondary_endpoint_with_port" "$mapping_primary_endpoint_with_port" "$mapping_primary_cluster_id")
-  replicated_output=$($replicated_command 2>&1)
-  replicated_exit_code=$?
+  local replicated_output replicated_exit_code=0
+  replicated_output=$(run_redis_cluster_command build_secondary_replicated_command "$secondary_endpoint_with_port" "$mapping_primary_endpoint_with_port" "$mapping_primary_cluster_id" 2>&1) || replicated_exit_code=$?
   if [ $replicated_exit_code -ne 0 ]; then
     if [ $replicated_exit_code -eq 124 ]; then
       echo "Timed out after ${cluster_operation_timeout}s while adding the secondary node $secondary_endpoint_with_port to the cluster, the cluster likely still contains an unreachable failed node (${replicated_output})" >&2
@@ -738,8 +887,7 @@ secondary_replicated_to_primary() {
 scale_out_shard_primary_join_cluster() {
   local scale_out_shard_default_primary_endpoint_with_port="$1"
   local exist_available_node="$2"
-  add_node_command=$(build_scale_out_shard_primary_join_command "$scale_out_shard_default_primary_endpoint_with_port" "$exist_available_node")
-  if ! $add_node_command; then
+  if ! run_redis_cluster_command build_scale_out_shard_primary_join_command "$scale_out_shard_default_primary_endpoint_with_port" "$exist_available_node"; then
     echo "Failed to add the node $scale_out_shard_default_primary_endpoint_with_port to the cluster when scale_out_shard_primary_join_cluster" >&2
     return 1
   fi
@@ -750,8 +898,7 @@ scale_out_shard_reshard() {
   local primary_node_with_port="$1"
   local mapping_primary_cluster_id="$2"
   local slots_per_shard="$3"
-  reshard_command=$(build_reshard_command "$primary_node_with_port" "$mapping_primary_cluster_id" "$slots_per_shard")
-  if ! $reshard_command; then
+  if ! run_redis_cluster_command build_reshard_command "$primary_node_with_port" "$mapping_primary_cluster_id" "$slots_per_shard"; then
     echo "Failed to reshard the cluster when scale_out_shard_reshard" >&2
     return 1
   fi
@@ -761,8 +908,7 @@ scale_out_shard_reshard() {
 scale_in_shard_rebalance_to_zero() {
   local node_with_port="$1"
   local node_cluster_id="$2"
-  rebalance_command=$(build_rebalance_to_zero_command "$node_with_port" "$node_cluster_id")
-  if ! $rebalance_command; then
+  if ! run_redis_cluster_command build_rebalance_to_zero_command "$node_with_port" "$node_cluster_id"; then
     echo "Failed to rebalance the cluster when scale_in_shard_rebalance_to_zero" >&2
     return 1
   fi
@@ -772,8 +918,7 @@ scale_in_shard_rebalance_to_zero() {
 scale_in_shard_del_node() {
   local available_node="$1"
   local node_to_del_cluster_id="$2"
-  del_node_command=$(build_del_node_command "$available_node" "$node_to_del_cluster_id")
-  if ! $del_node_command; then
+  if ! run_redis_cluster_command build_del_node_command "$available_node" "$node_to_del_cluster_id"; then
     echo "Failed to delete the node $available_node from the cluster when scale_in_shard_del_node" >&2
     return 1
   fi
@@ -784,8 +929,7 @@ secondary_member_leave_del_node() {
   local available_node="$1"
   local node_to_del_cluster_id="$2"
   local do_forget_node="$3"
-  del_node_command=$(build_del_node_command "$available_node" "$node_to_del_cluster_id" "$do_forget_node")
-  if ! $del_node_command; then
+  if ! run_redis_cluster_command build_del_node_command "$available_node" "$node_to_del_cluster_id" "$do_forget_node"; then
     echo "Failed to delete the node $available_node from the cluster when secondary_member_leave_del_node" >&2
     return 1
   fi
@@ -807,8 +951,7 @@ secondary_member_leave_del_node_with_retry() {
 
 execute_acl_save() {
   local service_port="$1"
-  acl_save_command=$(build_acl_save_command "$service_port")
-  if ! $acl_save_command; then
+  if ! run_redis_cluster_command build_acl_save_command "$service_port"; then
     echo "Failed to execute acl save command" >&2
     return 1
   fi
@@ -844,6 +987,16 @@ check_redis_role() {
   else
     echo "unknown"
   fi
+}
+
+# Avoid expanding the password at a traced call site when building the node maps.
+get_configured_announce_ip() {
+  local config rc=0
+  unset_xtrace_when_ut_mode_false
+  config=$(redis_config_get "$1" "$2" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip") || rc=$?
+  set_xtrace_when_ut_mode_false
+  (( rc == 0 )) || return 1
+  sed -n '2p' <<< "$config"
 }
 
 redis_config_get() {
@@ -893,7 +1046,7 @@ forget_cluster_node() {
   if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
     forget_command="${forget_command} -a ${REDIS_DEFAULT_PASSWORD}"
   fi
-  logging_mask_forget_command=${forget_command/$REDIS_DEFAULT_PASSWORD/********}
+  logging_mask_forget_command="${forget_command/-a "$REDIS_DEFAULT_PASSWORD"/-a ********}"
   echo "forget node command: $logging_mask_forget_command"
   forget_output=$($forget_command 2>&1) || true
   set_xtrace_when_ut_mode_false

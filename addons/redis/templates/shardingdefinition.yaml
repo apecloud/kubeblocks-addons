@@ -18,6 +18,22 @@ spec:
     - name: default
       shared: true
   lifecycleActions:
+    shardAdd:
+      preCondition: RuntimeReady
+      timeoutSeconds: 600
+      exec:
+        container: redis-cluster
+        command:
+          - /bin/bash
+          - -c
+          - |
+            if [ "$LEGACY_REDIS" == "true" ]; then
+               /scripts/redis-cluster6-manage.sh --shard-add > /tmp/shard-add.log 2>&1
+            else
+               /scripts/redis-cluster-manage.sh --shard-add > /tmp/shard-add.log 2>&1
+            fi
+      retryPolicy:
+        maxRetries: 10
     shardRemove:
       timeoutSeconds: 600
       exec:

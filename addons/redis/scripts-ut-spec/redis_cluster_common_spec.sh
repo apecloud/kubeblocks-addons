@@ -121,7 +121,7 @@ Describe "Redis Cluster Common Bash Script Tests"
 
       When call check_redis_server_ready "redis-0" "6379"
       The status should eq 1
-      The stderr should include "Failed to execute the check ready command"
+      The stderr should include "Redis PING failed for redis-0:6379 (exit status 42)"
     End
 
     It "discards cluster info when redis-cli fails"
@@ -140,6 +140,123 @@ Describe "Redis Cluster Common Bash Script Tests"
       The status should eq 1
       The stdout should be blank
       The stderr should include "Failed to execute the get cluster nodes info command"
+    End
+  End
+
+  Describe "password masking in command logs"
+    setup_logging() {
+      REDIS_DEFAULT_PASSWORD='p[a]ss*?w'
+      SERVICE_PORT=6379
+    }
+    Before "setup_logging"
+
+    with_trace() {
+      local trace="$1" rc=0
+      shift
+      if [[ "$trace" == on ]]; then
+        ut_mode=false
+        set -x
+      fi
+      "$@" || rc=$?
+      set +x
+      return "$rc"
+    }
+
+    Context "when PING fails"
+      redis-cli() { echo "$ping_reply"; return "$ping_rc"; }
+      Parameters
+        off 42 PONG
+        off 0 LOADING
+        on 42 PONG
+        on 0 LOADING
+      End
+
+      It "reports only the endpoint and exit status for $3 with tracing $1"
+        ping_rc="$2" ping_reply="$3"
+        When run with_trace "$1" check_redis_server_ready redis-0 6379
+        The status should eq 1
+        The stdout should be blank
+        The stderr should include "redis-0:6379 (exit status $2)"
+        The stderr should not include "redis-cli"
+        The stderr should not include "$ping_reply"
+        The stderr should not include "$REDIS_DEFAULT_PASSWORD"
+      End
+    End
+
+    # Exercise the callers too. Builders return an authenticated command on
+    # stdout for execution, which must stay out of the caller's trace.
+    timeout() { shift; "$@"; }
+    redis-cli() {
+      [[ " $* " == *" -a $REDIS_DEFAULT_PASSWORD "* ]] || return 1
+      return "${cli_rc:-0}"
+    }
+
+    Context "when the password matches part of the command"
+      capture_command_log() { "$@" 2>&1; }
+
+      Parameters:dynamic
+        for password in redis cluster; do
+          %data "$password" "cluster meet" send_cluster_meet host 6379 10.0.0.2 6379 16379
+          %data "$password" "--cluster fix" fix_cluster_slots host:6379 6379
+          %data "$password" "--cluster rebalance" scale_in_shard_rebalance_to_zero host:6379 oldid
+          %data "$password" "--cluster del-node" scale_in_shard_del_node host:6379 oldid
+          %data "$password" "acl save" execute_acl_save 6379
+          %data "$password" "--cluster call host:6379 cluster forget" forget_cluster_node host:6379 oldid
+        done
+      End
+
+      It "preserves the command and masks only the authentication argument in $3 with $1"
+        REDIS_DEFAULT_PASSWORD="$1"
+        When run capture_command_log "${@:3}"
+        The status should eq 0
+        The stdout should include "redis-cli "
+        The stdout should include " $2"
+        The stdout should include "-a ********"
+        The stdout should not include "-a $1"
+        The stderr should be blank
+      End
+    End
+
+    Context "commands logged to stdout"
+      Parameters
+        send_cluster_meet redis-0 6379 10.0.0.2 6379 16379
+        forget_cluster_node redis-0:6379 oldid
+      End
+
+      It "masks the password in $1 even with tracing enabled"
+        When run with_trace on "$@"
+        The status should eq 0
+        The stdout should include "-a ********"
+        The stdout should not include "$REDIS_DEFAULT_PASSWORD"
+        The stderr should not include "$REDIS_DEFAULT_PASSWORD"
+      End
+    End
+
+    Context "commands logged to stderr"
+      Parameters
+        fix_cluster_slots redis-0:6379 6379
+        scale_in_shard_rebalance_to_zero redis-0:6379 oldid
+        scale_in_shard_del_node redis-0:6379 oldid
+        secondary_member_leave_del_node redis-0:6379 oldid true
+        execute_acl_save 6379
+      End
+
+      It "masks the password through command construction and execution in $1"
+        When run with_trace on "$@"
+        The status should eq 0
+        The stdout should be blank
+        The stderr should include "-a ********"
+        The stderr should not include "$REDIS_DEFAULT_PASSWORD"
+      End
+
+      It "still returns failure when redis-cli fails in $1"
+        cli_rc=42
+        When run with_trace on "$@"
+        The status should eq 1
+        The stdout should be blank
+        The stderr should include "Failed to"
+        The stderr should not include "$REDIS_DEFAULT_PASSWORD"
+      End
     End
   End
 
@@ -288,74 +405,143 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "count_node_slots()"
+    get_cluster_nodes_info() { echo "id 10.0.0.1:31000@41000 myself,master - 0 0 1 connected $slot_list"; }
+    Parameters
+      0 "0-4 6 [7-<-deadbeef]" "6"
+      1 "invalid" ""
+      1 "4-1" ""
+      1 "16384" ""
+    End
+
+    It "validates the slot list '$2' before treating a primary as empty"
+      slot_list="$2"
+      When call count_node_slots host 6379 id
+      The status should eq "$1"
+      The stdout should eq "$3"
+    End
+  End
+
+  Describe "get_first_shard_component()"
+    It "orders short names by byte, with digits before letters"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-f:shard-f,shard-t:shard-t,shard-9:shard-9"
+      When call get_first_shard_component
+      The status should eq 0
+      The output should eq "shard-9"
+    End
+
+    It "rejects a missing shard list"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES=""
+      When call get_first_shard_component
+      The status should eq 1
+      The stderr should include "ALL_SHARDS_COMPONENT_SHORT_NAMES"
+    End
+  End
+
   Describe "check_cluster_initialized()"
-    Context "returns 0 when cluster is initialized"
-      get_cluster_info() {
-        echo "cluster_state:ok"
-        return 0
-      }
+    get_cluster_info_with_retry() {
+      local state=fail known=1 slots=0 size=0 epoch=0
+      case "$1" in
+        healthy) state=ok; known=6; slots=16384; size=3; epoch=3 ;;
+        unreachable) return 1 ;;
+        joined) known=3 ;;
+        partial) slots=8172 ;;
+        dirty) epoch=2 ;;
+        bad) known=unknown ;;
+        missing) echo "cluster_state:ok"; return 0 ;;
+        empty) return 0 ;;
+        invalid) state=unknown ;;
+        too-small) state=ok; known=2; slots=16384; size=2 ;;
+        crlf) printf 'cluster_state:ok\r\ncluster_known_nodes:6\r\ncluster_slots_assigned:16384\r\ncluster_size:3\r\ncluster_current_epoch:4\r\n'; return 0 ;;
+      esac
+      printf '%s\n' "cluster_state:$state" "cluster_known_nodes:$known" "cluster_slots_assigned:$slots" \
+        "cluster_size:$size" "cluster_current_epoch:$epoch"
+    }
 
-      setup() {
-        export KB_CLUSTER_POD_IP_LIST="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
+    Parameters
+      0 "healthy"
+      0 "unreachable,healthy"
+      0 "crlf"
+      1 "new1,new2"
+      2 "new1,unreachable"
+      2 "joined,new2"
+      2 "partial"
+      2 "dirty"
+      2 "new1,missing"
+      2 "bad"
+      2 "invalid"
+      2 "too-small"
+      2 "empty"
+      2 ""
+      2 ",,"
+    End
 
-      un_setup() {
-        unset KB_CLUSTER_POD_IP_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
+    It "classifies '$2' with status $1"
+      When call check_cluster_initialized "$2"
+      The status should eq "$1"
+      The stderr should not include "syntax error"
+      The stdout should not include "not initialized"
+    End
+  End
 
-      It "returns 0 when cluster is initialized"
-        When call check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$SERVICE_PORT"
-        The status should be success
-        The output should include "Redis Cluster already initialized"
+  Describe "check_initialize_nodes_empty()"
+    redis-cli() {
+      echo "Warning: using a password" >&2
+      case "$*" in
+        *"full"*) echo 1 ;;
+        *"error"*) echo 0; return 1 ;;
+        *"invalid"*) echo ERR ;;
+        *"empty"*) printf '0\r\n' ;;
+        *) return 1 ;;
+      esac
+    }
+
+    Context "with two candidates"
+      Parameters
+        "empty" 0
+        "full" 1
+        "error" 1
+        "invalid" 1
+      End
+
+      It "validates DBSIZE on every candidate including $1"
+        REDIS_DEFAULT_PASSWORD=fixture
+        When call check_initialize_nodes_empty empty:6379 "$1:6380"
+        The status should eq "$2"
+        The stderr should include "Warning: using a password"
       End
     End
 
-    Context "returns 1 when cluster is not initialized"
-      get_cluster_info() {
-        echo "cluster_state:fail"
-        return 0
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_IP_LIST="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_IP_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns 1 when cluster is not initialized"
-        When call check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$SERVICE_PORT"
-        The status should be failure
-        The stderr should include "Redis Cluster not initialized"
-      End
+    It "rejects an empty candidate set"
+      When call check_initialize_nodes_empty
+      The status should eq 1
     End
+  End
 
-    Context "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST=""
-      }
-      Before "setup"
+  It "rejects an empty node ID even if CLUSTER NODES has blank lines"
+    get_cluster_nodes_info() { printf '\nnode1 10.1.1.1:6379@16379 myself,master - 0 0 1 connected\n'; }
+    When call count_node_slots host 6379 ""
+    The status should eq 1
+    The stdout should be blank
+  End
 
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
-
-      It "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
-        When run check_cluster_initialized "$KB_CLUSTER_POD_FQDN_LIST"
-        The status should be failure
-        The stderr should include "Error: Required environment variable cluster_pod_fqdn_list is not set."
-      End
-    End
+  It "keeps credentials off the trace through DBSIZE, create and add-node"
+    timeout() { return 0; }
+    redis-cli() { echo 0; }
+    trace_initialization() {
+      ut_mode=false
+      REDIS_DEFAULT_PASSWORD=trace_fixture
+      set -x
+      check_initialize_nodes_empty one:6379 || return 1
+      create_redis_cluster "one:6379 two:6379 three:6379" || return 1
+      secondary_replicated_to_primary replica:6379 one:6379 id || return 1
+      set +x
+    }
+    When run trace_initialization
+    The status should eq 0
+    The stderr should include "initialize cluster command"
+    The stderr should not include "trace_fixture"
+    The stdout should not include "trace_fixture"
   End
 
   Describe "build_redis_cluster_create_command()"
@@ -574,6 +760,159 @@ Describe "Redis Cluster Common Bash Script Tests"
         The stderr should include "del node command: timeout 120 redis-cli  --cluster del-node 172.0.0.2:6379 node1 -p 6379 -a ********"
       End
     End
+  End
+
+  Describe "copy_redis_cluster_acl()"
+    setup_acl() {
+      CURRENT_SHARD_POD_FQDN_LIST="new-0.ns,new-1.ns"
+      KB_CLUSTER_POD_FQDN_LIST="new-0.ns,new-1.ns,source"
+      SERVICE_PORT=6379
+      REDIS_DEFAULT_PASSWORD=""
+      REDIS_CLI_TLS_CMD=""
+      reply_mode=ok
+    }
+    Before "setup_acl"
+
+    get_cluster_info_with_retry() {
+      case "$1" in
+        new-0.ns|new-1.ns) echo "probed own pod" >&2 ;;
+        offline) return 1 ;;
+        no-state) echo "cluster_state:"; return 0 ;;
+        failed) echo "cluster_state:fail"; return 0 ;;
+      esac
+      printf 'cluster_state:ok\r\n'
+    }
+
+    redis-cli() {
+      local host port
+      if [[ -n "$REDIS_DEFAULT_PASSWORD" ]]; then
+        [[ "$*" == *"--tls --insecure"* && "$*" == *"-a $REDIS_DEFAULT_PASSWORD"* ]] || return 1
+        echo "Warning: using a password" >&2
+      fi
+      while (( $# )); do
+        case "$1" in
+          -h) host=$2; shift 2 ;;
+          -p) port=$2; shift 2 ;;
+          ACL) shift; break ;;
+          *) shift ;;
+        esac
+      done
+      echo "$1 $host:$port" >&2
+      case "$1" in
+        LIST)
+          case "$host" in
+            empty) return 0 ;;
+            mixed) printf 'user bob on\nERR rejected\n'; return 0 ;;
+            error) echo "user bob on"; return 1 ;;
+            only-default) echo "user default on"; return 0 ;;
+          esac
+          printf 'user default on\r\nuser bob on #rule_fixture ~* &* +@all\r\n'
+          ;;
+        SETUSER|SAVE)
+          if [[ "$1" == SETUSER && "$*" != 'SETUSER bob on #rule_fixture ~* &* +@all' ]]; then
+            echo "unexpected rule" >&2
+            return 1
+          fi
+          case "$reply_mode:$host" in
+            "$1-rc:new-1.ns") echo OK; return 1 ;;
+            "$1-err:new-1.ns") echo "ERR rejected" ;;
+            *) printf 'OK\r\n' ;;
+          esac
+          ;;
+        *) return 1 ;;
+      esac
+    }
+
+    It "selects an exact non-local source, checks all lines and saves on both pods"
+      KB_CLUSTER_POD_FQDN_LIST="$CURRENT_SHARD_POD_FQDN_LIST,offline,no-state,failed,empty,mixed,error,new-0.ns-old"
+      REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT=new-0:31001
+      shopt -s nullglob
+      When call copy_redis_cluster_acl
+      The status should eq 0
+      The stderr should eq $'LIST empty:6379\nLIST mixed:6379\nLIST error:6379\nLIST new-0.ns-old:31001\nSETUSER new-0.ns:6379\nSAVE new-0.ns:6379\nSETUSER new-1.ns:6379\nSAVE new-1.ns:6379'
+    End
+
+    It "accepts a valid default-only list without setting the default user"
+      KB_CLUSTER_POD_FQDN_LIST=only-default
+      When call copy_redis_cluster_acl
+      The status should eq 0
+      The stderr should eq $'LIST only-default:6379\nSAVE new-0.ns:6379\nSAVE new-1.ns:6379'
+    End
+
+    It "rejects an empty target list before probing sources"
+      CURRENT_SHARD_POD_FQDN_LIST=""
+      When call copy_redis_cluster_acl
+      The status should eq 1
+      The stderr should not include "LIST "
+    End
+
+    Context "when no valid source is available"
+      Parameters
+        "empty"
+        "mixed"
+        "error"
+        "no-state"
+        "failed"
+        "offline"
+      End
+
+      It "rejects $1 and makes no writes"
+        KB_CLUSTER_POD_FQDN_LIST="$CURRENT_SHARD_POD_FQDN_LIST,$1"
+        When call copy_redis_cluster_acl
+        The status should eq 1
+        The stderr should not include "SETUSER "
+        The stderr should not include "SAVE "
+        The stderr should not include "probed own pod"
+      End
+    End
+
+    Context "with TLS and a password under xtrace"
+      trace_acl() {
+        ut_mode=false
+        REDIS_CLI_TLS_CMD="--tls --insecure"
+        REDIS_DEFAULT_PASSWORD=auth_fixture
+        local result=0
+        set -x
+        copy_redis_cluster_acl || result=$?
+        [[ "$-" == *x* ]] || return 2
+        set +x
+        return "$result"
+      }
+      Parameters
+        ok 0
+        SETUSER-rc 1
+        SETUSER-err 1
+        SAVE-rc 1
+        SAVE-err 1
+      End
+
+      It "checks the command and reply for $1 and restores tracing safely"
+        reply_mode="$1"
+        When run trace_acl
+        The status should eq "$2"
+        The stderr should include "Warning: using a password"
+        The stderr should include "SETUSER new-1.ns:6379"
+        The stderr should not include "auth_fixture"
+        The stderr should not include "rule_fixture"
+        The stdout should be blank
+      End
+    End
+  End
+
+  It "keeps credentials off the trace through primary add-node and reshard"
+    timeout() { return 0; }
+    trace_scale_out() {
+      ut_mode=false
+      REDIS_DEFAULT_PASSWORD=trace_fixture
+      set -x
+      scale_out_shard_primary_join_cluster new:6379 old:6379 || return 1
+      scale_out_shard_reshard new:6379 id 4000 || return 1
+      set +x
+    }
+    When run trace_scale_out
+    The status should eq 0
+    The stderr should include "reshard command"
+    The stderr should not include "trace_fixture"
   End
 
   Describe "build_acl_save_command()"
