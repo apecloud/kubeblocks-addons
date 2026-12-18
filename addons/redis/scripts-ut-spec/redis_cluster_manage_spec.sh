@@ -614,6 +614,11 @@ Describe "Redis Cluster Manage Bash Script Tests"
   End
 
   Describe "initialize_redis_cluster()"
+    check_initialize_nodes_empty() { return 0; }
+    gen_initialize_redis_cluster_secondary_nodes() { return 0; }
+    get_cluster_info_with_retry() { echo "cluster_known_nodes:3"; }
+    count_node_slots() { echo 100; }
+    check_node_in_cluster() { return 1; }
 
     Context "when failed to get primary nodes or primary nodes count is less than 3"
       gen_initialize_redis_cluster_primary_node() {
@@ -825,10 +830,8 @@ Describe "Redis Cluster Manage Bash Script Tests"
       gen_initialize_redis_cluster_secondary_nodes() {
         declare -gA initialize_redis_cluster_secondary_nodes
         initialize_redis_cluster_secondary_nodes["redis-shard-98x-1"]="10.42.0.2:6379"
+        initialize_pod_name_to_advertise_host_port_map["redis-shard-98x-0"]="10.42.0.1:6379"
       }
-
-      declare -gA initialize_pod_name_to_advertise_host_port_map
-      initialize_pod_name_to_advertise_host_port_map["redis-shard-98x-0"]="10.42.0.1:6379"
 
       get_cluster_id() {
         echo ""
@@ -849,8 +852,8 @@ Describe "Redis Cluster Manage Bash Script Tests"
       It "exits with error when failed to get the cluster id from cluster nodes of the mapping primary node"
         When run initialize_redis_cluster
         The status should be failure
+        The stdout should include "Redis cluster check primary nodes slots covered successfully"
         The stderr should include "Failed to get the cluster id from cluster nodes of the mapping primary node: 10.42.0.1:6379"
-        The stdout should include "mapping_primary_fqdn: 10.42.0.1, mapping_primary_endpoint_with_port: 10.42.0.1:6379, mapping_primary_cluster_id: "
       End
     End
 
@@ -877,10 +880,8 @@ Describe "Redis Cluster Manage Bash Script Tests"
       gen_initialize_redis_cluster_secondary_nodes() {
         declare -gA initialize_redis_cluster_secondary_nodes
         initialize_redis_cluster_secondary_nodes["redis-shard-98x-1"]="10.42.0.2:6379"
+        initialize_pod_name_to_advertise_host_port_map["redis-shard-98x-0"]="10.42.0.1:6379"
       }
-
-      declare -gA initialize_pod_name_to_advertise_host_port_map
-      initialize_pod_name_to_advertise_host_port_map["redis-shard-98x-0"]="10.42.0.1:6379"
 
       get_cluster_id() {
         echo "cluster_id_123"
@@ -905,8 +906,8 @@ Describe "Redis Cluster Manage Bash Script Tests"
       It "exits with error when failed to initialize the secondary node"
         When run initialize_redis_cluster
         The status should be failure
+        The stdout should include "Redis cluster check primary nodes slots covered successfully"
         The stderr should include "Failed to initialize the secondary node redis-shard-98x-1, secondary replicated output:"
-        The stdout should include "mapping_primary_fqdn: 10.42.0.1, mapping_primary_endpoint_with_port: 10.42.0.1:6379, mapping_primary_cluster_id: cluster_id_123"
       End
     End
   End
@@ -1436,126 +1437,159 @@ Describe "Redis Cluster Manage Bash Script Tests"
     End
   End
 
-  Describe "initialize_or_scale_out_redis_cluster()"
+  Describe "initialize_redis_cluster_on_first_shard()"
+    declare -gA initialize_redis_cluster_primary_nodes
+    check_cluster_initialized() { actions+="probe "; return "$cluster_rc"; }
+    gen_initialize_redis_cluster_primary_node() {
+      initialize_redis_cluster_primary_nodes=([a]=a:6379 [b]=b:6379 [c]=c:6379)
+    }
+    gen_initialize_redis_cluster_secondary_nodes() { return 0; }
+    check_initialize_nodes_ready() { return 0; }
+    redis-cli() {
+      [[ "$*" == *DBSIZE* ]] || return 1
+      echo "$dbsize"
+      [[ "$dbsize" != error ]]
+    }
+    create_redis_cluster() { actions+="create "; }
+    check_slots_covered() { return 0; }
+    join_initial_secondary_nodes() { actions+="join "; return "$join_rc"; }
+    get_cluster_info_with_retry() {
+      [[ "$1" == redis-shard-1-0.ns && "$mock_known" != error ]] || return 1
+      echo "cluster_known_nodes:$mock_known"
+    }
+    get_cluster_id() { echo "$id"; }
+    count_node_slots() { echo "$mock_slots"; }
 
-    Context "when Redis Cluster is not initialized"
-      check_cluster_initialized() {
-        return 1
-      }
+    Parameters
+      "non-first"    shard-z 1 0     1     id 0   0 0 ""
+      "uncertain"    shard-1 2 0     1     id 0   0 1 "probe "
+      "nonempty"     shard-1 1 1     1     id 0   0 1 "probe "
+      "db-error"     shard-1 1 error 1     id 0   0 1 "probe "
+      "fresh"        shard-1 1 0     1     id 0   0 0 "probe create join "
+      "probe-error"  shard-1 0 0     error id 0   0 1 "probe "
+      "bad-info"     shard-1 0 0     bad   id 0   0 1 "probe "
+      "missing-id"   shard-1 0 0     4     "" 0   0 1 "probe "
+      "bad-slots"    shard-1 0 0     4     id bad 0 1 "probe "
+      "new-first"    shard-1 0 0     1     id 0   0 0 "probe "
+      "zero-slots"   shard-1 0 0     4     id 0   0 0 "probe "
+      "resume"       shard-1 0 9     4     id 1   0 0 "probe join "
+      "join-error"   shard-1 0 0     4     id 1   1 1 "probe join "
+      "missing-self" ""      0 0     4     id 1   0 1 ""
+    End
 
-      initialize_redis_cluster() {
-        return 0
-      }
+    It "handles $1 without invoking scale-out"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-z:shard-z,shard-1:shard-1"
+      CURRENT_SHARD_COMPONENT_SHORT_NAME="$2"
+      CURRENT_SHARD_POD_NAME_LIST=redis-shard-1-1,redis-shard-1-0
+      CURRENT_SHARD_POD_FQDN_LIST=redis-shard-1-1.ns,redis-shard-1-0.ns
+      KB_CLUSTER_POD_FQDN_LIST="$CURRENT_SHARD_POD_FQDN_LIST,redis-shard-z-0.ns"
+      SERVICE_PORT=6379
+      cluster_rc="$3" dbsize="$4" mock_known="$5" id="$6" mock_slots="$7" join_rc="$8" actions=""
+      scale_out_redis_cluster_shard() { actions+="scale "; }
+      When call initialize_redis_cluster_on_first_shard
+      The status should eq "$9"
+      The variable actions should eq "${10}"
+      The stdout should not include "scale out"
+      The stderr should not include "replicate "
+    End
+  End
 
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
-      }
-      Before "setup"
+  Describe "join_initial_secondary_nodes()"
+    declare -gA initialize_redis_cluster_primary_nodes initialize_redis_cluster_secondary_nodes
+    declare -gA initialize_pod_name_to_advertise_host_port_map
+    gen_initialize_redis_cluster_primary_node() {
+      initialize_redis_cluster_primary_nodes[redis-a-0]=10.0.0.1:31000
+      initialize_pod_name_to_advertise_host_port_map[redis-a-0]=10.0.0.1:31000
+      [[ "$scenario" != map-error ]]
+    }
+    gen_initialize_redis_cluster_secondary_nodes() {
+      initialize_redis_cluster_secondary_nodes[redis-a-1]=10.0.0.1:31001
+    }
+    get_cluster_info_with_retry() {
+      [[ "$scenario" != unreachable ]] || return 1
+      if [[ "$scenario" == new ]]; then echo cluster_known_nodes:1; else echo cluster_known_nodes:4; fi
+    }
+    get_cluster_id() { [[ "$scenario" == no-id ]] || echo primary; }
+    count_node_slots() {
+      if [[ "$scenario" == zero ]]; then echo 0; else echo 5000; fi
+    }
+    secondary_replicated_to_primary() {
+      echo "replicate $1 $2 $3" >&2
+      [[ "$1" == 10.0.0.1:31001 && "$2" == 10.0.0.1:31000 && "$3" == primary ]]
+    }
 
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
+    It "does not add a replica when the membership query fails"
+      scenario=resume
+      get_cluster_nodes_info() { return 1; }
+      When call join_initial_secondary_nodes
+      The status should eq 1
+      The stderr should include "Failed to get cluster nodes info"
+      The stderr should not include "replicate "
+    End
 
-      It "initializes Redis Cluster successfully"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be success
-        The output should include "Redis Cluster not initialized, initializing..."
-        The output should include "Redis Cluster initialized successfully"
+    check_node_in_cluster() {
+      lookups+="$3 "
+      [[ "$scenario" == joined || "$lookups" == *" "*" "* ]]
+    }
+
+    Context "when a replica must not be added"
+      Parameters
+        "map-error"   1 ""
+        "unreachable" 1 ""
+        "no-id"       1 ""
+        "new"         0 ""
+        "zero"        0 ""
+        "joined"      0 "redis-a-1 "
+      End
+
+      It "handles $1 without adding a replica"
+        scenario="$1" lookups=""
+        When call join_initial_secondary_nodes
+        The status should eq "$2"
+        The variable lookups should eq "$3"
+        The stderr should not include "replicate "
+        The stdout should not include "initialized secondary"
       End
     End
 
-    Context "when Redis Cluster is already initialized"
-      check_cluster_initialized() {
-        return 0
-      }
+    It "rebuilds stale maps and uses the same identity for membership and verification"
+      scenario=resume lookups=""
+      initialize_redis_cluster_secondary_nodes[stale-1]=invalid
+      When call join_initial_secondary_nodes
+      The status should eq 0
+      The stderr should include "replicate 10.0.0.1:31001 10.0.0.1:31000 primary"
+      The variable lookups should eq "redis-a-1 redis-a-1 "
+      The stdout should include "successfully"
+    End
+  End
 
-      scale_out_redis_cluster_shard() {
-        return 0
-      }
+  Describe "verify_secondary_in_all_primaries()"
+    get_cluster_info_with_retry() {
+      case "$1" in
+        empty) echo cluster_known_nodes:1 ;;
+        bad) echo cluster_known_nodes:invalid ;;
+        offline) return 1 ;;
+        *) echo cluster_known_nodes:4 ;;
+      esac
+    }
+    get_cluster_id() { [[ "$1" == missing ]] || echo id; }
+    count_node_slots() { if [[ "$1" == zero ]]; then echo 0; else echo 5; fi; }
+    check_node_in_cluster() { checked+="$1 "; }
 
-      sync_acl_for_redis_cluster_shard() {
-        return 0
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
-
-      It "scales out Redis Cluster shard successfully"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be success
-        The output should include "Redis Cluster already initialized, scaling out the shard..."
-        The output should include "Redis Cluster scale out shard successfully"
-      End
+    Parameters
+      "empty" 0
+      "zero" 0
+      "bad" 1
+      "offline" 1
+      "missing" 1
     End
 
-    Context "when failed to initialize Redis Cluster"
-      check_cluster_initialized() {
-        return 1
-      }
-
-      initialize_redis_cluster() {
-        return 1
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
-
-      It "exits with status 1 when failed to initialize Redis Cluster"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be failure
-        The stderr should include "Failed to initialize Redis Cluster"
-        The stdout should include "Redis Cluster not initialized, initializing.."
-      End
-    End
-
-    Context "when failed to scale out Redis Cluster shard"
-      check_cluster_initialized() {
-        return 0
-      }
-
-      # Isolate the scale-out failure path from the redis-cli-dependent ACL
-      # prerequisite (mirrors the sibling Context above). Previously this ran
-      # unmocked and only "passed" because get_cluster_info masked its exit
-      # code; with the masking fixed, sync_acl correctly fails without redis-cli.
-      sync_acl_for_redis_cluster_shard() {
-        return 0
-      }
-
-      scale_out_redis_cluster_shard() {
-        return 1
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
-
-      It "exits with status 1 when failed to scale out Redis Cluster shard"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be failure
-        The stderr should include "Failed to scale out Redis Cluster shard"
-        The stdout should include "Redis Cluster already initialized, scaling out the shard..."
-      End
+    It "filters $1 only on confirmed state and stops on probe errors"
+      checked=""
+      When call verify_secondary_in_all_primaries replica active:6379 "$1:6379"
+      The status should eq "$2"
+      The variable checked should eq "active "
+      The stderr should not include "after retry"
     End
   End
 End

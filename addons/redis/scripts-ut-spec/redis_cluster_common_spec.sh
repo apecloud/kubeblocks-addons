@@ -288,74 +288,143 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "count_node_slots()"
+    get_cluster_nodes_info() { echo "id 10.0.0.1:31000@41000 myself,master - 0 0 1 connected $slot_list"; }
+    Parameters
+      0 "0-4 6 [7-<-deadbeef]" "6"
+      1 "invalid" ""
+      1 "4-1" ""
+      1 "16384" ""
+    End
+
+    It "validates the slot list '$2' before treating a primary as empty"
+      slot_list="$2"
+      When call count_node_slots host 6379 id
+      The status should eq "$1"
+      The stdout should eq "$3"
+    End
+  End
+
+  Describe "get_first_shard_component()"
+    It "orders short names by byte, with digits before letters"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-f:shard-f,shard-t:shard-t,shard-9:shard-9"
+      When call get_first_shard_component
+      The status should eq 0
+      The output should eq "shard-9"
+    End
+
+    It "rejects a missing shard list"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES=""
+      When call get_first_shard_component
+      The status should eq 1
+      The stderr should include "ALL_SHARDS_COMPONENT_SHORT_NAMES"
+    End
+  End
+
   Describe "check_cluster_initialized()"
-    Context "returns 0 when cluster is initialized"
-      get_cluster_info() {
-        echo "cluster_state:ok"
-        return 0
-      }
+    get_cluster_info_with_retry() {
+      local state=fail known=1 slots=0 size=0 epoch=0
+      case "$1" in
+        healthy) state=ok; known=6; slots=16384; size=3; epoch=3 ;;
+        unreachable) return 1 ;;
+        joined) known=3 ;;
+        partial) slots=8172 ;;
+        dirty) epoch=2 ;;
+        bad) known=unknown ;;
+        missing) echo "cluster_state:ok"; return 0 ;;
+        empty) return 0 ;;
+        invalid) state=unknown ;;
+        too-small) state=ok; known=2; slots=16384; size=2 ;;
+        crlf) printf 'cluster_state:ok\r\ncluster_known_nodes:6\r\ncluster_slots_assigned:16384\r\ncluster_size:3\r\ncluster_current_epoch:4\r\n'; return 0 ;;
+      esac
+      printf '%s\n' "cluster_state:$state" "cluster_known_nodes:$known" "cluster_slots_assigned:$slots" \
+        "cluster_size:$size" "cluster_current_epoch:$epoch"
+    }
 
-      setup() {
-        export KB_CLUSTER_POD_IP_LIST="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
+    Parameters
+      0 "healthy"
+      0 "unreachable,healthy"
+      0 "crlf"
+      1 "new1,new2"
+      2 "new1,unreachable"
+      2 "joined,new2"
+      2 "partial"
+      2 "dirty"
+      2 "new1,missing"
+      2 "bad"
+      2 "invalid"
+      2 "too-small"
+      2 "empty"
+      2 ""
+      2 ",,"
+    End
 
-      un_setup() {
-        unset KB_CLUSTER_POD_IP_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
+    It "classifies '$2' with status $1"
+      When call check_cluster_initialized "$2"
+      The status should eq "$1"
+      The stderr should not include "syntax error"
+      The stdout should not include "not initialized"
+    End
+  End
 
-      It "returns 0 when cluster is initialized"
-        When call check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$SERVICE_PORT"
-        The status should be success
-        The output should include "Redis Cluster already initialized"
+  Describe "check_initialize_nodes_empty()"
+    redis-cli() {
+      echo "Warning: using a password" >&2
+      case "$*" in
+        *"full"*) echo 1 ;;
+        *"error"*) echo 0; return 1 ;;
+        *"invalid"*) echo ERR ;;
+        *"empty"*) printf '0\r\n' ;;
+        *) return 1 ;;
+      esac
+    }
+
+    Context "with two candidates"
+      Parameters
+        "empty" 0
+        "full" 1
+        "error" 1
+        "invalid" 1
+      End
+
+      It "validates DBSIZE on every candidate including $1"
+        REDIS_DEFAULT_PASSWORD=fixture
+        When call check_initialize_nodes_empty empty:6379 "$1:6380"
+        The status should eq "$2"
+        The stderr should include "Warning: using a password"
       End
     End
 
-    Context "returns 1 when cluster is not initialized"
-      get_cluster_info() {
-        echo "cluster_state:fail"
-        return 0
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_IP_LIST="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_IP_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns 1 when cluster is not initialized"
-        When call check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$SERVICE_PORT"
-        The status should be failure
-        The stderr should include "Redis Cluster not initialized"
-      End
+    It "rejects an empty candidate set"
+      When call check_initialize_nodes_empty
+      The status should eq 1
     End
+  End
 
-    Context "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST=""
-      }
-      Before "setup"
+  It "rejects an empty node ID even if CLUSTER NODES has blank lines"
+    get_cluster_nodes_info() { printf '\nnode1 10.1.1.1:6379@16379 myself,master - 0 0 1 connected\n'; }
+    When call count_node_slots host 6379 ""
+    The status should eq 1
+    The stdout should be blank
+  End
 
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
-
-      It "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
-        When run check_cluster_initialized "$KB_CLUSTER_POD_FQDN_LIST"
-        The status should be failure
-        The stderr should include "Error: Required environment variable cluster_pod_fqdn_list is not set."
-      End
-    End
+  It "keeps credentials off the trace through DBSIZE, create and add-node"
+    timeout() { return 0; }
+    redis-cli() { echo 0; }
+    trace_initialization() {
+      ut_mode=false
+      REDIS_DEFAULT_PASSWORD=trace_fixture
+      set -x
+      check_initialize_nodes_empty one:6379 || return 1
+      create_redis_cluster "one:6379 two:6379 three:6379" || return 1
+      secondary_replicated_to_primary replica:6379 one:6379 id || return 1
+      set +x
+    }
+    When run trace_initialization
+    The status should eq 0
+    The stderr should include "initialize cluster command"
+    The stderr should not include "trace_fixture"
+    The stdout should not include "trace_fixture"
   End
 
   Describe "build_redis_cluster_create_command()"
