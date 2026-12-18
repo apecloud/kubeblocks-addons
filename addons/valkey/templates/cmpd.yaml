@@ -26,10 +26,8 @@ spec:
   # later pods replicate from it.
   podManagementPolicy: OrderedReady
 
-  # BestEffortParallel: update secondaries in parallel, primary last.
-  # This minimises downtime while still guaranteeing the primary is the
-  # last to restart (it has the highest updatePriority).
-  updateStrategy: BestEffortParallel
+  # Wait for the secondaries to finish updating before restarting the primary.
+  updateStrategy: OrderedParallel
 
   # ReCreate policy is safer than PreferInPlace for stateful processes:
   # a new pod gets a clean start rather than patching a running container.

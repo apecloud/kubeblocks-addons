@@ -44,7 +44,7 @@ spec:
       namespace: {{ .Release.Namespace }}
       volumeName: scripts
       defaultMode: 0555
-  updateStrategy: BestEffortParallel
+  updateStrategy: OrderedParallel
   logConfigs:
     - name: broker
       filePathPattern: {{ .Values.broker.logPath }}/rocketmqlogs/broker*

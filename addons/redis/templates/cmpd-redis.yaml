@@ -58,7 +58,7 @@ spec:
             targetPort: redis
       podService: true
       disableAutoProvision: true
-  updateStrategy: BestEffortParallel
+  updateStrategy: OrderedParallel
   volumes:
     - name: data
       needSnapshot: true

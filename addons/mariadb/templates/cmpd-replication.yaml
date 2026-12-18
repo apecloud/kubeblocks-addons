@@ -18,7 +18,7 @@ spec:
   description: MariaDB replication component definition (async/semisync via replicationMode parameter)
   serviceKind: mariadb
   serviceVersion: {{ .Values.defaultServiceVersion.replication }}
-  updateStrategy: BestEffortParallel
+  updateStrategy: OrderedParallel
   podManagementPolicy: OrderedReady
   exporter:
     containerName: exporter

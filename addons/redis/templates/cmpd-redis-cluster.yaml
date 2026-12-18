@@ -63,7 +63,7 @@ spec:
             targetPort: cluster-bus
       podService: true
       disableAutoProvision: true
-  updateStrategy: BestEffortParallel
+  updateStrategy: OrderedParallel
   podManagementPolicy: OrderedReady
   volumes:
     - name: data

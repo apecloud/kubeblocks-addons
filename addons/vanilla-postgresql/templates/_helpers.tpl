@@ -318,7 +318,7 @@ available:
 volumes:
   - name: data
     needSnapshot: true
-updateStrategy: BestEffortParallel
+updateStrategy: OrderedParallel
 vars:
   - name: CLUSTER_NAME
     valueFrom:

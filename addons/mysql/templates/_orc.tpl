@@ -2,7 +2,7 @@
 provider: kubeblocks
 description: mysql component definition for Kubernetes
 serviceKind: mysql
-updateStrategy: BestEffortParallel
+updateStrategy: OrderedParallel
 serviceRefDeclarations:
   - name: orchestrator
     serviceRefDeclarationSpecs:
