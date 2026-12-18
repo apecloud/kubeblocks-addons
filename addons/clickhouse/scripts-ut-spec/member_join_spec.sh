@@ -17,11 +17,11 @@ Describe 'ClickHouse memberJoin schema sync'
     check_mv="target:SELECT count() FROM system.tables WHERE database='db1' AND name='mv'"
     check_archive="target:SELECT count() FROM system.tables WHERE database='db1' AND name='events archive'"
     check_space="target:SELECT count() FROM system.databases WHERE name='db1 '"
-    show_db='donor:SHOW CREATE DATABASE db1 FORMAT TabSeparatedRaw'
-    show_table='donor:SHOW CREATE TABLE db1.events FORMAT TabSeparatedRaw'
-    show_mv='donor:SHOW CREATE TABLE db1.mv FORMAT TabSeparatedRaw'
-    show_archive='donor:SHOW CREATE TABLE db1.events archive FORMAT TabSeparatedRaw'
-    show_space='donor:SHOW CREATE DATABASE db1  FORMAT TabSeparatedRaw'
+    show_db="donor:SHOW CREATE DATABASE \`db1\` FORMAT TabSeparatedRaw"
+    show_table="donor:SHOW CREATE TABLE \`db1\`.\`events\` FORMAT TabSeparatedRaw"
+    show_mv="donor:SHOW CREATE TABLE \`db1\`.\`mv\` FORMAT TabSeparatedRaw"
+    show_archive="donor:SHOW CREATE TABLE \`db1\`.\`events archive\` FORMAT TabSeparatedRaw"
+    show_space="donor:SHOW CREATE DATABASE \`db1 \` FORMAT TabSeparatedRaw"
     inner="donor:SELECT uuid FROM system.tables WHERE database = 'db1' AND name = '.inner_id.mv-id'"
     create_db='target:CREATE DATABASE db1;'
     create_table="target:CREATE TABLE db1.events ENGINE = ReplicatedMergeTree('/table-id', '{replica}');"

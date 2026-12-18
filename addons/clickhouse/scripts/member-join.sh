@@ -8,6 +8,18 @@ function server_is_ok() {
 	return $?
 }
 
+function ch_ident() {
+	local value=${1//\\/\\\\}
+	value=${value//\`/\\\`}
+	printf "\`%s\`" "$value"
+}
+
+function ch_literal() {
+	local value=${1//\\/\\\\}
+	value=${value//\'/\\\'}
+	printf "'%s'" "$value"
+}
+
 function target_has() {
 	local count
 	count=$(ch_query "$KB_JOIN_MEMBER_POD_FQDN" "$1") || return 2
@@ -25,13 +37,13 @@ function create_databases() {
 	dbs=$(ch_query "$pod_fqdn" "select name from system.databases WHERE name NOT IN ('system', 'INFORMATION_SCHEMA','information_schema')") || return 1
 	while IFS= read -r db <&3; do
 		[[ -n "$db" ]] || continue
-		db_sql="SELECT count() FROM system.databases WHERE name='${db}'"
+		db_sql="SELECT count() FROM system.databases WHERE name=$(ch_literal "$db")"
 		if target_has "$db_sql"; then
 			continue
 		elif [[ $? -eq 2 ]]; then
 			return 1
 		fi
-		create_query=$(ch_query "$pod_fqdn" "SHOW CREATE DATABASE ${db} FORMAT TabSeparatedRaw") || return 1
+		create_query=$(ch_query "$pod_fqdn" "SHOW CREATE DATABASE $(ch_ident "$db") FORMAT TabSeparatedRaw") || return 1
 		echo "create database sql: $create_query"
 		ch_query "${KB_JOIN_MEMBER_POD_FQDN}" "$create_query;"
 		target_has "$db_sql" || { echo "Database ${db} create failed"; return 1; }
@@ -45,7 +57,7 @@ function drop_stale_replica() {
 	db="$2"
 	table="$3"
 	uuid="$4"
-	row=$(ch_query "$pod_fqdn" "SELECT table, zookeeper_path FROM system.replicas WHERE database='${db}' AND table IN ('${table}','.inner_id.${uuid}')") || return 1
+	row=$(ch_query "$pod_fqdn" "SELECT table, zookeeper_path FROM system.replicas WHERE database=$(ch_literal "$db") AND table IN ($(ch_literal "$table"),$(ch_literal ".inner_id.$uuid"))") || return 1
 	if [[ -z "$row" || "$row" == *$'\n'* || "$row" == *$'\t'*$'\t'* ]]; then
 		echo "Expected one replica path for $db.$table"
 		return 1
@@ -55,12 +67,12 @@ function drop_stale_replica() {
 		echo "Invalid replica path for $db.$table"
 		return 1
 	fi
-	active=$(ch_query "$pod_fqdn" "SELECT count() FROM system.zookeeper WHERE path='${zk_path}/replicas/${KB_JOIN_MEMBER_POD_NAME}' AND name='is_active'") || return 1
+	active=$(ch_query "$pod_fqdn" "SELECT count() FROM system.zookeeper WHERE path=$(ch_literal "$zk_path/replicas/$KB_JOIN_MEMBER_POD_NAME") AND name='is_active'") || return 1
 	if [[ "$active" != 0 ]]; then
 		echo "Cannot confirm replica $KB_JOIN_MEMBER_POD_NAME is inactive for $db.$replica_table"
 		return 1
 	fi
-	ch_query "$pod_fqdn" "SYSTEM DROP REPLICA '${KB_JOIN_MEMBER_POD_NAME}' FROM TABLE \`${db}\`.\`${replica_table}\`" || return 1
+	ch_query "$pod_fqdn" "SYSTEM DROP REPLICA $(ch_literal "$KB_JOIN_MEMBER_POD_NAME") FROM TABLE $(ch_ident "$db").$(ch_ident "$replica_table")" || return 1
 }
 
 function create_tables() {
@@ -74,15 +86,15 @@ function create_tables() {
 			echo "Skip inner table: $table"
 			continue
 		fi
-		table_sql="SELECT count() FROM system.tables WHERE database='${database}' AND name='${table}'"
+		table_sql="SELECT count() FROM system.tables WHERE database=$(ch_literal "$database") AND name=$(ch_literal "$table")"
 		if target_has "$table_sql"; then
 			continue
 		elif [[ $? -eq 2 ]]; then
 			return 1
 		fi
-		query=$(ch_query "$pod_fqdn" "SHOW CREATE TABLE ${database}.${table} FORMAT TabSeparatedRaw") || return 1
+		query=$(ch_query "$pod_fqdn" "SHOW CREATE TABLE $(ch_ident "$database").$(ch_ident "$table") FORMAT TabSeparatedRaw") || return 1
 		if [[ "$query" == *"CREATE MATERIALIZED VIEW"* ]]; then
-			inner_uuid=$(ch_query "$pod_fqdn" "SELECT uuid FROM system.tables WHERE database = '${database}' AND name = '.inner_id.${uuid}'") || return 1
+			inner_uuid=$(ch_query "$pod_fqdn" "SELECT uuid FROM system.tables WHERE database = $(ch_literal "$database") AND name = $(ch_literal ".inner_id.$uuid")") || return 1
 			query=$(echo "$query" | sed "s/MATERIALIZED VIEW ${database}.${table}/MATERIALIZED VIEW ${database}.${table} UUID '${uuid}' TO INNER UUID '${inner_uuid}'/")
 		elif [[ "$query" == *"CREATE LIVE VIEW"* ]]; then
 			query="SET allow_experimental_live_view = 1;${query};"
