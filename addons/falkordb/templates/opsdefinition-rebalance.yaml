@@ -3,15 +3,22 @@ kind: OpsDefinition
 metadata:
   name: falkordb-cluster-rebalance
 spec:
+  componentInfos:
+    - componentDefinitionName: {{ include "falkordbCluster.cmpdRegexpPattern" . | quote }}
+      imageMappings:
+      {{- range .Values.falkordbVersions }}
+      {{- range .mirrorVersions }}
+        - serviceVersions:
+            - {{ .version | quote }}
+          images:
+            falkordb-rebalance: {{ $.Values.image.registry | default "docker.io" }}/{{ $.Values.image.repository }}:{{ .imageTag }}
+      {{- end }}
+      {{- end }}
   podInfoExtractors:
-    - name: falkordbUrl
+    - name: falkordbCluster
       podSelector:
         multiPodSelectionPolicy: Any
       env:
-        - name: REDIS_DEFAULT_USER
-          valueFrom:
-            envRef:
-              envName: REDIS_DEFAULT_USER
         - name: REDIS_DEFAULT_PASSWORD
           valueFrom:
             envRef:
@@ -32,42 +39,39 @@ spec:
           valueFrom:
             envRef:
               envName: CLUSTER_NAMESPACE
+        - name: SERVICE_PORT
+          optional: true
+          valueFrom:
+            envRef:
+              envName: SERVICE_PORT
+        - name: REDIS_CLI_TLS_CMD
+          optional: true
+          valueFrom:
+            envRef:
+              envName: REDIS_CLI_TLS_CMD
+  parametersSchema:
+    openAPIV3Schema:
+      type: object
+      properties:
+        CLUSTER_DATA_OPERATION_TIMEOUT:
+          type: integer
+          minimum: 1
+          description: Maximum rebalance duration in seconds (defaults to 1800).
   actions:
     - name: rebalance
+      parameters: ["CLUSTER_DATA_OPERATION_TIMEOUT"]
       workload:
         type: Job
-        podInfoExtractorName: falkordbUrl
+        podInfoExtractorName: falkordbCluster
+        backoffLimit: 0
         podSpec:
-          containers:
-          - name: busybox-init
-            image: {{ include "busybox.image" . }}
-            command: ["/bin/sh", "-c"]
-            args:
-              - |
-                POD_FQDN=$CURRENT_POD_NAME.$CURRENT_SHARD_COMPONENT_NAME-headless.$CLUSTER_NAMESPACE.svc.$CLUSTER_DOMAIN
-                REDIS_URL="redis://${REDIS_DEFAULT_USER}:${REDIS_DEFAULT_PASSWORD}@${POD_FQDN}"
-                echo ${REDIS_URL}
-                cat <<EOF > /tmp/reshard.ini
-                [extractor]
-                db_type=redis
-                extract_type=reshard
-                url=${REDIS_URL}
-                [sinker]
-                sink_type=dummy
-                EOF
-            volumeMounts:
-            - name: reshard-config
-              mountPath: /tmp
-          - name: falkordb-rebalance
-            image: {{ include "apeDts.reshard.image" . }}
-            imagePullPolicy: IfNotPresent
-            command: ["/ape-dts"]
-            args:
-              - /tmp/reshard.ini
-            volumeMounts:
-            - name: reshard-config
-              mountPath: /tmp
           restartPolicy: Never
-          volumes:
-          - name: reshard-config
-            emptyDir: {}
+          containers:
+            - name: falkordb-rebalance
+              image: {{ include "falkordb4.image" . }}
+              imagePullPolicy: {{ default "IfNotPresent" .Values.image.pullPolicy }}
+              command:
+                - bash
+                - -c
+                - |
+                  {{- .Files.Get "ops-scripts/falkordb-cluster-rebalance.sh" | nindent 18 }}
