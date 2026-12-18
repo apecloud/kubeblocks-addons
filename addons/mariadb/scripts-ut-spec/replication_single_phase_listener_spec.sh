@@ -511,4 +511,309 @@ stop priv-hardening-fallback"
     When call restore_resets_marker
     The status should be success
   End
+
+  single_phase_startup_order() {
+    awk '
+      /^install_priv_hardening_initdb_hook / { hook = NR }
+      index($0, "[ -d \"${DATA_DIR}/mysql\" ] || rm -f \"${PRIV_HARDENED_MARKER}\"") { clear = NR }
+      /^harden_existing_datadir_offline_once$/ { fallback = NR }
+      /start_mariadbd_process "127\.0\.0\.1"/ { loopback++ }
+      /start_mariadbd_process "0\.0\.0\.0"/ { starts++ }
+      /^start_mariadbd_process "0\.0\.0\.0" "single-phase"$/ { start = NR }
+      /^wait_for_internal_local_admin "startup-before-role-decision"$/ { admin = NR }
+      END { exit !(hook && hook < clear && clear < fallback && fallback < start &&
+                   start < admin && starts == 1 && !loopback) }
+    ' "$ENTRYPOINT"
+  }
+  It "prepares privileges before the only network start and role decision"
+    When call single_phase_startup_order
+    The status should be success
+  End
+
+  Describe "listener publication"
+    prepare_publish() {
+      HA_STARTUP_GATE_FILE="$DATA_DIR/.syncer-ha-ready"
+      load_functions expose_sql_listener_for_safe_role expose_sql_listener_for_primary_role \
+        mark_replication_pending cleanup_replica_publish_once open_ha_startup_gate || return 1
+      eval "$(grep '^REPLICA_PUBLISH_CLEANUP_DONE=' "$ENTRYPOINT")"
+      [ "$REPLICA_PUBLISH_CLEANUP_DONE" = false ] || return 1
+      LOCAL=(record_sql)
+    }
+    BeforeEach "prepare_publish"
+    stop_mariadbd_process() { echo stop >> "$DATA_DIR/events"; }
+    start_mariadbd_process() { echo start >> "$DATA_DIR/events"; }
+    wait_for_mariadb_local() { :; }
+    record_sql() { echo "$2" >> "$DATA_DIR/events"; }
+    mariadbd_listen_on_all_interfaces() {
+      echo listener >> "$DATA_DIR/events"
+      [ "$LISTENER" = up ]
+    }
+    set_primary_read_write() { echo unlock >> "$DATA_DIR/events"; }
+    reset_semisync_master_ack_receiver_if_enabled() { :; }
+    ensure_semisync_primary_role() { :; }
+    set_fail_closed_read_only() { :; }
+    lock_local_root_writes() { :; }
+    kill_external_connections_for_replica_publish() {
+      if [ -f "$DATA_DIR/.sql-listener-ready" ]; then echo marker >> "$DATA_DIR/events"; fi
+      echo cleanup >> "$DATA_DIR/events"
+    }
+
+    no_listener_restart() {
+      local role body
+      for role in safe primary; do
+        body=$(entrypoint_function "expose_sql_listener_for_${role}_role")
+        [ -n "$body" ] || return 1
+        if grep -Eq '(stop|start)_mariadbd_process' <<< "$body"; then return 1; fi
+      done
+    }
+    It "never restarts mariadbd on either role path"
+      When call no_listener_restart
+      The status should be success
+    End
+
+    Context "when no wildcard listener is available"
+      Parameters
+        safe ""
+        primary "ha-startup-gate-open reason=primary-path-test"
+      End
+      It "keeps $1 pending without resetting replication, unlocking or publishing"
+        LISTENER=down
+        When call "expose_sql_listener_for_${1}_role" test
+        The status should equal 1
+        The output should equal "$2"
+        The contents of file "$DATA_DIR/events" should equal "listener"
+        The contents of file "$DATA_DIR/watchdog.log" should include "step=listener-check rc=1 fail_closed=true"
+        The path "$DATA_DIR/.sql-listener-ready" should not be exist
+        The path "$DATA_DIR/.replication-pending" should be exist
+      End
+    End
+
+    publish_twice() {
+      local LISTENER=up
+      "expose_sql_listener_for_${1}_role" test || return 1
+      [ -f "$DATA_DIR/.sql-listener-ready" ] || return 1
+      "expose_sql_listener_for_${1}_role" test
+    }
+    It "checks the listener before resetting replication and enabling writes on both primary paths"
+      When call publish_twice primary
+      The status should be success
+      The output should equal "ha-startup-gate-open reason=primary-path-test"
+      The contents of file "$DATA_DIR/events" should equal "listener
+STOP SLAVE; RESET SLAVE ALL;
+unlock
+listener
+STOP SLAVE; RESET SLAVE ALL;
+unlock"
+    End
+
+    It "disconnects clients before publishing a replica once and skips cleanup on the fast path"
+      When call publish_twice safe
+      The status should be success
+      The contents of file "$DATA_DIR/events" should equal "listener
+cleanup
+listener"
+    End
+
+    heal_before_publish() {
+      touch "$DATA_DIR/master.info" "$DATA_DIR/.replication-pending"
+      (
+        local __SOURCED__=yes MARIADB_DATADIR="$DATA_DIR"
+        . "$CHART/scripts/replication-roleprobe.sh"
+        db_ready() { :; }
+        secondary_replication_ready() { :; }
+        mariadbd_listen_on_all_interfaces() { :; }
+        reaper_audit_log() { :; }
+        attempt_marker_self_heal
+      ) || return 1
+      [ -f "$DATA_DIR/.sql-listener-ready" ] && [ ! -e "$DATA_DIR/.replication-pending" ] || return 1
+      publish_twice safe
+    }
+    It "disconnects clients exactly once when roleProbe heals the listener marker before publication"
+      When call heal_before_publish
+      The status should be success
+      The stderr should include "marker self-heal"
+      The contents of file "$DATA_DIR/events" should equal "listener
+marker
+cleanup
+listener"
+      The path "$DATA_DIR/.replication-ready" should be exist
+      The path "$DATA_DIR/.replication-pending" should not be exist
+    End
+
+    fail_then_publish() {
+      local LISTENER=up
+      lock_local_root_writes() { return 1; }
+      expose_sql_listener_for_safe_role blocked && return 1
+      lock_local_root_writes() { :; }
+      publish_twice safe
+    }
+    It "waits for a successful publication before consuming the process cleanup"
+      When call fail_then_publish
+      The status should be success
+      The contents of file "$DATA_DIR/events" should equal "listener
+listener
+cleanup
+listener"
+    End
+  End
+
+  Describe "replica connection cleanup"
+    mock_processlist() {
+      case "$2" in
+        *"information_schema.PROCESSLIST"*)
+          echo "$2" > "$DATA_DIR/query"
+          printf '21\n99; SELECT 1\n-1\n31\n42\n'
+          return "${QUERY_RC:-0}" ;;
+        *) echo "$2" >> "$DATA_DIR/kills"; [ "$2" != "KILL 31;" ] ;;
+      esac
+    }
+    prepare_cleanup() {
+      INTERNAL_LOCAL=(mock_processlist)
+      load_functions kill_replica_connections kill_external_connections_for_replica_publish \
+        kill_binlog_dump_threads_on_replica
+    }
+    BeforeEach "prepare_cleanup"
+
+    It "targets dump threads and external clients, ignores invalid IDs and continues after a failed KILL"
+      When call kill_external_connections_for_replica_publish test
+      The status should be success
+      The contents of file "$DATA_DIR/query" should include "ID <> CONNECTION_ID() AND (COMMAND LIKE 'Binlog Dump%' OR"
+      The contents of file "$DATA_DIR/query" should include "HOST NOT LIKE 'localhost%'"
+      The contents of file "$DATA_DIR/query" should include "HOST NOT LIKE '127.0.0.1%'"
+      The contents of file "$DATA_DIR/query" should include "HOST NOT LIKE '::1%'"
+      The contents of file "$DATA_DIR/query" should include "HOST NOT LIKE '[::1]%'"
+      The contents of file "$DATA_DIR/query" should include "HOST <> '' AND USER <> 'system user'"
+      The contents of file "$DATA_DIR/kills" should equal "KILL 21;
+KILL 31;
+KILL 42;"
+      The contents of file "$DATA_DIR/watchdog.log" should include "replica-publish-kill count=2"
+    End
+
+    It "only selects dump threads on a runtime tick"
+      When call kill_binlog_dump_threads_on_replica test
+      The status should be success
+      The contents of file "$DATA_DIR/query" should include "ID <> CONNECTION_ID() AND (COMMAND LIKE 'Binlog Dump%')"
+      The contents of file "$DATA_DIR/query" should not include "HOST"
+      The contents of file "$DATA_DIR/kills" should include "KILL 42;"
+    End
+
+    It "logs a failed process list query and ignores its partial results"
+      QUERY_RC=1
+      When call kill_external_connections_for_replica_publish test
+      The status should be success
+      The path "$DATA_DIR/kills" should not be exist
+      The contents of file "$DATA_DIR/watchdog.log" should include "step=processlist rc=1"
+    End
+  End
+
+  Describe "startup GTID divergence"
+    all_startup_holds() {
+      awk '
+        /^[[:space:]]*if fail_closed_for_gtid_divergence; then$/ {
+          branches++
+          if (getline > 0 && $1 == "hold_divergence_fail_closed") holds++
+        }
+        END { exit !(branches == 5 && holds == branches) }
+      ' "$ENTRYPOINT"
+    }
+    It "uses the isolated wait loop at all five startup divergence checks"
+      When call all_startup_holds
+      The status should be success
+    End
+
+    divergent_startup() {
+      local MARIADB_PID=1234 ticks=0 HAS_EXISTING_DATA=true
+      local PRIMARY_SID=1 SERVICE_ID=2 POD_INDEX=1 SLAVE_STATUS="" LOCAL=(local_sql)
+      load_functions fail_closed_for_gtid_divergence gtid_state_is_covered_by \
+        mark_replication_pending mark_replication_divergence_pending hold_divergence_fail_closed || return 2
+      timeout() { echo 1; }
+      mariadb() { echo 2-2-10; }
+      local_sql() {
+        case "$2" in
+          *gtid_binlog_state*) echo 2-2-12 ;;
+          "STOP SLAVE;") echo stop-slave >> "$DATA_DIR/events" ;;
+          "SHOW SLAVE STATUS;") : ;;
+          *) exit 9 ;;
+        esac
+      }
+      set_fail_closed_read_only() { :; }
+      lock_local_root_writes() { :; }
+      lock_remote_root_writes() { :; }
+      persist_gtid_divergence_evidence() { :; }
+      kill() { [ "$*" = "-0 1234" ] && [ "$ticks" -lt 2 ]; }
+      sleep() { ticks=$((ticks + 1)); [ "$ticks" -le 2 ] || exit 9; }
+      wait() { [ "$1" = 1234 ] || exit 9; echo wait >> "$DATA_DIR/events"; }
+      kill_binlog_dump_threads_on_replica() {
+        [ -f "$DATA_DIR/.replication-divergence-pending" ] || exit 9
+        echo dump >> "$DATA_DIR/events"
+      }
+      configure_replication_from_primary_service_once() { exit 9; }
+      expose_sql_listener_for_safe_role() { exit 9; }
+      expose_sql_listener_for_primary_role() { exit 9; }
+      wait_for_mariadbd_with_role_reconcile() { exit 9; }
+      eval "$(awk '
+        $0 == "if [ \"${PRIMARY_SID}\" = \"${SERVICE_ID}\" ]; then" { startup = 1 }
+        startup { print }
+        startup && /^fi$/ { exit }
+      ' "$ENTRYPOINT")"
+      exit 9
+    }
+    It "holds a divergent former primary read-only and keeps clearing dumps until the server exits"
+      When run divergent_startup
+      The status should equal 1
+      The output should include "GTID divergence detected"
+      The contents of file "$DATA_DIR/events" should equal "stop-slave
+dump
+dump
+wait"
+      The path "$DATA_DIR/.replication-pending" should be exist
+      The path "$DATA_DIR/.replication-divergence-pending" should be exist
+      The path "$DATA_DIR/.replication-ready" should not be exist
+    End
+  End
+
+  Describe "runtime secondary reconciliation"
+    secondary_tick() {
+      local lock_rc="$1" grace="${2:-no}"
+      load_functions reconcile_sql_listener_for_syncer_secondary_once mark_replication_pending || return 1
+      query_local_syncer_role() { echo secondary; }
+      pod0_dcs_bootstrap_grace_active() { [ "$grace" = yes ]; }
+      set_replica_read_only() { echo "lock" >> "$DATA_DIR/events"; return "$lock_rc"; }
+      accept_syncer_primary_promotion_from_replica_path() { echo "primary" >> "$DATA_DIR/events"; }
+      kill_binlog_dump_threads_on_replica() { echo "kill dump" >> "$DATA_DIR/events"; }
+      query_slave_status_verbose() { :; }
+      slave_status_is_healthy() { return 1; }
+      configure_replication_from_primary_service_once() { echo "follow" >> "$DATA_DIR/events"; return 1; }
+      reconcile_sql_listener_for_syncer_secondary_once
+    }
+
+    It "clears dump threads on a fenced divergent former primary without master.info or ready markers"
+      touch "$DATA_DIR/.replication-pending" "$DATA_DIR/.replication-divergence-pending"
+      When call secondary_tick 0
+      The status should be success
+      The contents of file "$DATA_DIR/events" should equal "lock
+kill dump
+follow"
+      The path "$DATA_DIR/.replication-pending" should be exist
+      The path "$DATA_DIR/.sql-listener-ready" should not be exist
+      The path "$DATA_DIR/.primary-read-write-ready" should not be exist
+    End
+    It "does not clear dump threads during promotion"
+      When call secondary_tick 2
+      The status should be success
+      The contents of file "$DATA_DIR/events" should equal "lock
+primary"
+    End
+    It "does not clear dump threads if replica fencing failed"
+      When call secondary_tick 1
+      The status should equal 1
+      The contents of file "$DATA_DIR/events" should equal "lock"
+    End
+    It "preserves the primary and its dump threads during pod-0 grace"
+      When call secondary_tick 0 yes
+      The status should be success
+      The output should include "fresh-pod0-dcs-bootstrap-grace"
+      The path "$DATA_DIR/events" should not be exist
+    End
+  End
 End

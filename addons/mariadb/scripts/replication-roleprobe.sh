@@ -93,16 +93,11 @@ divergence_pending_file() {
 
 # alpha.107 v1 (Jack 2026-05-29): mariadbd_listen_on_all_interfaces returns
 # 0 iff mariadbd has at least one listening TCP socket bound to 0.0.0.0:3306
-# (IPv4 wildcard) OR :::3306 (IPv6 wildcard). The check looks directly at
-# /proc/net/tcp + /proc/net/tcp6 (kernel-truth) instead of `@@bind_address`
-# (which can be set to "*" or "0.0.0.0" by config while a startup-time
-# argument still pins the actual listening socket to 127.0.0.1). This is
-# the alpha.102 v1 `.sql-listener-ready` marker semantic in its strongest
-# form: the marker means "mariadbd is reachable from off-pod traffic past
-# the bootstrap 127.0.0.1-only phase", and the only direct way to confirm
-# that is to read the listen socket. Reaper Cond 7 (added in alpha.107)
-# uses this so it never sets `.sql-listener-ready` while mariadbd is still
-# bound to 127.0.0.1 (Round 1c-D async CM4 self-referential reaper bug,
+# (IPv4 wildcard) OR :::3306 (IPv6 wildcard). The kernel socket tables
+# show whether this process can accept off-pod traffic. A configured
+# `@@bind_address` alone cannot prove that during socket-only hardening.
+# Reaper Cond 7 checks this before creating `.sql-listener-ready`
+# (Round 1c-D async CM4 self-referential reaper bug,
 # evidence sha d8d1aa42160c46df8eb0aecbdf41c739a9f691ece3724b05647c941fc7f75ac6).
 #
 # Port 3306 = hex 0CEA. Listen state in /proc/net/tcp{,6} = hex 0A.
@@ -549,21 +544,12 @@ attempt_marker_self_heal() {
   # listen socket) instead of inferring it from indirect health signals.
   # alpha.107 v1 (Jack 2026-05-29): Cond 7 closes the alpha.106 self-
   # referential reaper bug uncovered by Round 1c-D async CM4
-  # (task442-full-n1-alpha106-r1d-fullrun-0712). After CM4 rolling restart,
-  # the recreated pod-1 mariadbd was launched with `--bind-address=127.0.0.1`
-  # (bootstrap-local-only phase). The PVC carried a stale master.info from
-  # the previous incarnation, so the alpha.106 6-condition gate (pending /
-  # divergence-pending absent / master.info present / ready absent /
-  # db_ready / secondary_replication_ready) all passed at the next
-  # roleProbe tick. The reaper touched `.replication-ready` +
-  # `.sql-listener-ready` and removed `.replication-pending`. But
-  # `.sql-listener-ready` carries the alpha.102 v1 semantic "mariadbd has
-  # been re-bound to 0.0.0.0 past the bootstrap 127.0.0.1-only phase".
-  # Pod-1's mariadbd was still 127.0.0.1-only, so the marker was a lie.
-  # KB then promoted pod-1 to primary (saw ready=secondary in DCS, ran
-  # switchover RESET SLAVE ALL + SET GLOBAL read_only=0) — but mariadbd
-  # was still 127.0.0.1-only, so pod-0's slave IO got Connection refused.
-  # Cluster never reached Running.
+  # (task442-full-n1-alpha106-r1d-fullrun-0712). During the old two-stage
+  # startup, a stale master.info let pod-1 pass all six checks while
+  # listening on loopback. The reaper wrote both ready markers and cleared
+  # pending. After promotion, pod-0 could not connect to pod-1.
+  # With a single network start we still verify the actual listener before
+  # publishing either marker, including after offline privilege hardening.
   #
   # Evidence sha256
   # d8d1aa42160c46df8eb0aecbdf41c739a9f691ece3724b05647c941fc7f75ac6.

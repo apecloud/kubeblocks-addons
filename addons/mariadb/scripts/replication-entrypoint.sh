@@ -2,6 +2,7 @@
 # shellcheck disable=SC2034
 DATA_DIR="${MARIADB_DATADIR:-/var/lib/mysql}"
 PRIV_HARDENED_MARKER="${DATA_DIR}/.kb-priv-hardened"
+REPLICA_PUBLISH_CLEANUP_DONE=false
 
 mkdir -p ${DATA_DIR}/{log,binlog,tmp}
 chown -R mysql:mysql ${DATA_DIR}
@@ -236,12 +237,9 @@ if [ ! -f "${LIFECYCLE_MARKER}" ]; then
       printf '\n'
     } >> ${DATA_DIR}/log/startup-fence.log 2>/dev/null || true
   fi
-  # alpha.12 (r35 T15): preStop can kill mariadbd after a primary
-  # reconcile has written .sql-listener-ready, then kbagent starts
-  # a fresh bootstrap-local-only mariadbd on 127.0.0.1. Those
-  # publish markers describe the old process, not the new one.
-  # Clear them together with the stale preStop fence so startup
-  # must re-prove listener exposure and role readiness.
+  # alpha.12 (r35 T15): preStop can kill mariadbd just after publication.
+  # Clear the old process's markers and fence. Each new process must
+  # prove its own listener and role readiness.
   rm -f ${DATA_DIR}/.prestop-fence-started \
     ${DATA_DIR}/.prestop-fence-complete \
     ${DATA_DIR}/.prestop-fence-failed \
@@ -428,17 +426,8 @@ set_primary_read_write() {
 mark_replication_pending() {
   rm -f ${DATA_DIR}/.replication-ready
   rm -f ${DATA_DIR}/.primary-read-write-ready
-  # DO NOT clear .sql-listener-ready here. That marker represents
-  # "mariadbd has been re-bound to 0.0.0.0 (past the bootstrap
-  # 127.0.0.1-only phase)" — a per-process state, not a
-  # replication-ready state. Clearing it during a runtime role
-  # transition causes the next reconcile_sql_listener_for_syncer_
-  # primary_once tick to take the bootstrap "fresh start" branch
-  # in expose_sql_listener_for_primary_role and physically restart
-  # mariadbd, which kills the syncer lease and triggers the
-  # demoted peer to re-acquire leader and write orphan events.
-  # Bind-state is only reset by the bootstrap start_mariadbd_process
-  # at line 1901 (a fresh container restart will rebuild it).
+  # Keep .sql-listener-ready across role changes. It records that this
+  # process passed the listener fence. A new container clears it at startup.
   rm -f ${DATA_DIR}/.remote-root-fence-role
   touch ${DATA_DIR}/.replication-pending
 }
@@ -1781,12 +1770,57 @@ harden_existing_datadir_offline_once() {
     refuse_restart_after_prestop
   fi
 }
+kill_replica_connections() {
+  local label="$1" event="$2" predicate="$3" ids id count=0 failed=0
+  if ! ids=$("${INTERNAL_LOCAL[@]}" -e "SELECT ID FROM information_schema.PROCESSLIST
+    WHERE ID <> CONNECTION_ID() AND (${predicate});" 2>/dev/null); then
+    prestop_watchdog_log "${event} label=${label} step=processlist rc=1"
+    return 0
+  fi
+  while IFS= read -r id; do
+    case "$id" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    if "${INTERNAL_LOCAL[@]}" -e "KILL ${id};" >/dev/null 2>&1; then
+      count=$((count + 1))
+    else
+      failed=$((failed + 1))
+    fi
+  done <<< "$ids"
+  if [ -n "$ids" ] || [ "$event" = replica-publish-kill ]; then
+    prestop_watchdog_log "${event} count=${count} failed=${failed} label=${label}"
+  fi
+}
+kill_external_connections_for_replica_publish() {
+  # Service endpoint changes leave existing sessions on the former primary.
+  kill_replica_connections "$1" replica-publish-kill "COMMAND LIKE 'Binlog Dump%' OR
+    (HOST NOT LIKE 'localhost%' AND HOST NOT LIKE '127.0.0.1%'
+     AND HOST NOT LIKE '::1%' AND HOST NOT LIKE '[::1]%'
+     AND HOST <> '' AND USER <> 'system user')"
+}
+kill_binlog_dump_threads_on_replica() {
+  kill_replica_connections "$1" replica-binlog-dump-kill "COMMAND LIKE 'Binlog Dump%'"
+}
+hold_divergence_fail_closed() {
+  # A divergent datadir must stay isolated until rebuild. Keep disconnecting
+  # downstream replicas without entering the promotion or rejoin loop.
+  local label="$1"
+  while kill -0 "$MARIADB_PID" 2>/dev/null; do
+    kill_binlog_dump_threads_on_replica "$label"
+    sleep 3
+  done
+  wait "$MARIADB_PID" || true
+  exit 1
+}
+cleanup_replica_publish_once() {
+  # roleProbe can heal the listener marker before this process publishes.
+  [ "$REPLICA_PUBLISH_CLEANUP_DONE" = true ] && return 0
+  kill_external_connections_for_replica_publish "$1"
+  REPLICA_PUBLISH_CLEANUP_DONE=true
+}
 expose_sql_listener_for_safe_role() {
-  # alpha.64 v2 (Jack 10:32 HOLD blocker 1): Tier B required path.
-  # touch .sql-listener-ready below is the publish point that lets
-  # the runtime accept TCP traffic; required local LOCK + read_only
-  # MUST hold BEFORE we open the listener. Failure of either MUST
-  # return 1 BEFORE touching .sql-listener-ready.
+  # alpha.64 v2: verify the listener, read_only and local LOCK before
+  # publishing .sql-listener-ready for this process.
   local label="$1"
   if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
     prestop_watchdog_log "skip-sql-listener-expose label=${label} reason=prestop-fence-started"
@@ -1794,6 +1828,7 @@ expose_sql_listener_for_safe_role() {
     return 1
   fi
   if [ -f "${DATA_DIR}/.sql-listener-ready" ] && mariadbd_listen_on_all_interfaces; then
+    cleanup_replica_publish_once "${label}"
     return 0
   fi
   if [ -f "${DATA_DIR}/.sql-listener-ready" ]; then
@@ -1801,11 +1836,10 @@ expose_sql_listener_for_safe_role() {
   fi
   mark_replication_pending
   prestop_watchdog_log "sql-listener-expose-begin label=${label}"
-  stop_mariadbd_process "sql-listener-${label}"
-  start_mariadbd_process "0.0.0.0" "sql-listener-${label}"
-  if ! wait_for_mariadb_local; then
-    wait ${MARIADB_PID}
-    exit $?
+  if ! mariadbd_listen_on_all_interfaces; then
+    prestop_watchdog_log "sql-listener-expose label=${label} step=listener-check rc=1 fail_closed=true"
+    mark_replication_pending
+    return 1
   fi
   if ! set_fail_closed_read_only "sql-listener-${label}"; then
     prestop_watchdog_log "sql-listener-expose label=${label} step=set-read-only rc=1 tier=required fail_closed=true"
@@ -1815,12 +1849,12 @@ expose_sql_listener_for_safe_role() {
     prestop_watchdog_log "sql-listener-expose label=${label} step=lock-local-root rc=1 tier=required fail_closed=true"
     return 1
   fi
+  cleanup_replica_publish_once "${label}"
   touch ${DATA_DIR}/.sql-listener-ready
   prestop_watchdog_log "sql-listener-expose-complete label=${label}"
 }
 # alpha.107 (Doc B Rule 6): direct verify mariadbd is listening on
-# 0.0.0.0:3306 (or :::3306) — `.sql-listener-ready` marker semantic
-# = "mariadbd already rebound past 127.0.0.1 bootstrap". Read
+# 0.0.0.0:3306 (or :::3306) before publishing .sql-listener-ready. Read
 # /proc/net/tcp (IPv4) + /proc/net/tcp6 (IPv6); listen state = 0A;
 # port 3306 = hex 0CEA. IPv4 wildcard local_address = 00000000:0CEA;
 # IPv6 wildcard = 00000000000000000000000000000000:0CEA. Either
@@ -1885,10 +1919,7 @@ expose_sql_listener_for_primary_role() {
   # alpha.107 (Doc B Rule 6): gate reconciled-existing fast path on
   # direct mariadbd bind verify. Without this, a stale
   # `.sql-listener-ready` marker (reaper bug, PVC residue, etc.)
-  # lets us skip the actual rebind and leave mariadbd on 127.0.0.1
-  # bootstrap — pods can't be reached by Service traffic. If the
-  # marker exists but mariadbd is still bootstrap-bound, fall
-  # through to the fresh-listener path below.
+  # could let a primary become writable while its listener is unreachable.
   if [ -f "${DATA_DIR}/.sql-listener-ready" ] && mariadbd_listen_on_all_interfaces; then
     "${LOCAL[@]}" -e "STOP SLAVE; RESET SLAVE ALL;" 2>/dev/null || true
     reset_semisync_master_ack_receiver_if_enabled "primary-existing-listener-${label}"
@@ -1908,11 +1939,10 @@ expose_sql_listener_for_primary_role() {
   fi
   mark_replication_pending
   prestop_watchdog_log "sql-listener-primary-expose-begin label=${label}"
-  stop_mariadbd_process "sql-listener-primary-${label}"
-  start_mariadbd_process "0.0.0.0" "sql-listener-primary-${label}"
-  if ! wait_for_mariadb_local; then
-    wait ${MARIADB_PID}
-    exit $?
+  if ! mariadbd_listen_on_all_interfaces; then
+    prestop_watchdog_log "sql-listener-primary-expose label=${label} step=listener-check rc=1 fail_closed=true"
+    mark_replication_pending
+    return 1
   fi
   "${LOCAL[@]}" -e "STOP SLAVE; RESET SLAVE ALL;" 2>/dev/null || true
   reset_semisync_master_ack_receiver_if_enabled "primary-fresh-listener-${label}"
@@ -2158,6 +2188,8 @@ reconcile_sql_listener_for_syncer_secondary_once() {
     prestop_watchdog_log "runtime-secondary-listener-reconcile role=${role} step=set-replica-read-only rc=1 tier=required fail_closed=true"
     return 1
   fi
+  # Even a divergent former primary stuck in pending must stop serving binlogs.
+  kill_binlog_dump_threads_on_replica "runtime-secondary-reconcile"
   slave_status="$(query_slave_status_verbose || true)"
   if slave_status_is_healthy "${slave_status}"; then
     if publish_replica_after_rejoin_ready "runtime-secondary-reconcile"; then
@@ -2237,11 +2269,9 @@ install_priv_hardening_initdb_hook || exit 1
 [ -z "${HA_STARTUP_GATE_FILE}" ] || rm -f "${HA_STARTUP_GATE_FILE}"
 harden_existing_datadir_offline_once
 
-# Start local-only until the pod has a safe role. During replacement
-# startup, read_only does not block privileged root writes in MariaDB,
-# so root write privileges are fenced until the pod is a confirmed
-# primary or a healthy replica.
-start_mariadbd_process "127.0.0.1" "bootstrap-local-only"
+# The initdb hook or the offline fallback fences remote root before the
+# first network connection. Keep read_only on until primary promotion.
+start_mariadbd_process "0.0.0.0" "single-phase"
 
 # Wait for MariaDB to accept connections
 if ! wait_for_mariadb_local; then
@@ -2298,8 +2328,7 @@ elif [ -n "${SLAVE_STATUS}" ]; then
   # temporarily empty. A terminating old primary can otherwise publish stale
   # local transactions as the new source of truth.
   if fail_closed_for_gtid_divergence; then
-    wait ${MARIADB_PID}
-    exit 1
+    hold_divergence_fail_closed "existing-slave-startup"
   fi
   if [ "${POD_INDEX}" = "0" ] && [ -z "${PRIMARY_SID}" ]; then
     # alpha.92 (Helen 2026-05-24, live N=1 first-blocker from
@@ -2386,8 +2415,7 @@ elif [ -n "${SLAVE_STATUS}" ]; then
             break
           fi
           if fail_closed_for_gtid_divergence; then
-            wait ${MARIADB_PID}
-            exit 1
+            hold_divergence_fail_closed "existing-slave-config-blocked-self-election"
           fi
           if recover_empty_existing_slave_config_once "existing-slave-config-blocked-self-election"; then
             echo "Reconfigured replication from Primary Service after existing slave runtime status disappeared"
@@ -2426,8 +2454,7 @@ elif [ -n "${SLAVE_STATUS}" ]; then
         break
       fi
       if fail_closed_for_gtid_divergence; then
-        wait ${MARIADB_PID}
-        exit 1
+        hold_divergence_fail_closed "existing-slave-config"
       fi
       if recover_empty_existing_slave_config_once "existing-slave-config"; then
         echo "Reconfigured replication from Primary Service after existing slave runtime status disappeared"
@@ -2476,10 +2503,8 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
     PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>/dev/null || echo "")
     if [ -z "${PRIMARY_SID}" ] || [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; then
-      # alpha.12 (r35 T15): .sql-listener-ready can be stale after
-      # preStop kills the exposed mariadbd and kbagent restarts a
-      # bootstrap-local-only 127.0.0.1 process. Always let the
-      # syncer-primary reconciler re-check the real listener state.
+      # alpha.12 (r35 T15): a preStop may leave an old listener marker.
+      # Always let the primary reconciler verify the current process.
       reconcile_sql_listener_for_syncer_primary_once || true
       if local_primary_role_published; then
         echo "Starting as primary after syncer promoted this pod"
@@ -2496,8 +2521,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
     fi
     # Step 2: configure replication
     if fail_closed_for_gtid_divergence; then
-      wait ${MARIADB_PID}
-      exit 1
+      hold_divergence_fail_closed "before-new-slave-config"
     fi
     MASTER_GTID=$(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null)
@@ -2557,8 +2581,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
         break
       fi
       if fail_closed_for_gtid_divergence; then
-        wait ${MARIADB_PID}
-        exit 1
+        hold_divergence_fail_closed "new-slave-config"
       fi
       echo "Replication stored but not healthy yet; retrying in 5s"
       sleep 5

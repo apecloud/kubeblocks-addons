@@ -50,12 +50,12 @@ Describe "MariaDB replication HA startup gate"
       guard && !guard_end && /^  fi$/ { guard_end = NR; next }
       guard_end && !first && !/^[[:space:]]*(#|$)/ { first = NR }
       index($0, "open_ha_startup_gate \"primary-path-${label}\"") { gate = NR }
-      /^  stop_mariadbd_process / { stop = NR; exit }
-      END { exit !(guard_end && gate && first == gate && gate < stop) }
+      /^[[:space:]]*if (! )?set_primary_read_write / { unlock = NR; exit }
+      END { exit !(guard_end && gate && first == gate && gate < unlock) }
     '
   }
 
-  It "opens the primary gate just after the preStop guard and before stopping mariadbd"
+  It "opens the primary gate just after the preStop guard and before enabling writes"
     When call primary_gate_order
     The status should be success
   End
