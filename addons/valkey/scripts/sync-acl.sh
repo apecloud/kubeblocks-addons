@@ -1,13 +1,13 @@
 #!/bin/bash
-# sync-acl.sh — memberJoin action: sync ACL from primary to the newly joined replica.
+# sync-acl.sh — memberJoin action: sync ACL to the newly joined member.
 #
 # KubeBlocks injects:
 #   KB_JOIN_MEMBER_POD_NAME  — name of the pod that just joined
 #   KB_JOIN_MEMBER_POD_FQDN  — FQDN of the pod that just joined
 #
-# targetPodSelector: Any means this runs on ANY available pod.  We pick the
-# current primary as the authoritative ACL source, read all user rules via
-# "ACL LIST", and replay them on the new replica via "ACL SETUSER".
+# targetPodSelector: Any means this runs on any available pod. Prefer the
+# current primary as the source. If the joining member was already promoted
+# when the action is replayed, copy from a reachable replica instead.
 #
 # Why not rely on native replication?  Valkey replication transfers key-value
 # data only; ACL rules are not replicated.  The ACL file (/data/users.acl) is
@@ -43,114 +43,139 @@ build_cli() {
   fi
 }
 
-# Find the current primary by polling each pod's role.
-find_primary_fqdn() {
-  IFS=',' read -ra pod_fqdns <<< "${VALKEY_POD_FQDN_LIST}"
-  for fqdn in "${pod_fqdns[@]}"; do
-    local role
-    build_cli "${fqdn}"
-    role=$("${_cli[@]}" info replication 2>/dev/null \
-             | grep "^role:" | tr -d '\r\n' | cut -d: -f2) || continue
-    if [ "${role}" = "master" ]; then
-      echo "${fqdn}"
-      return 0
-    fi
-  done
-  echo "ERROR: no pod reported role:master — refusing to guess an ACL source." >&2
-  return 1
+get_replication_role() {
+  local info
+  build_cli "$1"
+  info=$("${_cli[@]}" INFO replication 2>/dev/null) || return 1
+  awk -F: '/^role:/ {print $2; exit}' <<< "${info//$'\r'/}"
 }
 
-# Copy all non-default ACL rules from source to target
-sync_acl_to_replica() {
-  local src_fqdn="${1}" dst_fqdn="${2}"
-  local src_cli=() dst_cli=()
-  build_cli "${src_fqdn}"; src_cli=("${_cli[@]}")
-  build_cli "${dst_fqdn}"; dst_cli=("${_cli[@]}")
-
-  echo "Syncing ACL from ${src_fqdn} → ${dst_fqdn}"
-
-  # Read ACL rules from primary
-  # valkey-cli exits 0 even for server errors; check output for error prefix.
-  local acl_list
-  acl_list=$("${src_cli[@]}" ACL LIST 2>&1) || {
-    echo "ERROR: could not read ACL LIST from ${src_fqdn}: ${acl_list}" >&2
-    return 1
-  }
-  case "${acl_list}" in
-    "(error)"*|"ERR "*)
-      echo "ERROR: ACL LIST from ${src_fqdn} returned error: ${acl_list}" >&2
-      return 1 ;;
-  esac
-
-  local sync_failures=0
-  while IFS= read -r rule; do
-    [ -z "${rule}" ] && continue
-    # Format: "user <name> <flags...>"
-    local username
-    username=$(echo "${rule}" | awk '{print $2}')
-
-    # Skip "default" — managed by valkey-start.sh from VALKEY_DEFAULT_PASSWORD
-    [ "${username}" = "default" ] && continue
-
-    # Strip the leading "user <name> " prefix to get just the rule flags
-    local rule_flags
-    rule_flags="${rule#user "${username}" }"
-
-    # Rule flags contain password material (#<sha256> / ><plain> tokens) —
-    # log only the username, never the rule payload.
-    echo "  → ACL SETUSER ${username} (rules redacted)"
-    local setuser_out
-    # Disable glob expansion so ~* and &* in rule_flags are not expanded by the shell.
-    # shellcheck disable=SC2086
-    set -f
-    # shellcheck disable=SC2086
-    setuser_out=$("${dst_cli[@]}" ACL SETUSER "${username}" ${rule_flags} 2>&1) || true
-    set +f
-    case "${setuser_out}" in
-      *"ERR"*|*"WRONGTYPE"*|*"error"*)
-        echo "  ERROR: failed to set ACL for ${username}: ${setuser_out}" >&2
-        sync_failures=$((sync_failures + 1)) ;;
-    esac
-  done <<< "${acl_list}"
-
-  # Persist on the replica
-  # valkey-cli exits 0 even for server errors; check output content.
-  local acl_save_out
-  acl_save_out=$("${dst_cli[@]}" ACL SAVE 2>&1) || true
-  if [ "${acl_save_out}" != "OK" ]; then
-    echo "ERROR: ACL SAVE failed on ${dst_fqdn}: ${acl_save_out} — rules applied in memory only, will be lost on restart" >&2
+# A successful empty result is reserved for a single-member cluster.
+find_acl_source_fqdn() {
+  local join_name="${KB_JOIN_MEMBER_POD_NAME:-${KB_JOIN_MEMBER_POD_FQDN%%.*}}"
+  local fqdn first_replica="" peers=0
+  local pod_fqdns=()
+  if [ -z "${VALKEY_POD_FQDN_LIST}" ]; then
+    echo "ERROR: VALKEY_POD_FQDN_LIST is empty." >&2
     return 1
   fi
 
-  if [ "${sync_failures}" -gt 0 ]; then
-    echo "ERROR: ACL sync completed with ${sync_failures} failure(s) — replica ACL state is incomplete." >&2
+  IFS=',' read -ra pod_fqdns <<< "${VALKEY_POD_FQDN_LIST}"
+  for fqdn in "${pod_fqdns[@]}"; do
+    [ -z "$fqdn" ] && continue
+    [ "${fqdn%%.*}" = "$join_name" ] && continue
+    peers=$((peers + 1))
+    case "$(get_replication_role "$fqdn")" in
+      master)
+        echo "$fqdn"
+        return 0 ;;
+      slave)
+        if [ -z "$first_replica" ]; then
+          first_replica="$fqdn"
+        fi ;;
+    esac
+  done
+
+  if [ "$peers" -eq 0 ]; then
+    return 0
+  fi
+  # accountProvision targets all members, so an existing replica can supply
+  # the ACL when a switchover promoted the joining member before replay.
+  if [ "$(get_replication_role "$KB_JOIN_MEMBER_POD_FQDN")" != master ]; then
+    echo "ERROR: no primary found. Cannot determine an ACL source." >&2
+    return 1
+  fi
+  if [ -z "$first_replica" ]; then
+    echo "ERROR: no reachable replica available as an ACL source." >&2
+    return 1
+  fi
+  echo "$first_replica"
+}
+
+sync_acl_to_replica() {
+  local src_fqdn="$1" dst_fqdn="$2"
+  local src_cli=() dst_cli=()
+  build_cli "$src_fqdn"; src_cli=("${_cli[@]}")
+  build_cli "$dst_fqdn"; dst_cli=("${_cli[@]}")
+  echo "Syncing ACL from $src_fqdn → $dst_fqdn"
+
+  # Validate the entire response before changing the target. A failed or mixed
+  # reply can contain passwords, so never print the contents of ACL LIST.
+  local acl_list rule
+  local rules=()
+  if ! acl_list=$("${src_cli[@]}" ACL LIST 2>&1); then
+    echo "ERROR: could not read ACL LIST from $src_fqdn." >&2
+    return 1
+  fi
+  while IFS= read -r rule; do
+    [ -z "$rule" ] && continue
+    if [[ "$rule" != "user "* ]]; then
+      echo "ERROR: invalid ACL LIST response from $src_fqdn." >&2
+      return 1
+    fi
+    rules+=("${rule#user }")
+  done <<< "${acl_list//$'\r'/}"
+  if [ "${#rules[@]}" -eq 0 ]; then
+    echo "ERROR: ACL LIST from $src_fqdn returned no users." >&2
+    return 1
+  fi
+
+  local username rule_flags out rc
+  for rule in "${rules[@]}"; do
+    username="${rule%% *}"
+    # valkey-start.sh manages the default user locally.
+    [ "$username" = default ] && continue
+    rule_flags="${rule#* }"
+    # Replace the previous rules (including rotated passwords) in one command.
+    # Split the flags into arguments without expanding patterns such as ~*.
+    set -f
+    # shellcheck disable=SC2086
+    if out=$("${dst_cli[@]}" ACL SETUSER "$username" reset ${rule_flags} 2>&1); then
+      rc=0
+    else
+      rc=$?
+    fi
+    set +f
+    out="${out//$'\r'/}"
+    if [ "$rc" -ne 0 ] || [ "$out" != OK ]; then
+      # Protocol errors may echo a rejected ACL modifier or a password.
+      case "$out" in
+        *"modifier "*|*"user "*|*">"*|*"#"*|*$'\n'*) out="[redacted]" ;;
+      esac
+      echo "ERROR: failed to set ACL for $username: $out" >&2
+      return 1
+    fi
+  done
+
+  # Never persist a partially applied list. valkey-cli can exit 0 on errors.
+  if out=$("${dst_cli[@]}" ACL SAVE 2>&1); then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [ "$rc" -ne 0 ] || [ "${out//$'\r'/}" != OK ]; then
+    echo "ERROR: ACL SAVE failed on $dst_fqdn." >&2
     return 1
   fi
   echo "ACL sync complete."
 }
 
+sync_acl_main() {
+  local src_fqdn
+  if [ -z "${KB_JOIN_MEMBER_POD_FQDN}" ]; then
+    echo "ERROR: KB_JOIN_MEMBER_POD_FQDN is not set." >&2
+    return 1
+  fi
+  src_fqdn=$(find_acl_source_fqdn) || return 1
+  if [ -z "$src_fqdn" ]; then
+    echo "single member — no ACL source to sync from"
+    return 0
+  fi
+  sync_acl_to_replica "$src_fqdn" "$KB_JOIN_MEMBER_POD_FQDN"
+}
+
 # This is magic for shellspec ut framework, do not modify!
 ${__SOURCED__:+false} : || return 0
 
-# ── main ────────────────────────────────────────────────────────────────────
 load_common_library
-
-if is_empty "${KB_JOIN_MEMBER_POD_FQDN}"; then
-  echo "KB_JOIN_MEMBER_POD_FQDN not set — nothing to sync." >&2
-  exit 0
-fi
-
-primary_fqdn=$(find_primary_fqdn) || exit 1
-if is_empty "${primary_fqdn}"; then
-  echo "ERROR: could not determine primary — refusing to skip ACL sync." >&2
-  exit 1
-fi
-
-# Don't sync from/to the same pod.
-# Append "." to pod name so "valkey-1." is not a substring of "valkey-11.headless...".
-if contains "${primary_fqdn}" "${KB_JOIN_MEMBER_POD_NAME}."; then
-  echo "New member is the primary itself — no ACL sync needed."
-  exit 0
-fi
-
-sync_acl_to_replica "${primary_fqdn}" "${KB_JOIN_MEMBER_POD_FQDN}"
+sync_acl_main
