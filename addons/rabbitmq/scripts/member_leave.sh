@@ -9,7 +9,8 @@ rmq_ctl() {
     if (( remaining < secs )); then
         secs=$remaining
     fi
-    timeout "$secs" rabbitmqctl "$@"
+    # A child that outlives this script must not keep the lock held.
+    timeout "$secs" rabbitmqctl "$@" 9>&-
 }
 
 acquire_lock() {
@@ -45,7 +46,7 @@ partitions_ok() {
         !found { if ($0 == "Network Partitions") found = 1; next }
         /^$/ { next }
         { ok = ($0 == "(none)"); exit }
-        END { if (found && !ok) exit 1 }
+        END { if (!ok) exit 1 }
     '
 }
 

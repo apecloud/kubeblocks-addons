@@ -16,7 +16,7 @@ $p2"
   KB_LEAVE_MEMBER_POD_NAME=demo-rabbitmq-2
 
   table() {
-    printf 'Disk Nodes\n\n%s\n\nRunning Nodes\n\n%s\n\nVersions\n' "$1" "$2"
+    printf 'Disk Nodes\n\n%s\n\nRunning Nodes\n\n%s\n\nVersions\n\nNetwork Partitions\n\n(none)\n' "$1" "$2"
   }
 
   # ML09 captures, with only the cluster and namespace replaced. Pod 2's
@@ -42,7 +42,7 @@ $p2"
       "4.2.1"
       "4.3.1"
     End
-    It "parses the complete Disk and Running sections of RabbitMQ $1"
+    It "checks Disk Nodes, Running Nodes and Network Partitions for RabbitMQ $1"
       When call check_version "$1"
       The status should be success
     End
@@ -64,6 +64,16 @@ $p2"
     The status should eq 1
   End
 
+  It 'rejects a missing Network Partitions heading'
+    Data
+      #|Alarms
+      #|
+      #|(none)
+    End
+    When call partitions_ok
+    The status should eq 1
+  End
+
   It 'rejects an empty Network Partitions section at EOF'
     Data
       #|Network Partitions
@@ -82,6 +92,33 @@ $p2"
   End
 
   acquire_lock() { return "${lock_rc:-0}"; }
+
+  Describe 'lock descriptor'
+    DEADLINE=$((SECONDS + 25))
+    Mock timeout
+      [[ ! -e /dev/fd/9 ]] && echo closed
+    End
+
+    with_lock() {
+      # Use flock(2) directly so this also runs on macOS without the flock CLI.
+      python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' || return 1
+      rmq_ctl 8 cluster_status && [[ -e /dev/fd/9 ]]
+    }
+
+    It 'keeps the lock in the parent but closes FD 9 in the child'
+      run_locked() { with_lock 9>"$SHELLSPEC_TMPBASE/member_leave.lock"; }
+      When call run_locked
+      The status should be success
+      The output should eq closed
+    End
+
+    It 'runs the command when FD 9 is already closed'
+      run_unlocked() { rmq_ctl 8 cluster_status 9>&-; }
+      When call run_unlocked
+      The status should be success
+      The output should eq closed
+    End
+  End
 
   Describe 'command budget'
     timeout() { echo "$*" >&2; return 99; }
@@ -270,6 +307,14 @@ $p2" "$p0")
       The status should be success
       The stderr should include "10 -n $p0 forget_cluster_node $p2"
       The output should include Done
+    End
+
+    It 'classifies a majority view without Network Partitions as Unsafe'
+      local_view=$(sed '/^Network Partitions$/d' cluster_status_4.3.1_baseline_0.txt)
+      When call main
+      The status should eq 1
+      The stderr should eq "8 $query"
+      The output should include Unsafe
     End
 
     Context 'unsafe membership'
