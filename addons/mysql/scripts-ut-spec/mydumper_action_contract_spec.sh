@@ -13,6 +13,7 @@ Describe "MySQL mydumper ActionSet contract"
   Skip if "helm not available" helm_not_available
 
   restore_parameters() {
+    helm dependency build --skip-refresh "$(chart_path)" >/dev/null || return
     helm template test "$(chart_path)" \
       --show-only templates/actionset-mydumper.yaml | awk '
         /^  restore:$/ { in_restore = 1; next }
