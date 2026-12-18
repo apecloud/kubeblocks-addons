@@ -293,11 +293,11 @@ services:
 roles:
   - name: primary
     updatePriority: 2
-    participatesInQuorum: false
+    participatesInQuorum: true
     isExclusive: true
   - name: secondary
     updatePriority: 1
-    participatesInQuorum: false
+    participatesInQuorum: true
 available:
   withRole: primary
 volumes:
