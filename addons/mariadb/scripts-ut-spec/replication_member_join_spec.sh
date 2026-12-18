@@ -32,21 +32,21 @@ Describe "replication-member-join.sh"
 
   Include ../scripts/replication-member-join.sh
 
-  Describe "is_self_primary()"
+  Describe "primary_service_routes_to_self()"
     Context "when primary service routes to this pod (same server_id)"
-      It "returns success (we are the primary)"
+      It "detects a self-route"
         local_sql()   { echo "100"; }
         primary_sql() { echo "100"; }
-        When call is_self_primary
+        When call primary_service_routes_to_self
         The status should be success
       End
     End
 
     Context "when primary service routes to a different pod"
-      It "returns failure (we are not the primary)"
+      It "returns failure for a peer"
         local_sql()   { echo "101"; }
         primary_sql() { echo "100"; }
-        When call is_self_primary
+        When call primary_service_routes_to_self
         The status should be failure
       End
     End
@@ -55,7 +55,7 @@ Describe "replication-member-join.sh"
       It "returns failure (empty primary_sid → not self)"
         local_sql()   { echo "101"; }
         primary_sql() { echo ""; }
-        When call is_self_primary
+        When call primary_service_routes_to_self
         The status should be failure
       End
     End
@@ -736,14 +736,75 @@ EOF
   End
 
   Describe "main() self-primary guard"
-    Context "when this pod is the primary"
-      It "skips replication setup and exits 0"
-        local_sql()         { echo "100"; }
-        primary_sql()       { echo "100"; }
-        probe_primary_or_defer() { return 0; }
+    Context "when the primary service is reachable and replication is stopped"
+      local_sql() {
+        case "$*" in
+          *"server_id"*) echo 100 ;;
+          *"SET GLOBAL read_only"*) touch "$TEST_DIR/unlocked" ;;
+        esac
+      }
+      primary_sql() { echo "${PRIMARY_ID:-100}"; }
+      probe_primary_or_defer() { return 0; }
+      setup_replication() { echo "configure replica"; }
+
+      It "leaves write access and all markers to the entrypoint on a confirmed primary"
+        touch "$TEST_DIR/.replication-pending" "$TEST_DIR/.replication-divergence-pending"
+        SYNCERCTL_BIN="$TEST_DIR/syncerctl"
+        cat > "$SYNCERCTL_BIN" <<'EOF'
+#!/bin/sh
+[ "$*" = "--host 127.0.0.1 --port 3601 getrole" ] || exit 1
+printf 'primary\r\n'
+EOF
+        chmod +x "$SYNCERCTL_BIN"
         When call main
         The status should be success
         The output should include "Already primary"
+        The path "$TEST_DIR/unlocked" should not be exist
+        The path "$TEST_DIR/.replication-ready" should not be exist
+        The path "$TEST_DIR/.replication-pending" should be exist
+        The path "$TEST_DIR/.replication-divergence-pending" should be exist
+      End
+
+      It "defers an unconfirmed self-route without demoting a pod-0 in grace"
+        touch "$TEST_DIR/.replication-ready" "$TEST_DIR/.primary-read-write-ready" "$TEST_DIR/.sql-listener-ready"
+        syncerctl_getrole() { echo secondary; }
+        When call main
+        The status should equal 1
+        The stderr should include "phase: primary-service-routes-to-self-unconfirmed"
+        The stderr should include "next-retry-safe: yes"
+        The path "$TEST_DIR/unlocked" should not be exist
+        The path "$TEST_DIR/.replication-ready" should be exist
+        The path "$TEST_DIR/.primary-read-write-ready" should be exist
+        The path "$TEST_DIR/.sql-listener-ready" should be exist
+        The path "$TEST_DIR/.replication-pending" should not be exist
+      End
+
+      It "defers a self-route with master.info even if syncer reports primary"
+        touch "$TEST_DIR/master.info"
+        syncerctl_getrole() { echo primary; }
+        When call main
+        The status should equal 1
+        The stderr should include "primary-service-routes-to-self-unconfirmed"
+        The path "$TEST_DIR/unlocked" should not be exist
+        The path "$TEST_DIR/.replication-ready" should not be exist
+        The path "$TEST_DIR/.replication-pending" should not be exist
+      End
+
+      It "defers a self-route if syncer is unavailable"
+        SYNCERCTL_BIN="$TEST_DIR/missing"
+        When call main
+        The status should equal 1
+        The stderr should include "primary-service-routes-to-self-unconfirmed"
+        The path "$TEST_DIR/unlocked" should not be exist
+        The path "$TEST_DIR/.replication-ready" should not be exist
+        The path "$TEST_DIR/.replication-pending" should not be exist
+      End
+
+      It "configures replication when the service routes to a peer"
+        PRIMARY_ID=101
+        When call main
+        The status should be success
+        The output should equal "configure replica"
       End
     End
 
@@ -855,7 +916,7 @@ EOF
     End
   End
 
-  Describe "main() rc=1 paths MUST write .replication-pending marker (regression guard for roleProbe stuck-initializing window)"
+  Describe "main() client and service probe failures must write .replication-pending"
     setup_main_guard() {
       rm -f "${TEST_DIR}/.replication-ready" "${TEST_DIR}/.replication-pending" "${TEST_DIR}/.replication-divergence-pending"
     }

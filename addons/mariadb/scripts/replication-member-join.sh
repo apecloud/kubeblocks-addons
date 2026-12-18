@@ -456,12 +456,29 @@ probe_primary_or_defer() {
   return 1
 }
 
-# Return 0 if the primary service currently routes to this pod (we are the primary).
-is_self_primary() {
+# A stale Service endpoint can still route to a former primary.
+primary_service_routes_to_self() {
   local local_sid primary_sid
   local_sid=$(local_sql -e "SELECT @@server_id;" 2>/dev/null)
   primary_sid=$(primary_sql -e "SELECT @@server_id;" 2>/dev/null)
   [ -n "$primary_sid" ] && [ "$primary_sid" = "$local_sid" ]
+}
+
+syncerctl_getrole() {
+  local syncerctl_bin role
+  syncerctl_bin="${SYNCERCTL_BIN:-/tools/syncerctl}"
+  [ -x "${syncerctl_bin}" ] || return 1
+  if command -v timeout >/dev/null 2>&1; then
+    role=$(timeout 3 "${syncerctl_bin}" --host 127.0.0.1 --port "${SYNCERCTL_PORT:-3601}" getrole 2>/dev/null) || return 1
+  else
+    role=$("${syncerctl_bin}" --host 127.0.0.1 --port "${SYNCERCTL_PORT:-3601}" getrole 2>/dev/null) || return 1
+  fi
+  [ -n "${role}" ] || return 1
+  printf "%s" "${role}" | tr -d '\r\n'
+}
+
+self_primary_confirmed() {
+  [ ! -f "${DATA_DIR}/master.info" ] && [ "$(syncerctl_getrole || true)" = primary ]
 }
 
 # Return 0 if slave is configured AND IO thread is actively running.
@@ -625,7 +642,7 @@ main() {
   # running) or (b) defers with rc=1 + classified diagnose on stderr. No in-process
   # polling — kbagent caps every call to 60s and re-fires on rc=1 retry=yes.
   #
-  # roleProbe-marker contract for every rc=1 path in this function: write
+  # For client or primary probe failures, write
   # `.replication-pending` so roleProbe (`replication-roleprobe.sh`) has an
   # explicit "pod still configuring" signal. Without the marker, roleProbe's
   # `not_ready()` path returns rc=1 with stdout `initializing` for every
@@ -665,13 +682,16 @@ main() {
     return 1
   fi
 
-  # Guard: if the primary service routes to this pod, this pod IS the primary.
-  # Do not configure replication — the startup command already handled it.
-  if is_self_primary; then
-    echo "Primary service routes to this pod. Already primary. Skipping memberJoin."
-    local_sql -e "SET GLOBAL read_only = 0;" 2>/dev/null || true
-    mark_replication_ready
-    return 0
+  # The entrypoint owns primary write access and publication. Preserve its
+  # markers even while pod-0 is waiting for the first DCS lease.
+  if primary_service_routes_to_self; then
+    if self_primary_confirmed; then
+      echo "Primary service routes to this pod. Already primary. Skipping memberJoin."
+      return 0
+    fi
+    replication_member_join_diagnose_not_ready "primary-service-routes-to-self-unconfirmed" \
+      "  reason: waiting for the entrypoint to reconcile the local role" "yes"
+    return 1
   fi
 
   local slave_status

@@ -1831,6 +1831,9 @@ local_primary_role_published() {
   [ -f "${DATA_DIR}/.sql-listener-ready" ] && \
   mariadbd_listen_on_all_interfaces
 }
+startup_self_primary_confirmed() {
+  [ ! -f "${DATA_DIR}/master.info" ] && [ "$(query_local_syncer_role || true)" = primary ]
+}
 syncer_dcs_leader_configmap_absent() {
   local out rc=0
   out=$(timeout 3 "${SYNCERCTL_BIN:-/tools/syncerctl}" dcs-leader-status 2>&1) || rc=$?
@@ -2059,6 +2062,18 @@ reconcile_sql_listener_for_syncer_secondary_once() {
   mark_replication_pending
   prestop_watchdog_log "runtime-secondary-listener-reconcile-pending role=${role}"
 }
+publish_default_pod0_primary() {
+  # Start the grace period only once the first primary is writable.
+  # A failed write gate leaves role selection to the runtime reconcile loop.
+  if expose_sql_listener_for_primary_role "default-pod0-primary"; then
+    mark_replication_ready
+    POD0_DCS_BOOTSTRAP_GRACE_UNTIL=$(( $(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS ))
+    echo "Starting as primary by default (index=0)"
+  else
+    mark_replication_pending
+    echo "Default pod-0 primary publish failed; entering runtime role reconcile loop"
+  fi
+}
 wait_for_mariadbd_with_role_reconcile() {
   local rc=0
   while kill -0 "${MARIADB_PID}" 2>/dev/null; do
@@ -2144,12 +2159,23 @@ start_ha_startup_gate_watcher
 if [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; then
   # Primary service routes to us — we are the current primary.
   # Clear any stale slave config and mark initialization as complete.
-  if ! expose_sql_listener_for_primary_role "primary-service-route"; then
-    wait ${MARIADB_PID}
-    exit 1
+  # A former primary may still be a Service endpoint after losing its lease.
+  if startup_self_primary_confirmed; then
+    if expose_sql_listener_for_primary_role "primary-service-route"; then
+      mark_replication_ready
+      echo "Starting as primary (server_id=${SERVICE_ID})"
+    else
+      wait ${MARIADB_PID}
+      exit 1
+    fi
+  elif [ "${POD_INDEX}" = 0 ] && [ ! -f "${DATA_DIR}/master.info" ] && syncer_dcs_leader_configmap_absent; then
+    publish_default_pod0_primary
+  else
+    prestop_watchdog_log "startup-self-route-unconfirmed server_id=${SERVICE_ID} action=defer-to-runtime-reconcile"
+    mark_replication_pending
+    # Let syncer arbitrate a former primary even if the heartbeat table is missing.
+    [ -f "${DATA_DIR}/master.info" ] || open_ha_startup_gate "self-route-former-primary"
   fi
-  mark_replication_ready
-  echo "Starting as primary (server_id=${SERVICE_ID})"
 elif [ -n "${SLAVE_STATUS}" ]; then
   # We have existing slave config from a previous run.
   # Do not let an existing datadir self-elect while the primary service is
@@ -2427,19 +2453,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
   done
 else
   # Pod-0, primary unreachable, no slave config: start as primary by default.
-  # If the primary write gate fails, do not block forever inside the
-  # bootstrap branch. Keep the pod fail-closed and let the runtime
-  # reconcile loop observe the syncer/DCS decision: if another pod is
-  # elected primary, this pod can configure replication and publish
-  # secondary only after replica health is real.
-  if expose_sql_listener_for_primary_role "default-pod0-primary"; then
-    mark_replication_ready
-    POD0_DCS_BOOTSTRAP_GRACE_UNTIL=$(( $(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS ))
-    echo "Starting as primary by default (index=0)"
-  else
-    mark_replication_pending
-    echo "Default pod-0 primary publish failed; entering runtime role reconcile loop"
-  fi
+  publish_default_pod0_primary
 fi
 
 # Background: clear the semi-sync ACK receiver deadlock when detected.
