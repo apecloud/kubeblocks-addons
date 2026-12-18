@@ -235,8 +235,52 @@ EOF
       End
     End
 
+    # Keep check_role on the pending path even with healthy replication and a wildcard listener.
+    isolate_pending_secondary() {
+      attempt_marker_self_heal() { return 1; }
+      mariadbd_listen_on_all_interfaces() { return 0; }
+    }
+
+    Context "when pending secondary is still local-listener-only"
+      setup_pending_secondary_local_only() {
+        unset MARIADB_ROLEPROBE_SKIP_DB_READY
+        export MARIADB_REPLICATION_MODE="async"
+        export MOCK_SYNCERCTL_ROLE="secondary"
+        export MOCK_MARIADB_READ_ONLY="1"
+        export MOCK_MARIADB_SELECT1_STDOUT="1"
+        export MOCK_MARIADB_SHOW_SLAVE_STATUS_STDOUT="Slave_IO_Running: Yes
+Slave_SQL_Running: Yes
+Last_IO_Errno: 0
+Last_SQL_Errno: 0"
+        touch "${TEST_DIR}/.replication-pending" "${TEST_DIR}/master.info"
+        make_syncerctl
+        make_mariadb_cli
+        mariadbd_listen_on_all_interfaces() { return 1; }
+      }
+      BeforeEach "setup_pending_secondary_local_only"
+
+      It "rejects both marker self-healing and pending secondary publication"
+        When call check_role
+        The status should eq 1
+        The output should eq "initializing"
+        The contents of file "${TEST_DIR}/log/reaper-audit.log" should include "cond=7 mariadbd_bind=127.0.0.1-only rc=bail"
+        The path "${TEST_DIR}/.replication-pending" should be exist
+        The path "${TEST_DIR}/.replication-ready" should not be exist
+        The path "${TEST_DIR}/.sql-listener-ready" should not be exist
+      End
+
+      It "still requires a wildcard listener when DB checks are skipped"
+        export MARIADB_ROLEPROBE_SKIP_DB_READY="true"
+        When call check_role
+        The status should eq 1
+        The output should eq "initializing"
+        The path "${TEST_DIR}/.replication-pending" should be exist
+      End
+    End
+
     Context "when pending marker exists but local syncer and SQL prove this pod is a fail-closed secondary"
       setup_pending_secondary_fail_closed() {
+        isolate_pending_secondary
         export MOCK_SYNCERCTL_ROLE="secondary"
         export MOCK_MARIADB_READ_ONLY="1"
         touch "${TEST_DIR}/.replication-pending"
@@ -251,11 +295,13 @@ EOF
         When call check_role
         The status should be success
         The output should eq "secondary"
+        The path "${TEST_DIR}/.replication-pending" should be exist
       End
     End
 
     Context "when pending secondary is not fail-closed read-only"
       setup_pending_secondary_writable() {
+        isolate_pending_secondary
         export MOCK_SYNCERCTL_ROLE="secondary"
         export MOCK_MARIADB_READ_ONLY="0"
         touch "${TEST_DIR}/.replication-pending"
@@ -274,6 +320,7 @@ EOF
 
     Context "when semisync pending secondary has not reached secondary variable shape"
       setup_semisync_pending_secondary_master_still_on() {
+        isolate_pending_secondary
         export MARIADB_REPLICATION_MODE="semisync"
         export MOCK_SYNCERCTL_ROLE="secondary"
         export MOCK_MARIADB_READ_ONLY="1"
@@ -295,6 +342,7 @@ EOF
 
     Context "when semisync pending secondary has fail-closed read_only and secondary variable shape"
       setup_semisync_pending_secondary_ready() {
+        isolate_pending_secondary
         unset MARIADB_ROLEPROBE_SKIP_DB_READY
         export MARIADB_REPLICATION_MODE="semisync"
         export MOCK_SYNCERCTL_ROLE="secondary"
@@ -319,6 +367,7 @@ Last_SQL_Errno: 0"
         When call check_role
         The status should be success
         The output should eq "secondary"
+        The path "${TEST_DIR}/.replication-pending" should be exist
       End
     End
 
@@ -358,6 +407,7 @@ Last_SQL_Errno: 0"
 
     Context "when semisync pending secondary has variable shape but no replication truth"
       setup_semisync_pending_secondary_empty_slave_status() {
+        isolate_pending_secondary
         unset MARIADB_ROLEPROBE_SKIP_DB_READY
         export MARIADB_REPLICATION_MODE="semisync"
         export MOCK_SYNCERCTL_ROLE="secondary"
@@ -384,6 +434,7 @@ Last_SQL_Errno: 0"
 
     Context "when pending pod has slave config but syncer does not confirm secondary"
       setup_pending_without_syncer_secondary() {
+        isolate_pending_secondary
         export MOCK_SYNCERCTL_ROLE="primary"
         export MOCK_MARIADB_READ_ONLY="1"
         touch "${TEST_DIR}/.replication-pending"
@@ -523,12 +574,57 @@ Last_IO_Errno: 0
 Last_SQL_Errno: 0"
         make_mariadb_cli
       }
-      Before "setup_secondary_live_and_healthy"
+      BeforeEach "setup_secondary_live_and_healthy"
 
       It "publishes secondary only after current replication truth closes"
         When call check_role
         The status should be success
         The output should eq "secondary"
+      End
+
+      Context "when memberJoin has cleared pending and SQL listener readiness is required"
+        require_secondary_listener() {
+          export MARIADB_ROLEPROBE_REQUIRE_SQL_LISTENER_READY="true"
+          mariadbd_listen_on_all_interfaces() { return 0; }
+        }
+        BeforeEach "require_secondary_listener"
+
+        It "rejects a missing listener marker even with a wildcard listener"
+          When call check_role
+          The status should eq 1
+          The output should eq "initializing"
+        End
+
+        It "rejects a stale listener marker while the listener is local-only"
+          touch "${TEST_DIR}/.sql-listener-ready"
+          mariadbd_listen_on_all_interfaces() { return 1; }
+          When call check_role
+          The status should eq 1
+          The output should eq "initializing"
+        End
+
+        It "publishes secondary with both the marker and a wildcard listener"
+          touch "${TEST_DIR}/.sql-listener-ready"
+          When call check_role
+          The status should be success
+          The output should eq "secondary"
+        End
+
+        It "still requires the listener marker when DB checks are skipped"
+          export MARIADB_ROLEPROBE_SKIP_DB_READY="true"
+          When call check_role
+          The status should eq 1
+          The output should eq "initializing"
+        End
+
+        It "accepts the marker alone when DB checks are skipped"
+          export MARIADB_ROLEPROBE_SKIP_DB_READY="true"
+          touch "${TEST_DIR}/.sql-listener-ready"
+          mariadbd_listen_on_all_interfaces() { return 1; }
+          When call check_role
+          The status should be success
+          The output should eq "secondary"
+        End
       End
     End
 
@@ -768,6 +864,7 @@ Last_SQL_Errno: 0"
 
     Context "when both .replication-pending and master.info exist"
       setup_both() {
+        isolate_pending_secondary
         touch "${TEST_DIR}/.replication-ready"
         touch "${TEST_DIR}/.replication-pending"
         touch "${TEST_DIR}/master.info"
