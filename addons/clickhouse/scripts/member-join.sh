@@ -105,7 +105,7 @@ function drop_stale_replica() {
 function create_tables() {
 	pod_fqdn="$1"
 	echo "Creating tables..."
-	local rows database table uuid table_sql query inner_uuid
+	local rows database table uuid table_sql query
 	rows=$(ch_query "$pod_fqdn" "SELECT database,name, uuid FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA','information_schema') order by dependencies_table desc") || return 1
 	while IFS=$'\t' read -r database table uuid <&3; do
 		ch_unescape_tsv database || return 1
@@ -124,12 +124,11 @@ function create_tables() {
 		fi
 		query=$(ch_query "$pod_fqdn" "SHOW CREATE TABLE $(ch_ident "$database").$(ch_ident "$table") FORMAT TabSeparatedRaw") || return 1
 		if [[ "$query" == *"CREATE MATERIALIZED VIEW"* ]]; then
-			inner_uuid=$(ch_query "$pod_fqdn" "SELECT uuid FROM system.tables WHERE database = $(ch_literal "$database") AND name = $(ch_literal ".inner_id.$uuid")") || return 1
-			query=$(echo "$query" | sed "s/MATERIALIZED VIEW ${database}.${table}/MATERIALIZED VIEW ${database}.${table} UUID '${uuid}' TO INNER UUID '${inner_uuid}'/")
+			query=$(ch_query "$pod_fqdn" "SHOW CREATE TABLE $(ch_ident "$database").$(ch_ident "$table") FORMAT TabSeparatedRaw SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1") || return 1
 		elif [[ "$query" == *"CREATE LIVE VIEW"* ]]; then
 			query="SET allow_experimental_live_view = 1;${query};"
 		elif [[ "$query" == *"CREATE WINDOW VIEW"* ]]; then
-			query=$(echo "$query" | sed "s/WINDOW VIEW ${database}.${table}/WINDOW VIEW ${database}.${table} UUID '${uuid}'/")
+			query=$(ch_query "$pod_fqdn" "SHOW CREATE TABLE $(ch_ident "$database").$(ch_ident "$table") FORMAT TabSeparatedRaw SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1") || return 1
 			query="SET allow_experimental_window_view = 1;set allow_experimental_analyzer=0;${query};"
 		elif [[ "$query" == *"{uuid}"* ]]; then
 			# https://github.com/ClickHouse/ClickHouse/pull/59908

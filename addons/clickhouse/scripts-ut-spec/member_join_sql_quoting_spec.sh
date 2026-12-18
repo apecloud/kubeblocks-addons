@@ -48,6 +48,7 @@ Describe 'ClickHouse member join SQL quoting'
       replica_tsv=".inner_id.$uuid_tsv"
       path_tsv='/tables/a\\b'
       ddl='CREATE TABLE example (id UInt64) ENGINE=Memory'
+      uuid_ddl=''
       exists=0
       create_rc=0
       active_count=0
@@ -74,9 +75,12 @@ $locate"
         "$check_table"|"$check_db") echo "$exists" ;;
         "$check_active") echo "$active_count" ;;
         'target SELECT count() '*|'donor SELECT count() FROM system.zookeeper '*) echo 0 ;;
+        "$show_table SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1")
+          [[ -n "$uuid_ddl" ]] || return 1
+          printf '%s\n' "$uuid_ddl" ;;
+        'donor SHOW CREATE '*' SETTINGS '*) return 1 ;;
         'donor SHOW CREATE '*) printf '%s\n' "$ddl" ;;
-        'donor SELECT uuid '*) echo inner-id ;;
-        'target CREATE '*)
+        'target CREATE '*|'target SET '*)
           if [[ "$create_rc" == 253 ]]; then
             create_rc=0
             return 253
@@ -122,16 +126,56 @@ target $ddl;
 $check_table"
     End
 
-    It 'quotes the database and full inner table name in the UUID lookup'
-      ddl='CREATE MATERIALIZED VIEW example AS SELECT 1'
-      When call create_tables donor
-      The status should be success
-      The output should include 'Creating tables'
-      The contents of file "$calls" should equal "$check_table
+    Context 'views with quoted names'
+      setup_view() {
+        db_tsv='my-db'
+        table_tsv='v`\\data'
+        uuid_tsv='11111111-1111-4111-8111-111111111111'
+        view="\`my-db\`.\`v\\\`\\\\data\`"
+        check_table="target SELECT count() FROM system.tables WHERE database='my-db' AND name='v\`\\\\data'"
+        show_table="donor SHOW CREATE TABLE $view FORMAT TabSeparatedRaw"
+        view_calls="$check_table
 $show_table
-donor SELECT uuid FROM system.tables WHERE database = 'db\\'\`\\\\test' AND name = '.inner_id.mv\\'\`\\\\id'
-target $ddl;
+$show_table SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1"
+      }
+      BeforeEach setup_view
+
+      It 'preserves both UUIDs in the raw materialized view DDL'
+        definition="ENGINE = MergeTree ORDER BY id
+AS SELECT id FROM \`my-db\`.events"
+        ddl="CREATE MATERIALIZED VIEW $view $definition"
+        uuid_ddl="CREATE MATERIALIZED VIEW $view UUID '$uuid_tsv' TO INNER UUID '22222222-2222-4222-8222-222222222222' $definition"
+        When call create_tables donor
+        The status should be success
+        The output should include 'Creating tables'
+        The contents of file "$calls" should equal "$view_calls
+target $uuid_ddl;
 $check_table"
+      End
+
+      It 'keeps an explicit materialized view target without adding an inner UUID'
+        definition="TO \`my-db\`.archive AS SELECT id FROM \`my-db\`.events"
+        ddl="CREATE MATERIALIZED VIEW $view $definition"
+        uuid_ddl="CREATE MATERIALIZED VIEW $view UUID '$uuid_tsv' $definition"
+        When call create_tables donor
+        The status should be success
+        The output should include 'Creating tables'
+        The contents of file "$calls" should equal "$view_calls
+target $uuid_ddl;
+$check_table"
+      End
+
+      It 'prepends the window view settings to the raw DDL with UUID'
+        definition="ENGINE = Memory AS SELECT count() FROM \`my-db\`.events GROUP BY tumble(ts, INTERVAL 1 MINUTE)"
+        ddl="CREATE WINDOW VIEW $view $definition"
+        uuid_ddl="CREATE WINDOW VIEW $view UUID '$uuid_tsv' $definition"
+        When call create_tables donor
+        The status should be success
+        The output should include 'Creating tables'
+        The contents of file "$calls" should equal "$view_calls
+target SET allow_experimental_window_view = 1;set allow_experimental_analyzer=0;$uuid_ddl;;
+$check_table"
+      End
     End
 
     It 'quotes both replica candidates, the full Keeper path and the actual replica on 253'
