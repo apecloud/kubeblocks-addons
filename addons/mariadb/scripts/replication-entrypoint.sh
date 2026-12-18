@@ -393,6 +393,10 @@ set_primary_read_write() {
       fail_primary_read_write_gate "${label}" "write-gate"
       return 1
     fi
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+      fail_primary_read_write_gate "${label}" "prestop-fence-started"
+      return 1
+    fi
     rm -f ${DATA_DIR}/.remote-root-fence-role
     touch ${DATA_DIR}/.primary-read-write-ready
     prestop_watchdog_log "primary-read-write rc=0 label=${label}"
@@ -401,6 +405,10 @@ set_primary_read_write() {
   if "${LOCAL[@]}" -e "SET GLOBAL read_only = 'OFF';" 2>/dev/null; then
     if ! primary_write_gates_ready "${label}"; then
       fail_primary_read_write_gate "${label}" "write-gate"
+      return 1
+    fi
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+      fail_primary_read_write_gate "${label}" "prestop-fence-started"
       return 1
     fi
     rm -f ${DATA_DIR}/.remote-root-fence-role
