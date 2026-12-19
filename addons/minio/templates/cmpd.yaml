@@ -152,6 +152,7 @@ spec:
               echo -n "notready"
             fi
   runtime:
+    enableServiceLinks: false
     initContainers:
       - name: init
         imagePullPolicy: {{ default "IfNotPresent" .Values.image.pullPolicy }}
