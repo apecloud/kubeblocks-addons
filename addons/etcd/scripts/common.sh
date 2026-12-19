@@ -145,7 +145,8 @@ get_member_id() {
 }
 
 get_member_id_hex() {
-  local endpoint="$1"
+  local endpoint="$1" member_id
   member_id=$(parse_endpoint_field "$endpoint" "MemberID") || return 1
+  [[ "$member_id" =~ [1-9] ]] || error_exit "Invalid MemberID from $endpoint"
   printf "%x" "$member_id"
 }
