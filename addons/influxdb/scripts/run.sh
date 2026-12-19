@@ -2,6 +2,8 @@
 
 set -e
 
+source /scripts/internal_tls.sh
+
 get_current_pod_fqdn() {
     if [[ -z $CURRENT_POD_NAME ]]; then
         echo "CURRENT_POD_NAME not set"
@@ -18,6 +20,7 @@ get_current_pod_fqdn() {
 INFLUXDB_HOSTNAME=$(get_current_pod_fqdn)
 echo "INFLUXDB_HOSTNAME=$INFLUXDB_HOSTNAME"
 export INFLUXDB_HOSTNAME
+configure_internal_tls
 
 if [[ "$NODE_TYPE" == "meta" ]]; then
     influxd-meta config > /var/lib/influxdb/influxdb-meta.generated.conf
