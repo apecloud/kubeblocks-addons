@@ -58,7 +58,7 @@ etcd:
 ## (invalid mode) and exit 1; the action does not produce any
 ## partial state.
 replication:
-  mode: ""
+  mode: "semisync"
 
 ## MySQL Authentication parameters
 auth:
