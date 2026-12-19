@@ -132,16 +132,6 @@ Describe "Common Script Functions Tests"
     echo "$field_value"
   }
 
-  is_leader() {
-    local contact_point="$1"
-    local member_id leader_id
-
-    member_id=$(parse_endpoint_field "$contact_point" "MemberID")
-    leader_id=$(parse_endpoint_field "$contact_point" "Leader")
-
-    [ "$member_id" = "$leader_id" ]
-  }
-
   get_member_id() {
     local endpoint="$1"
     parse_endpoint_field "$endpoint" "MemberID"
@@ -192,13 +182,6 @@ Describe "Common Script Functions Tests"
       When call parse_endpoint_field "http://etcd-0:2379" "MemberID"
       The status should be success
       The stdout should equal "1002"
-    End
-  End
-
-  Describe "is_leader() function"
-    It "returns success when member ID equals leader ID"
-      When call is_leader "http://etcd-1:2379"
-      The status should be success
     End
   End
 
