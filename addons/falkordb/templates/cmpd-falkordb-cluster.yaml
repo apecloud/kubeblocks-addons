@@ -446,7 +446,9 @@ spec:
         command:
           - /bin/bash
           - -c
-          - /scripts/{{ $falkordbClusterManageScripts }} --post-provision  > /tmp/post-provision.log 2>&1
+          - |
+            echo "=== post-provision $(date -u +%Y-%m-%dT%H:%M:%SZ) ===" >> /tmp/post-provision.log
+            /scripts/{{ $falkordbClusterManageScripts }} --post-provision >> /tmp/post-provision.log 2>&1
         ## all lifecycle actions share the same env
         env:
           - name: CURRENT_POD_NAME
