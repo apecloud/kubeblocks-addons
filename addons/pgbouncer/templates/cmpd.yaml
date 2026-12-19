@@ -41,6 +41,12 @@ spec:
           targetPodSelector: All
           command:
             - /kb-scripts/pgbouncer-reload.sh
+          env:
+            - name: CURRENT_POD_IP
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: status.podIP
   scripts:
     - name: pgbouncer-scripts
       template: {{ include "pgbouncer.scriptsTemplate" . }}

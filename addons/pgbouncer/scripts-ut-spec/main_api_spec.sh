@@ -21,6 +21,8 @@ Describe "PgBouncer main API integration"
       action = config.fetch("reconfigure").fetch("exec")
       abort "reload misses replicas" unless action["container"] == "pgbouncer" && action["targetPodSelector"] == "All"
       abort "wrong reload command" unless action["command"] == ["/kb-scripts/pgbouncer-reload.sh"]
+      pod_ip = action.fetch("env", []).find { |env| env["name"] == "CURRENT_POD_IP" }
+      abort "reload requires CURRENT_POD_IP from status.podIP" unless pod_ip&.dig("valueFrom", "fieldRef") == { "apiVersion" => "v1", "fieldPath" => "status.podIP" }
       pattern = spec.dig("serviceRefDeclarations", 0, "serviceRefDeclarationSpecs", 0, "serviceVersion")
       abort "invalid PostgreSQL version selector" unless Regexp.new(pattern).match?("17.11.0")
       puts "ok"
