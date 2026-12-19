@@ -1,0 +1,10 @@
+nameOverride: ""
+fullnameOverride: ""
+image:
+  registry: docker.io
+  repository: apecloud/pgbouncer
+  pullPolicy: IfNotPresent
+versions:
+  - version: "1.26.1"
+    tag: "1.26.1"
+    isDefault: true
