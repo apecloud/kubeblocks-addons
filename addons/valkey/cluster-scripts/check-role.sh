@@ -34,9 +34,55 @@ probe_cli() {
     -h 127.0.0.1 -p "${KB_SERVICE_PORT:-$SERVICE_PORT}" "$@" 2>/dev/null
 }
 
+# CLUSTER NODES uses ip:port@bus,hostname[,aux] or a named endpoint.
+probe_hostname() {
+  local value
+  if [[ "$1" == *,* ]]; then
+    value=${1#*,}
+    value=${value%%,*}
+  else
+    value=${1%%:*}
+  fi
+  printf -v "$2" '%s' "$value"
+}
+
+valid_probe_fqdn() {
+  local LC_ALL=C label='[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?'
+  local fqdn="^$label([.]$label)+$"
+  [[ ${#1} -le 253 && ! $1 =~ ^[0-9.]+$ && $1 =~ $fqdn ]]
+}
+
+# The pod's environment can predate a scale-out. A new ordinal must
+# match both the pod name stem and the entire headless Service domain.
+check_parent_shard() {
+  local host=$1 self=$2 member pod known
+  local members=()
+  if ! valid_probe_fqdn "$host"; then
+    probe_unknown parent 'cannot confirm parent hostname'
+    return 1
+  fi
+  IFS=, read -r -a members <<< "${CURRENT_SHARD_POD_FQDN_LIST:-}"
+  for member in "${members[@]}"; do
+    if [[ "$host" == "$member" ]]; then return 0; fi
+  done
+
+  member=${members[0]:-$self}
+  known=${member%%.*}
+  pod=${host%%.*}
+  if ! valid_probe_fqdn "$member" || [[ ! "$known" =~ ^.+-[0-9]+$ ]]; then
+    probe_unknown parent 'cannot confirm local shard identity'
+    return 1
+  fi
+  if [[ "$pod" =~ ^.+-[0-9]+$ && "${pod%-*}" == "${known%-*}" &&
+        "${host#*.}" == "${member#*.}" ]]; then
+    return 0
+  fi
+  probe_unknown cross-shard 'parent is outside the local shard'
+}
+
 probe_cluster_role() {
   local snapshot line parent="" role="" epoch="" found=0
-  local fields=() host
+  local fields=() host self=""
   # A single CLI capture and Bash builtins keep probe timeouts from
   # orphaning pipeline children under kbagent.
   snapshot=$(probe_cli CLUSTER NODES) || {
@@ -62,7 +108,8 @@ probe_cluster_role() {
         epoch=${fields[6]} ;;
       *,slave,*)
         role=secondary
-        parent=${fields[3]} ;;
+        parent=${fields[3]}
+        probe_hostname "${fields[1]}" self ;;
       *) probe_unknown role 'unrecognized local flags'; return 1 ;;
     esac
   done <<< "$snapshot"
@@ -75,21 +122,12 @@ probe_cluster_role() {
       [[ "${fields[0]}" == "$parent" ]] || continue
       found=$((found+1))
       case ",${fields[2]}," in
-        *,handshake,*|*,noaddr,*|*,slave,*) continue ;;
+        *,handshake,*|*,noaddr,*|*,slave,*)
+          probe_unknown parent 'unusable parent identity'
+          return 1 ;;
         *,master,*)
-          # The advertised hostname follows ip:port@bus in CLUSTER NODES.
-          host=${fields[1]#*,}
-          host=${host%%,*}
-          host=${host%%:*}
-          if [[ -n "${CURRENT_SHARD_POD_FQDN_LIST:-}" &&
-                ",$CURRENT_SHARD_POD_FQDN_LIST," != *",$host,"* ]]; then
-            if [[ -z "$host" || "$host" =~ ^[0-9.]+$ || "${fields[1]}" == *:*:* && "${fields[1]}" != *,* ]]; then
-              probe_unknown parent 'cannot confirm parent hostname'
-            else
-              probe_unknown cross-shard 'parent is outside the local shard'
-            fi
-            return 1
-          fi
+          probe_hostname "${fields[1]}" host
+          check_parent_shard "$host" "$self" || return 1
           if owns_slots "${fields[@]:8}"; then epoch=${fields[6]}; fi ;;
       esac
     done <<< "$snapshot"

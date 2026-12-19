@@ -11,7 +11,8 @@ Describe 'Valkey Cluster local probes'
     sample=$(mktemp)
     pong=PONG
     nodes=""
-    peer="p 10.0.0.1:6380@16380 master - 0 0 19 connected 0-5460"
+    CURRENT_SHARD_POD_FQDN_LIST=a-0.h,a-1.h
+    peer="p 10.0.0.1:6380@16380,a-1.h master - 0 0 19 connected 0-5460"
   }
   cleanup_probe() { rm -f "$sample"; }
   Before 'setup_probe'
@@ -31,7 +32,7 @@ Describe 'Valkey Cluster local probes'
       met 's addr myself,master - 0 0 4 connected\np addr master - 0 0 5 connected 1-10'
       joining 's addr myself,master - 0 0 7 connected [1-<-p]'
       drained 's addr myself,master - 0 0 15 connected [123->-p]'
-      empty_parent 's addr myself,slave p 0 0 2 connected\np addr master - 0 0 8 connected'
+      empty_parent 's addr myself,slave p 0 0 2 connected\np 10.0.0.1:6380@16380,a-1.h master - 0 0 8 connected'
       missing_parent 's addr myself,slave p 0 0 3 connected'
       handshake 's addr myself,slave p 0 0 3 connected\np addr master,handshake - 0 0 1 connected 77'
       noaddr 's addr myself,slave p 0 0 3 connected\np addr master,noaddr - 0 0 9 connected 77'
@@ -41,7 +42,7 @@ Describe 'Valkey Cluster local probes'
       invalid_flags 's addr myself,notmaster - 0 0 2 connected 1'
       malformed_epoch 's addr myself,master - 0 0 -1 connected 1'
       overflow 's addr myself,master - 0 0 18446744073709551616 connected 1'
-      invalid_parent 's addr myself,slave p 0 0 3 connected\np addr master - 0 0 nan connected 1'
+      invalid_parent 's addr myself,slave p 0 0 3 connected\np 10.0.0.1:6380@16380,a-1.h master - 0 0 nan connected 1'
       bad_range 's addr myself,master - 0 0 2 connected 16-4'
       out_of_range 's addr myself,master - 0 0 2 connected 16384'
       loading 'LOADING data'
@@ -123,6 +124,127 @@ p 10.0.0.3:6379@16379 master - 0 0 24 connected 1-5"
     The status should be failure
     The stderr should include "phase=parent"
     The stdout should eq ""
+  End
+
+  Context "two-pod roster after a third pod takes over"
+    setup_shard() {
+      domain=vk-shard-a-headless.demo.svc.cluster.local
+      CURRENT_SHARD_POD_FQDN_LIST="vk-shard-a-0.$domain,vk-shard-a-1.$domain"
+      replica="old 10.0.0.1:6379@16379,vk-shard-a-0.$domain myself,slave new 0 0 4 connected"
+    }
+    Before 'setup_shard'
+
+    Context "new primary in the same shard"
+      Parameters
+        probe_cluster_role 'secondary 24'
+        check_ready ''
+      End
+      It "accepts the new same-shard primary during $1 with one snapshot"
+        nodes="$replica
+new 10.0.0.3:6379@16379,vk-shard-a-2.$domain,aux=1 master - 0 0 24 connected 1-5"
+        When call "$1"
+        The status should be success
+        The stdout should eq "$2"
+        The stderr should eq ""
+        The contents of file "$sample" should eq "nodes"
+      End
+    End
+
+    Context "foreign and unidentifiable parents"
+      Parameters
+        cross-shard '10.0.0.3:6379@16379,vk-shard-b-0.vk-shard-b-headless.demo.svc.cluster.local'
+        cross-shard '10.0.0.3:6379@16379,vk-shard-a-2.vk-shard-ab-headless.demo.svc.cluster.local'
+        cross-shard '10.0.0.3:6379@16379,vk-shard-a-2.vk-shard-a-headless.other.svc.cluster.local'
+        cross-shard '10.0.0.3:6379@16379,vk-shard-a-2.vk-shard-a-headless.demo.svc.cluster.local.extra'
+        cross-shard '10.0.0.3:6379@16379,vk-shard-ab-2.vk-shard-a-headless.demo.svc.cluster.local'
+        cross-shard '10.0.0.3:6379@16379,vk-shard-a-x.vk-shard-a-headless.demo.svc.cluster.local'
+        parent '10.0.0.3:6379@16379'
+        parent '10.0.0.3:6379@16379,10.0.0.3'
+        parent '[fd00::3]:6379@16379'
+        parent '10.0.0.3:6379@16379,,aux=1'
+        parent '10.0.0.3:6379@16379,vk-shard-a-2'
+        parent '10.0.0.3:6379@16379,vk-shard-a-2..svc.cluster.local'
+        parent '10.0.0.3:6379@16379,vk-shard-a-2.bad_name.local'
+        parent '10.0.0.3:6379@16379,vk-shard-a-2.vk-shard-a-headless.demo.svc.cluster.local:bad'
+      End
+      It "reports phase=$1 without publishing a role for $2"
+        nodes="$replica
+new $2 master - 0 0 24 connected 1-5"
+        When call probe_cluster_role
+        The status should be failure
+        The stdout should eq ""
+        The stderr should include "phase=$1 "
+        The contents of file "$sample" should eq "nodes"
+      End
+      It "fails readiness with phase=$1 for $2"
+        nodes="$replica
+new $2 master - 0 0 24 connected 1-5"
+        When call check_ready
+        The status should be failure
+        The stdout should eq ""
+        The stderr should include "phase=$1 "
+        The contents of file "$sample" should eq "nodes"
+      End
+    End
+
+    Context "new parent still needs authoritative slots and epoch"
+      Parameters
+        24 '[1-<-from]'
+        18446744073709551616 '1-5'
+      End
+      It "does not report a role with epoch $1 and slots $2"
+        nodes="$replica
+new 10.0.0.3:6379@16379,vk-shard-a-2.$domain master - 0 0 $1 connected $2"
+        When call probe_cluster_role
+        The status should be failure
+        The stdout should eq ""
+        The stderr should include "phase=role "
+        The contents of file "$sample" should eq "nodes"
+      End
+    End
+
+    Context "local identity from the same snapshot"
+      Parameters
+        '10.0.0.1:6379@16379,vk-shard-a-0.vk-shard-a-headless.demo.svc.cluster.local'
+        'vk-shard-a-0.vk-shard-a-headless.demo.svc.cluster.local:6379@16379'
+      End
+      It "uses the local FQDN from $1 if the roster is missing"
+        unset CURRENT_SHARD_POD_FQDN_LIST
+        nodes="old $1 myself,slave new 0 0 4 connected
+new 10.0.0.3:6379@16379,vk-shard-a-2.$domain master - 0 0 24 connected 1-5"
+        When call probe_cluster_role
+        The status should be success
+        The stdout should eq "secondary 24"
+        The contents of file "$sample" should eq "nodes"
+      End
+    End
+
+    Context "unusable parent identity"
+      Parameters
+        probe_cluster_role
+        check_ready
+      End
+      It "does not treat a noaddr row as a foreign shard during $1"
+        nodes="$replica
+new :0@0 master,noaddr - 0 0 24 disconnected 1-5"
+        When call "$1"
+        The status should be failure
+        The stdout should eq ""
+        The stderr should include "phase=parent "
+        The contents of file "$sample" should eq "nodes"
+      End
+    End
+
+    It "does not accept an arbitrary parent without a local identity"
+      unset CURRENT_SHARD_POD_FQDN_LIST
+      nodes="old 10.0.0.1:6379@16379 myself,slave new 0 0 4 connected
+new 10.0.0.3:6379@16379,vk-shard-a-2.$domain master - 0 0 24 connected 1-5"
+      When call probe_cluster_role
+      The status should be failure
+      The stdout should eq ""
+      The stderr should include "phase=parent"
+      The contents of file "$sample" should eq "nodes"
+    End
   End
 
   It "accepts the demoted old primary under its same-shard successor"
