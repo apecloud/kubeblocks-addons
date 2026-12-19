@@ -59,14 +59,36 @@ Describe "Valkey Cluster formation and shard membership"
           echo "fresh $host:6379@16379 myself,master - 0 0 0 connected"
           return
         fi
-        awk -v me="$host" '
+        local marker=""
+        if [ -f "$sandbox/open" ]; then
+          case "$host" in
+            a-0.h) marker="[17->-b]" ;;
+            b-0.h) marker="[17-<-a]" ;;
+          esac
+        fi
+        if [ -f "$sandbox/$host.mark" ]; then marker=$(cat "$sandbox/$host.mark"); fi
+        awk -v me="$host" -v marker="$marker" -v failed="${failed:-}" '
           {
             flags=($2==me ? "myself," : "") ($4=="-" ? "master" : "slave")
+            if ($1==failed) flags=flags ",fail?"
             printf "%s 10.0.0.%s:6379@16379,%s %s %s 0 0 9 connected", $1, NR, $2, flags, $4
             if ($3>0) printf " %d-%d", start, start+$3-1
+            if ($2==me && marker!="") printf " %s", marker
             start+=$3
             print ""
           }' "$db" ;;
+      "CLUSTER COUNTKEYSINSLOT "*)
+        [ "$host" != "${unreadable_count:-}" ] || return 1
+        if [ -f "$sandbox/$host.keys" ]; then cat "$sandbox/$host.keys"; else echo 0; fi ;;
+      "CLUSTER SETSLOT "*)
+        echo "$host $*" >> "$changes"
+        [ "$host" != "${reject:-}" ] || return 1
+        case "$4" in
+          IMPORTING) echo "[$3-<-$5]" > "$sandbox/$host.mark" ;;
+          MIGRATING) echo "[$3->-$5]" > "$sandbox/$host.mark" ;;
+          STABLE) rm -f "$sandbox"/*.mark ;;
+        esac
+        echo OK ;;
       "CLUSTER RESET HARD")
         echo "reset $host" >> "$changes"
         [ "$host" = "${stuck_reset:-}" ] || rm -f "$sandbox/partial.$host"
@@ -86,17 +108,12 @@ Describe "Valkey Cluster formation and shard membership"
   cluster_cli() {
     local host parent from to count
     case "$1" in
-      check)
-        if [ -f "$sandbox/open" ]; then
-          echo "[WARNING] The following slots are open: 17"
-          return 1
-        fi
-        echo "[OK] All 16384 slots covered."
-        return 0 ;;
       fix)
-        echo fix >> "$changes"
-        [ -z "${fix_fails:-}" ] || return 1
-        rm -f "$sandbox/open" ;;
+        echo "fix" >> "$changes"
+        if [ -n "${fix_fails:-}" ]; then echo "[ERR] failed to move" >&2; return 1; fi
+        if [ -n "${busy:-}" ]; then echo "*** Target key exists" >&2; return 1; fi
+        [ -n "${stale:-}" ] || rm -f "$sandbox/open" "$sandbox"/*.mark
+        [ -z "${exit_error:-}" ] || return 1 ;;
       create)
         echo "$*" >> "$changes"
         printf 'a a-0.h 5461 -\nb b-0.h 5462 -\nc c-0.h 5461 -\n' > "$db" ;;
@@ -108,6 +125,7 @@ Describe "Valkey Cluster formation and shard membership"
         printf '%s %s 0 %s\n' "${host%%.*}" "$host" "$parent" >> "$db"
         [ -z "${stop_after_add:-}" ] || return 1 ;;
       reshard)
+        echo "$2" >> "$sandbox/via"
         shift 2
         while [ "$#" -gt 0 ]; do
           case "$1" in
@@ -120,18 +138,15 @@ Describe "Valkey Cluster formation and shard membership"
           shift
         done
         echo "move $from $to $count" >> "$changes"
+        if [ -n "${slow:-}" ]; then sleep 1; fi
+        [ "$count" -le 128 ] || return 1
+        [ -z "${drain_stuck:-}" ] || return 0
         [ -z "${interrupt:-}" ] || count=3
         awk -v f="$from" -v t="$to" -v n="$count" '
           $1==f {$3-=n}
           $1==t {$3+=n}
           {print}' "$db" > "$db.tmp" && mv "$db.tmp" "$db"
         if [ -n "${interrupt:-}" ]; then touch "$sandbox/open"; return 1; fi ;;
-      rebalance)
-        echo "$*" >> "$changes"
-        if [ -z "${drain_stuck:-}" ]; then
-          awk '$1=="a" {$3=5462} $1=="b" || $1=="c" {$3=5461} $1=="d-0" {$3=0} {print}' \
-            "$db" > "$db.tmp" && mv "$db.tmp" "$db"
-        fi ;;
       *) echo "unexpected cluster command: $*" >&2; return 1 ;;
     esac
     echo OK
@@ -283,7 +298,7 @@ create"
     ALL_SHARDS_POD_FQDN_MAP="c=c-0.h,c-1.h;a=a-0.h;b=b-0.h"
     echo "cr c-1.h 0 c" >> "$db"
     add_shard 0
-    unreachable=a-0.h
+    bad_info=a-0.h
     When call post_provision
     The status should be success
     The contents of file "$changes" should not include "create"
@@ -306,7 +321,7 @@ create"
     add_shard d
     When call post_provision
     The status should be success
-    The contents of file "$changes" should include "move ar d-0 1365"
+    The contents of file "$changes" should include "move ar d-0 128"
     The contents of file "$changes" should not include "move a d-0"
   End
 
@@ -389,13 +404,13 @@ create"
     When call resume
     The status should be success
     The stderr should include "retry_safe=yes"
-    The contents of file "$changes" should eq "add d-0.h -
-move b d-0 1366
+    The contents of file "$changes" should include "add d-0.h -
+move b d-0 128
 fix
-move a d-0 1365
-move c d-0 1365
-move b d-0 1363
+move a d-0 128"
+    The contents of file "$changes" should include "move b d-0 83
 add d-1.h d-0"
+    The contents of file "$db" should include "d-0 d-0.h 4096 -"
   End
 
   It "repairs open slots before add-node and defers on failure"
@@ -404,7 +419,8 @@ add d-1.h d-0"
     fix_fails=1
     When call post_provision
     The status should be failure
-    The stderr should include "retry_safe=yes"
+    The stderr should include "phase=open-fix retry_safe=yes"
+    The stderr should include "[ERR] failed to move"
     The contents of file "$changes" should eq "fix"
   End
 
@@ -416,7 +432,8 @@ add d-1.h d-0"
     fix_fails=1
     When call shard_remove
     The status should be failure
-    The stderr should include "retry_safe=yes"
+    The stderr should include "phase=open-fix retry_safe=yes"
+    The stderr should include "[ERR] failed to move"
     The contents of file "$changes" should eq "fix"
   End
 
@@ -496,7 +513,7 @@ add d-1.h d-0"
     When call shard_remove
     The status should be failure
     The stderr should include "retry_safe=yes"
-    The contents of file "$changes" should include "--cluster-weight d-0=0"
+    The contents of file "$changes" should include "move d-0 a 128"
     The contents of file "$changes" should not include "forget"
     The contents of file "$changes" should not include "reset"
   End
@@ -515,9 +532,179 @@ add d-1.h d-0"
     }
     When call remove_and_expand
     The status should be success
-    The contents of file "$changes" should include "rebalance a-1.h:6379 --cluster-weight d-0=0"
-    The contents of file "$changes" should not include "--cluster-threshold"
+    The contents of file "$sandbox/via" should include "a-1.h:6379"
+    The contents of file "$changes" should include "move d-0 a 128
+move d-0 b 128
+move d-0 c 128"
     The contents of file "$changes" should include "forget c-0.h d-0"
-    The contents of file "$changes" should include "move a d-0 1366"
+    The contents of file "$changes" should include "move a d-0 86"
+  End
+
+  Context "recovery before joining or draining"
+    recovery_env() {
+      ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h,a-1.h;b=b-0.h"
+      echo "ar a-1.h 0 a" >> "$db"
+      add_shard d ,d-1.h
+      echo '[17->-b]' > "$sandbox/a-1.h.mark"
+    }
+    Before "recovery_env"
+
+    It "promotes a replica-only marker on primaries in order and trusts the final view over CLI status"
+      exit_error=1
+      When call post_provision
+      The status should be success
+      The contents of file "$changes" should include "b-0.h CLUSTER SETSLOT 17 IMPORTING a
+a-0.h CLUSTER SETSLOT 17 MIGRATING b
+fix
+add d-0.h -"
+    End
+
+    It "only sends STABLE on the importing side when T owns the slot"
+      rm "$sandbox/a-1.h.mark"
+      echo '[5500-<-a]' > "$sandbox/b-0.h.mark"
+      VALKEY_CLUSTER_SOFT_DEADLINE=0
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=progress"
+      The contents of file "$changes" should eq "b-0.h CLUSTER SETSLOT 5500 STABLE
+add d-0.h -"
+    End
+
+    It "refuses an unreadable joined pod before add-node"
+      broken_view=c-0.h
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=open-read retry_safe=yes detail=c-0.h"
+      The contents of file "$changes" should eq ""
+    End
+
+    It "fills only the missing importing marker"
+      echo '[17->-b]' > "$sandbox/a-0.h.mark"
+      stale=1
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=open-confirm retry_safe=yes"
+      The contents of file "$changes" should eq "b-0.h CLUSTER SETSLOT 17 IMPORTING a
+fix"
+    End
+
+    It "classifies a rejected marker command without calling fix"
+      reject=a-0.h
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=open-fix retry_safe=yes"
+      The contents of file "$changes" should not include "fix"
+    End
+
+    It "never retries a key collision reported by fix as a transient error"
+      busy=1
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=open-busykey retry_safe=no"
+      The contents of file "$changes" should not include "add"
+    End
+
+    Context "ambiguous evidence"
+      Parameters
+        unreadable open-read yes
+        unknown open-unknown no
+        gap open-unknown no
+        multiple open-unknown no
+        pair open-unknown no
+        malformed open-unknown no
+        owner open-unknown no
+        target open-unknown no
+        same open-unknown no
+        unhealthy open-view yes
+        extra open-unknown no
+        count open-read yes
+        nonzero open-unknown no
+        lost open-read yes
+      End
+      It "refuses writes for $1"
+        case "$1" in
+          unreadable) broken_view=a-1.h ;;
+          unknown) echo "foreign f-0.h 0 -" >> "$db" ;;
+          gap) printf 'a a-0.h 5460 -\nb b-0.h 5462 -\nc c-0.h 5461 -\nar a-1.h 0 a\n' > "$db" ;;
+          multiple) echo '[18-<-a]' > "$sandbox/b-0.h.mark" ;;
+          pair) echo '[17-<-c]' > "$sandbox/b-0.h.mark" ;;
+          malformed) echo '[17-x-b]' > "$sandbox/a-1.h.mark" ;;
+          owner) echo '[15000->-b]' > "$sandbox/a-1.h.mark" ;;
+          target) echo '[17->-unknown]' > "$sandbox/a-1.h.mark" ;;
+          same) echo '[17->-a]' > "$sandbox/a-1.h.mark" ;;
+          unhealthy) failed=b ;;
+          extra) echo 1 > "$sandbox/c-0.h.keys" ;;
+          count) unreadable_count=c-0.h ;;
+          nonzero|lost)
+            echo '[5500->-b]' > "$sandbox/a-1.h.mark"
+            if [ "$1" = lost ]; then unreadable_count=a-0.h; else echo 1 > "$sandbox/a-0.h.keys"; fi ;;
+        esac
+        When call shard_remove
+        The status should be failure
+        The stderr should include "phase=$2 retry_safe=$3"
+        The contents of file "$changes" should eq ""
+      End
+    End
+  End
+
+  It "applies the shared deadline to the first batch too"
+    add_shard d
+    printf 'a a-0.h 4097 -\nb b-0.h 4097 -\nc c-0.h 4096 -\nd-0 d-0.h 4094 -\n' > "$db"
+    VALKEY_CLUSTER_SOFT_DEADLINE=0
+    When call post_provision
+    The status should be failure
+    The stderr should include "phase=progress retry_safe=yes detail=remaining=2"
+    The contents of file "$changes" should eq ""
+  End
+
+  It "rejects fewer than three remaining owners without donating to an empty master"
+    add_shard d
+    printf 'a a-0.h 5461 -\nb b-0.h 5462 -\nc c-0.h 0 -\nd-0 d-0.h 5461 -\n' > "$db"
+    When call shard_remove
+    The status should be failure
+    The stderr should include "retry_safe=yes"
+    The contents of file "$changes" should eq ""
+  End
+
+  It "drains the largest deficit first, never refilling another empty shard"
+    add_shard e
+    add_shard d
+    printf 'a a-0.h 5460 -\nb b-0.h 5459 -\nc c-0.h 5460 -\nd-0 d-0.h 5 -\ne e-0.h 0 -\n' > "$db"
+    When call shard_remove
+    The status should be success
+    The contents of file "$changes" should include "move d-0 a 2
+move d-0 b 2
+move d-0 c 1"
+    The contents of file "$changes" should not include "move d-0 e"
+  End
+
+  It "reports total remaining across donors when a batch uses up the budget"
+    run_donors() {
+      local deadline via=a-0.h slow=1 view
+      view=$(read_view "$via")
+      deadline=$((SECONDS+1))
+      reshard_to_master "$via" "$view" d-0 4094
+    }
+    add_shard d
+    printf 'a a-0.h 4097 -\nb b-0.h 4097 -\nc c-0.h 4096 -\nd-0 d-0.h 4094 -\n' > "$db"
+    When call run_donors
+    The status should be failure
+    The stderr should include "phase=progress retry_safe=yes detail=remaining=1"
+    The contents of file "$changes" should eq "move a d-0 1"
+  End
+
+  It "applies one deadline across removal receivers"
+    run_drain() {
+      local deadline slow=1 view
+      view=$(read_view a-0.h)
+      deadline=$((SECONDS+1))
+      drain_master a-0.h "$view" d-0 5
+    }
+    add_shard d
+    printf 'a a-0.h 5460 -\nb b-0.h 5459 -\nc c-0.h 5460 -\nd-0 d-0.h 5 -\n' > "$db"
+    When call run_drain
+    The status should be failure
+    The stderr should include "phase=progress retry_safe=yes detail=remaining=3"
+    The contents of file "$changes" should eq "move d-0 a 2"
   End
 End

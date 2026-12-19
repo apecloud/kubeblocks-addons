@@ -52,7 +52,10 @@ Describe "Valkey Cluster shard removal after HARD RESET"
         # The arithmetic count is 16384 but one slot is missing and one is duplicated.
         slot=10999-16382
       fi
-      if [ "${fault:-}" = open ] && [ "$host" = c-0.h ] && [ "$row" = "$host" ]; then
+      if [ "${fault:-}" = disagree ] && [ "$host" = b-0.h ]; then
+        case "$row" in b-0.h) slot=5500-12001 ;; c-0.h) slot=12002-16383 ;; esac
+      fi
+      if [[ "${fault:-}" == open || "${fault:-}" == disagree ]] && [ "$host" = c-0.h ] && [ "$row" = "$host" ]; then
         slot="$slot [12001->-a]"
       fi
       echo "${row%%-*} $row:6379@16379 $flags - 0 0 9 connected $slot"
@@ -65,7 +68,11 @@ Describe "Valkey Cluster shard removal after HARD RESET"
       [ "$row" != "$host" ] || flags="myself,$flags"
       if [ ! -f "$sandbox/reset.$row" ]; then
         if [ "$row" = d-1.h ]; then
-          echo "$id $row:6379@16379 $flags old-0 0 0 9 connected"
+          slot=""
+          if [[ "${fault:-}" == stable && "$row" == "$host" && ! -f "$sandbox/cleared" ]]; then
+            slot="[12001->-c]"
+          fi
+          echo "$id $row:6379@16379 $flags old-0 0 0 9 connected $slot"
         else
           echo "$id $row:6379@16379 $flags - 0 0 9 connected"
         fi
@@ -97,6 +104,12 @@ Describe "Valkey Cluster shard removal after HARD RESET"
     case "$*" in
       "CLUSTER INFO") printf 'cluster_state:ok\ncluster_slots_assigned:16384\ncluster_known_nodes:5\n' ;;
       "CLUSTER NODES") nodes "$host" ;;
+      "CLUSTER COUNTKEYSINSLOT "*) echo 0 ;;
+      "CLUSTER SETSLOT "*)
+        echo "setslot $host $*" >> "$writes"
+        fault=cleared
+        touch "$sandbox/cleared"
+        echo OK ;;
       "CLUSTER RESET HARD")
         echo "reset $host" >> "$writes"
         touch "$sandbox/reset.$host"
@@ -111,10 +124,36 @@ Describe "Valkey Cluster shard removal after HARD RESET"
     esac
   }
   cluster_cli() {
-    # check cannot reach the old, now disconnected, master.
-    [ "$1" = check ] && [ ! -f "$sandbox/reset.d-0.h" ] || return 1
-    echo "[OK] All 16384 slots covered."
+    echo "$*" >> "$writes"
+    return 1
   }
+
+  It "never calls fix or writes markers with an unhealthy zero-slot master"
+    touch "$sandbox/reset.d-0.h" "$sandbox/reset.d-1.h"
+    fault=open
+    When call shard_remove
+    The status should be failure
+    The stderr should include "phase=open-unknown retry_safe=no"
+    The stderr should include "old-0"
+    The contents of file "$writes" should eq ""
+  End
+
+  It "waits for agreeing owners before changing any markers"
+    fault=disagree
+    When call shard_remove
+    The status should be failure
+    The stderr should include "phase=open-view retry_safe=yes"
+    The contents of file "$writes" should eq ""
+  End
+
+  It "clears a replica-only marker through its zero-slot primary before purge"
+    fault=stable
+    When call shard_remove
+    The status should be success
+    The contents of file "$writes" should include "setslot d-0.h CLUSTER SETSLOT 12001 STABLE
+reset d-0.h"
+    The contents of file "$writes" should not include "setslot d-1.h"
+  End
 
   Context "interrupted FORGET sweep"
     Parameters
@@ -155,7 +194,6 @@ Describe "Valkey Cluster shard removal after HARD RESET"
       partial
       drift
       overlap
-      open
       importing
       owned
       conflict

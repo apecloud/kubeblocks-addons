@@ -151,27 +151,70 @@ first_incomplete_shard() {
   done <<< "$roster"
 }
 
-# The cluster manager looks for open slots on all masters. An observer's
-# own CLUSTER NODES can omit the importing/migrating markers on its peers.
+# Both actions must pass this gate before resuming a migration. No repair
+# is inferred from CLI exit status: confirm from fresh engine views.
 repair_open_slots() {
-  local via=$1 result rc=0
   set +x
-  result=$(cluster_cli check "$via:$SERVICE_PORT" 2>&1) || rc=$?
-  case "$result" in
-    *"slots are open"*|*"in migrating state"*|*"in importing state"*)
-      if ! cluster_cli fix "$via:$SERVICE_PORT" <<< yes >/dev/null 2>&1 ||
-         ! result=$(cluster_cli check "$via:$SERVICE_PORT" 2>&1) ||
-         [[ "$result" == *"slots are open"* || "$result" == *"in migrating state"* ||
-            "$result" == *"in importing state"* ]]; then
-        classify fix yes "open slots remain via $via"
-        return 1
-      fi ;;
-    *)
-      if [ "$rc" -ne 0 ] || [ -z "$result" ]; then
-        classify check yes "cluster check failed via $via"
-        return 1
-      fi ;;
+  local via=$1 roster=$2 plan k owner x t source target migrating importing xside tside marks masters
+  local pod count nx nt overlap detail result="" rc=0 confirmed
+  plan=$(read_markers "$via" "$roster") || return 1
+  case "$plan" in
+    "") return 0 ;;
+    "error view "*) classify open-view yes "${plan#error view }"; return 1 ;;
+    "error unknown "*) classify open-unknown no "${plan#error unknown }"; return 1 ;;
   esac
+  read -r k owner x t source target migrating importing xside tside marks masters <<< "$plan"
+  detail="k=$k O=$owner X=$x T=$t markers=$marks keys="
+  for pod in $masters; do
+    if ! count=$(command_on "$pod" CLUSTER COUNTKEYSINSLOT "$k") || ! [[ "$count" =~ ^[0-9]+$ ]]; then
+      classify open-read yes "$detail$pod:unknown"
+      return 1
+    fi
+    detail="$detail$pod:$count,"
+    case "$pod" in
+      "$source") nx=$count ;;
+      "$target") nt=$count ;;
+      *) if [ "$count" != 0 ]; then classify open-unknown no "$detail"; return 1; fi ;;
+    esac
+  done
+
+  if [ "$owner" = "$x" ]; then
+    if (( nx && nt )); then
+      overlap=$(slot_key_overlap "$source" "$target" "$k" "$nx" "$nt") || {
+        classify open-read yes "$detail cannot prove key sets"; return 1
+      }
+      if [ "$overlap" = 1 ]; then classify open-busykey no "$detail"; return 1; fi
+      # fix elects the node with most keys (first on a tie). If T wins
+      # while X still holds keys, the epoch change can discard X's keys.
+      if (( nt > nx )); then classify open-unknown no "$detail unsafe owner change"; return 1; fi
+    fi
+    if (( !importing )) && ! command_ok "$target" CLUSTER SETSLOT "$k" IMPORTING "$x"; then
+      classify open-fix yes "$detail IMPORTING rejected"; return 1
+    fi
+    if (( !migrating )) && ! command_ok "$source" CLUSTER SETSLOT "$k" MIGRATING "$t"; then
+      classify open-fix yes "$detail MIGRATING rejected"; return 1
+    fi
+    result=$(cluster_cli fix "$source:$SERVICE_PORT" <<< yes 2>&1) || rc=$?
+    case "$result" in
+      *BUSYKEY*|*"Target key exists"*)
+        classify open-busykey no "$detail $(cli_diagnostic <<< "$result")"; return 1 ;;
+    esac
+  else
+    if [ "$nx" != 0 ]; then classify open-unknown no "$detail"; return 1; fi
+    if { (( xside )) && ! command_ok "$source" CLUSTER SETSLOT "$k" STABLE; } ||
+       { (( tside )) && ! command_ok "$target" CLUSTER SETSLOT "$k" STABLE; }; then
+      classify open-fix yes "$detail STABLE rejected"; return 1
+    fi
+  fi
+  if confirmed=$(read_markers "$via" "$roster" "$k" 2>/dev/null) &&
+     [[ "$confirmed" == "$k $x" || "$confirmed" == "$k $t" ]]; then
+    return 0
+  fi
+  if (( rc )); then
+    classify open-fix yes "$detail $(cli_diagnostic <<< "$result")"
+  else
+    classify open-confirm yes "$detail not converged"
+  fi
 }
 
 # One row per donor, in deterministic order. The target may already own
@@ -204,12 +247,7 @@ reshard_to_master() {
       classify reshard-view yes "unbalanced donors for $target via $via"
       return 1
     fi
-    if ! cluster_cli reshard "$via:$SERVICE_PORT" --cluster-from "$id" \
-        --cluster-to "$target" --cluster-slots "$delta" --cluster-yes >/dev/null 2>&1; then
-      classify reshard yes "interrupted moving $delta slots from $id to $target"
-      return 1
-    fi
-    remaining=$((remaining-delta))
+    move_slots_bounded "$id" "$target" "$delta" || return 1
   done <<< "$donors"
   local master
   if ! topology=$(read_view "$via") || ! master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST") ||
@@ -223,7 +261,7 @@ reshard_to_master() {
 # partially committed replica join. Add ordinal zero only for a new shard.
 drive_shard_completion() {
   local via=$1 topology master first id name own pod list=$CURRENT_SHARD_POD_FQDN_LIST
-  repair_open_slots "$via" || return 1
+  repair_open_slots "$via" "$2" || return 1
   topology=$(read_view "$via") || { classify join-view yes "cannot read $via"; return 1; }
   check_replica_shards "$topology" || return 1
   if ! awk -v pods=",$list," 'index(pods, "," $2 ",") && $3=="master" {found=1}
@@ -263,13 +301,14 @@ verify_or_join() {
     classify join-queue yes "holder=$holder current=$CURRENT_SHARD_COMPONENT_SHORT_NAME"
     return 1
   fi
-  drive_shard_completion "$via"
+  drive_shard_completion "$via" "$roster"
 }
 
 post_provision() {
   # Used by classify in roster.sh.
   # shellcheck disable=SC2034
-  local action=postProvision roster via
+  local action=postProvision roster via deadline
+  migration_deadline || return 1
   roster=$(load_roster) || return 1
   via=$(find_vantage "$roster") || return 1
   if [ -z "$via" ]; then
@@ -283,42 +322,57 @@ post_provision() {
   verify_or_join "$via" "$roster"
 }
 
+# Assign the remainder to the largest owners, then repeatedly fill the
+# largest deficit (node ID breaks ties). A retry recomputes from scratch.
+drain_master() {
+  local via=$1 topology=$2 id=$3 remaining=$4 plan target batch
+  plan=$(awk -v leave="$id" '$3=="master" && $6 && $5 && $1!=leave {print $5,$1}' \
+    <<< "$topology" | LC_ALL=C sort -k1,1nr -k2,2 | LC_ALL=C awk -v left="$remaining" '
+    {count[NR]=$1; id[NR]=$2; sum+=$1}
+    END {
+      if (NR<3 || sum+left!=16384) exit 1
+      for (i=1;i<=NR;i++) deficit[i]=int(16384/NR)+(i<=16384%NR)-count[i]
+      while (left>0) {
+        best=1
+        for (i=2;i<=NR;i++)
+          if (deficit[i]>deficit[best] || (deficit[i]==deficit[best] && id[i]<id[best])) best=i
+        n=deficit[best]
+        if (n<=0) exit 1
+        if (n>128) n=128
+        if (n>left) n=left
+        print id[best], n
+        deficit[best]-=n; left-=n
+      }
+    }') || { classify remove-drain yes "need full coverage and at least three remaining owners"; return 1; }
+  while read -r target batch; do
+    move_slots_bounded "$id" "$target" "$batch" || return 1
+  done <<< "$plan"
+}
+
 shard_remove() {
-  # Used by classify in roster.sh.
   # shellcheck disable=SC2034
-  local action=shardRemove roster via topology owner id own list=$CURRENT_SHARD_POD_FQDN_LIST
+  local action=shardRemove roster via topology owner id own deadline list=$CURRENT_SHARD_POD_FQDN_LIST
+  migration_deadline || return 1
   roster=$(load_roster) || return 1
   via=$(find_vantage "$roster" "$CURRENT_SHARD_COMPONENT_SHORT_NAME") || return 1
-  topology=$(read_view "$via") || { classify remove-view yes "cannot read $via"; return 1; }
+  repair_open_slots "$via" "$roster" || return 1
+  topology=$(read_view "$via" complete) || { classify remove-view yes "cannot read $via"; return 1; }
   check_replica_shards "$topology" || return 1
-  # A drained master may already have reset and changed ID. Neither
-  # --cluster check nor a live master lookup can contact that old ID.
-  # Only a slot owner needs draining. The purge validates all views even
-  # if this observer has already forgotten the entire shard.
+  # A drained master may already have reset and changed ID. Only a slot
+  # owner needs draining. The purge still validates every surviving view.
   if awk -v pods=",$list," 'index(pods, "," $2 ",") && $3=="master" && $5 {seen=1}
     END {exit !seen}' <<< "$topology"; then
-    repair_open_slots "$via" || return 1
-    if ! topology=$(read_view "$via") || ! owner=$(shard_master "$topology" "$list" empty); then
-      classify remove-view yes 'cannot identify the departing master'
+    owner=$(shard_master "$topology" "$list" empty) || {
+      classify remove-view yes 'cannot identify the departing master'; return 1
+    }
+    read -r id _ own <<< "$owner"
+    drain_master "$via" "$topology" "$id" "$own" || return 1
+    if ! topology=$(read_view "$via") || ! owner=$(shard_master "$topology" "$list" empty) ||
+       [[ "${owner%% *}" != "$id" || "${owner##* }" != 0 ]]; then
+      classify remove-drain yes "zero slots not confirmed for $id"
       return 1
     fi
-    check_replica_shards "$topology" || return 1
-    read -r id _ own <<< "$owner"
-    if (( own > 0 )); then
-      # Leave the default rebalance threshold intact. Explicit zero
-      # suppresses migration in valkey-cli.
-      if ! cluster_cli rebalance "$via:$SERVICE_PORT" --cluster-weight "$id=0" >/dev/null 2>&1; then
-        classify remove-drain yes "interrupted draining $id"
-        return 1
-      fi
-      if ! topology=$(read_view "$via") || ! owner=$(shard_master "$topology" "$list" empty) ||
-         [[ "${owner%% *}" != "$id" || "${owner##* }" != 0 ]]; then
-        classify remove-drain yes "zero slots not confirmed for $id"
-        return 1
-      fi
-    fi
   fi
-  # Even a previously removed shard can leave rows on just one survivor.
   purge_nodes "$roster" "$list" shard
 }
 

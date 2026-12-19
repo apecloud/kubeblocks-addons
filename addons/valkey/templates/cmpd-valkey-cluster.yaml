@@ -200,6 +200,7 @@ spec:
         retryInterval: 3
     # Any selects a single driver per shard, even before pods are Ready.
     postProvision:
+      timeoutSeconds: 30
       exec:
         container: valkey-cluster
         targetPodSelector: Any

@@ -120,10 +120,61 @@ command_on() {
     -h "$endpoint" -p "$SERVICE_PORT" "$@" 2>/dev/null
 }
 
+# Only fix/reshard callers capture the combined stream. It can contain
+# credentials and key names, so never print it directly or trace the caller.
 cluster_cli() {
   set +x
   [ -n "${VALKEY_DEFAULT_PASSWORD:-}" ] || return 1
-  VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" valkey-cli --no-auth-warning --cluster "$@" 2>/dev/null
+  case "$1" in
+    fix|reshard) VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" valkey-cli --no-auth-warning --cluster "$@" 2>&1 ;;
+    *) VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" valkey-cli --no-auth-warning --cluster "$@" 2>/dev/null ;;
+  esac
+}
+
+cli_diagnostic() {
+  set +x
+  LC_ALL=C VALKEYCLI_AUTH="${VALKEY_DEFAULT_PASSWORD:-}" awk '
+    # CLI can print unescaped, multiline key names after the conflict header.
+    /^[[:space:]]*Keys\(s\):/ {exit}
+    /^\[ERR\]|^\*\*\*/ {line=$0}
+    END {
+      secret=ENVIRON["VALKEYCLI_AUTH"]
+      if (length(secret) && (pos=index(line,secret))) line=substr(line,1,pos-1) "[redacted]"
+      sub(/[Kk][Ee][Yy].*/, "[redacted]", line)
+      gsub(/[[:cntrl:]]/, " ", line)
+      print substr(line,1,200)
+    }'
+}
+
+migration_deadline() {
+  local budget=${VALKEY_CLUSTER_SOFT_DEADLINE:-20}
+  if ! [[ "$budget" =~ ^([0-9]|[12][0-9])$ ]]; then
+    classify env-contract no "soft deadline must be below 30 seconds"
+    return 1
+  fi
+  deadline=$((SECONDS+budget))
+}
+
+# via and deadline belong to the action. remaining is the caller's total
+# outstanding slot count, including subsequent donors/receivers.
+move_slots_bounded() {
+  set +x
+  local from=$1 to=$2 count=$3 batch result
+  while (( count > 0 )); do
+    if (( SECONDS >= deadline )); then
+      classify progress yes "remaining=$remaining"
+      return 1
+    fi
+    batch=$count
+    if (( batch > 128 )); then batch=128; fi
+    if ! result=$(cluster_cli reshard "$via:$SERVICE_PORT" --cluster-from "$from" \
+        --cluster-to "$to" --cluster-slots "$batch" --cluster-yes 2>&1); then
+      classify reshard yes "moving $batch slots from $from to $to $(cli_diagnostic <<< "$result")"
+      return 1
+    fi
+    count=$((count-batch))
+    remaining=$((remaining-batch))
+  done
 }
 
 command_ok() {
@@ -186,16 +237,138 @@ read_view() {
         if (start > last || last > 16383) exit 1
         # Destructive cleanup requires exact coverage. Counting alone
         # would miss a duplicate range accompanied by a gap.
-        if (complete) {
+        if (complete=="complete") {
           for (slot=start;slot<=last;slot++) if (occupied[slot]++) exit 1
         }
         slots+=last-start+1
       }
       if (slots>16384 || (slots && role!="master")) exit 1
-      print $1, host, role, $4, slots, healthy, me, open
+      printf "%s %s %s %s %d %d %d %d", $1, host, role, $4, slots, healthy, me, open
+      if (complete=="snapshot") for (i=9;i<=NF;i++) printf " %s",$i
+      print ""
     }
     END { if (selves != 1) exit 1 }
   ' <<< "$response"
+}
+
+# A marker is local to the reporting node (including a replica). Read
+# CLUSTER NODES once per joined pod and retain the ranges from that same
+# snapshot for the later owner check. Never probe a queued, unjoined pod.
+read_markers() {
+  local via=$1 roster=$2 confirm=${3:-} view id host role parent slots healthy
+  local joined hosts="" seen="," snapshots="" row
+  joined=$(read_view "$via" snapshot) || { classify open-read yes "$via"; return 1; }
+  check_replica_shards "$joined" || return 1
+  while read -r _ row; do hosts="$hosts,$row"; done <<< "$roster"
+  while read -r id host role parent slots healthy _; do
+    if [ "$healthy" != 1 ]; then
+      if (( slots )); then classify open-view yes "unhealthy owner $id"; return 1; fi
+      continue
+    fi
+    if [[ "$hosts," != *",$host,"* || "$seen" == *",$host,"* ]]; then
+      classify open-unknown no "unmapped or ambiguous identity $id $host"
+      return 1
+    fi
+    seen="$seen$host,"
+    if [ "$host" = "$via" ]; then
+      view=$joined
+    else
+      view=$(read_view "$host" snapshot) || { classify open-read yes "$host"; return 1; }
+    fi
+    snapshots+="@ $id $host $role $parent"$'\n'"$view"$'\n'
+  done <<< "$joined"
+  LC_ALL=C awk -v via="$via" -v k="$confirm" '
+    function fail(reason, transient) {
+      print "error", (transient ? "view" : "unknown"), reason
+      exit
+    }
+    $1=="@" {
+      node=$2; host[node]=$3; role[node]=$4; parent[node]=$5
+      if ($3==via) observer=node
+      next
+    }
+    NF {
+      if ($7 && ($1!=node || $2!=host[node] || $3!=role[node] || $4!=parent[node] || !$6))
+        mismatch=host[node]
+      if ($6 && $3=="master") primaryHost[node,$1]=$2
+      if (!$6 && $3=="master") {
+        if ($5) unavailable=$1
+        else unhealthy=$1
+      }
+      for (i=9;i<=NF;i++) {
+        if (substr($i,1,1)=="[") {
+          if (!$7) continue
+          if ($i !~ /^\[[0-9]+-[<>]-[a-zA-Z0-9.-]+\]$/) {bad=1; continue}
+          marks=marks host[node] ":" $i ","
+          split(substr($i,2,length($i)-2),a,/-[<>]-/)
+          if ((k!="" && k!=a[1]) || a[1]+0>16383) bad=1
+          k=a[1]
+          primary=($3=="master" ? node : $4)
+          if (index($i,"->-")) {src=primary; dst=a[2]; migrating[node]=1; migrating_side=1}
+          else {src=a[2]; dst=primary; importing[node]=1; importing_side=1}
+          if (x!="" && (x!=src || t!=dst)) bad=1
+          x=src; t=dst
+        } else {
+          n=split($i,b,"-")
+          first[++ranges]=b[1]+0; last[ranges]=b[n]+0
+          reporter[ranges]=node; holder[ranges]=$1
+          if (node==observer) {
+            for (j=first[ranges];j<=last[ranges];j++) if (occupied[j]++) overlap=1
+            total+=last[ranges]-first[ranges]+1
+          }
+        }
+      }
+    }
+    END {
+      if (!observer || mismatch) fail("identity mismatch " mismatch,1)
+      if (unavailable) fail("unhealthy owner " unavailable,1)
+      if (overlap || total!=16384) fail("invalid coverage " total " markers=" marks,!marks)
+      if (bad) fail("inconsistent markers " marks)
+      if (k=="") exit
+      for (i=1;i<=ranges;i++) {
+        if (first[i]<=k && last[i]>=k) {
+          node=reporter[i]
+          if (role[node]!="master") continue
+          if (owners[node]++ || (o!="" && o!=holder[i])) fail("owner disagreement k=" k " markers=" marks,1)
+          o=holder[i]
+        }
+      }
+      for (node in role)
+        if (role[node]=="master" && !owners[node]) fail("missing owner k=" k,1)
+      if (!marks) {print k,o; exit}
+      detail="k=" k " O=" o " X=" x " T=" t " markers=" marks
+      if (x==t || role[x]!="master" || role[t]!="master" || (o!=x && o!=t)) fail(detail)
+      if (o==x && unhealthy) fail(detail " unhealthy master=" unhealthy)
+      # fix starts from X. Its healthy masters must be precisely the
+      # masters whose key counts we are about to verify.
+      for (node in role) if (role[node]=="master") {
+        if (o==x && primaryHost[x,node]!=host[node]) fail(detail " missing master " node,1)
+        masters=masters " " host[node]
+      }
+      if (o==x) for (entry in primaryHost) {
+        split(entry,parts,SUBSEP)
+        if (parts[1]==x && role[parts[2]]!="master") fail(detail " unknown master " parts[2])
+      }
+      print k,o,x,t,host[x],host[t],migrating[x]+0,importing[t]+0,migrating_side+0,importing_side+0,marks masters
+    }' <<< "$snapshots" || classify open-read yes "cannot parse views via $via"
+}
+
+# Valkey 9 fix can reassign the slot before MIGRATE reports BUSYKEY.
+# Compare only the CLI's escaped, numbered bulk strings. Raw key bytes
+# never enter a shell variable, an argument or a diagnostic.
+slot_key_overlap() {
+  local source=$1 target=$2 k=$3 nx=$4 nt=$5
+  set -o pipefail
+  {
+    command_on "$source" --no-raw CLUSTER GETKEYSINSLOT "$k" "$nx" || return 1
+    echo "@"
+    command_on "$target" --no-raw CLUSTER GETKEYSINSLOT "$k" "$nt" || return 1
+  } | LC_ALL=C awk -v nx="$nx" -v nt="$nt" '
+    $0=="@" {target=1; next}
+    !sub(/^ *[0-9]+\) /,"") || !/^".*"$/ {exit 1}
+    !target {keys[$0]=1; x++; next}
+    {t++; if ($0 in keys) busy=1}
+    END {if (x!=nx || t!=nt) exit 1; print busy+0}'
 }
 
 # Compare actual replication edges to KubeBlocks membership, regardless

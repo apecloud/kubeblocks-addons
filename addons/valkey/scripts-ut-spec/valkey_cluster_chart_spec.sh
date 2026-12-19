@@ -117,6 +117,19 @@ Describe "Valkey Cluster chart contract"
     The stdout should include "fieldPath: metadata.name"
   End
 
+  It "sets both migration actions to 30 seconds above the shared soft deadline"
+    action_timeouts() {
+      { render_addon shardingdefinition; render_addon cmpd-valkey-cluster; } | awk '
+        /^    [a-zA-Z]+:$/ {action=$1}
+        /^      timeoutSeconds:/ && (action=="shardRemove:" || action=="postProvision:") {print action, $2}'
+      grep -F 'VALKEY_CLUSTER_SOFT_DEADLINE:-20' ../cluster-scripts/roster.sh >/dev/null
+    }
+    When call action_timeouts
+    The status should be success
+    The stdout should eq "shardRemove: 30
+postProvision: 30"
+  End
+
   It "limits the component to Valkey 9 and the supported lifecycle"
     When call render_addon cmpd-valkey-cluster
     The status should be success

@@ -12,7 +12,7 @@ Describe "Valkey Cluster CLI credentials"
     old_path=$PATH
     export PATH="$sandbox:$PATH"
     export AUTH_LOG="$sandbox/calls"
-    export EXPECTED_AUTH="probe-$RANDOM-$RANDOM"
+    export EXPECTED_AUTH="probe-$RANDOM-.*[x]-$RANDOM"
     VALKEY_DEFAULT_PASSWORD=$EXPECTED_AUTH
     SERVICE_PORT=6379
     unset VALKEYCLI_AUTH
@@ -32,7 +32,8 @@ if [ "${0##*/}" = timeout ]; then
 fi
 if [ -n "$FAIL_CLI" ]; then
   echo failed >> "$AUTH_LOG"
-  echo "diagnostic $VALKEYCLI_AUTH" >&2
+  echo "[ERR] discarded $VALKEYCLI_AUTH" >&2
+  echo "*** final diagnostic $VALKEYCLI_AUTH key:private-item" >&2
   exit 1
 fi
 case " $* " in
@@ -80,7 +81,7 @@ cluster"
       check_ready && return 1
       command_on a-0.h PING && return 1
       set -x
-      repair_open_slots a-0.h && return 1
+      repair_open_slots a-0.h "a a-0.h" && return 1
       cluster_cli check a-0.h:6379 && return 1
       set +x
       return 0
@@ -90,14 +91,44 @@ cluster"
     The stdout should eq ""
     The stderr should include "action=roleProbe phase=query"
     The stderr should include "action=readiness phase=ping"
-    The stderr should include "phase=check retry_safe=yes"
+    The stderr should include "phase=open-read retry_safe=yes"
     The stderr should not include "$EXPECTED_AUTH"
     The contents of file "$AUTH_LOG" should eq "failed
 failed
 timeout
 failed
+timeout
 failed
 failed"
+  End
+
+  It "captures just the final CLI error without credentials or key names"
+    export FAIL_CLI=1
+    fail_reshard() {
+      local via=a-0.h remaining=1 deadline=$((SECONDS+20))
+      set -x
+      move_slots_bounded a b 1
+    }
+    When call fail_reshard
+    The status should be failure
+    The stderr should include "phase=reshard retry_safe=yes"
+    The stderr should include "*** final diagnostic"
+    The stderr should not include "discarded"
+    The stderr should not include "$EXPECTED_AUTH"
+    The stderr should not include "private-item"
+  End
+
+  It "truncates diagnostics to 200 bytes and suppresses key lists"
+    diagnostics() {
+      printf '[ERR] %0250d\n' 0 | cli_diagnostic | awk '{print length}'
+      printf '*** Value check failed!\n    Keys(s):\n    - private\n[ERR] private\n' | cli_diagnostic
+      printf '*** reading key:private\n' | cli_diagnostic
+    }
+    When call diagnostics
+    The status should be success
+    The stdout should eq "200
+*** Value check failed!
+*** reading [redacted]"
   End
 
   It "refuses to invoke a CLI without the shared password"
