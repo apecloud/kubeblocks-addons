@@ -78,6 +78,48 @@ API version annotation
 kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
 {{- end }}
 
+{{/* The argument is the statement terminator used by this lifecycle action. */}}
+{{- define "mysql.accountProvisionScript" -}}
+{ set +ex; } 2>/dev/null
+mysql_client() {
+  mysql --user="${MYSQL_ROOT_USER}" --password="${MYSQL_ROOT_PASSWORD}" --port=3306 --host=127.0.0.1 "$@"
+}
+
+rest=$KB_ACCOUNT_STATEMENT
+password=${KB_ACCOUNT_PASSWORD-}
+if [[ $rest == *'${KB_ACCOUNT_PASSWORD}'* && $password == *\\* ]]; then
+  sql_mode=$(mysql_client --batch --skip-column-names --execute="SELECT @@SESSION.sql_mode") || exit $?
+  if [[ ,$sql_mode, != *,NO_BACKSLASH_ESCAPES,* ]]; then
+    password=${password//\\/\\\\}
+  fi
+fi
+password=${password//\'/\'\'}
+
+# Expand only chart placeholders. Appended values are never scanned again.
+statement=
+while [[ -n $rest ]]; do
+  chunk=${rest%%'$'*}
+  statement+=$chunk
+  rest=${rest#"$chunk"}
+  case "$rest" in
+    '') break ;;
+    '${KB_ACCOUNT_NAME}'*)
+      statement+=$KB_ACCOUNT_NAME
+      rest=${rest#'${KB_ACCOUNT_NAME}'} ;;
+    '${KB_ACCOUNT_PASSWORD}'*)
+      statement+=$password
+      rest=${rest#'${KB_ACCOUNT_PASSWORD}'} ;;
+    '${ALL_DB}'*)
+      statement+='*.*'
+      rest=${rest#'${ALL_DB}'} ;;
+    *)
+      statement+='$'
+      rest=${rest#'$'} ;;
+  esac
+done
+mysql_client --execute="${statement}{{ . }}"
+{{- end }}
+
 {{- define "mysql.spec.common" -}}
 provider: kubeblocks
 serviceKind: mysql
@@ -206,21 +248,7 @@ lifecycleActions:
         - bash
         - -c
         - |
-          set -ex
-          ALL_DB='*.*'
-          # Suppress xtrace AND errexit so the password-bearing expansion is not echoed
-          # to pod stderr. KB_ACCOUNT_STATEMENT itself contains CREATE USER ... IDENTIFIED
-          # BY '<password>' (account password), and the mysql -p${MYSQL_ROOT_PASSWORD}
-          # invocation contains the root password; both would land in `kubectl logs` if
-          # xtrace stayed on. errexit is suppressed too so accountProvision failure can be
-          # captured explicitly via $? -- if it stayed on, set -e would exit before the
-          # rc-save line on any non-zero result.
-          { previous_state=$(set +o); set +ex; } 2>/dev/null
-          eval statement=\"${KB_ACCOUNT_STATEMENT}\"
-          mysql -u${MYSQL_ROOT_USER} -p${MYSQL_ROOT_PASSWORD} -P3306 -h127.0.0.1 -e "${statement}"
-          mysql_rc=$?
-          eval "$previous_state"
-          exit $mysql_rc
+{{ include "mysql.accountProvisionScript" "" | indent 10 }}
       targetPodSelector: Role
       matchingKey: primary
   roleProbe:
