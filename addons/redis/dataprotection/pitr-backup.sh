@@ -1,4 +1,6 @@
 # shellcheck shell=bash
+set -e -o pipefail
+
 export PATH="$PATH:$DP_DATASAFED_BIN_PATH"
 export DATASAFED_BACKEND_BASE_PATH="$DP_BACKUP_BASE_PATH"
 
@@ -54,7 +56,12 @@ function aof_base_file() {
 }
 
 function get_backup_seq() {
-  local remote_aof_dir=$(datasafed list -d / | sort -Vr | head -n 1)
+  local remote_aof_dir
+  # Drain the sorted output so pipefail also works for large repositories.
+  if ! remote_aof_dir=$(datasafed list -d / | sort -Vr | awk 'NR == 1 { print }'); then
+    DP_error_log "Failed to list PITR tracking directories" >&2
+    return 1
+  fi
   local remote_aof_seq=$(echo "$remote_aof_dir" | awk -F '.' '{print $2}')
   if [[ -z "$remote_aof_seq" ]] || ! [[ "$remote_aof_seq" =~ ^[0-9]+$ ]]; then
     echo 1
@@ -112,8 +119,17 @@ function archive_pair_files() {
     "${AOF_DIR}/$(basename "${incr_file}")" "${AOF_DIR}/$(basename "${base_file}")" \
     "users.acl" | datasafed push -z zstd - "${target_file}"
 
-  # delete remote and local uncompressed files we are tracking.
-  datasafed rm -r "${backup_files_prefix}.dir"
+  # A rewrite before the first upload (or multiple rewrites between polls)
+  # can leave a complete pair without a remote tracking directory.
+  local tracking_dir="${backup_files_prefix}.dir" listed
+  if ! listed=$(datasafed list -d --name "$tracking_dir" /) ||
+     [[ -n "$listed" && "$listed" != "$tracking_dir/" ]]; then
+    DP_error_log "Failed to verify PITR tracking directory: $tracking_dir"
+    return 1
+  fi
+  if [[ -n "$listed" ]]; then
+    datasafed rm -r "$tracking_dir" || return $?
+  fi
   rm "${incr_file}" "${base_file}"
 
   DP_log "Archived files: ${incr_file} and ${base_file} to $target_file"
@@ -161,7 +177,7 @@ function purge_expired_files() {
   local current_unix=$(date +%s)
   info=$(DP_purge_expired_files ${current_unix} ${global_last_purge_time} / 600)
   if [ ! -z "${info}" ]; then
-    global_last_purge_time=${currentUnix}
+    global_last_purge_time=${current_unix}
     DP_log "Cleanup expired aof files: ${info}"
     local total_size=$(datasafed stat / | grep TotalSize | awk '{print $2}')
     DP_save_backup_status_info "${total_size}"
@@ -174,13 +190,17 @@ function save_backup_status() {
   if [[ -z ${total_size} || ${total_size} -eq 0 || ${total_size} == ${global_old_size} ]]; then
     return
   fi
-  global_old_size=${total_size}
-  local start_time=$(datasafed list / | awk -F '.' '{print $1}' | sort | head -n 1)
+  local start_time
+  if ! start_time=$(datasafed list / | awk -F '.' '{print $1}' | sort | awk 'NR == 1 { print }'); then
+    DP_error_log "Failed to list PITR backup start time"
+    return 1
+  fi
   if [ -z "$start_time" ]; then
     start_time=$(date +%s)
     DP_log "save_backup_status: empty start_time from backup repo, use current time"
   fi
   DP_save_backup_status_info "${total_size}" "${start_time}" "$(date +%s)"
+  global_old_size=${total_size}
 }
 
 function check_conf() {

@@ -46,9 +46,17 @@ function DP_pull_directory() {
   local dir_path="$1"
   local local_path="$2"
 
+  local files filename
+  # Verify the entire list before downloading. A process substitution would
+  # lose the producer status when the repository returns a partial list.
+  if ! files=$(datasafed list -r -f "$dir_path") || [ -z "$files" ]; then
+    DP_error_log "Failed to list PITR directory: $dir_path"
+    return 1
+  fi
   while IFS= read -r filename; do
-      datasafed pull "$filename" "${local_path}/${filename#*/}"
-  done < <(datasafed list -r -f "$dir_path")
+    [ -n "$filename" ] || continue
+    datasafed pull "$filename" "${local_path}/${filename#*/}" || return 1
+  done <<< "$files"
 }
 
 # Clean up expired logfiles.
