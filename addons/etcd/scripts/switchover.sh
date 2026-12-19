@@ -50,7 +50,7 @@ switchover_without_candidate() {
 
 switchover() {
   if [[ "$KB_SWITCHOVER_ROLE" != "leader" ]]; then
-    log "Switchover not triggered for leader (role: ${KB_SWITCHOVER_ROLE:-unknown}). Skipping."
+    log "This pod is not the leader (role: ${KB_SWITCHOVER_ROLE:-unknown}). Skipping switchover."
     exit 0
   fi
 

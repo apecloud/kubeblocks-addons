@@ -124,8 +124,8 @@ is_leader() {
   ids=$(echo "$status" | awk -F': ' '
     $1 ~ /"MemberID"/ { gsub(/[^0-9]/, "", $2); member = $2 }
     $1 ~ /"Leader"/ { gsub(/[^0-9]/, "", $2); leader = $2 }
-    END { if (member != "" && leader != "") print member, leader }')
-  [ -n "$ids" ] || error_exit "Failed to extract MemberID/Leader from $contact_point"
+    END { if (member ~ /[1-9]/ && leader ~ /[1-9]/) print member, leader }')
+  [ -n "$ids" ] || error_exit "Failed to extract MemberID/Leader (missing, or 0 when there is no leader) from $contact_point"
 
   [ "${ids% *}" = "${ids#* }" ]
 }

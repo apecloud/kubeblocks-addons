@@ -24,7 +24,7 @@ Describe 'etcd switchover'
     export KB_SWITCHOVER_ROLE=leader COMPONENT_REPLICAS=3 PEER_ENDPOINT=''
     export KB_SWITCHOVER_CURRENT_FQDN=etcd-0.headless KB_SWITCHOVER_CANDIDATE_FQDN=etcd-1.headless
     export CONFIG_FILE_PATH="$pod_dir/config" calls="$pod_dir/calls" leader_file="$pod_dir/leader"
-    export status_fail='' status_garbage='' move_status=0 move_keeps_leader='' fail_after_move=''
+    export status_fail='' status_garbage='' move_status=0 move_keeps_leader='' fail_after_move='' status_zero=''
     rm -f "$pod_dir/moved"
     echo etcd-0 > "$leader_file"
     : > "$calls"
@@ -44,7 +44,10 @@ Describe 'etcd switchover'
         [ -f "${leader_file%/*}/moved" ] && [ "$pod" = "$fail_after_move" ] && status_fail=$pod
         [ "$pod" = "$status_fail" ] && { echo "context deadline exceeded" >&2; exit 1; }
         [ "$pod" = "$status_garbage" ] && { echo 'garbage'; exit 0; }
-        printf '"MemberID" : %s\n"Leader" : %s\n"IsLearner" : false\n' "$(id_of "$pod")" "$(id_of "$leader")" ;;
+        member_id=$(id_of "$pod") leader_id=$(id_of "$leader") errors='[]'
+        [ "$status_zero" = member ] && member_id=0
+        [ "$status_zero" = leader ] && leader_id=0 errors='[etcdserver: no leader]'
+        printf '"MemberID" : %s\n"Leader" : %s\n"IsLearner" : false\n"Errors" : %s\n' "$member_id" "$leader_id" "$errors" ;;
       'member list -w fields')
         printf '"ID" : %s\n' 1001 1002 1003 ;;
       move-leader*)
@@ -160,6 +163,23 @@ Describe 'etcd switchover'
       The status should be failure
       The stderr should include 'Failed to extract MemberID/Leader'
       The contents of file "$calls" should not include 'move-leader'
+    End
+
+    Context 'when etcd reports ID 0 without a candidate'
+      Parameters
+        leader
+        member
+      End
+      It 'aborts instead of reporting that switchover already happened'
+        unset KB_SWITCHOVER_CANDIDATE_FQDN
+        status_zero=$1
+        When run run_switchover
+        The status should be failure
+        The stderr should include 'Failed to extract MemberID/Leader (missing, or 0 when there is no leader)'
+        The stderr should not include 'switchover already happened'
+        The stderr should not include 'completed successfully'
+        The contents of file "$calls" should not include 'move-leader'
+      End
     End
 
     It 'aborts when current is not leader and the candidate is unreachable'
