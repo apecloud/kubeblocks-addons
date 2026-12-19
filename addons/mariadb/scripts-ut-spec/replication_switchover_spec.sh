@@ -3616,7 +3616,7 @@ EOF
         The output should equal ""
       End
 
-      It "alpha.68 v2: ensure_internal_local_admin body does NOT grant CREATE on kubeblocks.* to kb_internal_root@'%' (primary_local_root_write_ready pre-creates kb_health_check during local bootstrap) [product-blocker]"
+      It "alpha.68 v2: ensure_internal_local_admin body does NOT grant CREATE on kubeblocks.* to kb_internal_root@'%' [product-blocker]"
         When run sh -c '
           awk "
             /^[[:space:]]*ensure_internal_local_admin\\(\\)[[:space:]]*\\{/ { in_func = 1; next }
@@ -3658,18 +3658,9 @@ EOF
     End
   End
 
-  # alpha.69 v1 (Jack 17:57 alpha.68 v2 install/script live-gate RED
-  # 3-evidence-chains closeout + 18:20 alpha.69 v1 design ACCEPT with
-  # runtime-acceptance tightening): alpha.68 v2's @'%' grant on
-  # kubeblocks.kb_health_check assumed the table existed, but
-  # ensure_internal_local_admin runs from "startup-before-role-decision"
-  # which precedes primary_local_root_write_ready (the function that
-  # creates the table). Fresh boots hit Error 1146, wait_for_internal_
-  # local_admin loops forever, role decision never reached, 2002
-  # downstream. alpha.69 v1 adds CREATE DATABASE + CREATE TABLE inside
-  # ensure_internal_local_admin SQL BEFORE the @'%' GRANT, plus narrow
-  # GRANT SELECT ON mysql.user TO @'%' to satisfy syncer's
-  # init_db=mysql handshake (Error 1044 fix).
+  # Bootstrap creates the addon probe tables before granting schema-level
+  # DML on kubeblocks.*. Syncer owns kubeblocks.kb_health_check.
+  # SELECT on mysql.user allows syncer to connect with init_db=mysql.
   #
   # Source-side ShellSpec checks the literal source SQL syntax
   # ("REPLICATION CLIENT", not the SHOW GRANTS normalized form
@@ -3698,16 +3689,16 @@ EOF
         The output should include "CREATE DATABASE IF NOT EXISTS kubeblocks"
       End
 
-      It "alpha.69 v1: ensure_internal_local_admin body contains CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check (idempotent precondition matching primary_local_root_write_ready schema) [product-blocker]"
+      It "alpha.69 v1: ensure_internal_local_admin body contains CREATE TABLE IF NOT EXISTS kubeblocks.kb_addon_write_probe [product-blocker]"
         When run sh -c '
           awk "
             /^[[:space:]]*ensure_internal_local_admin\\(\\)[[:space:]]*\\{/ { in_func = 1; next }
             in_func && /^[[:space:]]*\\}[[:space:]]*\$/ { in_func = 0 }
-            in_func { print }
+            in_func && !/^[[:space:]]*#/ { print }
           " '"${CMPD_SOURCE}"'
         '
         The status should be success
-        The output should include "CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check"
+        The output should include "CREATE TABLE IF NOT EXISTS kubeblocks.kb_addon_write_probe"
       End
     End
 
@@ -3751,8 +3742,8 @@ EOF
         # on mysql.user to be applied; all alpha.68 v2 ordering preserved).
         # We scope to the ensure_internal_local_admin function body
         # using awk; other CREATE DATABASE / CREATE TABLE occurrences
-        # exist in primary_local_root_write_ready / primary_internal_
-        # root_write_ready. After CMPD consolidation (PR #2933), the
+        # exist in primary_internal_root_write_ready. After CMPD
+        # consolidation (PR #2933), the
         # grant target is kubeblocks.* (broader) and the CREATE TABLE
         # uses kubeblocks.kb_post_dcs_fence_probe instead of
         # kubeblocks.kb_health_check.
