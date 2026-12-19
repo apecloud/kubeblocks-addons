@@ -124,13 +124,21 @@ Describe "Valkey Cluster member changes and switchover"
     The status should be success
     The contents of file "$writes" should eq ""
   End
-  It "repairs a wrong parent after add-node partially commits"
+  It "rejects a cross-shard parent after add-node partially commits"
     absent=1
     wrong=1
     When call member_join
-    The status should be success
+    The status should be failure
+    The stderr should include "phase=cross-shard"
     The contents of file "$writes" should include "add-node a-1.h:6379"
-    The contents of file "$writes" should include "bind a-1.h a-0"
+    The contents of file "$writes" should not include "bind"
+  End
+  It "does not reset a leaving replica that belongs to a foreign primary"
+    wrong=1
+    When call member_leave
+    The status should be failure
+    The stderr should include "phase=cross-shard"
+    The contents of file "$writes" should eq ""
   End
   It "never converts a slot-owning split master"
     split=1
@@ -285,7 +293,8 @@ reset a-1.h"
     KB_SWITCHOVER_CANDIDATE_FQDN=a-1.h
     When call switchover
     The status should be failure
-    The stderr should include "retry_safe="
+    The stderr should include "phase=cross-shard"
+    The stderr should not include "phase=candidate-state"
     The contents of file "$writes" should eq ""
   End
   It "refuses non-primary switches"

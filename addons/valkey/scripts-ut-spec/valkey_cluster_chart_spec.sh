@@ -81,6 +81,23 @@ Describe "Valkey Cluster chart contract"
     The stdout should not include "/scripts/valkey-cluster-"
   End
 
+  It "passes a custom PVC mount to the cluster startup script"
+    When call helm template demo .. --show-only templates/cmpd-valkey-cluster.yaml --set dataMountPath=/mnt/valkey
+    The status should be success
+    The stdout should include 'mountPath: /mnt/valkey'
+    The stdout should include 'name: VALKEY_DATA_DIR
+      value: "/mnt/valkey"'
+  End
+
+  It "ships the migration guard and no static PVC paths"
+    When call render_addon cluster-scripts-template
+    The status should be success
+    The stdout should include "cluster-allow-replica-migration no"
+    The stdout should not include "/data/nodes.conf"
+    The stdout should not include "/data/running.log"
+    The stdout should not include "dir /data"
+  End
+
   It "does not leak cluster scripts into the legacy bundle"
     When call render_addon scripts-template
     The status should be success

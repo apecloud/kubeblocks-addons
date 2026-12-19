@@ -4,11 +4,16 @@
 Describe "Valkey cluster config template contract"
   cluster_tpl="../config/valkey-cluster-config.tpl"
 
-  It "enables cluster mode with nodes.conf on the data volume"
-    When call grep -E "^cluster-enabled yes|^cluster-config-file /data/nodes.conf" "${cluster_tpl}"
+  It "disables cross-shard migration but keeps cluster mode enabled"
+    When call grep -E "^cluster-(enabled|allow-replica-migration) " "$cluster_tpl"
     The status should be success
-    The stdout should include "cluster-enabled yes"
-    The stdout should include "cluster-config-file /data/nodes.conf"
+    The stdout should eq "cluster-enabled yes
+cluster-allow-replica-migration no"
+  End
+
+  It "leaves all data paths to the startup configuration"
+    When call grep -E "^(dir|cluster-config-file|logfile|aclfile) " "$cluster_tpl"
+    The status should be failure
   End
 
   It "requires full slot coverage (fail loudly on missing slots)"
@@ -156,6 +161,42 @@ Describe "server-start.sh behavior"
     Before "conf_setup"
     After "conf_cleanup"
 
+    Context "data mount"
+      Parameters
+        /data
+        /mnt/valkey
+      End
+      It "writes all four effective paths for $1 after the static include"
+        VALKEY_DATA_DIR=$1
+        unset VALKEY_ACL_FILE
+        # Exercise the rendered absolute paths without touching the host mount.
+        build_acl_file() { [ "$1" = "$VALKEY_DATA_DIR/users.acl" ]; }
+        effective_paths() {
+          local file
+          file=$(build_cluster_conf node.test) || return 1
+          awk '/^include / {included=1}
+            /^(dir|cluster-config-file|logfile|aclfile) / {
+              if (!included) exit 1
+              gsub(/"/, ""); print
+            }' "$file" | LC_ALL=C sort
+        }
+        When call effective_paths
+        The status should be success
+        The stdout should eq "aclfile $1/users.acl
+cluster-config-file $1/nodes.conf
+dir $1
+logfile $1/running.log"
+      End
+    End
+
+    It "writes the default ACL on the actual data volume"
+      unset VALKEY_ACL_FILE
+      When call build_cluster_conf node.test
+      The status should be success
+      The stdout should eq "$VALKEY_CONF_DIR/valkey.conf"
+      The file "$VALKEY_DATA_DIR/users.acl" should be exist
+    End
+
     It "recreates only one default ACL line across restarts"
       build_cluster_conf node.test >/dev/null
       build_cluster_conf node.test >/dev/null
@@ -181,7 +222,7 @@ Describe "server-start.sh behavior"
       conf_file=$(build_cluster_conf "vk-shard-a1x-0.vk-shard-a1x-headless.ns.svc.cluster.local")
       When call cat "${conf_file}"
       The status should be success
-      The stdout should include "aclfile ${VALKEY_ACL_FILE}"
+      The stdout should include "aclfile \"${VALKEY_ACL_FILE}\""
       The stdout should include "masteruser default"
       The stdout should not include "protected-mode no"
       The file "${VALKEY_ACL_FILE}" should be exist

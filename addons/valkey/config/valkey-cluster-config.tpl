@@ -10,7 +10,6 @@ daemonize no
 pidfile /var/run/valkey_6379.pid
 
 loglevel notice
-logfile "/data/running.log"
 
 databases 16
 always-show-logo no
@@ -22,7 +21,6 @@ rdbcompression yes
 rdbchecksum yes
 dbfilename dump.rdb
 rdb-del-sync-files no
-dir /data
 
 # Replication (intra-shard primary->replica)
 replica-serve-stale-data yes
@@ -33,10 +31,11 @@ repl-diskless-load disabled
 repl-disable-tcp-nodelay no
 
 # Cluster (Valkey Cluster / sharding mode)
-# cluster-config-file MUST live on the data volume: nodes.conf carries this
-# node's cluster identity (CLUSTER MYID) and must survive pod restarts.
+# server-start.sh sets the persistence, identity and log paths from the PVC.
 cluster-enabled yes
-cluster-config-file /data/nodes.conf
+# A new shard has no replicas until resharding finishes. Keep existing
+# replicas with their shard while the new primary acquires slots.
+cluster-allow-replica-migration no
 cluster-node-timeout 5000
 # Keep Valkey's replica-validity safety default: a replica whose data is too
 # stale must not win an election.

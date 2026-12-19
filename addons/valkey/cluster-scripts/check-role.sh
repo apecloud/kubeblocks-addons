@@ -27,18 +27,19 @@ owns_slots() {
   return 1
 }
 
-build_probe_cli() {
-  cli=(valkey-cli --raw --no-auth-warning -h 127.0.0.1 -p "${KB_SERVICE_PORT:-$SERVICE_PORT}"
-    -a "$VALKEY_DEFAULT_PASSWORD")
+probe_cli() {
+  set +x
+  [ -n "${VALKEY_DEFAULT_PASSWORD:-}" ] || return 1
+  VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" valkey-cli --raw --no-auth-warning \
+    -h 127.0.0.1 -p "${KB_SERVICE_PORT:-$SERVICE_PORT}" "$@" 2>/dev/null
 }
 
 probe_cluster_role() {
   local snapshot line parent="" role="" epoch="" found=0
-  local fields=() cli=()
-  build_probe_cli
+  local fields=() host
   # A single CLI capture and Bash builtins keep probe timeouts from
   # orphaning pipeline children under kbagent.
-  snapshot=$("${cli[@]}" CLUSTER NODES 2>/dev/null) || {
+  snapshot=$(probe_cli CLUSTER NODES) || {
     probe_unknown query 'CLUSTER NODES unavailable'
     return 1
   }
@@ -76,6 +77,19 @@ probe_cluster_role() {
       case ",${fields[2]}," in
         *,handshake,*|*,noaddr,*|*,slave,*) continue ;;
         *,master,*)
+          # The advertised hostname follows ip:port@bus in CLUSTER NODES.
+          host=${fields[1]#*,}
+          host=${host%%,*}
+          host=${host%%:*}
+          if [[ -n "${CURRENT_SHARD_POD_FQDN_LIST:-}" &&
+                ",$CURRENT_SHARD_POD_FQDN_LIST," != *",$host,"* ]]; then
+            if [[ -z "$host" || "$host" =~ ^[0-9.]+$ || "${fields[1]}" == *:*:* && "${fields[1]}" != *,* ]]; then
+              probe_unknown parent 'cannot confirm parent hostname'
+            else
+              probe_unknown cross-shard 'parent is outside the local shard'
+            fi
+            return 1
+          fi
           if owns_slots "${fields[@]:8}"; then epoch=${fields[6]}; fi ;;
       esac
     done <<< "$snapshot"

@@ -66,6 +66,7 @@ member_join() {
     return 1
   fi
   read -r id name _ <<< "$master"
+  check_replica_shards "$topology" "$target" || return 1
   # A previously successful join can be replayed after a failover.
   if [ "$name" = "$target" ]; then return 0; fi
   attach_replica "$via" "$target" "$id" || return 1
@@ -94,6 +95,7 @@ member_leave() {
     return 1
   fi
   read -r id name _ <<< "$master"
+  check_replica_shards "$topology" || return 1
   if ! pong=$(command_on "$target" PING); then
     mode=unreachable
   elif [[ "$pong" != PONG ]]; then

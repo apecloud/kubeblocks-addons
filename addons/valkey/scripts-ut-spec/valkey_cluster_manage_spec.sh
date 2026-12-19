@@ -310,6 +310,71 @@ create"
     The contents of file "$changes" should not include "move a d-0"
   End
 
+  three_pod_shards() {
+    ALL_SHARDS_POD_FQDN_MAP="c=c-0.h,c-1.h,c-2.h;a=a-0.h,a-1.h,a-2.h;b=b-0.h,b-1.h,b-2.h"
+    local shard
+    for shard in a b c; do
+      echo "$shard-1 $shard-1.h 0 $shard" >> "$db"
+      echo "$shard-2 $shard-2.h 0 $shard" >> "$db"
+    done
+    add_shard d ,d-1.h,d-2.h
+    add_shard e ,e-1.h,e-2.h
+    select_shard d
+  }
+
+  It "keeps both replicas per shard through slow and interrupted 3 to 5 expansion"
+    three_pod_shards
+    expand_three_pods() {
+      interrupt=1
+      post_provision && return 1
+      grep -q '^d-0 d-0.h 3 -$' "$db" || return 1
+      select_shard e
+      post_provision && return 1
+      grep -q '^add e-' "$changes" && return 1
+      unset interrupt
+      select_shard d 2
+      post_provision || return 1
+      select_shard e
+      post_provision || return 1
+      awk '$4!="-" {if (substr($2,1,1)!=substr($4,1,1)) exit 1; count[$4]++}
+           $3>0 {masters[$1]=$3}
+           END {
+             if (NR!=15) exit 1
+             for (id in masters)
+               if (count[id]!=2 || masters[id]<3276 || masters[id]>3277) exit 1
+           }' "$db"
+    }
+    When call expand_three_pods
+    The status should be success
+    The stderr should include "holder=d"
+    The contents of file "$changes" should not include "replicate"
+    The contents of file "$changes" should include "add e-2.h e-0"
+  End
+
+  Context "cross-shard binding before the join queue"
+    Parameters
+      a d
+      d a
+      a a
+    End
+    It "blocks writer $2 on a confirmed foreign parent of a replica in $1"
+      three_pod_shards
+      echo "d-0 d-0.h 0 -" >> "$db"
+      if [ "$1" = a ]; then
+        sed 's/^a-2 a-2.h 0 a$/a-2 a-2.h 0 d-0/' "$db" > "$db.tmp"
+        mv "$db.tmp" "$db"
+      else
+        echo "d-1 d-1.h 0 a" >> "$db"
+      fi
+      select_shard "$2"
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=cross-shard"
+      The stderr should not include "phase=join-queue"
+      The contents of file "$changes" should eq ""
+    End
+  End
+
   It "continues after add-node committed, then resharding was interrupted"
     add_shard d ,d-1.h
     resume() {

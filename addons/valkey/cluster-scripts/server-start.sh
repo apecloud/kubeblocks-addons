@@ -1,4 +1,6 @@
 #!/bin/bash
+# Keep the shared credential out of execution traces.
+set +x
 # Every shard starts independently. postProvision forms the group once
 # all configured pods answer, including pods which are not yet Ready.
 start_error() {
@@ -69,12 +71,15 @@ build_cluster_conf() {
   build_acl_file "$acl" || return 1
   cat > "$dir/valkey.conf" <<EOF || return 1
 include /etc/conf/valkey.conf
+dir "$VALKEY_DATA_DIR"
+cluster-config-file "$VALKEY_DATA_DIR/nodes.conf"
+logfile "$VALKEY_DATA_DIR/running.log"
 port $SERVICE_PORT
 cluster-port ${CLUSTER_BUS_PORT:-$((SERVICE_PORT+10000))}
 cluster-announce-ip $CURRENT_POD_IP
 cluster-announce-hostname $hostname
 cluster-preferred-endpoint-type hostname
-aclfile $acl
+aclfile "$acl"
 masteruser default
 masterauth $VALKEY_DEFAULT_PASSWORD
 EOF

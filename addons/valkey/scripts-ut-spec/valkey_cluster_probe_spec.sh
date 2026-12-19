@@ -88,13 +88,51 @@ Describe 'Valkey Cluster local probes'
       'master,fail?' connected
     End
     It "takes the epoch from the slot owner during $1"
+      CURRENT_SHARD_POD_FQDN_LIST=a-0.h,a-1.h
       nodes="s addr myself,slave p 0 0 77 connected
-  p addr $1 - 0 0 21 $2 10-15"
+  p 10.0.0.1:6379@16379,a-0.h $1 - 0 0 21 $2 10-15"
       When call probe_cluster_role
       The status should be success
       The stdout should eq "secondary 21"
       The contents of file "$sample" should eq "nodes"
     End
+  End
+
+  Context "cross-shard replica"
+    Parameters
+      probe_cluster_role
+      check_ready
+    End
+    It "rejects a foreign parent during $1 without publishing a role"
+      CURRENT_SHARD_POD_FQDN_LIST=a-0.h,a-1.h
+      nodes="s addr myself,slave p 0 0 4 connected
+p 10.0.0.3:6379@16379,b-0.h master - 0 0 24 connected 1-5"
+      When call "$1"
+      The status should be failure
+      The stdout should eq ""
+      The stderr should include "phase=cross-shard"
+      The contents of file "$sample" should eq "nodes"
+    End
+  End
+
+  It "keeps a missing hostname distinct from a confirmed foreign parent"
+    CURRENT_SHARD_POD_FQDN_LIST=a-0.h,a-1.h
+    nodes="s addr myself,slave p 0 0 4 connected
+p 10.0.0.3:6379@16379 master - 0 0 24 connected 1-5"
+    When call probe_cluster_role
+    The status should be failure
+    The stderr should include "phase=parent"
+    The stdout should eq ""
+  End
+
+  It "accepts the demoted old primary under its same-shard successor"
+    CURRENT_SHARD_POD_FQDN_LIST=a-0.h,a-1.h,a-2.h
+    nodes="old 10.0.0.1:6379@16379,a-0.h myself,slave new 0 0 4 connected
+new 10.0.0.2:6379@16379,a-1.h,aux=1 master - 0 0 24 connected 1-5"
+    When call probe_cluster_role
+    The status should be success
+    The stdout should eq "secondary 24"
+    The contents of file "$sample" should eq "nodes"
   End
 
   It "keeps the former primary's stale epoch until demotion to the new epoch"

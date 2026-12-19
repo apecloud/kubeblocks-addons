@@ -2,11 +2,20 @@
 # An eligible candidate must replicate the current in-shard slot owner.
 # Re-read on the candidate itself before issuing CLUSTER FAILOVER.
 candidate_replicates_this_shard() {
-  local candidate=$1 current=$2 topology master id name
-  topology=$(read_view "$candidate") || return 1
-  master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST") || return 1
-  read -r id name _ <<< "$master"
-  [[ "$name" == "$current" ]] && replica_bound "$topology" "$candidate" "$id"
+  local candidate=$1 current=$2 verify="${3:-}" topology master id name
+  if topology=$(read_view "$candidate"); then
+    # Selection silently skips unsuitable candidates. Before promotion,
+    # surface the specific reason a selected candidate is unsafe.
+    if [ -n "$verify" ]; then check_replica_shards "$topology" "$candidate" || return 1; fi
+    if master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST"); then
+      read -r id name _ <<< "$master"
+      if [[ "$name" == "$current" ]] && replica_bound "$topology" "$candidate" "$id"; then return 0; fi
+    fi
+  fi
+  if [ -n "$verify" ]; then
+    classify candidate-state yes "$candidate is not a healthy replica of $current"
+  fi
+  return 1
 }
 
 pick_candidate() {
@@ -33,10 +42,7 @@ switchover_converged() {
 promote_replica() {
   local candidate=$1 current=$2 deadline
   if switchover_converged "$candidate" "$current"; then return 0; fi
-  if ! candidate_replicates_this_shard "$candidate" "$current"; then
-    classify candidate-state yes "$candidate is not a healthy replica of $current"
-    return 1
-  fi
+  candidate_replicates_this_shard "$candidate" "$current" verify || return 1
   command_ok "$candidate" CLUSTER FAILOVER || {
     classify failover yes "FAILOVER rejected by $candidate"
     return 1

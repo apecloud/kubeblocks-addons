@@ -109,15 +109,21 @@ classify() {
   return 1
 }
 
+# Prefix the process directly. Using "env NAME=value" would expose the
+# assignment in env's own argv. Never trace credential expansion.
 command_on() {
   local endpoint=$1
   shift
-  timeout 5 valkey-cli --raw --no-auth-warning -a "$VALKEY_DEFAULT_PASSWORD" \
+  set +x
+  [ -n "${VALKEY_DEFAULT_PASSWORD:-}" ] || return 1
+  VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" timeout 5 valkey-cli --raw --no-auth-warning \
     -h "$endpoint" -p "$SERVICE_PORT" "$@" 2>/dev/null
 }
 
 cluster_cli() {
-  valkey-cli --no-auth-warning -a "$VALKEY_DEFAULT_PASSWORD" --cluster "$@"
+  set +x
+  [ -n "${VALKEY_DEFAULT_PASSWORD:-}" ] || return 1
+  VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" valkey-cli --no-auth-warning --cluster "$@" 2>/dev/null
 }
 
 command_ok() {
@@ -153,7 +159,7 @@ cluster_info() {
 read_view() {
   local response
   response=$(command_on "$1" CLUSTER NODES) || return 1
-  LC_ALL=C awk '
+  LC_ALL=C awk -v complete="${2:-}" '
     function flag(name) { return index("," $3 ",", "," name ",") > 0 }
     { sub(/\r$/, "") }
     NF == 0 { next }
@@ -162,7 +168,7 @@ read_view() {
       split($2, addr, ",")
       host=addr[2]
       if (!host) { host=addr[1]; sub(/:[0-9]+@.*/, "", host) }
-      if (!host) host="-"
+      if (!host || (flag("noaddr") && !addr[2] && host ~ /^[0-9.:]+$/)) host="-"
       me=flag("myself")
       selves+=me
       role=flag("master") ? "master" : (flag("slave") ? "slave" : "unknown")
@@ -178,6 +184,11 @@ read_view() {
         start=bounds[1]+0
         last=bounds[n]+0
         if (start > last || last > 16383) exit 1
+        # Destructive cleanup requires exact coverage. Counting alone
+        # would miss a duplicate range accompanied by a gap.
+        if (complete) {
+          for (slot=start;slot<=last;slot++) if (occupied[slot]++) exit 1
+        }
         slots+=last-start+1
       }
       if (slots>16384 || (slots && role!="master")) exit 1
@@ -185,6 +196,41 @@ read_view() {
     }
     END { if (selves != 1) exit 1 }
   ' <<< "$response"
+}
+
+# Compare actual replication edges to KubeBlocks membership, regardless
+# of ordinal. A promoted replica and the former primary still share a shard.
+# A missing node, or a new master with no parent, is not proof of migration.
+check_replica_shards() {
+  local topology=$1 only="${2:-}" conflict
+  conflict=$(awk -v map="${ALL_SHARDS_POD_FQDN_MAP:-}" -v only="$only" \
+    -v current="$CURRENT_SHARD_POD_FQDN_LIST" -v name="$CURRENT_SHARD_COMPONENT_SHORT_NAME" '
+    BEGIN {
+      n=split(map, entries, ";")
+      for (i=1;i<=n;i++) {
+        split(entries[i], pair, "=")
+        m=split(pair[2], pods, ",")
+        for (j=1;j<=m;j++) shard[pods[j]]=pair[1]
+      }
+      # An action can include a new ordinal before the combined map does.
+      n=split(current, pods, ",")
+      for (i=1;i<=n;i++) shard[pods[i]]=name
+    }
+    $3=="master" {master[$1]=$2}
+    $3=="slave" && (!only || $2==only) {parent[$2]=$4}
+    END {
+      for (replica in parent) {
+        host=master[parent[replica]]
+        if ((replica in shard) && (host in shard) && shard[replica]!=shard[host]) {
+          print replica " in " shard[replica] " replicates " host " in " shard[host]
+          break
+        }
+      }
+    }' <<< "$topology") || { classify binding-view yes "cannot inspect shard bindings"; return 1; }
+  if [ -n "$conflict" ]; then
+    classify cross-shard no "$conflict"
+    return 1
+  fi
 }
 
 # Select exactly one healthy, connected in-shard master. Only a new shard
@@ -216,8 +262,10 @@ attach_replica() {
       --cluster-slave --cluster-master-id "$master_id" >/dev/null 2>&1 || true
     topology=$(read_view "$via") || { classify join-view yes "cannot verify $target"; return 1; }
   fi
+  check_replica_shards "$topology" "$target" || return 1
   if replica_bound "$topology" "$target" "$master_id"; then return 0; fi
   own=$(read_view "$target") || { classify join-view yes "$target is unreadable"; return 1; }
+  check_replica_shards "$own" "$target" || return 1
   if ! awk -v host="$target" '$2==host {n++; ok=($5==0 && $6 && !$8)} END{exit !(n==1 && ok)}' <<< "$topology" ||
      ! awk -v id="$master_id" '
        $7 {safe=($5==0 && $6 && !$8)}
@@ -236,12 +284,71 @@ attach_replica() {
   fi
 }
 
-# Reset only when the latest local view still proves the node slotless.
-# This also saves the identity needed to find noaddr rows after RESET HARD.
+# Check again at the point of reset. A previously reset shard pod is
+# already isolated and must not be assigned a new identity on each retry.
 resettable_id() {
   local topology
   topology=$(read_view "$1") || return 1
-  awk '$7 && $6 && !$5 && !$8 {id=$1} END{if (!id) exit 1; print id}' <<< "$topology"
+  awk -v host="$1" -v mode="${2:-}" '
+    mode=="shard" && ($8 || ($7 && $2!=host)) {bad=1}
+    $7 && $6 && !$5 && !$8 {id=$1; role=$3}
+    END {
+      if (bad || !id) exit 1
+      if (mode=="shard" && NR==1 && role=="master") print "isolated:" id
+      else print id
+    }' <<< "$topology"
+}
+
+# RESET HARD changes the local ID. On replay the surviving views can
+# contain a different set of old IDs, including noaddr rows. Attribute
+# each ID to an exact announced FQDN in at least one view or to a local
+# pre-reset identity. Never infer ownership from failure flags alone.
+shard_residue() {
+  local leaving=$1 originals=$2 forgotten=$3 pod view
+  shift 3
+  # Run in command substitution. Do not accept a partial stream.
+  set -o pipefail
+  for pod in "$@"; do
+    view=$(read_view "$pod" complete) || return 1
+    printf '@ %s\n%s\n' "$pod" "$view"
+  done | LC_ALL=C awk -v leaving="$leaving" -v originals="$originals" \
+      -v survivors="$*" -v forgotten="$forgotten" '
+    BEGIN {
+      n=split(leaving, names, ",")
+      for (i=1;i<=n;i++) departing[names[i]]=1
+      n=split(survivors, names)
+      for (i=1;i<=n;i++) live[names[i]]=1
+      n=split(originals, pairs)
+      for (i=1;i<=n;i++) {
+        split(pairs[i], kv, "=")
+        sub(/^isolated:/, "", kv[2])
+        owner[kv[2]]=kv[1]
+      }
+      n=split(forgotten, names)
+      for (i=1;i<=n;i++) gone[names[i]]=1
+    }
+    $1=="@" {via=$2; next}
+    {
+      if ($8 || ($1 in gone)) exit 1
+      if ($7 && ($2!=via || !$6)) exit 1
+      total[via]+=$5
+      seen[$1]=1
+      slots[$1]+=$5
+      if ($2=="-") next
+      if (!($2 in live) && !($2 in departing)) exit 1
+      if (($1 in owner) && owner[$1]!=$2) exit 1
+      owner[$1]=$2
+    }
+    END {
+      for (host in live) if (total[host]!=16384) exit 1
+      for (id in seen) {
+        if (!(id in owner)) exit 1
+        if (owner[id] in departing) {
+          if (slots[id]) exit 1
+          print id
+        }
+      }
+    }'
 }
 
 # Sweep the union of matching ids from ALL survivors, then prove their
@@ -272,31 +379,41 @@ purge_nodes() {
 
   if [[ "$mode" != unreachable ]]; then
     for pod in "${targets[@]}"; do
-      id=$(resettable_id "$pod") || {
+      id=$(resettable_id "$pod" "$mode") || {
         classify remove-reset yes "cannot prove that $pod is slotless"
         return 1
       }
       removed="$removed $pod=$id"
-      ids="$ids $id"
+      if [[ "$id" != isolated:* ]]; then ids="$ids $id"; fi
     done
   fi
 
-  for pod in "${remaining[@]}"; do
-    topology=$(read_view "$pod") || { classify remove-roster yes "cannot read $pod"; return 1; }
-    matches=$(awk -v leave=",$leaving," -v missing=",$leftover," '
-      index(missing, "," $2 ",") {exit 1}
-      index(leave, "," $2 ",") {if ($5 || $8) exit 1; print $1}
-    ' <<< "$topology") || {
-      classify remove-roster yes "unresolved sibling or departing slot owner visible on $pod"
+  if [[ "$mode" == shard ]]; then
+    matches=$(shard_residue "$leaving" "$removed" "" "${remaining[@]}") || {
+      classify remove-roster yes "cannot prove ownership, zero slots and closed migrations on all survivors"
       return 1
     }
     ids="$ids $matches"
-  done
+  else
+    for pod in "${remaining[@]}"; do
+      topology=$(read_view "$pod") || { classify remove-roster yes "cannot read $pod"; return 1; }
+      matches=$(awk -v leave=",$leaving," '
+        index(leave, "," $2 ",") {if ($5 || $8) exit 1; print $1}
+      ' <<< "$topology") || {
+        classify remove-roster yes "departing slot owner visible on $pod"
+        return 1
+      }
+      ids="$ids $matches"
+    done
+  fi
   ids=$(printf '%s\n' "$ids" | tr ' ' '\n' | LC_ALL=C sort -u)
   for original in $removed; do
     pod=${original%=*}
-    if ! id=$(resettable_id "$pod") || [[ "$id" != "${original#*=}" ]] ||
-       ! command_ok "$pod" CLUSTER RESET HARD; then
+    if ! id=$(resettable_id "$pod" "$mode") || [[ "$id" != "${original#*=}" ]]; then
+      classify remove-reset yes "identity or slot state changed on $pod"
+      return 1
+    fi
+    if [[ "$id" != isolated:* ]] && ! command_ok "$pod" CLUSTER RESET HARD; then
       classify remove-reset yes "cannot safely reset $pod"
       return 1
     fi
@@ -312,16 +429,24 @@ purge_nodes() {
     done
   done
 
-  for pod in "${remaining[@]}"; do
-    topology=$(read_view "$pod") || { classify remove-confirm yes "cannot verify $pod"; return 1; }
-    if ! awk -v names=",$leaving,$leftover," -v ids="${ids//$'\n'/ }" '
-      BEGIN {n=split(ids, a); for (i=1;i<=n;i++) old[a[i]]=1}
-      index(names, "," $2 ",") || ($1 in old) {exit 1}
-    ' <<< "$topology"; then
-      classify remove-confirm yes "departing node still present on $pod"
+  if [[ "$mode" == shard ]]; then
+    if ! matches=$(shard_residue "$leaving" "" "${ids//$'\n'/ }" "${remaining[@]}") ||
+       [ -n "$matches" ]; then
+      classify remove-confirm yes "cannot confirm absence of departing shard on all survivors"
       return 1
     fi
-  done
+  else
+    for pod in "${remaining[@]}"; do
+      topology=$(read_view "$pod") || { classify remove-confirm yes "cannot verify $pod"; return 1; }
+      if ! awk -v names=",$leaving," -v ids="${ids//$'\n'/ }" '
+        BEGIN {n=split(ids, a); for (i=1;i<=n;i++) old[a[i]]=1}
+        index(names, "," $2 ",") || ($1 in old) {exit 1}
+      ' <<< "$topology"; then
+        classify remove-confirm yes "departing node still present on $pod"
+        return 1
+      fi
+    done
+  fi
   for pod in ${leftover//,/ }; do
     if host_resolves "$pod"; then
       classify remove-confirm yes "$pod is resolvable again, retrying the sweep"

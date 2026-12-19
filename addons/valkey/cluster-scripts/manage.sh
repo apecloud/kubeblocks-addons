@@ -155,6 +155,7 @@ first_incomplete_shard() {
 # own CLUSTER NODES can omit the importing/migrating markers on its peers.
 repair_open_slots() {
   local via=$1 result rc=0
+  set +x
   result=$(cluster_cli check "$via:$SERVICE_PORT" 2>&1) || rc=$?
   case "$result" in
     *"slots are open"*|*"in migrating state"*|*"in importing state"*)
@@ -224,6 +225,7 @@ drive_shard_completion() {
   local via=$1 topology master first id name own pod list=$CURRENT_SHARD_POD_FQDN_LIST
   repair_open_slots "$via" || return 1
   topology=$(read_view "$via") || { classify join-view yes "cannot read $via"; return 1; }
+  check_replica_shards "$topology" || return 1
   if ! awk -v pods=",$list," 'index(pods, "," $2 ",") && $3=="master" {found=1}
      END {exit !found}' <<< "$topology"; then
     first=$(ordinal_zero "$list") || return 1
@@ -252,6 +254,9 @@ drive_shard_completion() {
 verify_or_join() {
   local via=$1 roster=$2 topology holder
   topology=$(read_view "$via") || { classify join-view yes "cannot read $via"; return 1; }
+  # An earlier shard whose replica migrated will never release the queue.
+  # Report the actual conflict even when this shard is already complete.
+  check_replica_shards "$topology" || return 1
   if shard_complete_in_view "$topology" "$CURRENT_SHARD_POD_FQDN_LIST"; then return 0; fi
   holder=$(first_incomplete_shard "$topology" "$roster")
   if [ "$holder" != "$CURRENT_SHARD_COMPONENT_SHORT_NAME" ]; then
@@ -285,13 +290,19 @@ shard_remove() {
   roster=$(load_roster) || return 1
   via=$(find_vantage "$roster" "$CURRENT_SHARD_COMPONENT_SHORT_NAME") || return 1
   topology=$(read_view "$via") || { classify remove-view yes "cannot read $via"; return 1; }
-  if awk -v pods=",$list," 'index(pods, "," $2 ",") && $3=="master" {seen=1}
+  check_replica_shards "$topology" || return 1
+  # A drained master may already have reset and changed ID. Neither
+  # --cluster check nor a live master lookup can contact that old ID.
+  # Only a slot owner needs draining. The purge validates all views even
+  # if this observer has already forgotten the entire shard.
+  if awk -v pods=",$list," 'index(pods, "," $2 ",") && $3=="master" && $5 {seen=1}
     END {exit !seen}' <<< "$topology"; then
     repair_open_slots "$via" || return 1
     if ! topology=$(read_view "$via") || ! owner=$(shard_master "$topology" "$list" empty); then
       classify remove-view yes 'cannot identify the departing master'
       return 1
     fi
+    check_replica_shards "$topology" || return 1
     read -r id _ own <<< "$owner"
     if (( own > 0 )); then
       # Leave the default rebalance threshold intact. Explicit zero
