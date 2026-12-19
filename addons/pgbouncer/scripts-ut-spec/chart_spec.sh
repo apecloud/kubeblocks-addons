@@ -66,6 +66,21 @@ Describe "Standalone PgBouncer chart"
     '
   }
 
+  configuration_contract() {
+    helm template addon .. | RUBYOPT=-W0 ruby -ryaml -e '
+      docs = YAML.load_stream(ARGF.read).compact
+      maps = docs.select { |doc| doc["kind"] == "ConfigMap" }
+      abort "conflicts with a retained PostgreSQL ConfigMap" if maps.any? { |m| m.dig("metadata", "name").start_with?("pgbouncer-configuration-") }
+      expected = "pgbouncer-pooler-configuration-1.2.0-alpha.1"
+      template = maps.find { |m| m.dig("metadata", "name") == expected }
+      abort "missing #{expected} with pgbouncer.ini" unless template && template.dig("data", "pgbouncer.ini")
+      definition = docs.find { |doc| doc["kind"] == "ComponentDefinition" }
+      config = definition.dig("spec", "configs").find { |c| c["name"] == "pgbouncer-configuration" }
+      abort "wrong configuration template reference" unless config && config["template"] == expected
+      puts "ok"
+    '
+  }
+
   It "routes read/write and read-only instances to their respective services"
     When call backend_contract
     The status should be success
@@ -80,6 +95,12 @@ Describe "Standalone PgBouncer chart"
 
   It "resolves backend credentials independently from local management credentials"
     When call definition_contract
+    The status should be success
+    The output should eq "ok"
+  End
+
+  It "references a standalone configuration without colliding with retained PostgreSQL ConfigMaps"
+    When call configuration_contract
     The status should be success
     The output should eq "ok"
   End

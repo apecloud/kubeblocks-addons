@@ -75,7 +75,7 @@ pgbouncer-pooler-{{ .Chart.Version }}
 pgbouncer-pooler
 {{- end -}}
 {{- define "pgbouncer.configurationTemplate" -}}
-pgbouncer-configuration-{{ .Chart.Version }}
+pgbouncer-pooler-configuration-{{ .Chart.Version }}
 {{- end -}}
 {{- define "pgbouncer.parametersDefinition" -}}
 pgbouncer-pd-{{ .Chart.Version }}
