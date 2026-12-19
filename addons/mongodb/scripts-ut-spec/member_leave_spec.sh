@@ -4,23 +4,12 @@ Describe "MongoDB member leave"
   # shellcheck disable=SC2329
   setup() {
     fixture=$(mktemp -d "$SHELLSPEC_TMPBASE/member-leave.XXXXXX")
-    export SCRIPTS_BASE_PATH="$fixture" SYNCERCTL="$fixture/syncerctl"
+    export SYNCERCTL="$fixture/syncerctl"
     export PATH="$fixture:$PATH" KB_LEAVE_MEMBER_POD_NAME=mongodb-2
     export PROBES="$fixture/probes" LEAVES="$fixture/leaves"
     : > "$PROBES"
     : > "$LEAVES"
     export ROLE='' ROLE_RC=0 LEAVE_RC=0 TIMEOUT_AT=''
-    export MONGOSH_RC=0 CLIENT_RC=0 CLIENT_OUTPUT='__KB_MONGODB_RESULT__true'
-    export TLS_ENABLED=false
-    unset SERVICE_PORT KB_SERVICE_PORT MONGODB_SERVICE_VERSION
-
-    # Both ConfigMaps embed the client helpers in mongodb-common.sh.
-    export SCRIPT_DIR="$PWD/../scripts"
-    cat > "$fixture/mongodb-common.sh" <<'MOCK'
-echo common >> "$PROBES"
-. "$SCRIPT_DIR/mongodb-client.sh"
-. "$SCRIPT_DIR/mongodb-common.sh"
-MOCK
 
     cat > "$fixture/timeout" <<'MOCK'
 #!/bin/bash
@@ -45,21 +34,7 @@ case "$1" in
 esac
 MOCK
 
-    cat > "$fixture/mongosh" <<'MOCK'
-#!/bin/bash
-if [[ "$1" == --version ]]; then
-  echo "${0##*/} --version" >> "$PROBES"
-  exit "$MONGOSH_RC"
-fi
-# Preserve argument boundaries so a single string of TLS flags cannot pass.
-IFS='|'
-printf '%s\n' "${*:1:$#-1}" > "$SCRIPTS_BASE_PATH/args"
-printf '%s\n' "${!#}" > "$SCRIPTS_BASE_PATH/query"
-printf '%b' "$CLIENT_OUTPUT"
-exit "$CLIENT_RC"
-MOCK
-    ln -s mongosh "$fixture/mongo"
-    chmod +x "$fixture/timeout" "$SYNCERCTL" "$fixture/mongosh"
+    chmod +x "$fixture/timeout" "$SYNCERCTL"
   }
   BeforeEach setup
 
@@ -78,7 +53,7 @@ MOCK
         export KB_LEAVE_MEMBER_POD_NAME=''
       fi
       When run bash ../scripts/mongodb-member-leave.sh
-      The status should be failure
+      The status should equal 1
       The stderr should include "KB_LEAVE_MEMBER_POD_NAME is required"
       The contents of file "$PROBES" should equal ''
       The contents of file "$LEAVES" should equal ''
@@ -87,7 +62,7 @@ MOCK
 
   Context "non-primary roles"
     Parameters:value secondary recovering startup startup2 rollback removed arbiter
-    It "allows $1 without loading common or probing MongoDB"
+    It "allows $1 to leave with the requested instance"
       export ROLE="$1"
       When run bash ../scripts/mongodb-member-leave.sh
       The status should be success
@@ -97,11 +72,11 @@ MOCK
   End
 
   Context "unsafe roles"
-    Parameters:value primary unknown down unexpected $'secondary\nprimary'
-    It "rejects role '$1' without a fallback"
+    Parameters:value '' primary unknown down unexpected $'secondary\nprimary'
+    It "rejects role '$1'"
       export ROLE="$1"
       When run bash ../scripts/mongodb-member-leave.sh
-      The status should be failure
+      The status should equal 1
       The stderr should include "role '$1'"
       The contents of file "$PROBES" should equal $'5s syncerctl\ngetrole'
       The contents of file "$LEAVES" should equal ''
@@ -120,7 +95,7 @@ MOCK
     End
   End
 
-  It "rejects a getrole timeout without a fallback"
+  It "rejects a getrole timeout"
     export TIMEOUT_AT=5s
     When run bash ../scripts/mongodb-member-leave.sh
     The status should equal 124
@@ -134,80 +109,5 @@ MOCK
     When run bash ../scripts/mongodb-member-leave.sh
     The status should equal 23
     The contents of file "$LEAVES" should equal 'leave --instance mongodb-2'
-  End
-
-  Context "when getrole succeeds with an empty role"
-    It "allows replay on one non-primary result from the local server"
-      When run bash ../scripts/mongodb-member-leave.sh
-      The status should be success
-      The contents of file "$PROBES" should equal $'5s syncerctl\ngetrole\ncommon\nmongosh --version\n15s mongosh'
-      The contents of file "$fixture/args" should equal '--host|127.0.0.1|--port|27017|--quiet|--eval'
-      The contents of file "$fixture/query" should include 'db.adminCommand({ isMaster: 1 })'
-      The contents of file "$fixture/query" should include 'r.ok === 1 && r.ismaster === false'
-      The contents of file "$LEAVES" should equal 'leave --instance mongodb-2'
-    End
-
-    It "uses mongo SSL flags on 4.0 and falls back to KB_SERVICE_PORT"
-      export MONGOSH_RC=1 TLS_ENABLED=true MONGODB_SERVICE_VERSION=4.0.28 KB_SERVICE_PORT=27018
-      When run bash ../scripts/mongodb-member-leave.sh
-      The status should be success
-      The contents of file "$PROBES" should equal $'5s syncerctl\ngetrole\ncommon\nmongosh --version\n15s mongo'
-      The contents of file "$fixture/args" should equal '--host|127.0.0.1|--port|27018|--ssl|--sslAllowInvalidCertificates|--sslAllowInvalidHostnames|--quiet|--eval'
-      The contents of file "$LEAVES" should equal 'leave --instance mongodb-2'
-    End
-
-    It "uses mongosh TLS flags on 6.0, prefers SERVICE_PORT and tolerates diagnostics"
-      export TLS_ENABLED=true MONGODB_SERVICE_VERSION=6.0 SERVICE_PORT=27019 KB_SERVICE_PORT=27018
-      export CLIENT_OUTPUT='warning\n__KB_MONGODB_RESULT__true\nmore diagnostics'
-      When run bash ../scripts/mongodb-member-leave.sh
-      The status should be success
-      The stderr should include "warning"
-      The contents of file "$PROBES" should include '15s mongosh'
-      The contents of file "$fixture/args" should equal '--host|127.0.0.1|--port|27019|--tls|--tlsAllowInvalidCertificates|--tlsAllowInvalidHostnames|--quiet|--eval'
-      The contents of file "$LEAVES" should equal 'leave --instance mongodb-2'
-    End
-
-    It "rejects a port containing extra client arguments"
-      export SERVICE_PORT='27017 --host remote'
-      When run bash ../scripts/mongodb-member-leave.sh
-      The status should be failure
-      The stderr should include "invalid MongoDB port"
-      The contents of file "$LEAVES" should equal ''
-    End
-
-    Context "invalid probe result"
-      Parameters
-        false      '__KB_MONGODB_RESULT__false'
-        string     '__KB_MONGODB_RESULT__"true"'
-        null       '__KB_MONGODB_RESULT__null'
-        empty      ''
-        missing    '__KB_MONGODB_RESULT__'
-        malformed  '__KB_MONGODB_RESULT__true!'
-        duplicate  '__KB_MONGODB_RESULT__true\n__KB_MONGODB_RESULT__true'
-        multiple   '__KB_MONGODB_RESULT__true true'
-      End
-      It "blocks leave on $1 isMaster output"
-        export CLIENT_OUTPUT="$2"
-        When run bash ../scripts/mongodb-member-leave.sh
-        The status should be failure
-        The stderr should include "isMaster"
-        The contents of file "$LEAVES" should equal ''
-      End
-    End
-
-    Context "failed isMaster query"
-      Parameters
-        19  19 ''
-        124 0  15s
-      End
-      It "blocks leave on exit code $1 even if the client would return true"
-        export CLIENT_RC="$2" TIMEOUT_AT="$3"
-        When run bash ../scripts/mongodb-member-leave.sh
-        The status should equal "$1"
-        The stderr should include "isMaster failed with exit code $1"
-        The contents of file "$PROBES" should include '15s mongosh'
-        The contents of file "$LEAVES" should equal ''
-      End
-    End
   End
 End
