@@ -96,3 +96,13 @@ pgbouncer-scripts-{{ .Chart.Version }}
 {{- define "pgbouncer.componentImageByVersion" -}}
 {{- printf "%s/%s:%s" (.root.Values.image.registry | default "docker.io") .root.Values.image.repository .tag -}}
 {{- end -}}
+{{- define "pgbouncer.defaultImage" -}}
+{{- $tag := "" -}}
+{{- range .Values.versions -}}
+{{- if .isDefault -}}
+{{- if $tag -}}{{ fail "versions must contain exactly one default version" }}{{- end -}}
+{{- $tag = required "default version must specify an image tag" .tag -}}
+{{- end -}}
+{{- end -}}
+{{- include "pgbouncer.componentImageByVersion" (dict "root" . "tag" (required "versions must contain exactly one default version" $tag)) -}}
+{{- end -}}

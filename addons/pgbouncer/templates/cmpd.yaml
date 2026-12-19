@@ -37,6 +37,7 @@ spec:
       externalManaged: true
       reconfigure:
         exec:
+          image: {{ include "pgbouncer.defaultImage" . | quote }}
           container: pgbouncer
           targetPodSelector: All
           command:
