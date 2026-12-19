@@ -14,6 +14,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 shell, case = sys.argv[1:]
@@ -84,7 +85,8 @@ save ""
         (0, 4095), (4096, 8191), (12288, 16383), (8192, 12287)]
     if case.startswith("R3-") or case.startswith("R4-"):
         # Keep just three slots on X to make repeated fault injection cheap.
-        ranges = [(0, 5459), (5460, 10920), (10921, 11000, 11004, 16383), (11001, 11003)]
+        # Only T has a deficit, so the normal reshard after STABLE goes to T.
+        ranges = [(0, 5457), (5458, 10918), (10919, 11000, 11004, 16383), (11001, 11003)]
     for i, bounds in enumerate(ranges):
         assert cluster(i, "ADDSLOTSRANGE", *bounds) == "OK"
     for i in members[1:]:
@@ -120,7 +122,7 @@ exec "{cli}" "${{args[@]}}"
     wrapper.chmod(0o700)
     env["PATH"] = str(root) + os.pathsep + env["PATH"]
 
-def action(name="shard_remove", timeout=30, budget=20, cut=None):
+def action(name="shard_remove", timeout=30, budget=20, cut=None, inject=None):
     # Valkey omits administrative commands from MONITOR. Follow its
     # real, local notice log from the end of fixture setup instead.
     if cut:
@@ -130,6 +132,14 @@ def action(name="shard_remove", timeout=30, budget=20, cut=None):
     script = "source ../cluster-scripts/roster.sh; source ../cluster-scripts/manage.sh; host_resolves() { [[ $1 == [a-d]-[01].headless.test ]]; }; " + name
     proc = sp.Popen([shell, "-c", script], start_new_session=True, text=True,
                     stdout=sp.PIPE, stderr=sp.STDOUT, env=dict(env, VALKEY_CLUSTER_SOFT_DEADLINE=str(budget)))
+    if inject:
+        try:
+            inject(proc)
+        except BaseException:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise
     if cut:
         try:
             until = time.monotonic() + timeout
@@ -194,6 +204,9 @@ def reject(phase):
     rc, out = action()
     assert rc and "phase="+phase+" " in out, out
     assert writes() == before, out
+    if phase == "open-split":
+        assert "retry_safe=no" in out and key not in out, out
+        assert f"k={k} O={ids[x]} X={ids[x]} T={ids[t]}" in out, out
 
 # The hash tag 8477 selects the CT slot, 11001.
 key = "{8477}data"
@@ -203,7 +216,82 @@ def asking(i, cmd):
     assert reply[0] == "OK", reply
     return reply[1]
 
+def concurrent_drain():
+    # Use a surviving node and follow real ASK/MOVED redirects. Each write
+    # gets a new name so a later successful write cannot mask a lost one.
+    neighbor = "{3685}next"
+    assert int(cluster(x, "KEYSLOT", neighbor)) == k+1
+    expected = {}
+    def write_pair():
+        for prefix in (key, neighbor):
+            name = prefix + str(len(expected))
+            value = "v" + str(len(expected))
+            assert call(1, "-c", "SET", name, value) == "OK"
+            expected[name] = value
+
+    write_pair()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(retry)
+        while not task.done():
+            write_pair()
+            time.sleep(.02)
+        task.result()
+    assert len(expected) > 2
+    assert pipeline(t, "".join(f"GET {n}\n" for n in expected)) == list(expected.values())
+    assert sum(int(call(i, "DBSIZE")) for i in range(3)) == len(expected)
+
+def closing_race():
+    assert call(x, "SET", key, "original") == "OK"
+    if case == "R3-expire":
+        assert call(x, "SET", key+"2", "short") == "OK"
+    pair()
+    # Obtain a real ASK before X stops redirecting. Hold the client's
+    # follow-up until the action has read both counts and issued STABLE.
+    delayed = f"SET {key}3 redirected"
+    assert call(x, *delayed.split()).startswith(f"ASK {k} ")
+    before = writes()
+    assert call(x, "CLIENT", "PAUSE", 4000, "WRITE") == "OK"
+
+    def inject(proc):
+        wait(lambda: "blocked_clients:1" in call(x, "INFO", "clients"))
+        os.killpg(proc.pid, signal.SIGSTOP)
+        try:
+            if case == "R3-ask-before":
+                assert asking(t, delayed) == "OK"
+            assert call(x, "CLIENT", "UNPAUSE") == "OK"
+            wait(lambda: f"[{k}->-{ids[t]}]" not in myself(x))
+            if case == "R3-ask-after":
+                assert asking(t, delayed) == "OK"
+            if case == "R3-expire":
+                assert cluster(x, "COUNTKEYSINSLOT", k) == "2"
+                assert call(x, "PEXPIRE", key+"2", 1) == "1"
+                wait(lambda: cluster(x, "COUNTKEYSINSLOT", k) == "1")
+        finally:
+            os.killpg(proc.pid, signal.SIGCONT)
+
+    rc, out = action(budget=0, inject=inject)
+    assert call(x, "GET", key) == "original"
+    if case == "R3-expire":
+        assert rc and "phase=progress " in out and "nx=2" not in out, out
+        retry()
+        absence()
+        assert call(t, "-c", "GET", key) == "original"
+        assert sum(int(call(i, "DBSIZE")) for i in range(3)) == 1
+    else:
+        assert rc and "phase=open-split retry_safe=no" in out and "nx=1 nt=1" in out, out
+        assert writes()[t] == before[t]
+        assert asking(t, "GET "+key+"3") == "redirected"
+        reject("open-split")
+
 def interrupted():
+    if case in ("R3-ask-before", "R3-ask-after", "R3-expire"):
+        closing_race()
+        return
+    if case == "R3-empty":
+        pair()
+        concurrent_drain()
+        absence()
+        return
     if case == "R3-stable":
         # Advance the replica's view to T first. Both subsequent commands
         # remain unacknowledged, so the primary has no marker to clear.
@@ -244,6 +332,10 @@ def interrupted():
         pair()
         if case == "R3-split":
             assert asking(t, f"SET {key}2 next") == "OK"
+            reject("open-split")
+            assert call(x, "GET", key) == "value"
+            assert asking(t, "GET "+key+"2") == "next"
+            return
         else:
             event = {"R3-before": (t, b"Importing slot 11001"),
                      "R3-after": (t+4, b"Assigning slot 11001"),
@@ -253,25 +345,25 @@ def interrupted():
             assert cluster(x, "COUNTKEYSINSLOT", k) == ("1" if case == "R3-before" else "0")
     retry()
     absence()
-    if case in ("R3-before", "R3-after", "R3-node", "R3-split"):
+    if case in ("R3-before", "R3-after", "R3-node"):
         assert call(t, "-c", "GET", key) == "value"
-        if case == "R3-split":
-            assert call(t, "-c", "GET", key+"2") == "next"
 
 def refusal():
     if case == "R4-busy":
         assert call(x, "SET", key, "original") == "OK"
         pair()
         assert asking(t, f"SET {key} other") == "OK"
-        reject("open-busykey")
+        reject("open-split")
         assert call(x, "GET", key) == "original"
         assert asking(t, "GET "+key) == "other"
-        # An unbalanced split may select T and discard X's remaining key.
+        # An unequal split must also stop before any topology write.
         assert asking(t, f"DEL {key}") == "1"
         assert asking(t, f"SET {key}2 other") == "OK"
         assert asking(t, f"SET {key}3 third") == "OK"
-        reject("open-unknown")
+        reject("open-split")
         assert call(x, "GET", key) == "original"
+        assert asking(t, "GET "+key+"2") == "other"
+        assert asking(t, "GET "+key+"3") == "third"
     elif case == "R4-third":
         pair()
         setslot(1, "IMPORTING", ids[x])
@@ -341,7 +433,7 @@ def run(root):
         # Recreate the one-sided warning with no importing on T.
         setslot(t, "STABLE")
         assert all("[" not in cluster(i, "NODES") for i in range(7))
-        retry()
+        concurrent_drain()
     elif case == "R2":
         attempts = retry(timeout=9, budget=6)
         assert any("phase=progress " in msg for _, msg in attempts), attempts
@@ -395,6 +487,10 @@ PY
       R3-stable
       R3-purge
       R3-split
+      R3-empty
+      R3-ask-before
+      R3-ask-after
+      R3-expire
       R3prime-R7
       R4-busy
       R4-third

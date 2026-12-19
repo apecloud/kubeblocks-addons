@@ -35,6 +35,10 @@ Describe "Valkey Cluster formation and shard membership"
   # Stateful CLI double. Persist successful writes even when a command is
   # interrupted, so a second invocation has to re-read the current topology.
   host_resolves() { [ "$1" != "${dns_missing:-}" ]; }
+  mark_pair() {
+    echo '[17->-b]' > "$sandbox/a-0.h.mark"
+    echo '[17-<-a]' > "$sandbox/b-0.h.mark"
+  }
   command_on() {
     local host=$1
     shift
@@ -59,34 +63,53 @@ Describe "Valkey Cluster formation and shard membership"
           echo "fresh $host:6379@16379 myself,master - 0 0 0 connected"
           return
         fi
-        local marker=""
-        if [ -f "$sandbox/open" ]; then
-          case "$host" in
-            a-0.h) marker="[17->-b]" ;;
-            b-0.h) marker="[17-<-a]" ;;
-          esac
-        fi
+        local marker="" assigned=""
         if [ -f "$sandbox/$host.mark" ]; then marker=$(cat "$sandbox/$host.mark"); fi
-        awk -v me="$host" -v marker="$marker" -v failed="${failed:-}" '
+        if [ -f "$sandbox/assigned" ]; then assigned=1; fi
+        awk -v me="$host" -v marker="$marker" -v failed="${failed:-}" -v assigned="$assigned" \
+            -v link="${disconnected:-}" -v skew="${skew:-}" '
           {
             flags=($2==me ? "myself," : "") ($4=="-" ? "master" : "slave")
             if ($1==failed) flags=flags ",fail?"
-            printf "%s 10.0.0.%s:6379@16379,%s %s %s 0 0 9 connected", $1, NR, $2, flags, $4
-            if ($3>0) printf " %d-%d", start, start+$3-1
+            state=($1==link && $2!=me ? "disconnected" : "connected")
+            printf "%s 10.0.0.%s:6379@16379,%s %s %s 0 0 9 %s", $1, NR, $2, flags, $4, state
+            # Every local view covers all slots, but B and C disagree about 8192.
+            end=start+$3-1
+            if (skew && ((me=="b-0.h" && skew=="gap") || (me=="c-0.h" && skew=="overlap"))) {
+              if ($1=="b") end--
+              if ($1=="c") start++
+            }
+            if ($3>0) {
+              if (assigned && $1=="a") printf " 0-16 18-%d",end
+              else printf " %d-%d",start,end
+              if (assigned && $1=="b") printf " 17"
+            }
             if ($2==me && marker!="") printf " %s", marker
-            start+=$3
+            start=end+1
             print ""
           }' "$db" ;;
       "CLUSTER COUNTKEYSINSLOT "*)
         [ "$host" != "${unreadable_count:-}" ] || return 1
-        if [ -f "$sandbox/$host.keys" ]; then cat "$sandbox/$host.keys"; else echo 0; fi ;;
+        if [ -s "$sandbox/$host.keys" ]; then
+          head -1 "$sandbox/$host.keys"
+          if [ "$(wc -l < "$sandbox/$host.keys")" -gt 1 ]; then
+            tail -n +2 "$sandbox/$host.keys" > "$sandbox/next"
+            mv "$sandbox/next" "$sandbox/$host.keys"
+          fi
+        else echo 0; fi ;;
       "CLUSTER SETSLOT "*)
         echo "$host $*" >> "$changes"
         [ "$host" != "${reject:-}" ] || return 1
         case "$4" in
           IMPORTING) echo "[$3-<-$5]" > "$sandbox/$host.mark" ;;
           MIGRATING) echo "[$3->-$5]" > "$sandbox/$host.mark" ;;
-          STABLE) rm -f "$sandbox"/*.mark ;;
+          STABLE|NODE)
+            if [ "$4" = NODE ] && [ "$host" = b-0.h ]; then touch "$sandbox/assigned"; fi
+            [ -n "${stale:-}" ] || rm -f "$sandbox/${host%-*}"-*.mark
+            if [ "$4" = NODE ] && [ "$host" = a-0.h ] && [ -n "${source_reply:-}" ]; then
+              echo "$source_reply"
+              return
+            fi ;;
         esac
         echo OK ;;
       "CLUSTER RESET HARD")
@@ -108,12 +131,6 @@ Describe "Valkey Cluster formation and shard membership"
   cluster_cli() {
     local host parent from to count
     case "$1" in
-      fix)
-        echo "fix" >> "$changes"
-        if [ -n "${fix_fails:-}" ]; then echo "[ERR] failed to move" >&2; return 1; fi
-        if [ -n "${busy:-}" ]; then echo "*** Target key exists" >&2; return 1; fi
-        [ -n "${stale:-}" ] || rm -f "$sandbox/open" "$sandbox"/*.mark
-        [ -z "${exit_error:-}" ] || return 1 ;;
       create)
         echo "$*" >> "$changes"
         printf 'a a-0.h 5461 -\nb b-0.h 5462 -\nc c-0.h 5461 -\n' > "$db" ;;
@@ -146,7 +163,7 @@ Describe "Valkey Cluster formation and shard membership"
           $1==f {$3-=n}
           $1==t {$3+=n}
           {print}' "$db" > "$db.tmp" && mv "$db.tmp" "$db"
-        if [ -n "${interrupt:-}" ]; then touch "$sandbox/open"; return 1; fi ;;
+        if [ -n "${interrupt:-}" ]; then mark_pair; echo 1 > "$sandbox/a-0.h.keys"; return 1; fi ;;
       *) echo "unexpected cluster command: $*" >&2; return 1 ;;
     esac
     echo OK
@@ -406,7 +423,8 @@ create"
     The stderr should include "retry_safe=yes"
     The contents of file "$changes" should include "add d-0.h -
 move b d-0 128
-fix
+a-0.h CLUSTER SETSLOT 17 STABLE
+b-0.h CLUSTER SETSLOT 17 STABLE
 move a d-0 128"
     The contents of file "$changes" should include "move b d-0 83
 add d-1.h d-0"
@@ -415,26 +433,24 @@ add d-1.h d-0"
 
   It "repairs open slots before add-node and defers on failure"
     add_shard d
-    touch "$sandbox/open"
-    fix_fails=1
+    mark_pair
+    reject=b-0.h
     When call post_provision
     The status should be failure
     The stderr should include "phase=open-fix retry_safe=yes"
-    The stderr should include "[ERR] failed to move"
-    The contents of file "$changes" should eq "fix"
+    The contents of file "$changes" should eq "b-0.h CLUSTER SETSLOT 17 NODE b"
   End
 
   It "repairs open slots on removal before checking the drain"
     add_shard d
     post_provision
     : > "$changes"
-    touch "$sandbox/open"
-    fix_fails=1
+    mark_pair
+    reject=b-0.h
     When call shard_remove
     The status should be failure
     The stderr should include "phase=open-fix retry_safe=yes"
-    The stderr should include "[ERR] failed to move"
-    The contents of file "$changes" should eq "fix"
+    The contents of file "$changes" should eq "b-0.h CLUSTER SETSLOT 17 NODE b"
   End
 
   It "requires a readable remaining node table before any reset or forget"
@@ -549,14 +565,135 @@ move d-0 c 128"
     }
     Before "recovery_env"
 
-    It "promotes a replica-only marker on primaries in order and trusts the final view over CLI status"
-      exit_error=1
-      When call post_provision
+    repair() { repair_open_slots a-0.h "$(load_roster)"; }
+
+    It "handles the sole marker on a disconnected replica and finalizes T before X and peers"
+      disconnected="ar"
+      echo 2 > "$sandbox/b-0.h.keys"
+      When call repair
       The status should be success
-      The contents of file "$changes" should include "b-0.h CLUSTER SETSLOT 17 IMPORTING a
-a-0.h CLUSTER SETSLOT 17 MIGRATING b
-fix
-add d-0.h -"
+      The contents of file "$changes" should eq "a-0.h CLUSTER SETSLOT 17 MIGRATING b
+b-0.h CLUSTER SETSLOT 17 IMPORTING a
+b-0.h CLUSTER SETSLOT 17 NODE b
+a-0.h CLUSTER SETSLOT 17 NODE b
+c-0.h CLUSTER SETSLOT 17 NODE b"
+    End
+
+    It "reads an unflagged disconnected replica before touching a primary"
+      disconnected="ar"
+      broken_view=a-1.h
+      mark_pair
+      When call repair
+      The status should be failure
+      The stderr should include "phase=open-read retry_safe=yes detail=a-1.h"
+      The contents of file "$changes" should eq ""
+    End
+
+    Context "coverage from the primaries themselves"
+      Parameters
+        gap
+        overlap
+      End
+      It "refuses coverage with $1 even when each complete view agrees on slot 17"
+        skew=$1
+        printf 'a a-0.h 4096 -\nb b-0.h 4097 -\nc c-0.h 8191 -\nar a-1.h 0 a\n' > "$db"
+        When call repair
+        The status should be failure
+        The stderr should include "phase=open-view retry_safe=yes"
+        The contents of file "$changes" should eq ""
+      End
+    End
+
+    It "never changes ownership if X acquired a key before MIGRATING"
+      printf '0\n1\n' > "$sandbox/a-0.h.keys"
+      When call repair
+      The status should be failure
+      The stderr should include "phase=open-confirm retry_safe=yes"
+      The contents of file "$changes" should eq "a-0.h CLUSTER SETSLOT 17 MIGRATING b
+b-0.h CLUSTER SETSLOT 17 IMPORTING a"
+    End
+
+    Context "final source acknowledgement"
+      Parameters
+        'NOREPLICAS not enough replicas'
+        'UNBLOCKED role changed'
+        masters
+        primaries
+      End
+      It "still checks convergence after $1 on X"
+        case "$1" in
+          masters|primaries) source_reply="ERR Please use SETSLOT only with $1." ;;
+          *) source_reply=$1 ;;
+        esac
+        mark_pair
+        When call repair
+        The status should be success
+        The contents of file "$changes" should eq "b-0.h CLUSTER SETSLOT 17 NODE b
+a-0.h CLUSTER SETSLOT 17 NODE b
+c-0.h CLUSTER SETSLOT 17 NODE b"
+      End
+    End
+
+    It "stops on any other error from X without echoing raw data"
+      mark_pair
+      source_reply='ERR private-item'
+      When call repair
+      The status should be failure
+      The stderr should include "phase=open-fix retry_safe=yes"
+      The stderr should not include "private-item"
+      The contents of file "$changes" should eq "b-0.h CLUSTER SETSLOT 17 NODE b
+a-0.h CLUSTER SETSLOT 17 NODE b"
+    End
+
+    It "closes only X when only its replica has a marker and X has keys"
+      echo 2 > "$sandbox/a-0.h.keys"
+      When call repair
+      The status should be success
+      The contents of file "$changes" should eq "a-0.h CLUSTER SETSLOT 17 STABLE"
+    End
+
+    Context "split keys"
+      Parameters
+        1
+        2
+        3
+      End
+      It "does not write with nx=2 and nt=$1"
+        echo 2 > "$sandbox/a-0.h.keys"
+        echo "$1" > "$sandbox/b-0.h.keys"
+        When call repair
+        The status should be failure
+        The stderr should include "phase=open-split retry_safe=no"
+        The stderr should include "k=17 O=a X=a T=b"
+        The stderr should include "nx=2 nt=$1"
+        The contents of file "$changes" should eq ""
+      End
+    End
+
+    Context "ASK racing with closure"
+      Parameters
+        before
+        after-X
+        after-T
+      End
+      It "stops at the first positive count on T ($1)"
+        mark_pair
+        echo 1 > "$sandbox/a-0.h.keys"
+        expected=""
+        case "$1" in
+          before) printf '0\n1\n' > "$sandbox/b-0.h.keys" ;;
+          after-X) printf '0\n0\n1\n' > "$sandbox/b-0.h.keys"
+                  expected="a-0.h CLUSTER SETSLOT 17 STABLE" ;;
+          after-T) printf '0\n0\n0\n1\n' > "$sandbox/b-0.h.keys"
+                  expected="a-0.h CLUSTER SETSLOT 17 STABLE
+b-0.h CLUSTER SETSLOT 17 STABLE" ;;
+        esac
+        When call repair
+        The status should be failure
+        The stderr should include "phase=open-split retry_safe=no"
+        The stderr should include "nx=1 nt=1"
+        The contents of file "$changes" should eq "$expected"
+      End
     End
 
     It "only sends STABLE on the importing side when T owns the slot"
@@ -585,7 +722,9 @@ add d-0.h -"
       The status should be failure
       The stderr should include "phase=open-confirm retry_safe=yes"
       The contents of file "$changes" should eq "b-0.h CLUSTER SETSLOT 17 IMPORTING a
-fix"
+b-0.h CLUSTER SETSLOT 17 NODE b
+a-0.h CLUSTER SETSLOT 17 NODE b
+c-0.h CLUSTER SETSLOT 17 NODE b"
     End
 
     It "classifies a rejected marker command without calling fix"
@@ -596,19 +735,17 @@ fix"
       The contents of file "$changes" should not include "fix"
     End
 
-    It "never retries a key collision reported by fix as a transient error"
-      busy=1
-      When call post_provision
-      The status should be failure
-      The stderr should include "phase=open-busykey retry_safe=no"
-      The contents of file "$changes" should not include "add"
+    It "contains no broad cluster repair or automatic confirmation input"
+      When call grep -En 'cluster_cli[[:space:]]+fix|--cluster[[:space:]]+fix|<<<[[:space:]]*yes' ../cluster-scripts/*.sh
+      The status should eq 1
+      The output should eq ""
     End
 
     Context "ambiguous evidence"
       Parameters
         unreadable open-read yes
         unknown open-unknown no
-        gap open-unknown no
+        gap open-view yes
         multiple open-unknown no
         pair open-unknown no
         malformed open-unknown no

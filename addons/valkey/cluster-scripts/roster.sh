@@ -120,13 +120,13 @@ command_on() {
     -h "$endpoint" -p "$SERVICE_PORT" "$@" 2>/dev/null
 }
 
-# Only fix/reshard callers capture the combined stream. It can contain
+# Only reshard callers capture the combined stream. It can contain
 # credentials and key names, so never print it directly or trace the caller.
 cluster_cli() {
   set +x
   [ -n "${VALKEY_DEFAULT_PASSWORD:-}" ] || return 1
   case "$1" in
-    fix|reshard) VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" valkey-cli --no-auth-warning --cluster "$@" 2>&1 ;;
+    reshard) VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" valkey-cli --no-auth-warning --cluster "$@" 2>&1 ;;
     *) VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" valkey-cli --no-auth-warning --cluster "$@" 2>/dev/null ;;
   esac
 }
@@ -225,7 +225,8 @@ read_view() {
       role=flag("master") ? "master" : (flag("slave") ? "slave" : "unknown")
       if (flag("master") && flag("slave")) exit 1
       if (role=="unknown" && !flag("handshake") && !flag("noaddr")) exit 1
-      healthy=($8=="connected" && !flag("fail") && !flag("fail?") && !flag("handshake") && !flag("noaddr"))
+      excluded=(flag("fail") || flag("fail?") || flag("handshake") || flag("noaddr"))
+      healthy=($8=="connected" && !excluded)
       slots=0
       open=0
       for (i=9; i<=NF; i++) {
@@ -244,7 +245,11 @@ read_view() {
       }
       if (slots>16384 || (slots && role!="master")) exit 1
       printf "%s %s %s %s %d %d %d %d", $1, host, role, $4, slots, healthy, me, open
-      if (complete=="snapshot") for (i=9;i<=NF;i++) printf " %s",$i
+      # A disconnected cluster bus does not rule out a readable local marker.
+      if (complete=="snapshot") {
+        printf " %d",excluded
+        for (i=9;i<=NF;i++) printf " %s",$i
+      }
       print ""
     }
     END { if (selves != 1) exit 1 }
@@ -255,13 +260,13 @@ read_view() {
 # CLUSTER NODES once per joined pod and retain the ranges from that same
 # snapshot for the later owner check. Never probe a queued, unjoined pod.
 read_markers() {
-  local via=$1 roster=$2 confirm=${3:-} view id host role parent slots healthy
+  local via=$1 roster=$2 confirm=${3:-} view id host role parent slots excluded
   local joined hosts="" seen="," snapshots="" row
   joined=$(read_view "$via" snapshot) || { classify open-read yes "$via"; return 1; }
   check_replica_shards "$joined" || return 1
   while read -r _ row; do hosts="$hosts,$row"; done <<< "$roster"
-  while read -r id host role parent slots healthy _; do
-    if [ "$healthy" != 1 ]; then
+  while read -r id host role parent slots _ _ _ excluded _; do
+    if [ "$excluded" = 1 ]; then
       if (( slots )); then classify open-view yes "unhealthy owner $id"; return 1; fi
       continue
     fi
@@ -288,14 +293,14 @@ read_markers() {
       next
     }
     NF {
-      if ($7 && ($1!=node || $2!=host[node] || $3!=role[node] || $4!=parent[node] || !$6))
+      if ($7 && ($1!=node || $2!=host[node] || $3!=role[node] || $4!=parent[node] || $9))
         mismatch=host[node]
-      if ($6 && $3=="master") primaryHost[node,$1]=$2
-      if (!$6 && $3=="master") {
+      if (!$9 && $3=="master") primaryHost[node,$1]=$2
+      if ($9 && $3=="master") {
         if ($5) unavailable=$1
         else unhealthy=$1
       }
-      for (i=9;i<=NF;i++) {
+      for (i=10;i<=NF;i++) {
         if (substr($i,1,1)=="[") {
           if (!$7) continue
           if ($i !~ /^\[[0-9]+-[<>]-[a-zA-Z0-9.-]+\]$/) {bad=1; continue}
@@ -316,13 +321,20 @@ read_markers() {
             for (j=first[ranges];j<=last[ranges];j++) if (occupied[j]++) overlap=1
             total+=last[ranges]-first[ranges]+1
           }
+          # The observer can see full coverage while two primaries each
+          # believe the other owns a slot. Check their own claims separately.
+          if ($7 && $3=="master") {
+            for (j=first[ranges];j<=last[ranges];j++) if (claimed[j]++) overlap=1
+            claims+=last[ranges]-first[ranges]+1
+          }
         }
       }
     }
     END {
       if (!observer || mismatch) fail("identity mismatch " mismatch,1)
       if (unavailable) fail("unhealthy owner " unavailable,1)
-      if (overlap || total!=16384) fail("invalid coverage " total " markers=" marks,!marks)
+      if (overlap || total!=16384 || claims!=16384)
+        fail("invalid coverage observer=" total " primaries=" claims " markers=" marks,1)
       if (bad) fail("inconsistent markers " marks)
       if (k=="") exit
       for (i=1;i<=ranges;i++) {
@@ -339,8 +351,7 @@ read_markers() {
       detail="k=" k " O=" o " X=" x " T=" t " markers=" marks
       if (x==t || role[x]!="master" || role[t]!="master" || (o!=x && o!=t)) fail(detail)
       if (o==x && unhealthy) fail(detail " unhealthy master=" unhealthy)
-      # fix starts from X. Its healthy masters must be precisely the
-      # masters whose key counts we are about to verify.
+      # X must agree on the primaries whose key counts we verify.
       for (node in role) if (role[node]=="master") {
         if (o==x && primaryHost[x,node]!=host[node]) fail(detail " missing master " node,1)
         masters=masters " " host[node]
@@ -351,24 +362,6 @@ read_markers() {
       }
       print k,o,x,t,host[x],host[t],migrating[x]+0,importing[t]+0,migrating_side+0,importing_side+0,marks masters
     }' <<< "$snapshots" || classify open-read yes "cannot parse views via $via"
-}
-
-# Valkey 9 fix can reassign the slot before MIGRATE reports BUSYKEY.
-# Compare only the CLI's escaped, numbered bulk strings. Raw key bytes
-# never enter a shell variable, an argument or a diagnostic.
-slot_key_overlap() {
-  local source=$1 target=$2 k=$3 nx=$4 nt=$5
-  set -o pipefail
-  {
-    command_on "$source" --no-raw CLUSTER GETKEYSINSLOT "$k" "$nx" || return 1
-    echo "@"
-    command_on "$target" --no-raw CLUSTER GETKEYSINSLOT "$k" "$nt" || return 1
-  } | LC_ALL=C awk -v nx="$nx" -v nt="$nt" '
-    $0=="@" {target=1; next}
-    !sub(/^ *[0-9]+\) /,"") || !/^".*"$/ {exit 1}
-    !target {keys[$0]=1; x++; next}
-    {t++; if ($0 in keys) busy=1}
-    END {if (x!=nx || t!=nt) exit 1; print busy+0}'
 }
 
 # Compare actual replication edges to KubeBlocks membership, regardless

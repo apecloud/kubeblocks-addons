@@ -151,12 +151,49 @@ first_incomplete_shard() {
   done <<< "$roster"
 }
 
-# Both actions must pass this gate before resuming a migration. No repair
-# is inferred from CLI exit status: confirm from fresh engine views.
+# The helpers below use the validated slot and diagnostic context from
+# repair_open_slots. Never log raw server replies or read key names.
+open_slot_count() {
+  local count
+  if ! count=$(command_on "$1" CLUSTER COUNTKEYSINSLOT "$k") || ! [[ "$count" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    classify open-read yes "$detail count unknown on $1"
+    return 1
+  fi
+  echo "$count"
+}
+
+set_open_slot() {
+  local host=$1 reply
+  shift
+  if reply=$(command_on "$host" CLUSTER SETSLOT "$k" "$@"); then
+    reply=${reply%$'\r'}
+    if [ "$reply" = OK ]; then return 0; fi
+    # After T took ownership, X may have changed roles while waiting
+    # for its replicas. Only this notification can tolerate those replies.
+    if [[ "$host" == "$source" && "$1" == NODE ]]; then
+      case "$reply" in
+        NOREPLICAS|NOREPLICAS\ *|UNBLOCKED|UNBLOCKED\ *) return 0 ;;
+        "ERR Please use SETSLOT only with masters."|"ERR Please use SETSLOT only with primaries.") return 0 ;;
+      esac
+    fi
+  fi
+  classify open-fix yes "$detail $1 rejected on $host"
+}
+
+require_empty_target() {
+  nt=$(open_slot_count "$target") || return 1
+  if [ "$nt" != 0 ]; then
+    classify open-split no "$detail nx=$nx nt=$nt"
+    return 1
+  fi
+}
+
+# Both actions must pass this gate before resuming a migration. Never let
+# the CLI elect a new owner from key counts that can change under ASK.
 repair_open_slots() {
   set +x
   local via=$1 roster=$2 plan k owner x t source target migrating importing xside tside marks masters
-  local pod count nx nt overlap detail result="" rc=0 confirmed
+  local pod count nx nt detail confirmed expected
   plan=$(read_markers "$via" "$roster") || return 1
   case "$plan" in
     "") return 0 ;;
@@ -166,10 +203,7 @@ repair_open_slots() {
   read -r k owner x t source target migrating importing xside tside marks masters <<< "$plan"
   detail="k=$k O=$owner X=$x T=$t markers=$marks keys="
   for pod in $masters; do
-    if ! count=$(command_on "$pod" CLUSTER COUNTKEYSINSLOT "$k") || ! [[ "$count" =~ ^[0-9]+$ ]]; then
-      classify open-read yes "$detail$pod:unknown"
-      return 1
-    fi
+    count=$(open_slot_count "$pod") || return 1
     detail="$detail$pod:$count,"
     case "$pod" in
       "$source") nx=$count ;;
@@ -178,42 +212,46 @@ repair_open_slots() {
     esac
   done
 
-  if [ "$owner" = "$x" ]; then
-    if (( nx && nt )); then
-      overlap=$(slot_key_overlap "$source" "$target" "$k" "$nx" "$nt") || {
-        classify open-read yes "$detail cannot prove key sets"; return 1
-      }
-      if [ "$overlap" = 1 ]; then classify open-busykey no "$detail"; return 1; fi
-      # fix elects the node with most keys (first on a tie). If T wins
-      # while X still holds keys, the epoch change can discard X's keys.
-      if (( nt > nx )); then classify open-unknown no "$detail unsafe owner change"; return 1; fi
-    fi
-    if (( !importing )) && ! command_ok "$target" CLUSTER SETSLOT "$k" IMPORTING "$x"; then
-      classify open-fix yes "$detail IMPORTING rejected"; return 1
-    fi
-    if (( !migrating )) && ! command_ok "$source" CLUSTER SETSLOT "$k" MIGRATING "$t"; then
-      classify open-fix yes "$detail MIGRATING rejected"; return 1
-    fi
-    result=$(cluster_cli fix "$source:$SERVICE_PORT" <<< yes 2>&1) || rc=$?
-    case "$result" in
-      *BUSYKEY*|*"Target key exists"*)
-        classify open-busykey no "$detail $(cli_diagnostic <<< "$result")"; return 1 ;;
-    esac
-  else
+  expected=$owner
+  if [ "$owner" = "$t" ]; then
     if [ "$nx" != 0 ]; then classify open-unknown no "$detail"; return 1; fi
-    if { (( xside )) && ! command_ok "$source" CLUSTER SETSLOT "$k" STABLE; } ||
-       { (( tside )) && ! command_ok "$target" CLUSTER SETSLOT "$k" STABLE; }; then
-      classify open-fix yes "$detail STABLE rejected"; return 1
+    if (( xside )); then set_open_slot "$source" STABLE || return 1; fi
+    if (( tside )); then set_open_slot "$target" STABLE || return 1; fi
+  elif [ "$nx" = 0 ]; then
+    # Fence new keys on X before trusting its empty count. Once X is
+    # migrating, new keys are redirected to T. This path never moves data.
+    if (( !migrating )); then set_open_slot "$source" MIGRATING "$t" || return 1; fi
+    if (( !importing )); then set_open_slot "$target" IMPORTING "$x" || return 1; fi
+    nx=$(open_slot_count "$source") || return 1
+    if [ "$nx" != 0 ]; then
+      require_empty_target || return 1
+      classify open-confirm yes "$detail source count changed nx=$nx"
+      return 1
+    fi
+    expected=$t
+    set_open_slot "$target" NODE "$t" || return 1
+    set_open_slot "$source" NODE "$t" || return 1
+    for pod in $masters; do
+      [[ "$pod" == "$source" || "$pod" == "$target" ]] && continue
+      set_open_slot "$pod" NODE "$t" || return 1
+    done
+  elif [ "$nt" != 0 ]; then
+    classify open-split no "$detail nx=$nx nt=$nt"
+    return 1
+  else
+    # Stop new ASK redirects on X, including a replica-only marker.
+    # Check for in-flight writes before and after closing each side.
+    require_empty_target || return 1
+    set_open_slot "$source" STABLE || return 1
+    require_empty_target || return 1
+    if (( tside )); then
+      set_open_slot "$target" STABLE || return 1
+      require_empty_target || return 1
     fi
   fi
-  if confirmed=$(read_markers "$via" "$roster" "$k" 2>/dev/null) &&
-     [[ "$confirmed" == "$k $x" || "$confirmed" == "$k $t" ]]; then
-    return 0
-  fi
-  if (( rc )); then
-    classify open-fix yes "$detail $(cli_diagnostic <<< "$result")"
-  else
+  if ! confirmed=$(read_markers "$via" "$roster" "$k" 2>/dev/null) || [ "$confirmed" != "$k $expected" ]; then
     classify open-confirm yes "$detail not converged"
+    return 1
   fi
 }
 
