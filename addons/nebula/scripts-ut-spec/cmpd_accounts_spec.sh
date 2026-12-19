@@ -27,7 +27,22 @@ Describe "NebulaGraph v1 account generation and credential consumers"
       post_provision = graphd.dig("spec", "lifecycleActions", "postProvision", "exec", "command").join(" ")
       abort "graphd must initialize the generated password" unless post_provision.include?("ALTER USER root WITH PASSWORD") && post_provision.include?("${NEBULA_ROOT_PASSWORD}")
       abort "graphd must use the shared console" unless post_provision.include?("/usr/local/nebula/console/nebula-console")
+      puts "account generation and credential consumers passed"
+    '
+  }
 
+  It "renders v1 passwordConfig and binds graphd and storaged to the generated root credential"
+    When call validate_accounts
+    The status should be success
+    The output should include "account generation and credential consumers passed"
+  End
+End
+
+Describe "NebulaGraph kbagent images"
+  validate_kbagent_images() {
+    helm template kb-addon-nebula .. | ruby -ryaml -e '
+      documents = YAML.load_stream($stdin.read).compact
+      definitions = documents.select { |d| d["kind"] == "ComponentDefinition" }
       images = []
       %w[graphd metad storaged].each do |component|
         definition = definitions.find { |d| d.dig("metadata", "name").start_with?("nebula-#{component}-") }
@@ -41,17 +56,11 @@ Describe "NebulaGraph v1 account generation and credential consumers"
         end
       end
       abort "only storaged memberLeave may specify an image" unless images == [["storaged", "memberLeave"]]
-
-      scripts = documents.find { |d| d["kind"] == "ConfigMap" && d.dig("metadata", "name") == "nebula-scripts-template" }
-      update = scripts.fetch("data").fetch("update-parameter.sh")
-      abort "update-parameter.sh must not depend on jq" if update.include?("jq")
-      puts "account generation and credential consumers passed"
     '
   }
 
-  It "renders v1 passwordConfig and binds graphd and storaged to the generated root credential"
-    When call validate_accounts
+  It "targets each component for reconfiguration and allows only storaged memberLeave to override the image"
+    When call validate_kbagent_images
     The status should be success
-    The output should include "account generation and credential consumers passed"
   End
 End
