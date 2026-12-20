@@ -363,14 +363,34 @@ trigger_failover_on_synced_sentinel() {
 }
 
 wait_candidate_promotion() {
-  local role
+  local pod role reason=
+  local -a pods
+  IFS=, read -ra pods <<< "$REDIS_POD_FQDN_LIST"
   while check_budget; do
+    reason=
     if role=$(check_redis_role "$CANDIDATE_POD") && [[ $role == primary ]]; then
-      return 0
+      # Sentinel can promote the candidate before demoting the old primary.
+      for pod in "${pods[@]}"; do
+        [[ $pod != "$CANDIDATE_POD" ]] || continue
+        if ! check_budget; then
+          reason="insufficient time to check $pod"
+          break 2
+        fi
+        if role=$(check_redis_role "$pod") && [[ $role == secondary ]]; then
+          continue
+        fi
+        if [[ $role == primary ]]; then
+          reason="Multiple primaries detected: $CANDIDATE_POD and $pod"
+        else
+          reason="could not confirm $pod is secondary"
+        fi
+        break
+      done
+      [[ -z $reason ]] && return 0
     fi
     poll_sleep || break
   done
-  echo "candidate promotion timed out" >&2
+  echo "candidate promotion timed out${reason:+: $reason}" >&2
   return 1
 }
 

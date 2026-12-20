@@ -273,6 +273,7 @@ master_host:redis-master"
     AfterEach 'teardown'
 
     # The CLI runs in command substitutions, so share time and calls via files.
+    call_line() { grep -nF "$1" "$calls" | tail -1 | cut -d: -f1; }
     budget_now() { echo "$(<"$calls.clock")"; }
     sleep_when_ut_mode_false() {
       echo "$(( $(budget_now) + $1 ))" >"$calls.clock"
@@ -317,6 +318,13 @@ master_host:redis-master"
               lost_candidate:pod-1.svc) return 124 ;;
               lost_candidate:pod-10.svc|unpromoted:pod-10.svc) echo role:master ;;
               unpromoted:pod-1.svc) echo role:slave ;;
+              delayed_demotion:pod-0.svc)
+                if (( $(budget_now) < 12 )); then echo role:master; else echo role:slave; fi ;;
+              dual_primary:pod-0.svc|other_primary:pod-10.svc) echo role:master ;;
+              old_primary_timeout:pod-0.svc) return 124 ;;
+              old_primary_unknown:pod-0.svc) echo role:unknown ;;
+              slow_candidate:pod-1.svc) sleep_when_ut_mode_false 2; echo role:master ;;
+              slow_demotion:pod-0.svc) sleep_when_ut_mode_false 2; echo role:slave ;;
               *:pod-1.svc) echo role:master ;;
               *) echo role:slave ;;
             esac
@@ -465,7 +473,6 @@ master_host:redis-master"
 
     It "disables competing replicas before FAILOVER and restores after candidate promotion"
       REDIS_POD_FQDN_LIST+=,pod-2.svc
-      call_line() { grep -nF "$1" "$calls" | tail -1 | cut -d: -f1; }
       When call switchover_with_candidate
       The status should be success
       Assert test "$(call_line 'pod-10.svc CONFIG SET replica-priority 0')" -lt "$(call_line 'SENTINEL FAILOVER')"
@@ -670,6 +677,60 @@ master_host:redis-master"
       The contents of file "$calls" should include "pod-1.svc CONFIG SET replica-priority 0"
       The contents of file "$calls" should include "pod-10.svc CONFIG SET replica-priority 50"
       The value "$(budget_now)" should eq 11
+    End
+
+    It "waits for the old primary to demote before restoring priorities and reporting success"
+      scenario=delayed_demotion
+      When call switchover_with_candidate
+      The status should be success
+      The stderr should be blank
+      The value "$(grep -c FAILOVER "$calls")" should eq 1
+      The contents of file "$calls" should include "11 pod-0.svc INFO replication"
+      The contents of file "$calls" should include "12 pod-1.svc INFO replication"
+      Assert test "$(call_line '12 pod-0.svc INFO replication')" -lt "$(call_line 'pod-1.svc CONFIG SET replica-priority 0')"
+      Assert test "$(call_line '12 pod-0.svc INFO replication')" -lt "$(call_line 'pod-10.svc CONFIG SET replica-priority 50')"
+      The value "${#PENDING_RESTORE[@]}" should eq 0
+    End
+
+    Context "sole primary verification"
+      Parameters
+        dual_primary 'Multiple primaries detected'
+        other_primary 'Multiple primaries detected'
+        old_primary_timeout 'could not confirm pod-0.svc is secondary'
+        old_primary_unknown 'could not confirm pod-0.svc is secondary'
+      End
+      It "times out and restores both priorities when the candidate is primary but verification fails ($1)"
+        scenario=$1
+        work_budget=4
+        When call switchover_with_candidate
+        The status should eq 1
+        The stderr should include "candidate promotion timed out: $2"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$calls" should include "11 pod-0.svc INFO replication"
+        The contents of file "$calls" should include "11 pod-1.svc CONFIG SET replica-priority 0"
+        The contents of file "$calls" should include "11 pod-10.svc CONFIG SET replica-priority 50"
+        The value "${#PENDING_RESTORE[@]}" should eq 0
+      End
+    End
+
+    Context "promotion deadline"
+      Parameters
+        slow_candidate pod-0.svc
+        slow_demotion pod-10.svc
+      End
+      It "fails and restores without probing $2 when the previous probe leaves too little budget"
+        scenario=$1
+        work_budget=4
+        When call switchover_with_candidate
+        The status should eq 1
+        The stderr should include "candidate promotion timed out"
+        The stderr should not include "Failed to get role info"
+        # Only the preflight probe should have reached this pod.
+        The value "$(grep -Fc "$2 INFO replication" "$calls")" should eq 1
+        The contents of file "$calls" should include "12 pod-1.svc CONFIG SET replica-priority 0"
+        The contents of file "$calls" should include "12 pod-10.svc CONFIG SET replica-priority 50"
+        The value "${#PENDING_RESTORE[@]}" should eq 0
+      End
     End
 
     It "uses the restore window after work ends and stops at the absolute deadline"
