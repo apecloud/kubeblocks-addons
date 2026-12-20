@@ -164,7 +164,116 @@ Describe 'register_to_sentinel.sh'
     End
   End
 
+  Describe 'get_master_addr_by_name()'
+    SENTINEL_PASSWORD=''
+    query='SENTINEL get-master-addr-by-name primary'
+    redis-cli() {
+      printf '%b\n' "$reply"
+      return "${cli_status:-0}"
+    }
+
+    It 'returns an empty address for an unmonitored master'
+      reply=''
+      When call get_master_addr_by_name sentinel 26379 "$query"
+      The status should be success
+      The stdout should be blank
+      The stderr should be blank
+    End
+
+    Context 'monitored masters'
+      Parameters
+        redis-0.redis-headless.default.svc 6379
+        redis-0.redis-headless.ct-test-ns.svc 6379
+        redis-0.redis-headless.ct-test-ns.svc.cluster.local 6379
+        redis-0.redis-headless.default.svc.custom.example.org 6379
+        10.0.0.1 1
+        2001:db8::1 65535
+        ::1 6379
+        fd00:: 6379
+        fd00:0:0:0:0:0:0:1 6379
+        ::ffff:192.0.2.1 6379
+      End
+      It "preserves the address and port for $1"
+        reply="$1"$'\n'"$2"
+        When call get_master_addr_by_name sentinel 26379 "$query"
+        The status should be success
+        The stdout should eq "$reply"
+        The stderr should be blank
+      End
+    End
+
+    Context 'invalid responses'
+      Parameters
+        'NOAUTH Authentication required'
+        'ERR unknown command'
+        '10.0.0.1'
+        '\n6379'
+        '10.0.0.1\n6379\nextra'
+        '10.0.0.1\n6379\n'
+        '10.0.0.1\nabc'
+        '10.0.0.1\n0'
+        '10.0.0.1\n65536'
+        'ERR invalid address\n6379'
+        '10.0.0.256\n6379'
+        '2001::db8::1\n6379'
+        '1:2:3:4::5:6:7:8\n6379'
+      End
+      It "rejects malformed or error replies even when redis-cli succeeds ($1)"
+        reply=$1
+        When call get_master_addr_by_name sentinel 26379 "$query"
+        The status should eq 1
+        The stdout should be blank
+        The stderr should include 'Command failed with'
+      End
+    End
+
+    It 'preserves extra blank lines for validation when authentication is enabled'
+      SENTINEL_PASSWORD=test_pass
+      reply='10.0.0.1\n6379\n'
+      When call get_master_addr_by_name sentinel 26379 "$query"
+      The status should eq 1
+      The stdout should be blank
+      The stderr should include 'Command failed with'
+    End
+
+    It 'reports a redis-cli failure'
+      cli_status=2
+      When call get_master_addr_by_name sentinel 26379 "$query"
+      The status should eq 1
+      The stdout should be blank
+      The stderr should eq 'Command failed with status 2.'
+    End
+  End
+
   Describe 'register_to_sentinel()'
+    It 'resumes partial registration when the first Sentinel already monitors the primary'
+      calls="$SHELLSPEC_TMPBASE/sentinel-calls"
+      REDIS_COMPONENT_NAME=primary
+      REDIS_POD_NAME_LIST=redis-0
+      REDIS_POD_FQDN_LIST=redis-0.redis-headless.ct-test-ns.svc.cluster.local
+      SENTINEL_POD_FQDN_LIST=sentinel-0,sentinel-1
+      SENTINEL_PASSWORD=test_pass
+
+      sleep() { :; }
+      redis-cli() {
+        echo "$*" >> "$calls"
+        case "$*" in
+          *' PING') echo PONG ;;
+          '-h sentinel-0 -p 26379 -a test_pass SENTINEL get-master-addr-by-name primary') printf '%s\n6379\n' "$REDIS_POD_FQDN_LIST" ;;
+          '-h sentinel-1 -p 26379 -a test_pass SENTINEL get-master-addr-by-name primary') echo ;;
+          *) echo OK ;;
+        esac
+      }
+
+      When run register_to_sentinel_wrapper
+      The status should be success
+      The output should include 'redis sentinel register to sentinel-0 succeeded!'
+      The output should include 'redis sentinel register to sentinel-1 succeeded!'
+      The contents of file "$calls" should not include '-h sentinel-0 -p 26379 -a test_pass SENTINEL monitor'
+      The contents of file "$calls" should include '-h sentinel-0 -p 26379 -a test_pass SENTINEL set primary'
+      The contents of file "$calls" should include "-h sentinel-1 -p 26379 -a test_pass SENTINEL monitor primary $REDIS_POD_FQDN_LIST 6379 2"
+    End
+
     It 'registers the redis primary to sentinel'
       sentinel_host="redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local"
       sentinel_port="26379"
