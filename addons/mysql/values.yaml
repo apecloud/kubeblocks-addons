@@ -15,6 +15,8 @@ image:
     registry: ""
     repository: apecloud/percona-xtrabackup
   syncer:
+    # if the value of image.syncer.registry is not specified using `--set`, it will be set to the value of 'image.registry' by default
+    registry: ""
     repository: apecloud/syncer
     tag: 0.7.7
   # refer: addons/mysql/orc-tools/Dockerfile
