@@ -1,0 +1,8 @@
+Error: this command requires the 'rabbit' app to be running on the target node. Start it with 'rabbitmqctl start_app'.
+Arguments given:
+	cluster_status --formatter table
+
+[1mUsage[0m
+
+rabbitmqctl [--node <node>] [--longnames] [--quiet] cluster_status [--timeout <timeout>]
+command terminated with exit code 64
