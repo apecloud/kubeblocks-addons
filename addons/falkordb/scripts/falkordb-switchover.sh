@@ -23,6 +23,8 @@ sync_budget=30
 restore_deadline=55
 cli_timeout=${cli_timeout:-3}
 poll_interval=1
+max_info_refresh_ms=20000
+max_ping_reply_ms=2000
 
 # The EXIT trap may run after the candidate function has returned.
 script_start=
@@ -31,6 +33,7 @@ declare -A ORIGINAL_PRIORITIES RUN_IDS EXPECTED_PRIORITIES PENDING_RESTORE
 RESTORE_ATTEMPTED=false
 CANDIDATE_POD=
 SYNCED_SENTINEL=
+VIEW_MISMATCH=
 
 budget_now() {
   echo "$SECONDS"
@@ -243,12 +246,11 @@ apply_candidate_priorities() {
   for pod in "${pods[@]}"; do
     [[ $pod != "$primary" ]] || continue
     original=${ORIGINAL_PRIORITIES[$pod]}
+    # Keep only the candidate eligible when Sentinel selects a replica.
+    expected=0
     if [[ $pod == "$CANDIDATE_POD" ]]; then
-      expected=1
-    elif [[ $original == 0 ]]; then
-      expected=0
-    else
-      expected=100
+      expected=$original
+      if [[ $original == 0 ]]; then expected=1; fi
     fi
     EXPECTED_PRIORITIES[$pod]=$expected
     [[ $original != "$expected" ]] || continue
@@ -268,42 +270,64 @@ apply_candidate_priorities() {
 # --raw flattens each replica into alternating key and value lines.
 parse_sentinel_replicas() {
   awk '
+    # Bash read collapses consecutive tabs, so preserve empty columns.
+    function field(value) { return value == "" ? "-" : value }
     function emit() {
-      if (runid != "") printf "%s\t%s\t%s\t%s\n", runid, priority, flags, link
+      if (runid != "") printf "%s\t%s\t%s\t%s\t%s\t%s\n", runid, field(priority),
+        field(flags), field(link), field(refresh), field(ping)
     }
     NR % 2 { key = $0; next }
-    key == "name" { emit(); runid = priority = flags = link = "" }
+    key == "name" { emit(); runid = priority = flags = link = refresh = ping = "" }
     key == "runid" { runid = $0 }
     key == "slave-priority" { priority = $0 }
     key == "flags" { flags = $0 }
     key == "master-link-status" { link = $0 }
+    key == "info-refresh" { refresh = $0 }
+    key == "last-ok-ping-reply" { ping = $0 }
     END { emit() }
   '
 }
 
 sentinel_view_matches() {
-  local pod runid priority flags link
+  local pod runid priority flags link refresh ping down
   local -A priorities=()
-  while IFS=$'\t' read -r runid priority flags link; do
+  VIEW_MISMATCH=
+  while IFS=$'\t' read -r runid priority flags link refresh ping; do
     [[ $runid =~ ^[[:xdigit:]]{40}$ ]] || continue
-    if [[ $runid == "${RUN_IDS[$CANDIDATE_POD]}" ]]; then
-      [[ $link == ok ]] || return 1
-      case ",$flags," in
-        *,s_down,*|*,o_down,*|*,disconnected,*) return 1 ;;
-      esac
-    fi
     priorities[$runid]=$priority
+    case ",$flags," in
+      *,s_down,*|*,o_down,*|*,disconnected,*) down=true ;;
+      *) down=false ;;
+    esac
+    if [[ $runid == "${RUN_IDS[$CANDIDATE_POD]}" ]]; then
+      if [[ $down == true ]]; then
+        VIEW_MISMATCH="candidate flags $flags"
+      elif [[ $link != ok ]]; then
+        VIEW_MISMATCH="candidate master-link-status $link"
+      elif [[ ! $refresh =~ ^[0-9]+$ ]] || (( 10#$refresh > max_info_refresh_ms )); then
+        VIEW_MISMATCH="candidate info-refresh ${refresh}ms"
+      elif [[ ! $ping =~ ^[0-9]+$ ]] || (( 10#$ping > max_ping_reply_ms )); then
+        VIEW_MISMATCH="candidate last-ok-ping-reply ${ping}ms"
+      fi
+    elif [[ $down == false && $priority != 0 ]]; then
+      VIEW_MISMATCH="eligible non-candidate replica $runid priority $priority"
+    fi
+    [[ -z $VIEW_MISMATCH ]] || return 1
   done <<< "$1"
 
-  # Match only live pods by run ID. Advertised addresses may differ from DNS.
+  # Even a down pod must have synced its priority in case it reconnects.
   for pod in "${!EXPECTED_PRIORITIES[@]}"; do
     runid=${RUN_IDS[$pod]}
-    [[ ${priorities[$runid]} == "${EXPECTED_PRIORITIES[$pod]}" ]] || return 1
+    if [[ ${priorities[$runid]} != "${EXPECTED_PRIORITIES[$pod]}" ]]; then
+      VIEW_MISMATCH="$pod priority not synced"
+      return 1
+    fi
   done
 }
 
 wait_sentinel_priority_sync() {
   local sentinel reply view master=${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}
+  local reason=
   local -a sentinels
   IFS=, read -ra sentinels <<< "$SENTINEL_POD_FQDN_LIST"
   SYNCED_SENTINEL=
@@ -315,19 +339,18 @@ wait_sentinel_priority_sync() {
       view=$(parse_sentinel_replicas <<< "$reply") || continue
       [[ -n $view ]] || continue
 
-      # Once selected, never switch to a different Sentinel on a stale view.
-      sentinels=("$sentinel")
-      if sentinel_view_matches "$view"; then
-        SYNCED_SENTINEL=$sentinel
-        break 2
+      if ! sentinel_view_matches "$view"; then
+        reason="$sentinel: $VIEW_MISMATCH"
+        continue
       fi
-      break
+      SYNCED_SENTINEL=$sentinel
+      break 2
     done
     poll_sleep || break
   done
   phase_deadline=$((script_start + work_budget))
   if [[ -z $SYNCED_SENTINEL ]]; then
-    echo "sentinel priority sync timed out" >&2
+    echo "sentinel priority sync timed out${reason:+: $reason}" >&2
     return 1
   fi
 }

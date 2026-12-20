@@ -248,8 +248,13 @@ master_host:redis-master"
       unset CUSTOM_SENTINEL_MASTER_NAME REDIS_CLI_TLS_CMD
       id0=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
       id1=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      id2=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
       id10=cccccccccccccccccccccccccccccccccccccccc
       ghost=dddddddddddddddddddddddddddddddddddddddd
+      ghost_priority=1
+      ghost_flags=slave,s_down,disconnected
+      info_refresh=1000
+      ping_reply=300
       scenario=normal
       ORIGINAL_PRIORITIES=()
       RUN_IDS=()
@@ -274,22 +279,30 @@ master_host:redis-master"
     }
 
     replica() {
-      printf 'name\n%s\nrunid\n%s\nflags\n%s\nmaster-link-status\n%s\nslave-priority\n%s\n' \
-        "$1" "$2" "$4" "$5" "$3"
+      printf 'name\n%s\nrunid\n%s\nflags\n%s\nmaster-link-status\n%s\nslave-priority\n%s\ninfo-refresh\n%s\nlast-ok-ping-reply\n%s\n' \
+        "$1" "$2" "$4" "$5" "$3" "${6-1000}" "${7-300}"
     }
 
     replicas() {
-      local priority=1 flags=slave link=ok
+      local priority=1 flags=slave link=ok refresh=$info_refresh
+      local other_priority=0 other_flags=slave
       case "$scenario" in
         stale) if [[ $(budget_now) == 10 ]]; then priority=100; fi ;;
+        refreshing) if [[ $(budget_now) == 10 ]]; then refresh=40000; fi ;;
+        second_round) if [[ $1 == sent-0 || $(budget_now) == 10 ]]; then refresh=40000; fi ;;
         s_down|o_down|disconnected) flags="slave,$scenario" ;;
         link_error) link=err ;;
+        stale_other) other_priority=100 ;;
+        down_other) other_priority=100; other_flags=slave,s_down ;;
       esac
-      replica old "$ghost" 1 slave,s_down,disconnected err
+      replica old "$ghost" "$ghost_priority" "$ghost_flags" err
       replica empty "" 1 slave ok
-      replica first "$id1" "$priority" "$flags" "$link"
+      replica first "$id1" "$priority" "$flags" "$link" "$refresh" "$ping_reply"
+      if [[ ,$REDIS_POD_FQDN_LIST, == *,pod-2.svc,* ]]; then
+        replica disabled "$id2" 0 slave ok
+      fi
       if [[ $scenario != missing ]]; then
-        replica last "$id10" 100 slave ok
+        replica last "$id10" "$other_priority" "$other_flags" ok
       fi
     }
 
@@ -299,9 +312,15 @@ master_host:redis-master"
       echo "$(budget_now) $host $*" >>"$calls"
       case "$*" in
         "INFO replication")
-          if [[ $host == pod-0.svc ]]; then
-            echo role:master
-          elif [[ $host == pod-1.svc && $scenario != unpromoted ]] && grep -q FAILOVER "$calls"; then
+          if grep -q FAILOVER "$calls"; then
+            case "$scenario:$host" in
+              lost_candidate:pod-1.svc) return 124 ;;
+              lost_candidate:pod-10.svc|unpromoted:pod-10.svc) echo role:master ;;
+              unpromoted:pod-1.svc) echo role:slave ;;
+              *:pod-1.svc) echo role:master ;;
+              *) echo role:slave ;;
+            esac
+          elif [[ $host == pod-0.svc ]]; then
             echo role:master
           else
             echo role:slave
@@ -310,7 +329,7 @@ master_host:redis-master"
           echo replica-priority
           if [[ $scenario == nonnumeric ]]; then echo 1a; return 0; fi
           case "$host" in
-            pod-1.svc) echo 0 ;;
+            pod-1.svc|pod-2.svc) echo 0 ;;
             pod-10.svc) echo 50 ;;
             *) echo 100 ;;
           esac
@@ -321,12 +340,13 @@ master_host:redis-master"
           case "$host" in
             pod-0.svc) echo "run_id:$id0" ;;
             pod-1.svc) echo "run_id:$id1" ;;
+            pod-2.svc) echo "run_id:$id2" ;;
             pod-10.svc) echo "run_id:$id10" ;;
           esac ;;
         "CONFIG SET replica-priority "*)
           case "$scenario:$host:$4" in
             slow_restore:pod-1.svc:0) sleep_when_ut_mode_false 3; return 124 ;;
-            unreachable:pod-1.svc:0) return 124 ;;
+            unreachable:pod-1.svc:0|lost_candidate:pod-1.svc:0) return 124 ;;
             empty_restore:pod-1.svc:0) return 0 ;;
             timed_out:pod-1.svc:1) return 124 ;;
           esac
@@ -335,8 +355,9 @@ master_host:redis-master"
           case "$scenario:$host" in
             fallback:sent-0) echo "ERR No such master" ;;
             empty:sent-0) replica empty "" 100 slave ok ;;
+            incomplete:sent-0) replica last "$id10" 0 slave ok ;;
             slow:sent-0) sleep_when_ut_mode_false 3; return 124 ;;
-            *) replicas ;;
+            *) replicas "$host" ;;
           esac ;;
         "SENTINEL FAILOVER "*)
           case "$scenario:$host" in
@@ -353,9 +374,21 @@ master_host:redis-master"
       When call parse_view
       The status should be success
       The lines of stdout should eq 3
-      The line 1 of stdout should eq "$ghost"$'\t1\tslave,s_down,disconnected\terr'
-      The line 2 of stdout should eq "$id1"$'\t1\tslave\tok'
-      The line 3 of stdout should eq "$id10"$'\t100\tslave\tok'
+      The line 1 of stdout should eq "$ghost"$'\t1\tslave,s_down,disconnected\terr\t1000\t300'
+      The line 2 of stdout should eq "$id1"$'\t1\tslave\tok\t1000\t300'
+      The line 3 of stdout should eq "$id10"$'\t0\tslave\tok\t1000\t300'
+    End
+
+    It "keeps six columns for empty and omitted replica fields"
+      parse_sparse_view() {
+        {
+          replica first "$id1" 1 slave ok
+          printf 'name\nsparse\nrunid\n%s\nflags\n\ninfo-refresh\n\n' "$id10"
+        } | parse_sentinel_replicas
+      }
+      When call parse_sparse_view
+      The status should be success
+      The line 2 of stdout should eq "$id10"$'\t-\t-\t-\t-\t-'
     End
 
     Context "candidate and priority selection"
@@ -397,23 +430,48 @@ master_host:redis-master"
 
     prepare_priorities() {
       resolve_candidate_pod || return 1
-      ORIGINAL_PRIORITIES=([pod-0.svc]=80 [pod-1.svc]=0 [pod-10.svc]=50 [pod-2.svc]=0 [pod-3.svc]=100)
+      ORIGINAL_PRIORITIES=([pod-0.svc]=80 [pod-1.svc]=$1 [pod-10.svc]=50 [pod-2.svc]=0 [pod-3.svc]=100)
       apply_candidate_priorities pod-0.svc
     }
 
-    It "changes only the requested and eligible replicas whose priorities differ"
+    It "enables a disabled candidate and disables only the other eligible replicas"
       REDIS_POD_FQDN_LIST+=,pod-2.svc,pod-3.svc
-      When call prepare_priorities
+      When call prepare_priorities 0
       The status should be success
-      The value "${#PENDING_RESTORE[@]}" should eq 2
+      The value "${#PENDING_RESTORE[@]}" should eq 3
       The value "${PENDING_RESTORE[pod-1.svc]+pending}" should eq pending
       The value "${PENDING_RESTORE[pod-10.svc]+pending}" should eq pending
+      The value "${PENDING_RESTORE[pod-3.svc]+pending}" should eq pending
       The value "${#EXPECTED_PRIORITIES[@]}" should eq 4
+      The value "${EXPECTED_PRIORITIES[pod-1.svc]}" should eq 1
+      The value "${EXPECTED_PRIORITIES[pod-10.svc]}" should eq 0
       The value "${EXPECTED_PRIORITIES[pod-2.svc]}" should eq 0
-      The value "${EXPECTED_PRIORITIES[pod-3.svc]}" should eq 100
-      The value "$(grep -c 'CONFIG SET' "$calls")" should eq 2
+      The value "${EXPECTED_PRIORITIES[pod-3.svc]}" should eq 0
+      The value "$(grep -c 'CONFIG SET' "$calls")" should eq 3
       The contents of file "$calls" should include "pod-1.svc CONFIG SET replica-priority 1"
-      The contents of file "$calls" should include "pod-10.svc CONFIG SET replica-priority 100"
+      The contents of file "$calls" should include "pod-10.svc CONFIG SET replica-priority 0"
+      The contents of file "$calls" should include "pod-3.svc CONFIG SET replica-priority 0"
+    End
+
+    It "keeps a candidate's nonzero priority without writing it"
+      When call prepare_priorities 100
+      The status should be success
+      The value "${EXPECTED_PRIORITIES[pod-1.svc]}" should eq 100
+      The value "${#PENDING_RESTORE[@]}" should eq 1
+      The contents of file "$calls" should eq "10 pod-10.svc CONFIG SET replica-priority 0"
+    End
+
+    It "disables competing replicas before FAILOVER and restores after candidate promotion"
+      REDIS_POD_FQDN_LIST+=,pod-2.svc
+      call_line() { grep -nF "$1" "$calls" | tail -1 | cut -d: -f1; }
+      When call switchover_with_candidate
+      The status should be success
+      Assert test "$(call_line 'pod-10.svc CONFIG SET replica-priority 0')" -lt "$(call_line 'SENTINEL FAILOVER')"
+      Assert test "$(call_line 'SENTINEL FAILOVER')" -lt "$(call_line 'pod-1.svc INFO replication')"
+      Assert test "$(call_line 'pod-1.svc INFO replication')" -lt "$(call_line 'pod-10.svc CONFIG SET replica-priority 50')"
+      Assert test "$(call_line 'pod-1.svc INFO replication')" -lt "$(call_line 'pod-1.svc CONFIG SET replica-priority 0')"
+      The contents of file "$calls" should not include "pod-2.svc CONFIG SET"
+      The value "${#PENDING_RESTORE[@]}" should eq 0
     End
 
     It "restores even a timed-out SET and retries the write only once"
@@ -426,27 +484,108 @@ master_host:redis-master"
       The contents of file "$calls" should not include FAILOVER
     End
 
-    It "waits for the first usable Sentinel to refresh its view, ignoring ghosts"
+    It "polls both Sentinels again as needed when candidate priority is stale"
       scenario=stale
       When call switchover_with_candidate
       The status should be success
       The variable SYNCED_SENTINEL should eq sent-0
       The value "$(grep -c 'sent-0 SENTINEL REPLICAS' "$calls")" should eq 2
-      The contents of file "$calls" should not include sent-1
+      The value "$(grep -c 'sent-1 SENTINEL REPLICAS' "$calls")" should eq 1
       The contents of file "$calls" should include "11 sent-0 SENTINEL FAILOVER db"
     End
 
+    Context "candidate freshness"
+      Parameters
+        40000 300 info-refresh
+        20001 300 info-refresh
+        invalid 300 info-refresh
+        1000 6000 last-ok-ping-reply
+        1000 2001 last-ok-ping-reply
+        1000 invalid last-ok-ping-reply
+      End
+      It "rejects stale or invalid timestamps (INFO $1, ping $2) and restores"
+        info_refresh=$1
+        ping_reply=$2
+        sync_budget=4
+        When call switchover_with_candidate
+        The status should eq 1
+        The stderr should include "sentinel priority sync timed out: sent-1: candidate $3"
+        The contents of file "$calls" should not include FAILOVER
+        The contents of file "$calls" should include "pod-1.svc CONFIG SET replica-priority 0"
+        The contents of file "$calls" should include "pod-10.svc CONFIG SET replica-priority 50"
+      End
+    End
+
+    It "accepts the inclusive INFO and ping freshness limits"
+      info_refresh=20000
+      ping_reply=2000
+      When call switchover_with_candidate
+      The status should be success
+      The contents of file "$calls" should include "10 sent-0 SENTINEL FAILOVER db"
+    End
+
+    It "waits until the candidate INFO refreshes in the next round"
+      scenario=refreshing
+      When call switchover_with_candidate
+      The status should be success
+      The contents of file "$calls" should include "11 sent-0 SENTINEL FAILOVER db"
+      The value "$(grep -c FAILOVER "$calls")" should eq 1
+    End
+
+    It "blocks an eligible replica outside the pod list and reports its run ID"
+      ghost_flags=slave
+      sync_budget=4
+      When call switchover_with_candidate
+      The status should eq 1
+      The stderr should include "eligible non-candidate replica $ghost priority 1"
+      The contents of file "$calls" should not include FAILOVER
+    End
+
+    Context "ineligible replicas outside the pod list"
+      Parameters
+        slave,s_down 1
+        slave,o_down 1
+        slave,disconnected 1
+        slave 0
+      End
+      It "ignores an extra replica with flags $1 and priority $2"
+        ghost_flags=$1
+        ghost_priority=$2
+        When call switchover_with_candidate
+        The status should be success
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+      End
+    End
+
+    It "blocks a known replica that still has a nonzero priority"
+      scenario=stale_other
+      sync_budget=4
+      When call switchover_with_candidate
+      The status should eq 1
+      The stderr should include "eligible non-candidate replica $id10 priority 100"
+      The contents of file "$calls" should not include FAILOVER
+    End
+
+    It "requires priority sync even when a known replica is down"
+      scenario=down_other
+      sync_budget=4
+      When call switchover_with_candidate
+      The status should eq 1
+      The stderr should include "pod-10.svc priority not synced"
+      The contents of file "$calls" should not include FAILOVER
+    End
+
     Context "Sentinel selection"
-      Parameters:value fallback empty
+      Parameters:value fallback empty incomplete
       It "handles $1 and sends exactly one FAILOVER to the synced Sentinel"
         scenario=$1
         CUSTOM_SENTINEL_MASTER_NAME=custom
         When call switchover_with_candidate
         The status should be success
         The variable SYNCED_SENTINEL should eq sent-1
-        The contents of file "$calls" should include "sent-0 SENTINEL REPLICAS custom"
-        The contents of file "$calls" should include "sent-1 SENTINEL REPLICAS custom"
-        The contents of file "$calls" should include "sent-1 SENTINEL FAILOVER custom"
+        The contents of file "$calls" should include "10 sent-0 SENTINEL REPLICAS custom"
+        The contents of file "$calls" should include "10 sent-1 SENTINEL REPLICAS custom"
+        The contents of file "$calls" should include "10 sent-1 SENTINEL FAILOVER custom"
         The value "$(grep -c FAILOVER "$calls")" should eq 1
         The contents of file "$calls" should include "pod-1.svc CONFIG SET replica-priority 0"
         The contents of file "$calls" should include "pod-10.svc CONFIG SET replica-priority 50"
@@ -454,21 +593,46 @@ master_host:redis-master"
       End
     End
 
+    It "selects sent-1 in the second round while sent-0 remains stale"
+      scenario=second_round
+      When call switchover_with_candidate
+      The status should be success
+      The variable SYNCED_SENTINEL should eq sent-1
+      The value "$(grep -c 'sent-0 SENTINEL REPLICAS' "$calls")" should eq 2
+      The value "$(grep -c 'sent-1 SENTINEL REPLICAS' "$calls")" should eq 2
+      The contents of file "$calls" should include "11 sent-1 SENTINEL FAILOVER db"
+      The value "$(grep -c FAILOVER "$calls")" should eq 1
+    End
+
     Context "sync deadline"
-      Parameters:value s_down o_down disconnected link_error missing slow
+      Parameters:value s_down o_down disconnected link_error missing
       It "restores without failover on $1 and stops polling when no call fits"
         scenario=$1
         sync_budget=4
-        expected_time=11
-        if [[ $scenario == slow ]]; then expected_time=13; fi
         When call switchover_with_candidate
         The status should eq 1
         The stderr should include "sentinel priority sync timed out"
         The contents of file "$calls" should not include FAILOVER
-        The contents of file "$calls" should not include sent-1
+        The value "$(grep -c 'sent-0 SENTINEL REPLICAS' "$calls")" should eq 2
+        The value "$(grep -c 'sent-1 SENTINEL REPLICAS' "$calls")" should eq 2
         The contents of file "$calls" should include "pod-1.svc CONFIG SET replica-priority 0"
-        The value "$(budget_now)" should eq "$expected_time"
+        The contents of file "$calls" should include "pod-10.svc CONFIG SET replica-priority 50"
+        The value "$(budget_now)" should eq 11
       End
+    End
+
+    It "stops before sent-1 when a slow sent-0 leaves too little sync budget"
+      scenario=slow
+      sync_budget=4
+      When call switchover_with_candidate
+      The status should eq 1
+      The stderr should eq "sentinel priority sync timed out"
+      The value "$(grep -c 'sent-0 SENTINEL REPLICAS' "$calls")" should eq 1
+      The contents of file "$calls" should not include sent-1
+      The contents of file "$calls" should not include FAILOVER
+      The contents of file "$calls" should include "pod-1.svc CONFIG SET replica-priority 0"
+      The contents of file "$calls" should include "pod-10.svc CONFIG SET replica-priority 50"
+      The value "$(budget_now)" should eq 13
     End
 
     It "rejects a non-OK FAILOVER without retrying and restores the original priorities"
@@ -478,9 +642,22 @@ master_host:redis-master"
       The stderr should include "sentinel failover failed"
       The value "$(grep -c FAILOVER "$calls")" should eq 1
       The contents of file "$calls" should include "pod-1.svc CONFIG SET replica-priority 0"
+      The contents of file "$calls" should include "pod-10.svc CONFIG SET replica-priority 50"
     End
 
-    It "polls only the candidate up to the work deadline and then restores"
+    It "reports promotion and restore failures when the candidate disappears and pod-10 takes over"
+      scenario=lost_candidate
+      work_budget=4
+      When call switchover_with_candidate
+      The status should eq 1
+      The stderr should include "Failed to get role info from pod-1.svc"
+      The stderr should include "candidate promotion timed out"
+      The stderr should include "failed to restore replica-priority for pod-1.svc"
+      The value "$(grep -c FAILOVER "$calls")" should eq 1
+      The contents of file "$calls" should include "pod-10.svc CONFIG SET replica-priority 50"
+    End
+
+    It "times out and restores both priorities when pod-10 becomes primary but the candidate stays a replica"
       scenario=unpromoted
       work_budget=4
       When call switchover_with_candidate
@@ -489,6 +666,7 @@ master_host:redis-master"
       The contents of file "$calls" should include "11 pod-1.svc INFO replication"
       The value "$(grep -c 'pod-10.svc INFO replication' "$calls")" should eq 1
       The contents of file "$calls" should include "pod-1.svc CONFIG SET replica-priority 0"
+      The contents of file "$calls" should include "pod-10.svc CONFIG SET replica-priority 50"
       The value "$(budget_now)" should eq 11
     End
 
