@@ -4,37 +4,22 @@ Describe "MongoDB member leave"
   # shellcheck disable=SC2329
   setup() {
     fixture=$(mktemp -d "$SHELLSPEC_TMPBASE/member-leave.XXXXXX")
-    export SYNCERCTL="$fixture/syncerctl"
-    export PATH="$fixture:$PATH" KB_LEAVE_MEMBER_POD_NAME=mongodb-2
-    export PROBES="$fixture/probes" LEAVES="$fixture/leaves"
-    : > "$PROBES"
-    : > "$LEAVES"
-    export ROLE='' ROLE_RC=0 LEAVE_RC=0 TIMEOUT_AT=''
-
-    cat > "$fixture/timeout" <<'MOCK'
-#!/bin/bash
-echo "$1 ${2##*/}" >> "$PROBES"
-[[ "$1" != "$TIMEOUT_AT" ]] || exit 124
-shift
-exec "$@"
-MOCK
+    export SYNCERCTL="$fixture/syncerctl" CALLS="$fixture/calls"
+    export KB_LEAVE_MEMBER_POD_NAME=mongodb-2 LEAVE_RC=0
+    : > "$CALLS"
 
     cat > "$SYNCERCTL" <<'MOCK'
 #!/bin/bash
-case "$1" in
-  getrole)
-    echo "$*" >> "$PROBES"
-    printf '%s\n' "$ROLE"
-    exit "$ROLE_RC" ;;
+printf '%s\n' "$*" >> "$CALLS"
+case "${1:-}" in
   leave)
-    echo "$*" >> "$LEAVES"
     [[ $# == 3 ]] || exit 64
     exit "$LEAVE_RC" ;;
   *) exit 64 ;;
 esac
 MOCK
 
-    chmod +x "$fixture/timeout" "$SYNCERCTL"
+    chmod +x "$SYNCERCTL"
   }
   BeforeEach setup
 
@@ -46,7 +31,7 @@ MOCK
 
   Context "pod name"
     Parameters:value unset empty
-    It "rejects an $1 pod name before querying the role"
+    It "rejects an $1 pod name without calling syncerctl"
       if [[ "$1" == unset ]]; then
         unset KB_LEAVE_MEMBER_POD_NAME
       else
@@ -55,59 +40,30 @@ MOCK
       When run bash ../scripts/mongodb-member-leave.sh
       The status should equal 1
       The stderr should include "KB_LEAVE_MEMBER_POD_NAME is required"
-      The contents of file "$PROBES" should equal ''
-      The contents of file "$LEAVES" should equal ''
+      The contents of file "$CALLS" should equal ''
     End
   End
 
-  Context "non-primary roles"
-    Parameters:value secondary recovering startup startup2 rollback removed arbiter
-    It "allows $1 to leave with the requested instance"
-      export ROLE="$1"
-      When run bash ../scripts/mongodb-member-leave.sh
-      The status should be success
-      The contents of file "$PROBES" should equal $'5s syncerctl\ngetrole'
-      The contents of file "$LEAVES" should equal 'leave --instance mongodb-2'
-    End
-  End
-
-  Context "unsafe roles"
-    Parameters:value '' primary unknown down unexpected $'secondary\nprimary'
-    It "rejects role '$1'"
-      export ROLE="$1"
-      When run bash ../scripts/mongodb-member-leave.sh
-      The status should equal 1
-      The stderr should include "role '$1'"
-      The contents of file "$PROBES" should equal $'5s syncerctl\ngetrole'
-      The contents of file "$LEAVES" should equal ''
-    End
-  End
-
-  Context "failed getrole"
-    Parameters:value '' secondary
-    It "blocks leave even with stdout '$1'"
-      export ROLE_RC=17 ROLE="$1"
-      When run bash ../scripts/mongodb-member-leave.sh
-      The status should equal 17
-      The stderr should include "getrole failed with exit code 17"
-      The contents of file "$PROBES" should equal $'5s syncerctl\ngetrole'
-      The contents of file "$LEAVES" should equal ''
-    End
-  End
-
-  It "rejects a getrole timeout"
-    export TIMEOUT_AT=5s
+  It "calls leave once for the requested pod"
     When run bash ../scripts/mongodb-member-leave.sh
-    The status should equal 124
-    The stderr should include "getrole failed with exit code 124"
-    The contents of file "$PROBES" should equal "5s syncerctl"
-    The contents of file "$LEAVES" should equal ''
+    The status should be success
+    The contents of file "$CALLS" should equal 'leave --instance mongodb-2'
   End
 
-  It "propagates leave failure without retrying"
-    export ROLE=secondary LEAVE_RC=23
+  It "allows the departing pod to run leave for itself"
+    export POD_NAME=mongodb-2 HOSTNAME=mongodb-2
     When run bash ../scripts/mongodb-member-leave.sh
-    The status should equal 23
-    The contents of file "$LEAVES" should equal 'leave --instance mongodb-2'
+    The status should be success
+    The contents of file "$CALLS" should equal 'leave --instance mongodb-2'
+  End
+
+  Context "leave failure"
+    Parameters:value 1 7
+    It "propagates exit code $1 without retrying"
+      export LEAVE_RC="$1"
+      When run bash ../scripts/mongodb-member-leave.sh
+      The status should equal "$1"
+      The contents of file "$CALLS" should equal 'leave --instance mongodb-2'
+    End
   End
 End
