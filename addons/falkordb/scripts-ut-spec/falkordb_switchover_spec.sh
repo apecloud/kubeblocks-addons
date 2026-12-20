@@ -346,6 +346,8 @@ master_host:redis-master"
         "CONFIG SET replica-priority "*)
           case "$scenario:$host:$4" in
             slow_restore:pod-1.svc:0) sleep_when_ut_mode_false 3; return 124 ;;
+            reloading:pod-10.svc:50)
+              if (( $(budget_now) < script_start + 6 )); then echo "LOADING dataset"; return 0; fi ;;
             unreachable:pod-1.svc:0|lost_candidate:pod-1.svc:0) return 124 ;;
             empty_restore:pod-1.svc:0) return 0 ;;
             timed_out:pod-1.svc:1) return 124 ;;
@@ -678,8 +680,8 @@ master_host:redis-master"
       echo 62 >"$calls.clock"
       When call restore_priorities
       The status should eq 1
-      The stderr should include "failed to restore replica-priority for pod-1.svc"
-      The stderr should include "failed to restore replica-priority for pod-10.svc"
+      The stderr should include "failed to restore replica-priority for pod-1.svc (original=0)"
+      The stderr should include "failed to restore replica-priority for pod-10.svc (original=50)"
       The contents of file "$calls" should eq "62 pod-1.svc CONFIG SET replica-priority 0"
       The value "$(budget_now)" should eq 65
     End
@@ -694,16 +696,30 @@ master_host:redis-master"
       The contents of file "$calls" should be blank
     End
 
+    It "retries only the reloading replica until it recovers after six seconds"
+      scenario=reloading
+      When call switchover_with_candidate
+      The status should be success
+      The stderr should be blank
+      The value "$(grep -c 'pod-1.svc CONFIG SET replica-priority 0' "$calls")" should eq 1
+      The value "$(grep -c 'pod-10.svc CONFIG SET replica-priority 50' "$calls")" should eq 7
+      The value "$(tail -1 "$calls")" should eq "16 pod-10.svc CONFIG SET replica-priority 50"
+      The value "${#PENDING_RESTORE[@]}" should eq 0
+      The value "$(budget_now)" should eq 16
+    End
+
     Context "bounded restore"
       Parameters:value unreachable empty_restore
-      It "reports $1 after two attempts without repeating successful restores on EXIT"
+      It "retries $1 until no further call fits without repeating successful restores on EXIT"
         scenario=$1
         When run switchover_with_candidate
         The status should eq 1
-        The stderr should include "failed to restore replica-priority for pod-1.svc"
-        The value "$(grep -c 'pod-1.svc CONFIG SET replica-priority 0' "$calls")" should eq 2
+        The stderr should eq "failed to restore replica-priority for pod-1.svc (original=0)"
+        # Calls start immediately at 10 and run every second through 62 (deadline 65, timeout 3).
+        The value "$(grep -c 'pod-1.svc CONFIG SET replica-priority 0' "$calls")" should eq 53
         The value "$(grep -c 'pod-10.svc CONFIG SET replica-priority 50' "$calls")" should eq 1
-        The value "$(tail -1 "$calls")" should include "pod-1.svc CONFIG SET replica-priority 0"
+        The value "$(tail -1 "$calls")" should eq "62 pod-1.svc CONFIG SET replica-priority 0"
+        The value "$(budget_now)" should eq 62
       End
     End
 

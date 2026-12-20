@@ -380,11 +380,10 @@ restore_priorities() {
   phase_deadline=$((script_start + restore_deadline))
   (( ${#PENDING_RESTORE[@]} )) || return 0
 
-  local pod round
+  local pod
   local -a pods
   IFS=, read -ra pods <<< "$REDIS_POD_FQDN_LIST"
-  for round in 1 2; do
-    if (( round == 2 )); then poll_sleep || break; fi
+  while check_budget; do
     for pod in "${pods[@]}"; do
       [[ -n ${PENDING_RESTORE[$pod]} ]] || continue
       check_budget || break 2
@@ -393,9 +392,10 @@ restore_priorities() {
         (( ${#PENDING_RESTORE[@]} )) || return 0
       fi
     done
+    poll_sleep || break
   done
   for pod in "${!PENDING_RESTORE[@]}"; do
-    echo "failed to restore replica-priority for $pod" >&2
+    echo "failed to restore replica-priority for $pod (original=${ORIGINAL_PRIORITIES[$pod]})" >&2
   done
   return 1
 }
