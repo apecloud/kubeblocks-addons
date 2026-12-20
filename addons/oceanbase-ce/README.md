@@ -21,9 +21,12 @@ OceanBase Database is an enterprise-level native distributed database independen
 
 | Service Version | Description |
 |-----------------|-------------|
+| 4.4.2           | OceanBase CE 4.4.2 LTS (`oceanbase/oceanbase-ce:4.4.2-lts`) |
 | 4.3.5           | OceanBase CE 4.3.5 LTS (`oceanbase/oceanbase-ce:4.3.5-lts`) |
 | 4.2.5           | OceanBase CE 4.2.5 LTS (`oceanbase/oceanbase-ce:4.2.5-lts`) |
 | 4.2.1           | OceanBase CE 4.2.1 LTS (`oceanbase/oceanbase-ce:4.2.1-lts`) |
+
+When you create a cluster without specifying `serviceVersion`, KubeBlocks selects the highest supported version (currently `4.4.2`). Specify `serviceVersion` explicitly to pin a version.
 
 ## KubeBlocks compatibility
 
@@ -91,7 +94,7 @@ spec:
     - name: oceanbase
       # ServiceVersion specifies the version of the Service expected to be
       # provisioned by this Component.
-      # Valid options are: [4.3.5, 4.2.5, 4.2.1]
+      # Valid options are: [4.4.2, 4.3.5, 4.2.5, 4.2.1]
       serviceVersion: 4.3.5
       # Determines whether metrics exporter information is annotated on the
       # Component's headless Service.
