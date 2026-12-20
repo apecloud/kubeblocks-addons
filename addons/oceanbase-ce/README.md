@@ -23,7 +23,7 @@ OceanBase Database is an enterprise-level native distributed database independen
 |-----------------|-------------|
 | 4.3.5           | OceanBase CE 4.3.5 LTS (`oceanbase/oceanbase-ce:4.3.5-lts`) |
 | 4.2.5           | OceanBase CE 4.2.5 LTS (`oceanbase/oceanbase-ce:4.2.5-lts`) |
-| 4.2.1           | OceanBase CE 4.2.1 LTS (`oceanbase/oceanbase-ce:4.2.1-lts`) |
+| 4.2.1           | OceanBase CE 4.2.1 LTS (`oceanbase/oceanbase-ce:4.2.1.10-110010012025041414`) |
 
 ## KubeBlocks compatibility
 
