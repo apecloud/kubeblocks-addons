@@ -1,0 +1,15 @@
+apiVersion: operations.kubeblocks.io/v1alpha1
+kind: OpsRequest
+metadata:
+  name: nebula-br-restore
+  namespace: demo
+spec:
+  clusterName: nebula-restored
+  type: Restore
+  restore:
+    backupName: nebula-cluster-br
+    # KubeBlocks >=1.2 with a single Backup status.target.
+    # Prepare the logs volumes of graphd, metad and storaged for BR.
+    parameters:
+      - name: dataprotection.kubeblocks.io/source-target-name
+        value: nebula-full-cluster

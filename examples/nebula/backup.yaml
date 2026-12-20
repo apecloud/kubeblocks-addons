@@ -1,0 +1,10 @@
+apiVersion: dataprotection.kubeblocks.io/v1alpha1
+kind: Backup
+metadata:
+  name: nebula-cluster-br
+  namespace: demo
+spec:
+  # Use the graphd BackupPolicy for the source cluster.
+  backupPolicyName: nebula-cluster-graphd-backup-policy
+  backupMethod: br
+  deletionPolicy: Retain

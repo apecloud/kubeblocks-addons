@@ -158,6 +158,11 @@ reconfigure:
 {{- end -}}
 
 
+{{- define "nebula.brImage" -}}
+{{- $br := .Values.images.nebula.br -}}
+{{ $br.registry | default (.Values.images.registry | default "docker.io") }}/{{ $br.repository }}:{{ $br.tag }}
+{{- end -}}
+
 {{/*
 Define logrotate container
 */}}
