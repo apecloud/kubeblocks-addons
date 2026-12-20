@@ -21,6 +21,7 @@ OceanBase Database is an enterprise-level native distributed database independen
 
 | Service Version | Description |
 |-----------------|-------------|
+| 4.4.2           | OceanBase CE 4.4.2 LTS (`apecloud/oceanbase-ce:4.4.2-lts`) |
 | 4.3.0           | OceanBase 4.3.0.1-100000242024032211 |
 
 ## Prerequisites

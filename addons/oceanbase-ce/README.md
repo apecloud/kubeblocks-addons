@@ -21,7 +21,11 @@ OceanBase Database is an enterprise-level native distributed database independen
 
 | Service Version | Description |
 |-----------------|-------------|
+| 4.4.2           | OceanBase CE 4.4.2 LTS (`apecloud/oceanbase-ce:4.4.2-lts`) |
 | 4.3.0           | OceanBase 4.3.0.1-100000242024032211 |
+
+If you omit `serviceVersion` when creating a cluster, KubeBlocks selects the highest compatible version, 4.4.2.
+Only `image.registry` affects the 4.4.2 observer image, while `image.observer.repository` sets the 4.3.0 repository and `image.observer.tag` sets the tag for the default backup and restore image.
 
 ## Prerequisites
 
@@ -71,7 +75,7 @@ spec:
     - name: oceanbase
       # ServiceVersion specifies the version of the Service expected to be
       # provisioned by this Component.
-      # Valid options are: [4.3.0]
+      # Valid options are: [4.4.2, 4.3.0]
       serviceVersion: 4.3.0
       # Determines whether metrics exporter information is annotated on the
       # Component's headless Service.

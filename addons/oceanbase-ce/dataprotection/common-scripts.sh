@@ -7,6 +7,37 @@ region=
 endpoint=
 bucket=
 
+json_get() {
+  local key="$1"
+  echo "$2" | grep -o "\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | sed 's/.*:[[:space:]]*"\(.*\)"/\1/'
+}
+
+json_array_len() {
+  echo "$1" | grep -o '{' | wc -l | tr -d ' '
+}
+
+json_array_get() {
+  local idx="$1" key="$2"
+  local elem
+  elem=$(echo "$3" | grep -o '{[^}]*}' | sed -n "$((idx+1))p")
+  json_get "$key" "$elem"
+}
+
+OB_MYSQL_BIN=""
+detect_mysql_bin() {
+  if [ -n "$OB_MYSQL_BIN" ]; then
+    return
+  fi
+  for candidate in mysql /usr/bin/mysql obclient /u01/obclient/bin/obclient; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      OB_MYSQL_BIN="$candidate"
+      return
+    fi
+  done
+  echo "ERROR: no mysql-compatible client found (tried mysql, obclient)"
+  exit 1
+}
+
 # log info file
 function DP_log() {
     msg=$1
@@ -136,7 +167,8 @@ function replaceK8sSVC() {
     if [[ ${localEndpoint} == *".svc."* ]]; then
        local port=${localEndpoint#*:}
        local host=${localEndpoint%:*}
-       hostIP=$(nslookup ${host} | tail -n 2 | grep -P "(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})" --only-matching)
+       hostIP=$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR==1{print $1}')
+       [ -z "${hostIP}" ] && return 1
        if [ -z ${port} ]; then
            echo ${hostIP}
        else

@@ -15,6 +15,19 @@ image:
     repository: apecloud/obtools
     tag: 4.2.1
 
+# Omit observerRepository to use image.observer.repository for the release
+# and skip the OB_IMAGE mapping so backup and restore use the ActionSet default.
+versions:
+  - name: 4.4.2
+    serviceVersion: "4.4.2"
+    observerRepository: apecloud/oceanbase-ce
+    observerTag: 4.4.2-lts
+    metricsTag: 4.2.1-100000092023101717
+  - name: 4.3.0.1
+    serviceVersion: "4.3.0"
+    observerTag: 4.3.0.1-100000242024032211
+    metricsTag: 4.2.1-100000092023101717
+
 roleProbe:
   failureThreshold: 3
   periodSeconds: 2

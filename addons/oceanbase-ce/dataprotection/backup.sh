@@ -8,7 +8,8 @@ deferArchiveLogTenantsFiles="defer_archive_tenants.dp"
 archiveCheckpointFailedFile="archive_checkpoint_failed.dp"
 endTimeInfoFile="kb_end_time.info"
 
-mysql_cmd="mysql -u ${DP_DB_USER} -h ${DP_DB_HOST} -P${DP_DB_PORT} -p${DP_DB_PASSWORD} -N -e"
+detect_mysql_bin
+mysql_cmd="${OB_MYSQL_BIN} -u ${DP_DB_USER} -h ${DP_DB_HOST} -P${DP_DB_PORT} -p${DP_DB_PASSWORD} -N -e"
 OlD_IFS=$IFS
 time_zone_file="timezone.dp"
 archiveCheckpointTimeout="${ARCHIVE_CHECKPOINT_TIMEOUT_SECONDS:-600}"
@@ -26,7 +27,7 @@ function saveEndTime() {
       return
     fi
     if [ -f $endTimeInfoFile ]; then
-       oldMinRestoreSCN=$(cat ${endTimeInfoFile} | jq -r ".minRestoreSCN" )
+       oldMinRestoreSCN=$(json_get minRestoreSCN "$(cat ${endTimeInfoFile})")
        [ $minRestoreSCN -gt ${oldMinRestoreSCN} ] && echo "{\"minRestoreSCN\":\"${minRestoreSCN}\",\"minRestoreTime\":\"${minRestoreTime}\"}" > ${endTimeInfoFile}
     else
        echo "{\"minRestoreSCN\":\"${minRestoreSCN}\",\"minRestoreTime\":\"${minRestoreTime}\"}" > ${endTimeInfoFile}
@@ -271,7 +272,7 @@ ${mysql_cmd} "select tenant_id, backup_set_id from oceanbase.CDB_OB_BACKUP_JOB_H
       # record time zone
       userName="root"
       timezone_sql="select @@time_zone;"
-      mysql_tenant_cmd="mysql -u ${userName}@${tenantName} -h ${DP_DB_HOST} -P${DP_DB_PORT} -N -e"
+      mysql_tenant_cmd="${OB_MYSQL_BIN} -u ${userName}@${tenantName} -h ${DP_DB_HOST} -P${DP_DB_PORT} -N -e"
       # get time zone
       timeZone=$(${mysql_tenant_cmd} "${timezone_sql}")
       echo $(getTimeZoneOffset "${timeZone}") > ${time_zone_file}
@@ -325,7 +326,7 @@ done < ${tenantFile}
 # get stop time
 STOP_TIME=$(date -u "+%Y-%m-%dT%H:%M:%SZ")
 if [ -f ${endTimeInfoFile} ]; then
-   stop_scn=$(cat ${endTimeInfoFile} | jq -r ".minRestoreSCN")
+   stop_scn=$(json_get minRestoreSCN "$(cat ${endTimeInfoFile})")
    if [ "${stop_scn}" != "NULL" ]; then
       stop_timestamp=$((${stop_scn}/1000000000))
       STOP_TIME=$(date -d @$stop_timestamp -u "+%Y-%m-%dT%H:%M:%SZ")
