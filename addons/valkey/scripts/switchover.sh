@@ -211,7 +211,8 @@ parse_sentinel_master_meta() {
     }
     END {
       if (!("down-after-milliseconds" in meta)) meta["down-after-milliseconds"] = 10000
-      if (bad || NR % 2 || meta["num-slaves"] !~ /^[1-9][0-9]*$/ ||
+      # Sentinel tightens the replica INFO age limit when the master is s_down.
+      if (bad || NR % 2 || meta["flags"] != "master" || meta["num-slaves"] !~ /^[1-9][0-9]*$/ ||
           meta["down-after-milliseconds"] !~ /^[1-9][0-9]*$/) exit 1
       print meta["num-slaves"], meta["down-after-milliseconds"]
     }

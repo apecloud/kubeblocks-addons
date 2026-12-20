@@ -542,7 +542,7 @@ Describe "Valkey Switchover Bash Script Tests"
       scenario=""
       unset override
       peer_original=37
-      master_reply=$'name\nvk\nnum-slaves\n2\ndown-after-milliseconds\n20000'
+      master_reply=$'name\nvk\nflags\nmaster\nnum-slaves\n2\ndown-after-milliseconds\n20000'
       # Advertised address, reordered fields and similar runids. A name or
       # prefix match would identify the wrong replica.
       target=$'name\n10.0.0.2:31111\nslave-priority\n1\nflags\nslave\nlast-ping-reply\n5\nrunid\ncafe\nmaster-link-status\nok\ninfo-refresh\n19999\nlast-ok-ping-reply\n6'
@@ -613,7 +613,16 @@ Describe "Valkey Switchover Bash Script Tests"
           ;;
         *" --raw SENTINEL MASTER vk")
           [ "$host" != dead ] || return 124
-          printf '%s\n' "$master_reply"
+          case "$host" in
+            s-down) reply="${master_reply/master/s_down,master,disconnected}" ;;
+            o-down) reply="${master_reply/master/o_down,master}" ;;
+            disconnected) reply="${master_reply/master/master,disconnected}" ;;
+            switching) reply="${master_reply/master/master,failover_in_progress}" ;;
+            forced) reply="${master_reply/master/master,force_failover}" ;;
+            missing-flags) reply="${master_reply/flags$'\n'master$'\n'/}" ;;
+            *) reply=$master_reply ;;
+          esac
+          printf '%s\n' "$reply"
           [ "$scenario" != master-timeout ] || return 124
           ;;
         *" --raw SENTINEL REPLICAS vk")
@@ -660,6 +669,30 @@ Describe "Valkey Switchover Bash Script Tests"
       The contents of file "$calls" should not include "sleep"
     End
 
+    It "skips a Sentinel reporting an s_down master and sends only to the healthy Sentinel"
+      SENTINEL_POD_FQDN_LIST=s-down,ready
+      target="${target/19999/8500}"
+      peer="${peer/42/315}"
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted by ready"
+      The contents of file "$calls" should include "s-down --raw SENTINEL MASTER vk"
+      The contents of file "$calls" should include "ready --raw SENTINEL REPLICAS vk"
+      The contents of file "$sends" should eq "ready"
+    End
+
+    It "times out without FAILOVER and restores all priorities when no Sentinel reports healthy master flags"
+      SENTINEL_POD_FQDN_LIST=s-down,o-down,disconnected,switching,forced,missing-flags
+      When call switchover_with_sentinel vk-1.svc
+      The status should be failure
+      The stdout should include "Biasing"
+      The stderr should include "30s"
+      The contents of file "$sends" should eq ""
+      The contents of file "$calls" should include "missing-flags --raw SENTINEL MASTER vk"
+      The contents of file "$calls" should not include "SENTINEL REPLICAS"
+      The contents of file "$calls" should end with $'sleep 1\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+    End
+
     Context "when FAILOVER is rejected or the connection fails"
       Parameters:value reject timeout
       It "rechecks the next Sentinel after $1 and skips a stale one"
@@ -681,7 +714,7 @@ Describe "Valkey Switchover Bash Script Tests"
           stale-info) target="${target/19999/20000}" ;;
           stale-ping) target="${target/reply$'\n'5/reply$'\n'5001}" ;;
           stale-ok-ping) target="${target/reply$'\n'6/reply$'\n'5001}" ;;
-          default-expiry) master_reply=$'num-slaves\n2'; target="${target/19999/10000}" ;;
+          default-expiry) master_reply=$'flags\nmaster\nnum-slaves\n2'; target="${target/19999/10000}" ;;
           *) target="${target/flags$'\n'slave/flags$'\n'slave,$1}" ;;
         esac
         When call switchover_with_sentinel vk-1.svc
@@ -695,7 +728,7 @@ Describe "Valkey Switchover Bash Script Tests"
     End
 
     It "accepts fresh INFO with the default down-after and a ping at the eligibility limit"
-      master_reply=$'num-slaves\n2'
+      master_reply=$'flags\nmaster\nnum-slaves\n2'
       target="${target/19999/9999}"
       target="${target/reply$'\n'6/reply$'\n'5000}"
       When call switchover_with_sentinel vk-1.svc
@@ -775,12 +808,12 @@ Describe "Valkey Switchover Bash Script Tests"
           malformed-peer) peer="${peer/flags$'\n'slave$'\n'/}" ;;
           master-error) master_reply+=$'\ninfo\nNOAUTH Authentication required.' ;;
           odd-master) master_reply+=$'\nextra-key' ;;
-          bad-count) master_reply=$'num-slaves\n2x' ;;
-          no-count) master_reply=$'name\nvk' ;;
-          zero-count) master_reply=$'num-slaves\n0' ;;
+          bad-count) master_reply=$'flags\nmaster\nnum-slaves\n2x' ;;
+          no-count) master_reply=$'name\nvk\nflags\nmaster' ;;
+          zero-count) master_reply=$'flags\nmaster\nnum-slaves\n0' ;;
           bad-down-after) master_reply="${master_reply/20000/bad}" ;;
-          hidden) master_reply=$'num-slaves\n3\ndown-after-milliseconds\n20000' ;;
-          extra) master_reply=$'num-slaves\n1\ndown-after-milliseconds\n20000' ;;
+          hidden) master_reply=$'flags\nmaster\nnum-slaves\n3\ndown-after-milliseconds\n20000' ;;
+          extra) master_reply=$'flags\nmaster\nnum-slaves\n1\ndown-after-milliseconds\n20000' ;;
           *) scenario=$1 ;;
         esac
         When call switchover_with_sentinel vk-1.svc
