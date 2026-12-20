@@ -52,8 +52,12 @@ Describe "RabbitMQ password configuration compatibility"
       cluster = docs.find { |doc| doc["kind"] == "Cluster" }
       components = cluster.fetch("spec").fetch("componentSpecs")
       abort "expected one RabbitMQ component" unless components.length == 1
-      abort "cluster references a different definition" unless components.first.fetch("componentDef") == definition.fetch("metadata").fetch("name")
-    '
+      prefix = components.first.fetch("componentDef")
+      abort "expected componentDef: rabbitmq" unless prefix == "rabbitmq"
+      addon_version = YAML.load_file(ARGV[0]).fetch("version")
+      name = definition.fetch("metadata").fetch("name")
+      abort "unexpected ComponentDefinition name: #{name}" unless name == "#{prefix}-#{addon_version}"
+    ' "$(chart_path)/Chart.yaml"
   }
 
   check_supported_kubeblocks_versions() (
