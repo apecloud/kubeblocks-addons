@@ -1,0 +1,30 @@
+Disk Nodes
+
+rabbit@rabbitmq-0
+rabbit@rabbitmq-1
+rabbit@rabbitmq-2
+rabbit@rabbitmq-3
+rabbit@rabbitmq-4
+rabbit@rabbitmq-5
+rabbit@rabbitmq-6
+rabbit@rabbitmq-7
+rabbit@rabbitmq-8
+rabbit@rabbitmq-9
+rabbit@rabbitmq-10
+
+Running Nodes
+
+rabbit@rabbitmq-0
+rabbit@rabbitmq-2
+rabbit@rabbitmq-3
+rabbit@rabbitmq-4
+rabbit@rabbitmq-5
+rabbit@rabbitmq-6
+rabbit@rabbitmq-7
+rabbit@rabbitmq-8
+rabbit@rabbitmq-9
+rabbit@rabbitmq-10
+
+Network Partitions
+
+(none)

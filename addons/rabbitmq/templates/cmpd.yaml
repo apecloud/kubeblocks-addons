@@ -43,6 +43,7 @@ spec:
   lifecycleActions:
     memberLeave:
       exec:
+        targetPodSelector: Any
         container: rabbitmq
         command:
         - /bin/bash
