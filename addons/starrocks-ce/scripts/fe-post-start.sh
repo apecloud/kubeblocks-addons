@@ -6,7 +6,8 @@ if [ "$idx" != "0" ]; then
 fi
 
 set +x
-# Match the FE startup probe budget (60 attempts at 5s intervals).
+# postStart completes before startupProbe begins. The hook has its own
+# 300-second limit by default. Override it with POST_START_TIMEOUT_SECS.
 budget=${POST_START_TIMEOUT_SECS:-300}
 deadline=$((SECONDS + budget))
 mysql_args=(--connect-timeout=1 -h127.0.0.1 -uroot -P9030)
