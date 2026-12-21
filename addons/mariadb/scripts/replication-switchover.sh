@@ -927,13 +927,11 @@ remote_root_primary_ready() {
   local read_only
   remote_root_host_is_local && return 0
   read_only=$(query_value "${host}" "SELECT @@global.read_only;")
-  case "${read_only}" in
-    0|OFF|off)
-      candidate_remote_root_has_explicit_primary_grant "${host}" "${label}" || return 1
-      log_switchover_info "Switchover candidate remote root primary-readiness probe label=${label} host=${host} read_only=${read_only} rc=0"
-      return 0
-      ;;
-  esac
+  if [ "$(read_only_state "${read_only}")" = writable ]; then
+    candidate_remote_root_has_explicit_primary_grant "${host}" "${label}" || return 1
+    log_switchover_info "Switchover candidate remote root primary-readiness probe label=${label} host=${host} read_only=${read_only} rc=0"
+    return 0
+  fi
   [ -z "${read_only}" ] && read_only="<empty>"
   log_switchover_error "Switchover candidate remote root primary-readiness probe label=${label} host=${host} read_only=${read_only} rc=1"
   return 1
@@ -1177,16 +1175,31 @@ EOF_HOSTS
   [ "${failed_hosts}" -eq 0 ]
 }
 
+read_only_normalize() {
+  printf '%s' "$1" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]'
+}
+
+read_only_state() {
+  case "$(read_only_normalize "$1")" in
+    1|ON|NO_LOCK|NO_LOCK_NO_ADMIN) echo read_only ;;
+    0|OFF) echo writable ;;
+    *) echo unknown ;;
+  esac
+}
+
 set_local_read_only() {
   local value="$1"
   run_local_maintenance_sql "SET GLOBAL read_only=${value};"
 }
 
 local_read_only_is() {
-  local expected="$1"
-  local actual
-  actual=$(query_value "127.0.0.1" "SELECT @@global.read_only;")
-  [ "${actual}" = "${expected}" ]
+  local expected=read_only
+  if [ "$1" = "0" ]; then
+    expected=writable
+  fi
+  # Keep the raw observation for the fence timeout without another query.
+  SWITCHOVER_LAST_READ_ONLY=$(query_value "127.0.0.1" "SELECT @@global.read_only;")
+  [ "$(read_only_state "${SWITCHOVER_LAST_READ_ONLY}")" = "${expected}" ]
 }
 
 rollback_current_primary_switchover_guard() {
@@ -1216,7 +1229,7 @@ rollback_current_primary_switchover_guard() {
     failed=1
   fi
   if ! local_read_only_is "0"; then
-    log_switchover_error "Switchover rollback failed: current primary read_only did not return to 0"
+    log_switchover_error "Switchover rollback failed: current primary read_only did not return to writable (0|OFF)"
     failed=1
   fi
   if ! remote_root_has_explicit_primary_grant "${host_list}"; then
@@ -1553,7 +1566,9 @@ fence_current_primary_local_writes_after_dcs() {
     fence_attempt=$((fence_attempt + 1))
   done
   if ! local_read_only_is "1"; then
-    log_switchover_error "Switchover failed: current primary read_only=ON was not stable after ${fence_max} attempts"
+    local last_read_only
+    last_read_only=$(read_only_normalize "${SWITCHOVER_LAST_READ_ONLY:-}")
+    log_switchover_error "Switchover failed: current primary read_only=ON was not stable after ${fence_max} attempts last_reason=read_only_unexpected:${last_read_only:-<empty>}"
     return 1
   fi
   # alpha.60 + alpha.124: synchronously revoke user-facing root admin bypass
@@ -1659,7 +1674,7 @@ candidate_is_primary() {
   read_only=$(query_value "${candidate_fqdn}" "SELECT @@global.read_only;")
   slave_status=$(query_slave_status "${candidate_fqdn}")
 
-  [ "${read_only}" = "0" ] || return 1
+  [ "$(read_only_state "${read_only}")" = writable ] || return 1
   [ -z "${slave_status}" ] || return 1
   # alpha.62 v1 (Jack 04:08 DRIFT B fold-out): legacy candidate full-access
   # grants check removed. After alpha.60 v2 unfence + alpha.61 v3 roleProbe
@@ -1667,7 +1682,7 @@ candidate_is_primary() {
   # the legacy `GRANT ALL PRIVILEGES` signature; the explicit-primary-grant
   # check now lives at the local-fence callsite (rollback verifier — see
   # remote_root_has_explicit_primary_grant). For candidate primary state, the remaining
-  # 4 signals (read_only=0 + no slave_status + remote_root_primary_ready +
+  # 4 signals (writable + no slave_status + remote_root_primary_ready +
   # syncer role=primary) are sufficient. alpha.127 makes the root check
   # non-mutating: repeated switchover retries must not create orphan GTIDs on
   # a temporary candidate.
@@ -1738,7 +1753,7 @@ current_follows_candidate() {
   fi
 
   read_only=$(query_value "127.0.0.1" "SELECT @@global.read_only;")
-  [ "${read_only}" = "1" ] || return 1
+  [ "$(read_only_state "${read_only}")" = read_only ] || return 1
   syncer_role_is "127.0.0.1" "secondary" || return 1
 
   slave_status=$(query_slave_status "127.0.0.1")
@@ -1773,8 +1788,8 @@ switchover_final_state_already_reached() {
   fi
 
   read_only=$(query_value "127.0.0.1" "SELECT @@global.read_only;")
-  if [ "${read_only}" != "1" ]; then
-    log_switchover_info "Switchover idempotent closeout not satisfied: current ${current_name} read_only=${read_only:-<empty>} expected=1"
+  if [ "$(read_only_state "${read_only}")" != read_only ]; then
+    log_switchover_info "Switchover idempotent closeout not satisfied: current ${current_name} read_only=${read_only:-<empty>} expected=read_only(1|ON|NO_LOCK|NO_LOCK_NO_ADMIN)"
     return 1
   fi
 

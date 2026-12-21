@@ -655,6 +655,258 @@ EOF_MOCK
     End
   End
 
+  Describe "read_only compatibility across MariaDB 11.4 and 12.0.2"
+    Context "read_only_state()"
+      Parameters
+        1                read_only
+        ON               read_only
+        on               read_only
+        " ON "           read_only
+        NO_LOCK          read_only
+        NO_LOCK_NO_ADMIN read_only
+        0                writable
+        OFF              writable
+        off              writable
+        ""               unknown
+        2                unknown
+        YES              unknown
+        "ERROR 2013"     unknown
+      End
+      It "classifies '$1' as $2"
+        When call read_only_state "$1"
+        The status should be success
+        The output should equal "$2"
+      End
+    End
+
+    sleep() { :; }
+
+    Context "local readback"
+      query_value() { printf '%s' "$local_value"; }
+      set_local_read_only() { record_call "set=$1"; }
+
+      Context "local_read_only_is()"
+        # Raw value, expected status for read-only, expected status for writable.
+        Parameters
+          1                0 1
+          ON               0 1
+          " on "           0 1
+          NO_LOCK          0 1
+          NO_LOCK_NO_ADMIN 0 1
+          0                1 0
+          OFF              1 0
+          ""               1 1
+          YES              1 1
+        End
+        It "checks '$1' against the read-only expectation and saves the raw value"
+          local_value="$1"
+          When call local_read_only_is "1"
+          The status should equal "$2"
+          The variable SWITCHOVER_LAST_READ_ONLY should equal "$1"
+        End
+
+        It "checks '$1' against the writable expectation and saves the raw value"
+          local_value="$1"
+          When call local_read_only_is "0"
+          The status should equal "$3"
+          The variable SWITCHOVER_LAST_READ_ONLY should equal "$1"
+        End
+      End
+
+      Context "fence_current_primary_local_writes_after_dcs()"
+        revoke_user_facing_root_admin_privileges_for_secondary() { record_call "revoke"; }
+        verify_post_dcs_local_root_write_fenced() { record_call "verify"; }
+
+        Context "when the current primary is read-only"
+          Parameters:value ON NO_LOCK NO_LOCK_NO_ADMIN 1
+          It "continues to revoke and verify after a stable '$1'"
+            local_value="$1"
+            When call fence_current_primary_local_writes_after_dcs
+            The status should be success
+            The output should include "read_only=ON stable after 3s hold at attempt=1"
+            The contents of file "${TEST_DIR}/calls" should include "set=ON"
+            The contents of file "${TEST_DIR}/calls" should include "revoke"
+            The contents of file "${TEST_DIR}/calls" should include "verify"
+          End
+        End
+
+        Context "when the current primary is writable or its state is unknown"
+          Parameters
+            OFF     OFF
+            " off " OFF
+            0       0
+            ""      "<empty>"
+            YES     YES
+          End
+          It "reports the final '$1' without revoking privileges"
+            local_value="$1"
+            When call fence_current_primary_local_writes_after_dcs
+            The status should be failure
+            The output should include "retrying (attempt=10/10)"
+            The stderr should equal "Switchover failed: current primary read_only=ON was not stable after 10 attempts last_reason=read_only_unexpected:$2"
+            The contents of file "${TEST_DIR}/calls" should not include "revoke"
+            The contents of file "${TEST_DIR}/calls" should not include "verify"
+          End
+        End
+      End
+
+      Context "rollback_current_primary_switchover_guard()"
+        enumerate_user_facing_root_hosts() { echo '%'; }
+        unfence_local_remote_root_for_primary() { return 0; }
+        remote_root_has_explicit_primary_grant() { return 0; }
+
+        Context "when write access is restored"
+          Parameters:value OFF 0
+          It "accepts '$1' after setting read_only=OFF"
+            local_value="$1"
+            When call rollback_current_primary_switchover_guard
+            The status should be success
+            The output should include "Switchover rollback:"
+            The stderr should not include "did not return to writable"
+            The contents of file "${TEST_DIR}/calls" should include "set=OFF"
+          End
+        End
+
+        Context "when write access is unconfirmed"
+          Parameters:value ON ""
+          It "rejects '$1' after setting read_only=OFF"
+            local_value="$1"
+            When call rollback_current_primary_switchover_guard
+            The status should be failure
+            The output should include "Switchover rollback:"
+            The stderr should include "current primary read_only did not return to writable (0|OFF)"
+          End
+        End
+      End
+    End
+
+    Context "candidate readiness and old primary follow"
+      unset MARIADB_ROOT_HOST
+      candidate_host="mdb-mariadb-1.mdb-mariadb-headless.demo.svc.cluster.local"
+      candidate_value=OFF
+      local_value=ON
+
+      query_value() {
+        case "$1:$2" in
+          "${candidate_host}:SELECT @@global.read_only;") printf '%s' "$candidate_value" ;;
+          "127.0.0.1:SELECT @@global.read_only;") printf '%s' "$local_value" ;;
+          *) return 1 ;;
+        esac
+      }
+      query_slave_status() {
+        [ "$1" = "127.0.0.1" ] || return 0
+        cat <<EOF
+Slave_IO_Running: Yes
+Slave_SQL_Running: Yes
+Last_IO_Errno: 0
+Last_SQL_Errno: 0
+Master_Host: ${candidate_host}
+EOF
+      }
+      syncer_role_is() {
+        [ "$1:$2" = "${candidate_host}:primary" ] || [ "$1:$2" = "127.0.0.1:secondary" ]
+      }
+      candidate_remote_root_has_explicit_primary_grant() { [ "$1" = "$candidate_host" ]; }
+
+      Context "when the candidate is writable"
+        Parameters:value OFF off 0
+        It "accepts '$1' in remote_root_primary_ready()"
+          candidate_value="$1"
+          When call remote_root_primary_ready "$candidate_host"
+          The status should be success
+          The output should include "read_only=$1 rc=0"
+        End
+
+        It "confirms '$1' in candidate_is_primary() using the remote root probe"
+          candidate_value="$1"
+          When call candidate_is_primary "$candidate_host"
+          The status should be success
+          The output should include "label=candidate-primary host=${candidate_host} read_only=$1 rc=0"
+        End
+      End
+
+      Context "when the candidate is read-only or its state is unknown"
+        Parameters:value ON NO_LOCK ""
+        It "rejects '$1' in remote_root_primary_ready()"
+          candidate_value="$1"
+          When call remote_root_primary_ready "$candidate_host"
+          The status should be failure
+          The stderr should include "read_only=${candidate_value:-<empty>} rc=1"
+        End
+
+        It "rejects '$1' in candidate_is_primary() before probing remote root"
+          candidate_value="$1"
+          When call candidate_is_primary "$candidate_host"
+          The status should be failure
+          The stderr should be blank
+        End
+
+        It "refuses idempotent closeout with candidate read_only='$1'"
+          candidate_value="$1"
+          When call switchover_final_state_already_reached "mdb-mariadb-0" "mdb-mariadb-1" "$candidate_host"
+          The status should be failure
+          The output should include "candidate mdb-mariadb-1 is not positively observed as primary"
+        End
+      End
+
+      Context "when the old primary is read-only"
+        Parameters:value ON NO_LOCK_NO_ADMIN
+        It "confirms current_follows_candidate() for '$1' with healthy replication"
+          local_value="$1"
+          When call current_follows_candidate "mdb-mariadb-1" "$candidate_host"
+          The status should be success
+        End
+
+        It "accepts idempotent closeout with candidate OFF and local '$1'"
+          local_value="$1"
+          When call switchover_final_state_already_reached "mdb-mariadb-0" "mdb-mariadb-1" "$candidate_host"
+          The status should be success
+          The output should include "Switchover idempotent success: desired final state already reached"
+        End
+      End
+
+      Context "when the old primary is writable or its state is unknown"
+        Parameters:value OFF ""
+        It "rejects '$1' in current_follows_candidate() despite healthy replication"
+          local_value="$1"
+          When call current_follows_candidate "mdb-mariadb-1" "$candidate_host"
+          The status should be failure
+        End
+
+        It "refuses idempotent closeout with candidate OFF and local '$1'"
+          local_value="$1"
+          When call switchover_final_state_already_reached "mdb-mariadb-0" "mdb-mariadb-1" "$candidate_host"
+          The status should be failure
+          The output should include "read_only=${local_value:-<empty>} expected=read_only(1|ON|NO_LOCK|NO_LOCK_NO_ADMIN)"
+        End
+      End
+
+      It "completes a duplicate run_switchover() with OFF/ON without rollback"
+        make_zero_status_failing_syncerctl
+        : > "${TEST_DIR}/calls"
+        prepare_current_primary_for_switchover() { return 0; }
+        rollback_current_primary_switchover_guard() { record_call "rollback"; }
+        When call run_switchover "mdb-mariadb-1" "$candidate_host"
+        The status should be success
+        The stderr should include "Switchover failed: syncerctl did not report success"
+        The output should include "Switchover idempotent success: desired final state already reached"
+        The contents of file "${TEST_DIR}/calls" should not include "rollback"
+      End
+    End
+
+    It "does not compare a raw read_only result directly"
+      When run grep -nE '\$\{(read_only|actual)\}" !?= ' ../scripts/replication-switchover.sh
+      The status should equal 1
+      The output should be blank
+    End
+
+    It "does not branch on a raw read_only result"
+      When run grep -nE 'case "\$\{read_only\}"' ../scripts/replication-switchover.sh
+      The status should equal 1
+      The output should be blank
+    End
+  End
+
   Describe "current_follows_candidate()"
     It "repairs kubeblocks health check SQL-thread errors before deciding old-primary follow failed"
       export MARIADB_ROOT_USER="root"
