@@ -195,13 +195,13 @@ Describe "Valkey Sentinel Member-Join Bash Script Tests"
           *) echo "OK" ;;
         esac
       }
-      When call register_master_to_sentinel "mycluster-valkey" "10.0.0.9" "6379" "2" "20000" "60000" "1"
+      When call register_master_to_sentinel "mycluster-valkey" "10.0.0.9" "6379" "2" "20000" "60000" "4"
       The status should be success
       The stdout should include "register master mycluster-valkey to local sentinel succeeded!"
       The contents of file "${CLI_LOG}" should include "SENTINEL MONITOR mycluster-valkey 10.0.0.9 6379 2"
       The contents of file "${CLI_LOG}" should include "SENTINEL SET mycluster-valkey down-after-milliseconds 20000"
       The contents of file "${CLI_LOG}" should include "SENTINEL SET mycluster-valkey failover-timeout 60000"
-      The contents of file "${CLI_LOG}" should include "SENTINEL SET mycluster-valkey parallel-syncs 1"
+      The contents of file "${CLI_LOG}" should include "SENTINEL SET mycluster-valkey parallel-syncs 4"
       The contents of file "${CLI_LOG}" should include "SENTINEL SET mycluster-valkey auth-user default"
       The contents of file "${CLI_LOG}" should include "SENTINEL SET mycluster-valkey auth-pass datapass"
     End
@@ -216,7 +216,7 @@ Describe "Valkey Sentinel Member-Join Bash Script Tests"
           *) echo "OK" ;;
         esac
       }
-      When call register_master_to_sentinel "mycluster-valkey" "10.0.0.9" "6379" "2" "20000" "60000" "1"
+      When call register_master_to_sentinel "mycluster-valkey" "10.0.0.9" "6379" "2" "20000" "60000" "4"
       The status should be success
       The stdout should include "already monitored, skip SENTINEL MONITOR"
       The contents of file "${CLI_LOG}" should not include "UNEXPECTED"
@@ -231,7 +231,7 @@ Describe "Valkey Sentinel Member-Join Bash Script Tests"
           *) echo "OK" ;;
         esac
       }
-      When call register_master_to_sentinel "mycluster-valkey" "mycluster-valkey-0.headless.default.svc.cluster.local" "6379" "2" "20000" "60000" "1"
+      When call register_master_to_sentinel "mycluster-valkey" "mycluster-valkey-0.headless.default.svc.cluster.local" "6379" "2" "20000" "60000" "4"
       The status should be failure
       The stderr should include "SENTINEL MONITOR returned 'ERR Invalid IP address or hostname specified'"
     End
@@ -246,7 +246,7 @@ Describe "Valkey Sentinel Member-Join Bash Script Tests"
           *) echo "OK" ;;
         esac
       }
-      When call register_master_to_sentinel "mycluster-valkey" "10.0.0.9" "6379" "2" "20000" "60000" "1"
+      When call register_master_to_sentinel "mycluster-valkey" "10.0.0.9" "6379" "2" "20000" "60000" "4"
       The status should be failure
       The stdout should include "ERR unknown error"
     End
@@ -262,7 +262,7 @@ Describe "Valkey Sentinel Member-Join Bash Script Tests"
             *) echo "OK" ;;
           esac
         }
-        When call register_master_to_sentinel "mycluster-valkey" "10.0.0.9" "6379" "2" "20000" "60000" "1"
+        When call register_master_to_sentinel "mycluster-valkey" "10.0.0.9" "6379" "2" "20000" "60000" "4"
         The status should be success
         The stdout should include "register master mycluster-valkey to local sentinel succeeded!"
         The contents of file "${CLI_LOG}" should not include "auth-user"
