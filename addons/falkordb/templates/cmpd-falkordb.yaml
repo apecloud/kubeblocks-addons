@@ -361,6 +361,7 @@ spec:
         args:
           - /scripts/redis-account-provision.sh
     switchover:
+      timeoutSeconds: 60
       exec:
         container: falkordb
         command:
