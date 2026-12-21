@@ -67,8 +67,8 @@ sentinel_cli_for() {
   fi
 }
 
-# The targeted wait sets a local deadline shared by all its nested CLI calls.
-# Bias, restoration and data-plane verification each retain the per-call cap.
+# Targeted snapshot checks and live rechecks share a deadline. Once started,
+# FAILOVER retains the full per-call cap.
 run_with_timeout() {
   local limit=5 remaining
   if [ -n "${target_deadline:-}" ]; then
@@ -305,9 +305,12 @@ parse_sentinel_master_meta() {
       meta[key] = $0
     }
     END {
+      if (bad || NR % 2) exit 1
+      if (("," meta["flags"] ",") ~ /,failover_in_progress,/) exit 2
       if (!("down-after-milliseconds" in meta)) meta["down-after-milliseconds"] = 10000
-      # Sentinel tightens the replica INFO age limit when the master is s_down.
-      if (bad || NR % 2 || meta["flags"] != "master" || meta["num-slaves"] !~ /^[1-9][0-9]*$/ ||
+      # Require a healthy master. sentinelSelectReplica allows INFO up to
+      # 30000ms old unless the master is s_down, when it allows only 5000ms.
+      if (meta["flags"] != "master" || meta["num-slaves"] !~ /^[1-9][0-9]*$/ ||
           meta["down-after-milliseconds"] !~ /^[1-9][0-9]*$/) exit 1
       print meta["num-slaves"], meta["down-after-milliseconds"]
     }
@@ -318,13 +321,18 @@ check_sentinel_priority_ready() {
   local sentinel="$1" candidate_id="$2" master meta count down_after replicas
   sentinel_cli_for "$sentinel"
   master=$(run_with_timeout "${_sentinel_cli[@]}" --raw SENTINEL MASTER "$VALKEY_COMPONENT_NAME" 2>/dev/null) || return 1
-  meta=$(parse_sentinel_master_meta "$master") || return 1
+  meta=$(parse_sentinel_master_meta "$master") || return $?
   read -r count down_after <<< "$meta"
   replicas=$(run_with_timeout "${_sentinel_cli[@]}" --raw SENTINEL REPLICAS "$VALKEY_COMPONENT_NAME" 2>/dev/null) || return 1
 
   # Raw REPLICAS is a flat list of key/value pairs. Only "name" delimits
   # records. Advertised addresses need not resemble the candidate DNS name.
   awk -v candidate="$candidate_id" -v expected="$count" -v down_after="$down_after" -v sentinel="$sentinel" '
+    BEGIN {
+      # Leave 2s below the Sentinel limits (5 x 1000ms for ping, 3 x 10000ms for INFO).
+      max_ping_ms = 3000
+      max_info_ms = 28000
+    }
     function valid_replica(    is_candidate, priority) {
       if (!("runid" in field)) return 0
       # Count even ineligible matches, regardless of the order of stale entries.
@@ -343,11 +351,9 @@ check_sentinel_priority_ready() {
         return field["runid"] ~ /^[[:xdigit:]]+$/
       }
 
-      # sentinelSelectReplica rejects replicas without a valid ping for
-      # five ping periods (1s each by default).
       return (priority == 1 && field["flags"] == "slave" && field["master-link-status"] == "ok" &&
-              field["info-refresh"] + 0 < down_after && field["last-ping-reply"] + 0 <= 5000 &&
-              field["last-ok-ping-reply"] + 0 <= 5000)
+              field["info-refresh"] + 0 < down_after && field["info-refresh"] + 0 < max_info_ms &&
+              field["last-ping-reply"] + 0 <= max_ping_ms && field["last-ok-ping-reply"] + 0 <= max_ping_ms)
     }
     NR % 2 { key = $0; next }
     {
@@ -372,15 +378,19 @@ check_sentinel_priority_ready() {
       }
       if (found != 1) exit 1
     }
-  ' <<< "${replicas//$'\r'/}"
+  ' <<< "${replicas//$'\r'/}" || return 1
 }
 
 # execute_sentinel_failover [master_name] [target_sentinel_fqdn]
 # With a target, let the caller confirm another Sentinel before retrying.
+# Return 0 if accepted, 1 if rejected or never sent, 2 if unknown or in progress.
 execute_sentinel_failover() {
+  # Check the deadline before dispatch and allow the full 5s for the reply.
+  local deadline="${target_deadline:-}" target_deadline=""
   local master_name="${1:-${VALKEY_COMPONENT_NAME}}"
   local -a sentinel_fqdns=()
-  local s_fqdn output
+  local s_fqdn output rc
+  local inprog_re='^(\(error\) )?-?INPROG'
   if [ "$#" -gt 1 ]; then
     sentinel_fqdns=("$2")
   else
@@ -389,11 +399,28 @@ execute_sentinel_failover() {
   for s_fqdn in "${sentinel_fqdns[@]}"; do
     [ -n "${s_fqdn}" ] || continue
     sentinel_cli_for "${s_fqdn}"
-    output=$(run_with_timeout "${_sentinel_cli[@]}" SENTINEL FAILOVER "$master_name" 2>/dev/null) || continue
-    if [ "${output//$'\r'/}" = "OK" ]; then
+    if [ "$#" -lt 2 ]; then
+      # Without a targeted snapshot, probe reachability before attempting a write.
+      run_with_timeout "${_sentinel_cli[@]}" PING >/dev/null 2>&1 || continue
+    fi
+    if [ -n "$deadline" ] && (( SECONDS >= deadline )); then return 1; fi
+
+    rc=0
+    output=$(run_with_timeout "${_sentinel_cli[@]}" SENTINEL FAILOVER "$master_name" 2>/dev/null) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      echo "WARNING: Sentinel FAILOVER on $s_fqdn returned no reply (exit $rc); outcome unknown, not dispatching to another Sentinel" >&2
+      return 2
+    fi
+    output="${output//$'\r'/}"
+    if [ "$output" = "OK" ]; then
       echo "Sentinel FAILOVER accepted by $s_fqdn"
       return 0
     fi
+    if [[ $output =~ $inprog_re ]]; then
+      echo "WARNING: failover already in progress on $s_fqdn; not dispatching to another Sentinel" >&2
+      return 2
+    fi
+    echo "WARNING: Sentinel FAILOVER rejected by $s_fqdn: $output" >&2
   done
   if [ "$#" -lt 2 ]; then
     echo "ERROR: all Sentinel FAILOVER attempts failed" >&2
@@ -402,7 +429,7 @@ execute_sentinel_failover() {
 }
 
 wait_and_execute_targeted_failover() {
-  local candidate="$1" candidate_id="$2" live_id priority sentinel sentinel_fqdns=()
+  local candidate="$1" candidate_id="$2" live_id priority sentinel sentinel_fqdns=() rc
   local target_deadline=$((SECONDS + 30))
   IFS=',' read -ra sentinel_fqdns <<< "$SENTINEL_POD_FQDN_LIST"
 
@@ -414,7 +441,13 @@ wait_and_execute_targeted_failover() {
     for sentinel in "${sentinel_fqdns[@]}"; do
       [ -n "$sentinel" ] || continue
       (( SECONDS < target_deadline )) || break
-      check_sentinel_priority_ready "$sentinel" "$candidate_id" || continue
+      rc=0
+      check_sentinel_priority_ready "$sentinel" "$candidate_id" || rc=$?
+      if [ "$rc" -eq 2 ]; then
+        echo "WARNING: failover already in progress on $sentinel; not dispatching, verifying data plane" >&2
+        return 0
+      fi
+      [ "$rc" -eq 0 ] || continue
 
       # Never hold a confirmed snapshot across an INFO retry. On a transient
       # error start with a new snapshot and recheck both live values.
@@ -425,7 +458,9 @@ wait_and_execute_targeted_failover() {
         return 1
       fi
       (( SECONDS < target_deadline )) || break
-      if execute_sentinel_failover "$VALKEY_COMPONENT_NAME" "$sentinel"; then return 0; fi
+      rc=0
+      execute_sentinel_failover "$VALKEY_COMPONENT_NAME" "$sentinel" || rc=$?
+      if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then return 0; fi
     done
     (( SECONDS < target_deadline )) || break
     sleep_when_ut_mode_false 1
@@ -559,12 +594,11 @@ switchover_without_candidate() {
   local initial_master
   initial_master=$(valkey_kernel_status) || return 1
 
-  if ! execute_sentinel_failover "${VALKEY_COMPONENT_NAME}"; then
-    return 1
-  fi
+  local rc=0
+  execute_sentinel_failover "${VALKEY_COMPONENT_NAME}" || rc=$?
+  if [ "$rc" -eq 1 ]; then return 1; fi
 
-  # SENTINEL FAILOVER only means the command was accepted; without this check
-  # the OpsRequest would report success even when nobody was promoted.
+  # Any new primary suffices, even if the FAILOVER reply was lost.
   check_switchover_result "" "${initial_master}"
 }
 

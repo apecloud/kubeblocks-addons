@@ -339,7 +339,7 @@ Describe "Valkey Switchover Bash Script Tests"
       MOCK_FAILOVER_FAIL=1
       When call execute_sentinel_failover "custom-master" "sentinel-1.h"
       The status should be failure
-      The stderr should eq ""
+      The stderr should include "rejected by sentinel-1.h: (error) ERR No such master with that name"
       The contents of file "$CLI_LOG" should eq "--no-auth-warning -h sentinel-1.h -p 26379 SENTINEL FAILOVER custom-master"
     End
 
@@ -347,6 +347,46 @@ Describe "Valkey Switchover Bash Script Tests"
       When call run_and_show_calls execute_sentinel_failover
       The status should be success
       The stdout should include "SENTINEL FAILOVER mycluster-valkey"
+    End
+
+    Context "when the first Sentinel does not acknowledge an untargeted FAILOVER"
+      valkey-cli() {
+        echo "$*" >> "$CLI_LOG"
+        case "$*" in
+          *"sentinel-0.h "*" PING") [ "$scenario" != unreachable ] || return 1; echo PONG ;;
+          *"sentinel-0.h "*" SENTINEL FAILOVER "*)
+            [ "$scenario" != timeout ] || return 124
+            echo "NOGOODSLAVE No suitable replica to promote" ;;
+          *"sentinel-1.h "*" PING") echo PONG ;;
+          *"sentinel-1.h "*" SENTINEL FAILOVER "*) echo OK ;;
+          *) return 1 ;;
+        esac
+      }
+
+      It "skips a failed PING and tries the second Sentinel"
+        scenario=unreachable
+        When call execute_sentinel_failover "mycluster-valkey"
+        The status should be success
+        The stdout should include "FAILOVER accepted by sentinel-1.h"
+        The contents of file "$CLI_LOG" should eq $'--no-auth-warning -h sentinel-0.h -p 26379 PING\n--no-auth-warning -h sentinel-1.h -p 26379 PING\n--no-auth-warning -h sentinel-1.h -p 26379 SENTINEL FAILOVER mycluster-valkey'
+      End
+
+      It "stops after a successful PING and a timed-out FAILOVER"
+        scenario=timeout
+        When call execute_sentinel_failover "mycluster-valkey"
+        The status should eq 2
+        The stderr should include "outcome unknown"
+        The contents of file "$CLI_LOG" should eq $'--no-auth-warning -h sentinel-0.h -p 26379 PING\n--no-auth-warning -h sentinel-0.h -p 26379 SENTINEL FAILOVER mycluster-valkey'
+      End
+
+      It "tries the second Sentinel after an explicit rejection"
+        scenario=reject
+        When call execute_sentinel_failover "mycluster-valkey"
+        The status should be success
+        The stderr should include "rejected by sentinel-0.h: NOGOODSLAVE No suitable replica to promote"
+        The stdout should include "FAILOVER accepted by sentinel-1.h"
+        The contents of file "$CLI_LOG" should include "sentinel-1.h -p 26379 PING"
+      End
     End
 
     It "fails when every Sentinel rejects the failover"
@@ -457,6 +497,20 @@ Describe "Valkey Switchover Bash Script Tests"
       The status should be failure
       The stdout should include "Sentinel FAILOVER accepted"
       The contents of file "$CLI_LOG" should not include "CONFIG"
+    End
+
+    Context "when the untargeted FAILOVER outcome is unknown"
+      Parameters:value 0 1
+      It "verifies against the discovered primary and returns the verification status ($1)"
+        MOCK_ROLE_OVERRIDES="valkey-0.h=slave,valkey-1.h=master,valkey-2.h=slave"
+        verify_rc=$1
+        verified=""
+        execute_sentinel_failover() { return 2; }
+        check_switchover_result() { verified="$#:$1:$2"; return "$verify_rc"; }
+        When call switchover_without_candidate
+        The status should eq "$verify_rc"
+        The variable verified should eq "2::valkey-1.h"
+      End
     End
 
     It "does not verify if all Sentinels refuse an untargeted FAILOVER"
@@ -579,7 +633,7 @@ Describe "Valkey Switchover Bash Script Tests"
             s-down) reply="${master_reply/master/s_down,master,disconnected}" ;;
             o-down) reply="${master_reply/master/o_down,master}" ;;
             disconnected) reply="${master_reply/master/master,disconnected}" ;;
-            switching) reply="${master_reply/master/master,failover_in_progress}" ;;
+            switching) reply="${master_reply/master/$switching_flags}" ;;
             forced) reply="${master_reply/master/master,force_failover}" ;;
             missing-flags) reply="${master_reply/flags$'\n'master$'\n'/}" ;;
             *) reply=$master_reply ;;
@@ -597,6 +651,8 @@ Describe "Valkey Switchover Bash Script Tests"
         *" SENTINEL FAILOVER vk")
           echo "$host" >> "$sends"
           [ "$host" != reject ] || { echo "ERR failover in progress"; return; }
+          [ "$host" != refuse ] || { echo "NOGOODSLAVE No suitable replica to promote"; return; }
+          [ "$host" != inprog ] || { printf '%s Failover already in progress\r\n' "$inprog"; return; }
           printf 'OK\r\n'
           [ "$host" != timeout ] || return 124
           ;;
@@ -639,13 +695,13 @@ Describe "Valkey Switchover Bash Script Tests"
       The contents of file "$calls" should end with $'s0 SENTINEL FAILOVER vk\nverify vk-1.svc vk-0.svc\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
     End
 
-    It "restores without verifying when no confirmed Sentinel accepts the failover"
-      SENTINEL_POD_FQDN_LIST=reject,timeout
+    It "restores without verifying when every confirmed Sentinel rejects the failover"
+      SENTINEL_POD_FQDN_LIST=reject,refuse
       When call switchover_with_candidate vk-1.svc
       The status should be failure
       The stderr should include "30s"
       The stdout should include "Restoring replica-priorities"
-      The contents of file "$sends" should eq $'reject\ntimeout'
+      The contents of file "$sends" should eq $'reject\nrefuse'
       The contents of file "$calls" should not include "verify"
       The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
     End
@@ -678,7 +734,7 @@ Describe "Valkey Switchover Bash Script Tests"
     End
 
     It "times out without FAILOVER and restores all priorities when no Sentinel reports healthy master flags"
-      SENTINEL_POD_FQDN_LIST=s-down,o-down,disconnected,switching,forced,missing-flags
+      SENTINEL_POD_FQDN_LIST=s-down,o-down,disconnected,forced,missing-flags
       When call switchover_with_candidate vk-1.svc
       The status should be failure
       The stdout should include "Biasing"
@@ -689,27 +745,71 @@ Describe "Valkey Switchover Bash Script Tests"
       The contents of file "$calls" should end with $'sleep 1\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
     End
 
-    Context "when FAILOVER is rejected or the connection fails"
-      Parameters:value reject timeout
-      It "rechecks the next Sentinel after $1 and skips a stale one"
-        SENTINEL_POD_FQDN_LIST="$1,stale,ready"
+    It "rechecks the next Sentinel after an explicit rejection and skips a stale one"
+      SENTINEL_POD_FQDN_LIST=reject,stale,ready
+      When call switchover_with_candidate vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted by ready"
+      The stderr should include "rejected by reject: ERR failover in progress"
+      The contents of file "$sends" should eq $'reject\nready'
+      The contents of file "$calls" should include "ready --raw SENTINEL REPLICAS vk"
+      The contents of file "$calls" should not include "sleep"
+    End
+
+    Context "when FAILOVER times out"
+      Parameters:value 0 1
+      It "verifies once before restoring priorities and returns the verification status ($1)"
+        SENTINEL_POD_FQDN_LIST=timeout,ready
+        verify_rc=$1
+        check_switchover_result() { echo "verify $*" >> "$calls"; return "$verify_rc"; }
+        When call switchover_with_candidate vk-1.svc
+        The status should eq "$verify_rc"
+        The stdout should include "Biasing"
+        The stderr should include "outcome unknown"
+        The contents of file "$sends" should eq "timeout"
+        The contents of file "$calls" should end with $'timeout SENTINEL FAILOVER vk\nverify vk-1.svc vk-0.svc\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+      End
+    End
+
+    Context "when Sentinel replies that a failover is in progress"
+      Parameters:value INPROG -INPROG '(error) INPROG' '(error) -INPROG'
+      It "verifies without dispatching to another Sentinel ($1)"
+        SENTINEL_POD_FQDN_LIST=inprog,ready
+        inprog=$1
         When call switchover_with_candidate vk-1.svc
         The status should be success
-        The stdout should include "FAILOVER accepted by ready"
-        The contents of file "$sends" should eq "$1"$'\nready'
-        The contents of file "$calls" should include "ready --raw SENTINEL REPLICAS vk"
-        The contents of file "$calls" should not include "sleep"
+        The stdout should include "Biasing"
+        The stderr should include "in progress"
+        The contents of file "$sends" should eq "inprog"
+        The contents of file "$calls" should include "verify vk-1.svc vk-0.svc"
+      End
+    End
+
+    Context "when the master snapshot shows a failover in progress"
+      Parameters:value master,failover_in_progress s_down,master,failover_in_progress
+      It "verifies without dispatching and then restores priorities ($1)"
+        SENTINEL_POD_FQDN_LIST=switching,ready
+        switching_flags=$1
+        When call switchover_with_candidate vk-1.svc
+        The status should be success
+        The stdout should include "Biasing"
+        The stderr should include "failover already in progress on switching"
+        The contents of file "$sends" should eq ""
+        The contents of file "$calls" should end with $'switching --raw SENTINEL MASTER vk\nverify vk-1.svc vk-0.svc\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
       End
     End
 
     Context "when the preferred candidate cannot be promoted"
-      Parameters:value s_down o_down disconnected failover_in_progress promoted link-down stale-info stale-ping stale-ok-ping default-expiry
+      Parameters:value s_down o_down disconnected failover_in_progress promoted link-down stale-info stale-ping stale-ok-ping default-expiry info-limit ping-limit ok-ping-limit
       It "times out and restores without FAILOVER ($1)"
         case "$1" in
           link-down) target="${target/status$'\n'ok/status$'\n'down}" ;;
           stale-info) target="${target/19999/20000}" ;;
           stale-ping) target="${target/reply$'\n'5/reply$'\n'5001}" ;;
           stale-ok-ping) target="${target/reply$'\n'6/reply$'\n'5001}" ;;
+          ping-limit) target="${target/reply$'\n'5/reply$'\n'3001}" ;;
+          ok-ping-limit) target="${target/reply$'\n'6/reply$'\n'3001}" ;;
+          info-limit) master_reply="${master_reply/20000/60000}"; target="${target/19999/28000}" ;;
           default-expiry) master_reply=$'flags\nmaster\nnum-slaves\n2'; target="${target/19999/10000}" ;;
           *) target="${target/flags$'\n'slave/flags$'\n'slave,$1}" ;;
         esac
@@ -723,10 +823,20 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
-    It "accepts fresh INFO with the default down-after and a ping at the eligibility limit"
+    It "accepts fresh INFO with the default down-after and both pings at the eligibility limit"
       master_reply=$'flags\nmaster\nnum-slaves\n2'
       target="${target/19999/9999}"
-      target="${target/reply$'\n'6/reply$'\n'5000}"
+      target="${target/reply$'\n'5/reply$'\n'3000}"
+      target="${target/reply$'\n'6/reply$'\n'3000}"
+      When call switchover_with_candidate vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted"
+      The contents of file "$sends" should eq "s0"
+    End
+
+    It "accepts INFO aged 27999ms when down-after is 60000ms"
+      master_reply="${master_reply/20000/60000}"
+      target="${target/19999/27999}"
       When call switchover_with_candidate vk-1.svc
       The status should be success
       The stdout should include "FAILOVER accepted"
@@ -884,7 +994,7 @@ Describe "Valkey Switchover Bash Script Tests"
     End
 
     Context "when the raw replies cannot establish a complete snapshot"
-      Parameters:value empty missing-field missing-ping bad-ping missing-id empty-id duplicate-id non-hex wrong-id err noauth negative invalid-priority odd duplicate-field malformed-peer bad-count no-count zero-count bad-down-after hidden extra master-timeout replicas-timeout master-error odd-master duplicate-master-flags
+      Parameters:value empty missing-field missing-ping bad-ping missing-id empty-id duplicate-id non-hex wrong-id err noauth negative invalid-priority odd duplicate-field malformed-peer bad-count no-count zero-count bad-down-after hidden extra master-timeout replicas-timeout master-error odd-master duplicate-master-flags duplicate-flags odd-switching partial-flag
       It "rejects $1 without sending FAILOVER"
         case "$1" in
           empty) override="" ;;
@@ -906,6 +1016,9 @@ Describe "Valkey Switchover Bash Script Tests"
           master-error) master_reply+=$'\ninfo\nNOAUTH Authentication required.' ;;
           duplicate-master-flags) master_reply+=$'\nflags\nmaster' ;;
           odd-master) master_reply+=$'\nextra-key' ;;
+          duplicate-flags) master_reply+=$'\nflags\nmaster,failover_in_progress' ;;
+          odd-switching) master_reply=$'flags\nmaster,failover_in_progress\nextra-key' ;;
+          partial-flag) master_reply="${master_reply/master/master,failover_in_progress_other}" ;;
           bad-count) master_reply=$'flags\nmaster\nnum-slaves\n2x' ;;
           no-count) master_reply=$'name\nvk\nflags\nmaster' ;;
           zero-count) master_reply=$'flags\nmaster\nnum-slaves\n0' ;;
@@ -1059,6 +1172,20 @@ Describe "Valkey Switchover Bash Script Tests"
         The contents of file "$calls" should not include "s6 probe"
         The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
         The contents of file "$sends" should eq ""
+      End
+
+      It "allows the full five seconds for FAILOVER started one second before the deadline"
+        ut_mode=false
+        SENTINEL_SERVICE_PORT=26379
+        unset SECONDS
+        SECONDS=0
+        check_sentinel_priority_ready() { SECONDS=29; }
+        When call switchover_with_candidate vk-1.svc
+        The status should be success
+        The stdout should include "FAILOVER accepted by s0"
+        The contents of file "$calls" should include "timeout 1 valkey-cli --no-auth-warning -h vk-1.svc -p 6379 --raw CONFIG GET replica-priority"
+        The contents of file "$calls" should include "timeout 5 valkey-cli --no-auth-warning -h s0 -p 26379 SENTINEL FAILOVER vk"
+        The contents of file "$sends" should eq "s0"
       End
 
       It "refuses to launch FAILOVER if the deadline expires just before dispatch"
