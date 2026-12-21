@@ -13,6 +13,22 @@ spec:
     - name: full
       snapshotVolumes: false
       actionSetName: {{ include "oceanbase-ce.backup.actionset" .}}
+      {{- $mapped := list }}
+      {{- range .Values.versions }}
+      {{- if .observerRepository }}
+      {{- $mapped = append $mapped . }}
+      {{- end }}
+      {{- end }}
+      {{- with $mapped }}
+      env:
+        - name: OB_IMAGE
+          valueFrom:
+            versionMapping:
+              {{- range . }}
+              - serviceVersions: [{{ .serviceVersion | quote }}]
+                mappedValue: {{ include "oceanbase-ce.versionObserverImage" (dict "root" $ "ver" .) }}
+              {{- end }}
+      {{- end }}
       targetVolumes:
         volumeMounts:
           - name: workdir
