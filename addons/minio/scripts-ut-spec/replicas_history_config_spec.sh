@@ -104,6 +104,7 @@ Describe "Minio replicas-history-config script tests"
       Parameters:value '' '[2]'
       It "rejects Pod 2 without patching or writing a local file for history '$1'"
         history=$1
+        unset HOSTNAME
         MINIO_POD_NAME=demo-minio-2
         rm "$history_file"
         When run "$SHELLSPEC_SHELL" -e "$script"
@@ -114,11 +115,27 @@ Describe "Minio replicas-history-config script tests"
       End
     End
 
+    Context "legacy init without MINIO_POD_NAME"
+      Parameters:value '' '[2]'
+      It "rejects an out-of-range HOSTNAME for history '$1'"
+        history=$1
+        unset MINIO_POD_NAME
+        export HOSTNAME=demo-minio-2
+        rm "$history_file"
+        When run "$SHELLSPEC_SHELL" -e "$script"
+        The status should eq 1
+        The stderr should eq 'Pod demo-minio-2 is outside topology [2]'
+        The contents of file "$calls" should eq 'probe read '
+        The file "$history_file" should not be exist
+      End
+    End
+
     Context "invalid init Pod name"
-      Parameters:value other-minio-1 demo-minio-01 ''
-      It "rejects a missing or malformed name '$1' before bootstrap"
-        if [ -n "$1" ]; then MINIO_POD_NAME=$1; else unset MINIO_POD_NAME; fi
-        When run "$SHELLSPEC_SHELL" "$script"
+      Parameters:value other-minio-1 demo-minio-01
+      It "rejects a malformed name '$1' before bootstrap"
+        MINIO_POD_NAME=$1
+        # shellcheck disable=SC2016
+        When run "$SHELLSPEC_SHELL" -c 'unset HOSTNAME; . "$1"' sh "$script"
         The status should eq 1
         The stderr should be present
         The contents of file "$calls" should eq 'probe read '
@@ -126,11 +143,38 @@ Describe "Minio replicas-history-config script tests"
       End
     End
 
+    It "rejects bootstrap when both Pod name sources are missing"
+      # Bash can set HOSTNAME at startup, so unset it inside the child shell.
+      # shellcheck disable=SC2016
+      When run "$SHELLSPEC_SHELL" -c 'unset MINIO_POD_NAME HOSTNAME; . "$1"' sh "$script"
+      The status should eq 1
+      The stderr should eq 'Expected Pod name demo-minio-<ordinal>, got '
+      The contents of file "$calls" should eq 'probe read '
+      The contents of file "$history_file" should eq '[2,4]'
+    End
+
+    It "rejects an out-of-range MINIO_POD_NAME even with a valid HOSTNAME"
+      MINIO_COMP_REPLICAS=4
+      MINIO_POD_NAME=demo-minio-9
+      export HOSTNAME=demo-minio-1
+      When run "$SHELLSPEC_SHELL" "$script"
+      The status should eq 1
+      The stderr should eq 'Pod demo-minio-9 is outside topology [4]'
+      The contents of file "$calls" should eq 'probe read '
+      The contents of file "$history_file" should eq '[2,4]'
+    End
+
     Context "first pool"
-      Parameters:value demo-minio-0 demo-minio-3
-      It "bootstraps four replicas on $1"
+      Parameters
+        first-pod demo-minio-0 ''
+        last-pod demo-minio-3 ''
+        hostname-fallback '' demo-minio-3
+        downward-api-priority demo-minio-1 demo-minio-9
+      End
+      It "bootstraps four replicas for $1 with MINIO_POD_NAME='$2' and HOSTNAME='$3'"
         MINIO_COMP_REPLICAS=4
-        MINIO_POD_NAME=$1
+        if [ -n "$2" ]; then MINIO_POD_NAME=$2; else unset MINIO_POD_NAME; fi
+        export HOSTNAME="$3"
         When run "$SHELLSPEC_SHELL" "$script"
         The status should be success
         The output should include "updated successfully"

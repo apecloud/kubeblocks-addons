@@ -148,6 +148,9 @@ validate_member_ordinal() {
 }
 
 update_configmap_and_sync_to_local_file() {
+  # Older cmpds lack MINIO_POD_NAME in init. InstanceSet sets the hostname to the Pod name.
+  # shellcheck disable=SC3028
+  pod_name=${MINIO_POD_NAME:-${HOSTNAME:-}}
   replicas="${MINIO_COMP_REPLICAS:-}"
   validate_replica_count "$replicas" || return 1
   install_kubectl || return 1
@@ -157,7 +160,7 @@ update_configmap_and_sync_to_local_file() {
   for attempt in 1 2 3; do
     get_cm_rv_and_history || return 1
     effective=$(effective_history "$cm_history" "$replicas") || return 1
-    validate_member_ordinal "${MINIO_POD_NAME:-}" "$effective" || return 1
+    validate_member_ordinal "$pod_name" "$effective" || return 1
     [ -z "$cm_history" ] || break
 
     rc=0
@@ -175,7 +178,7 @@ update_configmap_and_sync_to_local_file() {
   done
 
   effective=$(effective_history "$cm_history" "$replicas") || return 1
-  validate_member_ordinal "${MINIO_POD_NAME:-}" "$effective" || return 1
+  validate_member_ordinal "$pod_name" "$effective" || return 1
   if ! printf '[%s]\n' "$effective" > "$replicas_history_file"; then
     echo "Failed to write $replicas_history_file" >&2
     return 1
