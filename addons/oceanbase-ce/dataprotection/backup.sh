@@ -70,23 +70,32 @@ function waitArchiveCheckpoint() {
   done
 }
 
-function isBackupDestTimeout() {
-  local message=$1 timeout=false
+# Print only a safe log suffix and return success for retryable timeouts.
+function classifyBackupDestError() {
+  local message=$1 timeout=false otherError=false code codes=""
   local timeoutPattern='(^|[^[:alnum:]_])Timeout([^[:alnum:]_]|$)'
   local codePattern='(^|[^[:alnum:]_])ERROR[[:space:]]+([0-9][[:alnum:]_]*)'
   [[ $message =~ $timeoutPattern ]] && timeout=true
   # Any other client error code takes precedence over timeout text.
   while [[ $message =~ $codePattern ]]; do
-    [[ ${BASH_REMATCH[2]} == 4012 ]] || return 1
-    timeout=true
+    code=${BASH_REMATCH[2]}
+    codes+="${codes:+, }ERROR $code"
+    if [[ $code == 4012 ]]; then
+      timeout=true
+    else
+      otherError=true
+    fi
     message=${message#*"${BASH_REMATCH[0]}"}
   done
-  [[ $timeout == true ]]
+  if [[ -n $codes ]]; then
+    printf ' (%s)' "$codes"
+  fi
+  [[ $timeout == true && $otherError == false ]]
 }
 
 function setTenantBackupDest() {
   local tenant=$1 setting=$2 destination=$3
-  local attempt error
+  local attempt error codeSuffix
   # Allow remote storage validation to outlive the default 10s session timeout.
   local sql="SET SESSION ob_query_timeout=1000000000; ALTER SYSTEM SET ${setting}=\"${destination}\" TENANT=${tenant};"
   for attempt in 1 2 3; do
@@ -94,15 +103,15 @@ function setTenantBackupDest() {
     if error=$(${mysql_cmd} "$sql" 2>&1 >/dev/null); then
       return 0
     fi
-    if ! isBackupDestTimeout "$error"; then
-      echo "ERROR: failed to set ${setting} for tenant ${tenant} (attempt ${attempt}/3)"
+    if ! codeSuffix=$(classifyBackupDestError "$error"); then
+      echo "ERROR: failed to set ${setting} for tenant ${tenant} (attempt ${attempt}/3)${codeSuffix}"
       return 1
     fi
     if [[ $attempt == 3 ]]; then
-      echo "ERROR: timed out setting ${setting} for tenant ${tenant} (attempt ${attempt}/3)"
+      echo "ERROR: timed out setting ${setting} for tenant ${tenant} (attempt ${attempt}/3)${codeSuffix}"
       return 1
     fi
-    echo "WARN: timed out setting ${setting} for tenant ${tenant} (attempt ${attempt}/3), retrying in 5s"
+    echo "WARN: timed out setting ${setting} for tenant ${tenant} (attempt ${attempt}/3), retrying in 5s${codeSuffix}"
     sleep 5
   done
 }
