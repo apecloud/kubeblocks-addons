@@ -237,5 +237,7 @@ scripts:
 {{- end -}}
 
 {{- define "oceanbase-ce.versionObserverImage" -}}
-{{ .root.Values.image.registry | default "docker.io" }}/{{ .ver.observerRepository | default .root.Values.image.observer.repository }}:{{ .ver.observerTag }}
+{{- $repository := .root.Values.image.observer.repository -}}
+{{- if .ver.officialImage -}}{{- $repository = .root.Values.image.officialObserver.repository -}}{{- end -}}
+{{ .root.Values.image.registry | default "docker.io" }}/{{ $repository }}:{{ .ver.observerTag }}
 {{- end -}}

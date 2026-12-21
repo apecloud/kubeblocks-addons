@@ -15,7 +15,7 @@ spec:
       actionSetName: {{ include "oceanbase-ce.backup.actionset" .}}
       {{- $mapped := list }}
       {{- range .Values.versions }}
-      {{- if .observerRepository }}
+      {{- if .officialImage }}
       {{- $mapped = append $mapped . }}
       {{- end }}
       {{- end }}

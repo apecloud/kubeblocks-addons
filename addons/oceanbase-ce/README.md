@@ -25,11 +25,20 @@ OceanBase Database is an enterprise-level native distributed database independen
 | 4.3.5           | OceanBase CE 4.3.5 LTS (`apecloud/oceanbase-ce:4.3.5-lts`) |
 | 4.3.0           | OceanBase 4.3.0.1-100000242024032211 |
 | 4.2.5           | OceanBase CE 4.2.5 LTS (`apecloud/oceanbase-ce:4.2.5-lts`) |
-| 4.2.1           | OceanBase CE 4.2.1 LTS (`apecloud/oceanbase-ce:4.2.1.10-110010012025041414`) |
+| 4.2.1           | OceanBase CE 4.2.1 (`apecloud/oceanbase-ce:4.2.1.10-110010012025041414`) |
 
 If you omit `serviceVersion` when creating a cluster, KubeBlocks selects the highest compatible version, 4.4.2.
-Only `image.registry` affects the observer images for 4.4.2, 4.3.5, 4.2.5, and 4.2.1 (`image.observer.repository` sets the 4.3.0 repository and `image.observer.tag` sets the default backup and restore tag).
-For Harbor, set `image.registry=harbor.example.com/proj` to pull these images from `harbor.example.com/proj/apecloud/oceanbase-ce`.
+In-place changes to `serviceVersion`, including downgrades, are unsupported.
+
+- `image.officialObserver.repository` sets the observer repository for 4.4.2, 4.3.5, 4.2.5, and 4.2.1.
+- `image.observer.repository` sets the observer repository for 4.3.0.
+- `image.observer.tag` affects only the default backup and restore image.
+- `image.registry` applies to all versions.
+
+When upgrading the addon manually, use `helm upgrade --reset-then-reuse-values`. Using `--reuse-values` alone can leave `versions` empty.
+
+`OB_IMAGE` is reserved and controls the restore Job image. Do not set it in the Cluster component environment.
+Grant permission to create Restore resources or edit Cluster environment variables only to principals trusted with database and backup credentials, or use an admission policy to restrict image sources.
 
 ## Prerequisites
 
