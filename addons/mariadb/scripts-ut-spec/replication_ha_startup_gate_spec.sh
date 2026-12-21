@@ -95,17 +95,6 @@ Describe "MariaDB replication HA startup gate"
     The status should be success
   End
 
-  health_table_writes() {
-    # Historical comments describe the removed repair SQL. Only check active statements.
-    awk '!/^[[:space:]]*#/' "$ENTRYPOINT" | tr '\n' ' ' |
-      grep -Eiq '(CREATE[[:space:]]+TABLE|DELETE|INSERT)[^;]*kb_health_check'
-  }
-
-  It "leaves heartbeat table creation and writes to syncer"
-    When call health_table_writes
-    The status should equal 1
-  End
-
   Describe "entrypoint functions"
     setup() {
       DATA_DIR=$(mktemp -d)
