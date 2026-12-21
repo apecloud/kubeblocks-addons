@@ -40,6 +40,14 @@
 #   orchestrator-client -c register-candidate -i candidate.host.com:3306 --promotion-rule=prefer
 #   orchestrator-client -c recover -i failed.host.com:3306
 
+# Switchover opts into one attempt per API call. All requests in this
+# invocation (including discovery and authentication) share this deadline.
+request_deadline=
+if [[ -n "$ORC_CLIENT_REQUEST_TIMEOUT" ]]; then
+  [[ $ORC_CLIENT_REQUEST_TIMEOUT =~ ^[0-9]+$ ]] || exit 75
+  request_deadline=$((SECONDS + 10#$ORC_CLIENT_REQUEST_TIMEOUT))
+fi
+
 # /etc/profile.d/orchestrator-client.sh is for you to set any environment.
 # In particular, you will want to set ORCHESTRATOR_API
 myname=$(basename $0)
@@ -158,14 +166,32 @@ function check_requirements {
   which jq   > /dev/null 2>&1 || fail "cannot find jq"
 }
 
+function bounded_curl {
+  local -a auth
+  read -r -a auth <<< "$2"
+  local cap=$1 left=$((request_deadline - SECONDS))
+  shift 2
+  (( left > 0 )) || return 75
+  if (( cap > 0 && left > cap )); then
+    left=$cap
+  fi
+  curl -m "$left" "${auth[@]}" "$@" || return 75
+}
+
 function get_curl_auth_params {
   local requires_auth=""
 
   if [[ "${basic_auth}" != ":" ]]; then
     requires_auth="--basic --user "${basic_auth}""
 
-    curl --help 2>&1 | fgrep -q 'disallow-username-in-url' && \
-      requires_auth+=" --disallow-username-in-url"
+    if [[ -n $request_deadline ]]; then
+      local help
+      help=$(bounded_curl 2 "" --help 2>&1) || return 75
+      [[ $help == *disallow-username-in-url* ]] && requires_auth+=" --disallow-username-in-url"
+    else
+      curl --help 2>&1 | fgrep -q 'disallow-username-in-url' && \
+        requires_auth+=" --disallow-username-in-url"
+    fi
   fi
 
   if [[ -n "${headers_auth}" ]]; then
@@ -173,9 +199,18 @@ function get_curl_auth_params {
   fi
 
   # Test API access
-  curl "${requires_auth}" -s --head "${orchestrator_api}" 2>&1 | fgrep -q "$unauthorized_401" && \
-    echo "$unauthorized_401" && \
-    return
+  if [[ -n $request_deadline ]]; then
+    local headers
+    headers=$(bounded_curl 2 "$requires_auth" -s --head "${orchestrator_api%% *}") || return 75
+    if [[ $headers == *"$unauthorized_401"* ]]; then
+      echo "$unauthorized_401"
+      return
+    fi
+  else
+    curl "${requires_auth}" -s --head "${orchestrator_api}" 2>&1 | fgrep -q "$unauthorized_401" && \
+      echo "$unauthorized_401" && \
+      return
+  fi
 
   echo "${requires_auth}"
 }
@@ -218,13 +253,24 @@ function normalize_orchestrator_api {
 }
 
 
+function check_leader {
+  local curl_auth_params=$1 status
+  if [[ -n $request_deadline ]]; then
+    status=$(bounded_curl 1 "$curl_auth_params" -s -o /dev/null -w "%{http_code}" "$2") || exit 75
+  else
+    status=$(curl ${curl_auth_params} -m 1 -s -o /dev/null -w "%{http_code}" "$2")
+  fi
+  [[ $status == 200 ]]
+}
+
 function detect_leader_api {
   # $orchestrator_api may be a single URI (e.g. "http://orchestrator.service/api")
   # - in which case we just normalize the URL
   # or it may be a space delimited list, such as "http://host1:3000/api http://host2:3000/api http://host3:3000/api "
   # - in which case we figure out which of the URLs is the leader
   # Prevent leaking passwords if the URL has credentials like: http://<user>:<password>@host:3000/api
-  local curl_auth_params="$(get_curl_auth_params)"
+  local curl_auth_params
+  curl_auth_params=$(get_curl_auth_params) || exit 75
 
   if [ "${curl_auth_params}" == "$unauthorized_401" ] ; then
     santised_api=$(echo "${orchestrator_api}" | sed -e 's|:[^:^@^ ]*@|:<REMOVED>@|g')
@@ -239,8 +285,7 @@ function detect_leader_api {
   fi
   for api in "${apis[@]}" ; do
     api=$(normalize_orchestrator_api $api)
-    leader_check=$(curl ${curl_auth_params} -m 1 -s -o /dev/null -w "%{http_code}" "${api}/leader-check")
-    if [ "$leader_check" == "200" ] ; then
+    if check_leader "$curl_auth_params" "${api}/leader-check"; then
       leader_api="$api"
       return
     fi
@@ -248,8 +293,7 @@ function detect_leader_api {
   # Cannot find leader directly. Maybe our config is wrong. But, perhaps one of the nodes can route us?
   for api in "${apis[@]}" ; do
     api=$(normalize_orchestrator_api $api)
-    leader_check=$(curl ${curl_auth_params} -m 1 -s -o /dev/null -w "%{http_code}" "${api}/routed-leader-check")
-    if [ "$leader_check" == "200" ] ; then
+    if check_leader "$curl_auth_params" "${api}/routed-leader-check"; then
       leader_api="$api"
       return
     fi
@@ -263,7 +307,8 @@ function urlencode {
 }
 
 function api {
-  local curl_auth_params="$(get_curl_auth_params)"
+  local curl_auth_params
+  curl_auth_params=$(get_curl_auth_params) || exit 75
 
   path="$1"
   raw_output="${2:-}"
@@ -273,15 +318,18 @@ function api {
   set -o pipefail
 
   api_call_result=0
-  if [[ ${curl_auth_params} != "401 Unauthorized" ]]; then
+  if [[ ${curl_auth_params} == "401 Unauthorized" ]]; then
+    api_call_result=1
+  elif [[ -n $request_deadline ]]; then
+    # HTTP 500 can carry an explicit Orchestrator ERROR. Keep its body.
+    api_response=$(bounded_curl 0 "$curl_auth_params" -s "$uri" | jq '.') || exit 75
+  else
     for sleep_time in 0.1 0.2 0.5 1 2 2.5 5 0 ; do
       api_response=$(curl ${curl_auth_params} -s "$uri" | jq '.')
       api_call_result=$?
       [ $api_call_result -eq 0 ] && break
       sleep $sleep_time
     done
-  else
-    api_call_result=1
   fi
   if [ $api_call_result -ne 0 ] ; then
     fail "Cannot access orchestrator at ${leader_api}.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
@@ -834,6 +882,11 @@ function graceful_master_takeover_auto {
   else
     # Explicit destination (designated master) given
     api "graceful-master-takeover-auto/${alias:-$instance}/${destination_hostport}"
+  fi
+  if [[ -n $request_deadline ]]; then
+    [[ -n $api_response ]] &&
+      jq -e '.Code=="OK" and (.Details.SuccessorKey.Hostname // "") != ""' \
+        <<< "$api_response" >/dev/null || exit 75
   fi
   print_details | jq '.SuccessorKey' | print_key
 }

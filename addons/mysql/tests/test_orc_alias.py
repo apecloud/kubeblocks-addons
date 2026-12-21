@@ -20,6 +20,7 @@ class AliasTests(unittest.TestCase):
             source = (SCRIPTS / script).read_text()
             source = source.replace('/scripts/orchestrator-client', str(client))
             source = source.replace('/kubeblocks/orchestrator-client', str(client))
+            source = source.replace('/orc-scripts/orchestrator-client', str(client))
             path = root / 'script'
             path.write_text(source)
             return subprocess.run(['bash', '-c', 'sleep() { :; }; source "$1"; ' + body,
@@ -75,6 +76,13 @@ case "$*" in
   '-c which-cluster-master -i mysql-0') echo mysql-0:3306;;
   '-c which-cluster-instances -i mysql-0') printf 'mysql-0:3306\\nmysql-1:3306\\n';;
   '-c graceful-master-takeover-auto -i mysql-0 -d mysql-1') echo TAKEN_OVER;;
+  '-c api -path cluster/instance/mysql-0/3306')
+    echo '[{"Key":{"Hostname":"mysql-0"},"MasterKey":{"Hostname":"mysql-1"},
+            "ReplicationIOThreadRuning":true,"ReplicationSQLThreadRuning":true,
+            "IsLastCheckValid":true,"IsRecentlyChecked":true},
+           {"Key":{"Hostname":"mysql-1"},"MasterKey":{"Hostname":""},
+            "ReadOnly":false,"IsCoMaster":false,
+            "IsLastCheckValid":true,"IsRecentlyChecked":true}]';;
   '-c set-cluster-alias -i mysql-0 -alias business') echo REPAIRED;;
   *) exit 99;;
 esac
