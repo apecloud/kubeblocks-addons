@@ -23,7 +23,9 @@ Valkey is an open source, in-memory data store compatible with the Redis protoco
 | Major Version | Supported service versions |
 | --- | --- |
 | 8.x | 8.0.0, 8.0.1, 8.0.9, 8.1.0, 8.1.3, 8.1.8 |
-| 9.x | 9.0.0, 9.0.4, 9.1.0 |
+| 9.x | 9.0.0, 9.0.4, 9.0.9, 9.1.0, 9.1.5, 9.2.2 |
+
+> **Valkey 9.2.x uses a newer RDB format and cannot be downgraded to 9.0.x or 9.1.x.** Restore 9.2.x backups only to Valkey 9.2 or later. For 9.1 deployments, use 9.1.5 to avoid the listpack compatibility issue in 9.1.0 ([upstream #4819](https://github.com/valkey-io/valkey/issues/4819)).
 
 ## Prerequisites
 
