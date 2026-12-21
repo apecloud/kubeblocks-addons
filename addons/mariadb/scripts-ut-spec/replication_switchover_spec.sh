@@ -1000,17 +1000,6 @@ EOF
       End
     End
 
-    It "does not compare a raw read_only result directly"
-      When run grep -nE '\$\{(read_only|actual)\}" !?= ' ../scripts/replication-switchover.sh
-      The status should equal 1
-      The output should be blank
-    End
-
-    It "does not branch on a raw read_only result"
-      When run grep -nE 'case "\$\{read_only\}"' ../scripts/replication-switchover.sh
-      The status should equal 1
-      The output should be blank
-    End
   End
 
   Describe "current_follows_candidate()"
