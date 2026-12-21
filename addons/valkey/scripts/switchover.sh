@@ -230,18 +230,26 @@ check_sentinel_priority_ready() {
   # Raw REPLICAS is a flat list of key/value pairs. Only "name" delimits
   # records. Advertised addresses need not resemble the candidate DNS name.
   awk -v candidate="$candidate_id" -v expected="$count" -v down_after="$down_after" -v sentinel="$sentinel" '
-    function valid_replica(    id, priority) {
-      id = "id:" field["runid"]  # force string comparison even for numeric ids
+    function valid_replica(    is_candidate, priority) {
+      if (!("runid" in field)) return 0
+      # Count even ineligible matches, regardless of the order of stale entries.
+      is_candidate = ("id:" field["runid"] == "id:" candidate)
+      if (is_candidate) found++
       priority = field["slave-priority"]
-      if (field["name"] == "" || field["runid"] !~ /^[[:xdigit:]]+$/ || seen[id]++ ||
+      if (field["name"] == "" || seen["n:" field["name"]]++ ||
           priority !~ /^[0-9]+$/ || field["flags"] == "" || field["master-link-status"] == "" ||
           field["info-refresh"] !~ /^[0-9]+$/ || field["last-ping-reply"] !~ /^[0-9]+$/ ||
           field["last-ok-ping-reply"] !~ /^[0-9]+$/) return 0
-      if (id != "id:" candidate) return priority == 0 || priority > 1
+
+      if (!is_candidate) {
+        # After IP reuse several names can point to the same non-candidate.
+        if (!(priority == 0 || priority > 1)) return 0
+        if (field["runid"] == "") return ("," field["flags"] ",") ~ /,(s_down|o_down),/
+        return field["runid"] ~ /^[[:xdigit:]]+$/
+      }
 
       # sentinelSelectReplica rejects replicas without a valid ping for
       # five ping periods (1s each by default).
-      found = 1
       return (priority == 1 && field["flags"] == "slave" && field["master-link-status"] == "ok" &&
               field["info-refresh"] + 0 < down_after && field["last-ping-reply"] + 0 <= 5000 &&
               field["last-ok-ping-reply"] + 0 <= 5000)
@@ -249,21 +257,25 @@ check_sentinel_priority_ready() {
     NR % 2 { key = $0; next }
     {
       if (key == "name") {
-        if (records && !valid_replica()) { bad = 1; exit }
+        if (records && !valid_replica()) bad = 1
         for (k in field) delete field[k]
         records++
       }
       if (!records || key !~ /^[a-z][a-z0-9-]*$/ || key in field ||
-          $0 ~ /^(\(error\) |[-]?(ERR|NOAUTH|NOPERM)( |$))/) { bad = 1; exit }
+          $0 ~ /^(\(error\) |[-]?(ERR|NOAUTH|NOPERM)( |$))/) { fatal = 1; exit }
       field[key] = $0
     }
     END {
-      if (bad || NR % 2) exit 1
+      if (records && !fatal && !(NR % 2) && !valid_replica()) bad = 1
+      if (found > 1) {
+        printf "WARNING: %s lists candidate runid %s on multiple replicas; stale entries need SENTINEL RESET\n", sentinel, candidate > "/dev/stderr"
+      }
+      if (fatal || bad || NR % 2) exit 1
       if (records != expected) {
         printf "WARNING: %s reports %d replicas but lists %d\n", sentinel, expected, records > "/dev/stderr"
         exit 1
       }
-      if (!valid_replica() || !found) exit 1
+      if (found != 1) exit 1
     }
   ' <<< "${replicas//$'\r'/}"
 }
