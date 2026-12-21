@@ -123,6 +123,31 @@ Describe "Minio startup bash script tests"
       The status should be success
     End
 
+    It "passes the complete history to generate_server_pool as one argument"
+      MINIO_BUCKETS=""
+      echo "[2, 4, 6]" > "$replicas_history_file"
+      generate_server_pool() {
+        printf 'argc=%s first=%s' "$#" "$1"
+      }
+
+      When call build_startup_cmd
+      The status should be success
+      The stderr should include "the minio replicas history is 2, 4, 6"
+      The output should include "minio server argc=1 first=2, 4, 6 -S"
+    End
+
+    It "includes all three pools from the latest single-line history"
+      MINIO_BUCKETS=""
+      echo "[2,4,6]" > "$replicas_history_file"
+
+      When call build_startup_cmd
+      The status should be success
+      The stderr should include "the minio replicas history is 2,4,6"
+      The output should include "http://minio-{0...1}."
+      The output should include "http://minio-{2...3}."
+      The output should include "http://minio-{4...5}."
+    End
+
     It "returns status 1 when replicas history file does not exist"
       replicas_history_file="/nonexistent"
 
