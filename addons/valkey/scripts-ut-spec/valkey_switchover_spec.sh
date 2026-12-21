@@ -774,6 +774,86 @@ Describe "Valkey Switchover Bash Script Tests"
       The contents of file "$sends" should eq "s0"
     End
 
+    Context "with a stale replica after scale-in"
+      setup_ghost() {
+        master_reply="${master_reply/num-slaves$'\n'2/num-slaves$'\n'3}"
+        ghost="${peer/vk-10.svc/vk-9.svc}"
+      }
+      Before "setup_ghost"
+
+      switch_with_ghost() {
+        override="$peer"$'\n'"$target"$'\n'"$ghost"
+        # The release branches have a separate entry point for targeted switchover.
+        if declare -F switchover_with_sentinel >/dev/null; then
+          switchover_with_sentinel vk-1.svc
+        else
+          switchover_with_candidate vk-1.svc
+        fi
+      }
+
+      ghost_without_id() {
+        ghost="${ghost/cafe1/}"
+        ghost="${ghost/flags$'\n'slave/flags$'\n'$1}"
+        ghost="${ghost/status$'\n'ok/status$'\n'err}"
+        ghost="${ghost/42/0}"
+        ghost="${ghost%100}$2"
+      }
+
+      It "immediately accepts two non-competing replicas sharing a runid"
+        When call switch_with_ghost
+        The status should be success
+        The stdout should include "FAILOVER accepted"
+        The contents of file "$sends" should eq "s0"
+        The contents of file "$calls" should not include "sleep"
+      End
+
+      Context "when Sentinel has marked the stale replica down"
+        Parameters:value s_down,slave,disconnected s_down,o_down,slave,disconnected
+        It "accepts an empty runid with flags $1 and priority 100"
+          ghost_without_id "$1" 100
+          When call switch_with_ghost
+          The status should be success
+          The stdout should include "FAILOVER accepted"
+          The contents of file "$sends" should eq "s0"
+        End
+      End
+
+      Context "when the stale entry makes the snapshot unsafe"
+        Parameters:value competing-peer duplicate-candidate online disconnected competing-down ghost-candidate duplicate-name missing-id
+        It "times out without FAILOVER and restores all priorities ($1)"
+          case "$1" in
+            competing-peer) ghost="${ghost%100}1" ;;
+            duplicate-candidate|ghost-candidate)
+              ghost="${target/10.0.0.2:31111/vk-9.svc:6379}"
+              if [ "$1" = ghost-candidate ]; then
+                # Only the stale name has connected to the candidate so far.
+                target="${target/cafe/}"
+                target="${target/flags$'\n'slave/flags$'\n'slave,disconnected}"
+                target="${target/priority$'\n'1/priority$'\n'100}"
+              fi
+              ;;
+            online) ghost="${ghost/cafe1/}" ;;
+            disconnected) ghost_without_id slave,disconnected 100 ;;
+            competing-down) ghost_without_id s_down,slave,disconnected 1 ;;
+            duplicate-name) ghost="${peer/cafe1/cafe2}" ;;
+            missing-id)
+              ghost_without_id s_down,slave,disconnected 100
+              ghost="${ghost/runid$'\n\n'/}"
+              ;;
+          esac
+          When call switch_with_ghost
+          The status should be failure
+          The stdout should include "Biasing"
+          The stderr should include "30s"
+          if [ "$1" = duplicate-candidate ]; then
+            The stderr should include "WARNING: s0 lists candidate runid cafe on multiple replicas; stale entries need SENTINEL RESET"
+          fi
+          The contents of file "$sends" should eq ""
+          The contents of file "$calls" should end with $'sleep 1\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+        End
+      End
+    End
+
     It "allows a never-promote peer in the snapshot without writing to it"
       peer_original=0
       peer="${peer%100}0"
@@ -840,6 +920,9 @@ Describe "Valkey Switchover Bash Script Tests"
         The stderr should include "30s"
         The contents of file "$calls" should include "s0 --raw SENTINEL MASTER vk"
         The contents of file "$sends" should eq ""
+        if [ "$1" = duplicate-id ]; then
+          The stderr should include "multiple replicas"
+        fi
       End
     End
 
