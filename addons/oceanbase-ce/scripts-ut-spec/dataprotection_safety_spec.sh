@@ -7,6 +7,8 @@ Describe 'OceanBase CE data protection safety'
   Include "$SHELLSPEC_TMPBASE/ob-backup-functions.sh"
   sed -n '/^function restoreTenant()/,/^}/p' ../dataprotection/restore.sh > "$SHELLSPEC_TMPBASE/ob-restore-functions.sh"
   Include "$SHELLSPEC_TMPBASE/ob-restore-functions.sh"
+  # The backup prologue runs up to client detection; the EXIT trap must already be registered there.
+  sed -n '1,/^detect_mysql_bin$/p' ../dataprotection/backup.sh > "$SHELLSPEC_TMPBASE/ob-backup-prologue.sh"
   Include ../dataprotection/common-scripts.sh
 
   setup() {
@@ -103,6 +105,67 @@ Describe 'OceanBase CE data protection safety'
       The status should be success
       The contents of file "$sql_log" should be blank
       The path "${DP_BACKUP_INFO_FILE}.exit" should not be exist
+    End
+  End
+
+  Describe 'backup client detection'
+    run_backup_without_client() {
+      (
+        # Same failure as detect_mysql_bin when neither mysql nor obclient exists.
+        detect_mysql_bin() {
+          echo "ERROR: no mysql-compatible client found (tried mysql, obclient)"
+          exit 1
+        }
+        OB_POD_LIST=ob-0
+        DP_TARGET_POD_NAME=ob-0
+        . "$SHELLSPEC_TMPBASE/ob-backup-prologue.sh"
+      )
+    }
+
+    It 'writes the .exit marker when no MySQL client is found'
+      When run run_backup_without_client
+      The status should equal 1
+      The output should include 'no mysql-compatible client found'
+      The output should include 'failed with exit code 1'
+      The path "${DP_BACKUP_INFO_FILE}.exit" should be file
+    End
+  End
+
+  Describe 'AWS S3 destination URL'
+    setup_aws() {
+      provider=AWS
+      bucket=test-bucket
+      DP_BACKUP_BASE_PATH=/backup/data
+      access_key_id=AKIAFAKEACCESSID0001
+      secret_access_key=fakeSecretKey0001
+    }
+    BeforeEach setup_aws
+
+    Describe 'with a resolvable host'
+      Parameters
+        'region only' us-west-2 '' '' s3.us-west-2.amazonaws.com us-west-2
+        'DP_STORAGE_REGION only' '' ap-southeast-1 '' s3.ap-southeast-1.amazonaws.com ap-southeast-1
+        'conflicting regions' us-west-2 eu-central-1 '' s3.us-west-2.amazonaws.com us-west-2
+        'explicit endpoint' us-west-2 eu-central-1 https://s3.custom.example.com s3.custom.example.com us-west-2
+      End
+
+      It "uses one region for host and s3_region with $1"
+        region=$2
+        DP_STORAGE_REGION=$3
+        endpoint=$4
+        When call getDestURL data tenant_a
+        The output should start with "s3://test-bucket/backup/data/tenant_a/?host=$5&"
+        The output should end with "&s3_region=$6"
+      End
+    End
+
+    It 'fails without an endpoint or region'
+      region=''
+      DP_STORAGE_REGION=''
+      endpoint=''
+      When run getDestURL data tenant_a
+      The status should equal 1
+      The output should include 'can not get the endpoint for "AWS"'
     End
   End
 
