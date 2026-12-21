@@ -201,7 +201,17 @@ spec:
 kubectl apply -f examples/minio/scale-out.yaml
 ```
 
-After scaling out, two newly created replicas are running with empty roles (expected role is `readwrite`).
+New replicas start with `MemberJoined=false`. Expect `notready` while the
+local MinIO object layer is initializing. The role changes to `readwrite` only
+when `mc admin info local --json` succeeds and `info.mode` is `online`.
+
+Each Pod starts with a local pool list derived from the committed replica
+history (`MINIO_REPLICAS_HISTORY`) and the requested replica count. After
+initial cluster creation, only `memberJoin` extends the shared history. Once
+one new Pod confirms the pool is online, the others can recognize the
+committed topology without probing again. A server appearing in the server
+list only means it was configured.
+
 When checking the logs of the new replicas, for example, minio-cluster-minio-2:
 
 ```bash
@@ -216,7 +226,10 @@ Error: grid: http://minio-cluster-minio-2.minio-cluster-minio-headless.demo.svc.
 
 #### Option1: Force a STOP-START to make sure the new replicas are running correctly
 
-Then you must force a RESTART to make sure the new replicas are running correctly.
+Restart the cluster so all Pods use the new topology. **For successive
+scale-outs, restart every Pod**, including the Pods added by the previous
+request. For example, if an expansion from 4 to 8 has not committed and the
+target changes to 12, all Pods must start with `[4,12]`.
 
 1. Force a STOP request to stop the cluster
 
@@ -254,11 +267,145 @@ After STOP-START, the new replicas will be running correctly.
 
 #### Option 2: Restart Existing replicas only
 
-If you don't want to force a STOP-START, you can restart the existing replicas only.
+For a single scale-out, restart the old replicas together once all new Pods have started.
 
 ```bash
 kubectl delete pod -n demo minio-cluster-minio-{0..1}
 ```
+
+#### Cancel a pending scale-out
+
+Cancellation rolls back a pending request before the new pool forms. MinIO
+does not support removing a committed pool. KubeBlocks can still delete new
+Pods before it records all successful joins, even after a pool has formed.
+**Cancel only if all three checks pass.** Otherwise, fix the problem and
+complete the scale-out.
+
+1. Read the committed history. It must be valid and must exclude the target
+   replica count (4 in the example).
+
+   ```bash
+   kubectl -n demo get configmap minio-cluster-minio-minio-configuration \
+     -o jsonpath='{.data.MINIO_REPLICAS_HISTORY}'
+   ```
+
+2. Verify that **none** of the new data disks has `/data/.minio.sys/format.json`.
+   A single marker means a pool has formed, even if every Pod has since
+   restarted and reports `initializing`. Check each bound disk (Pods 2 and 3 here).
+   Confirm absence by listing the mounted directory and, if present,
+   `/data/.minio.sys`. An exec or permission error cannot establish absence.
+
+   ```bash
+   kubectl -n demo exec minio-cluster-minio-2 -c minio -- test -f /data/.minio.sys/format.json
+   ```
+
+3. Check the **data PVC** of each new Pod with `kubectl -n demo get pvc`.
+   A missing or not-yet-bound claim counts as unused. For every `Bound` claim
+   you must be able to inspect the disk in step 2. **Do not cancel** if a
+   Pod with a bound claim is inaccessible, even if the Pod is Pending.
+   Pod restart counts cannot tell you whether the disk was used.
+
+Cancel immediately after checking. Do not restart any Pod between checking
+and cancellation. A pool could still form before cancellation takes effect.
+
+```bash
+kubectl -n demo patch opsrequest minio-scale-out --type merge -p '{"spec":{"cancel":true}}'
+```
+
+Wait for `Cancelled` and the original replica count. Restart any old Pods
+that already started with the expanded topology so they reload the original
+pools. Consider `whenScaled: Retain` for production data PVCs.
+
+### RebuildInstance
+
+MinIO supports **only `inPlace: true`**. This preserves the Pod name and pool
+membership. Without `backupName`, KubeBlocks provisions a fresh PVC from the
+template and MinIO heals the data in the background.
+
+#### Move an instance off a node
+
+1. Run `kubectl cordon <source-node>`. Move one instance at a time.
+2. **Before every rebuild, including the first**, check the target erasure
+   set with the commands below. No other drive in that set may be offline,
+   healing or have a failed repair. Confirm that taking the target offline
+   leaves enough drives for quorum within the set's erasure tolerance. Stop
+   if you cannot confirm this, even when using `force`.
+3. Submit an in-place request for the Pod. Set `instances[].targetNodeName`
+   to choose a destination or omit it to let the scheduler choose. Include
+   `spec.force: true` if the Pod is still available.
+
+   ```yaml
+   apiVersion: operations.kubeblocks.io/v1alpha1
+   kind: OpsRequest
+   metadata:
+     name: minio-rebuild-0
+     namespace: demo
+   spec:
+     clusterName: minio-cluster
+     type: RebuildInstance
+     force: true
+     rebuildFrom:
+       - componentName: minio
+         inPlace: true
+         instances:
+           - name: minio-cluster-minio-0
+             targetNodeName: destination-node
+   ```
+
+4. After the request completes, check the replacement drive before moving
+   another instance. It must be online (`state: ok`), no longer healing,
+   and have `finished: true` and **`failed: 0`** for this rebuild. Match the
+   endpoint and start time. If the repair record is missing or ambiguous,
+   stop and investigate. Resolve any failures and repeat the repair before
+   continuing. MinIO can finish after exhausting retries with failed objects.
+
+Use an authenticated `mc` alias (`local` here) and `jq`. These commands were
+checked with `mc RELEASE.2025-08-13T08-35-41Z` from the default MinIO
+2025.10.15 image. Group drives by both `pool_index` and `set_index`.
+
+```bash
+mc admin info local
+mc admin info local --json | jq -c '
+  .info.servers[].drives[] |
+  {pool_index, set_index, endpoint, state, healing,
+   started: .heal_info.started, finished: .heal_info.finished,
+   failed: .heal_info.items_failed}'
+```
+
+A missing `healing` flag by itself does not prove recovery. The `mc admin heal`
+summary can omit completed repairs. Check the per-drive counters above.
+
+#### Recover from an accidental non-in-place request
+
+`inPlace: false` introduces a new Pod name outside the fixed pool topology.
+A single replacement can stall waiting for the new Pod or trying to remove
+the old one. **Never batch non-in-place rebuilds**. The additional Pods
+could form a new pool. RebuildInstance does not support cancellation.
+
+For a stalled single replacement, first use the scale-out checks above to
+confirm no new pool formed. Inspect the OpsRequest's `status.lastConfiguration`
+and the Cluster's `spec.componentSpecs`. Restore `replicas`, `offlineInstances`
+and `instances` together in **one patch**. Use the saved `instanceTemplates`
+for `instances`, including the original replica counts of any named templates.
+
+The example assumes component `minio` at index 0. Replace `mistaken-rebuild`
+with the actual request name and verify the saved configuration first.
+
+```bash
+patch=$(kubectl -n demo get opsrequest mistaken-rebuild -o json | jq -ce '
+  select(.spec.clusterName == "minio-cluster") |
+  .status.lastConfiguration.components.minio | select(.replicas != null) |
+  [
+    {op:"test", path:"/spec/componentSpecs/0/name", value:"minio"},
+    {op:"add", path:"/spec/componentSpecs/0/replicas", value:.replicas},
+    {op:"add", path:"/spec/componentSpecs/0/offlineInstances", value:(.offlineInstances // [])},
+    {op:"add", path:"/spec/componentSpecs/0/instances", value:(.instanceTemplates // [])}
+  ]') && kubectl -n demo patch cluster minio-cluster --type json -p "$patch"
+```
+
+Wait for the OpsRequest to become `Failed` and for the controller to remove
+the unjoined Pod. Then delete any old Pods that restarted during the operation
+so they come back with the restored topology.
 
 ### Vertical scaling
 
