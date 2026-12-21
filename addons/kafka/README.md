@@ -391,9 +391,7 @@ Undo the change promptly, before restarting any combined Pods.
 - If you edited the Cluster directly, restore every field you changed.
 
 Restoring only `replicas` leaves any changes to `offlineInstances` in place. KubeBlocks may then
-recreate Pods with different ordinals. A combined Pod still refuses to start if its configured voter
-IDs differ from those in `quorum-state`. Leave the file intact and restore the original voter set
-so the Pod can start again.
+recreate Pods whose ordinals no longer match the original KRaft voter IDs.
 
 ### Vertical scaling
 
@@ -528,9 +526,7 @@ spec:
 
 ### Restart
 
-After upgrading the addon, run a `Restart` OpsRequest once to activate the new startup check on all
-combined Pods. The startup script uses a `subPath` mount, so existing Pods keep the old script until
-KubeBlocks recreates them. Resolve any stalled scaling operation first.
+Restart the specified components in the cluster
 
 ```yaml
 # cat examples/kafka/restart.yaml

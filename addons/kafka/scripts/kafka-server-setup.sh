@@ -217,78 +217,6 @@ parse_advertised_svc_if_exist() {
   fi
 }
 
-check_combined_quorum_voters() {
-  local state_file="$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0/quorum-state"
-  if [[ -z "$KAFKA_CFG_METADATA_LOG_DIR" || ! -f "$state_file" ]]; then
-    echo "[guard]no quorum-state file, skip combined KRaft voter check"
-    return 0
-  fi
-
-  local content
-  if [[ ! -r "$state_file" ]] || ! content=$(<"$state_file"); then
-    echo "[guard]cannot read quorum-state, skip combined KRaft voter check"
-    return 0
-  fi
-
-  # Only version 0 records the static voter set in currentVoters.
-  local version_re='"data_version":([0-9]+)'
-  local voters_re='"currentVoters":\[([^]]*)\]'
-  local voter_id_re='"voterId":([0-9]+)'
-  content=${content//[[:space:]]/}
-  if [[ ! $content =~ $version_re || ${BASH_REMATCH[1]} != 0 ]]; then
-    echo "[guard]unknown or unsupported quorum-state version, skip combined KRaft voter check"
-    return 0
-  fi
-  if [[ ! $content =~ $voters_re || -z ${BASH_REMATCH[1]} ]]; then
-    echo "[guard]no currentVoters in quorum-state, skip combined KRaft voter check"
-    return 0
-  fi
-
-  # Keep the original order for diagnostics and compare unique decimal IDs.
-  local current_voters="${BASH_REMATCH[1]}" id
-  local -a state_ids=() configured_ids=()
-  declare -A state_set=() configured_set=()
-  while [[ $current_voters =~ $voter_id_re ]]; do
-    id=$((10#${BASH_REMATCH[1]}))
-    state_ids+=("$id")
-    state_set[$id]=1
-    current_voters=${current_voters#*"${BASH_REMATCH[0]}"}
-  done
-  if [[ ${#state_ids[@]} -eq 0 ]]; then
-    echo "[guard]no voter IDs in currentVoters, skip combined KRaft voter check"
-    return 0
-  fi
-
-  # Include the final delimiter so an empty last entry also fails validation.
-  local remaining="${KAFKA_CFG_CONTROLLER_QUORUM_VOTERS}," item id_re='^[0-9]+$' all_present=true
-  while [[ -n "$remaining" ]]; do
-    item=${remaining%%,*}
-    remaining=${remaining#*,}
-    id=${item%%@*}
-    if [[ ! $id =~ $id_re ]]; then
-      echo "[guard]missing or invalid configured voter ID, skip combined KRaft voter check"
-      return 0
-    fi
-    id=$((10#$id))
-    configured_ids+=("$id")
-    configured_set[$id]=1
-    if [[ -z "${state_set[$id]:-}" ]]; then
-      all_present=false
-    fi
-  done
-
-  local IFS=','
-  if [[ "$all_present" == true && ${#configured_set[@]} -eq ${#state_set[@]} ]]; then
-    echo "[guard]combined KRaft voter set matches quorum-state: ${configured_ids[*]}"
-    return 0
-  fi
-
-  echo "Error: combined KRaft voter set mismatch: configured [${configured_ids[*]}] vs quorum-state currentVoters [${state_ids[*]}]" >&2
-  echo "Combined KRaft does not support horizontal scaling. Restore the original voter set. Set spec.cancel: true on a Running OpsRequest. Otherwise, restore spec.componentSpecs[].replicas and, if changed, offlineInstances and instances to their original values (see the OpsRequest's status.lastConfiguration.components)." >&2
-  echo "Do not delete quorum-state unless performing a manual repair." >&2
-  return 1
-}
-
 set_cfg_metadata() {
   # independent broker component in separate cluster or combine component in combine-cluster need to set advertised.listeners
   if [[ "broker,controller" = "$KAFKA_CFG_PROCESS_ROLES" ]] || [[ "broker" = "$KAFKA_CFG_PROCESS_ROLES" ]]; then
@@ -380,9 +308,6 @@ set_cfg_metadata() {
     voters=${voters#,}
     export KAFKA_CFG_CONTROLLER_QUORUM_VOTERS="$voters"
     echo "[cfg]export KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=$KAFKA_CFG_CONTROLLER_QUORUM_VOTERS,for kafka-server."
-    if [[ "broker,controller" = "$KAFKA_CFG_PROCESS_ROLES" ]]; then
-      check_combined_quorum_voters || return 1
-    fi
   fi
 }
 

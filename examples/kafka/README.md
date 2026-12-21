@@ -98,8 +98,8 @@ On timeout, the status changes to `Aborted` and the Cluster spec keeps the reque
 - If you edited the Cluster directly, restore every field you changed.
 
 Restore the original voter set before restarting combined Pods. Restoring only `replicas` leaves
-any changes to `offlineInstances` in place. A Pod still refuses to start if its configured voter
-IDs differ from those in `quorum-state`. Leave `quorum-state` intact.
+any changes to `offlineInstances` in place. KubeBlocks may then recreate Pods whose ordinals
+no longer match the original KRaft voter IDs.
 
 #### [Scale-out](scale-out.yaml)
 
@@ -225,8 +225,7 @@ spec:
 
 ### [Restart](restart.yaml)
 
-After upgrading the addon, resolve any stalled scaling operation, then run `Restart` once.
-KubeBlocks must recreate the combined Pods to pick up the new startup script mounted with `subPath`.
+Restart the specified components in the cluster
 
 ```bash
 kubectl apply -f examples/kafka/restart.yaml

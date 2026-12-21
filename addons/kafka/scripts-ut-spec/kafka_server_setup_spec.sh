@@ -61,7 +61,6 @@ Describe "Kafka Server Setup Script Tests"
     unset KB_KAFKA_BROKER_HEAP
     unset KB_KAFKA_CONTROLLER_HEAP
     unset KAFKA_CFG_METADATA_LOG_DIR
-    unset KAFKA_CFG_CONTROLLER_QUORUM_VOTERS POD_NAME_LIST COMPONENT_NAME
   }
 
   BeforeEach "un_setup"
@@ -168,154 +167,6 @@ Describe "Kafka Server Setup Script Tests"
     End
   End
 
-  Describe "combined KRaft voters"
-    setup_combined_metadata() {
-      KAFKA_CFG_PROCESS_ROLES="broker,controller"
-      KAFKA_CFG_METADATA_LOG_DIR=$(mktemp -d "$kafka_cfg_dir/metadata.XXXXXX")
-      mkdir -p "$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0"
-      quorum_state="$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0/quorum-state"
-      stored_state='{"currentVoters":[{"voterId":0},{"voterId":1},{"voterId":2}],"data_version":0}'
-      echo "$stored_state" > "$quorum_state"
-    }
-    BeforeEach setup_combined_metadata
-
-    Describe "set_cfg_metadata()"
-      setup_combined_pods() {
-        COMPONENT_NAME="kafka-combine"
-        MY_POD_NAME="kafka-combine-1"
-        POD_NAME_LIST="kafka-combine-0,kafka-combine-1"
-        POD_FQDN_LIST="kafka-combine-0.kafka.svc,kafka-combine-1.kafka.svc"
-      }
-      BeforeEach setup_combined_pods
-
-      It "stops startup when the generated voter list has lost a member"
-        When run set_cfg_metadata
-        The status should be failure
-        The stdout should not include "Removing quorum-state"
-        The stderr should include "voter set mismatch: configured [0,1] vs quorum-state currentVoters [0,1,2]"
-        The contents of file "$quorum_state" should equal "$stored_state"
-      End
-
-      It "preserves quorum-state and listeners when generated voters match in a different order"
-        POD_NAME_LIST+=",kafka-combine-2"
-        POD_FQDN_LIST+=",kafka-combine-2.kafka.svc"
-        stored_state='{"currentVoters":[{"voterId":2},{"voterId":0},{"voterId":1}],"data_version":0}'
-        echo "$stored_state" > "$quorum_state"
-        When run set_cfg_metadata
-        The status should be success
-        The output should include "KAFKA_CFG_ADVERTISED_LISTENERS=INTERNAL://kafka-combine-1.kafka.svc:9094"
-        The output should include "[guard]combined KRaft voter set matches quorum-state: 0,1,2"
-        The output should not include "Removing quorum-state"
-        The contents of file "$quorum_state" should equal "$stored_state"
-      End
-    End
-
-    Describe "check_combined_quorum_voters()"
-      setup_voters() {
-        KAFKA_CFG_CONTROLLER_QUORUM_VOTERS="0@a:9093,1@b:9093,2@c:9093"
-      }
-      BeforeEach setup_voters
-
-      It "reports scale-in drift and how to recover"
-        KAFKA_CFG_CONTROLLER_QUORUM_VOTERS="1@b:9093,0@a:9093"
-        When run check_combined_quorum_voters
-        The status should be failure
-        The stderr should include "Error: combined KRaft voter set mismatch: configured [1,0] vs quorum-state currentVoters [0,1,2]"
-        The stderr should include "spec.cancel: true"
-        The stderr should include "spec.componentSpecs[].replicas"
-        The stderr should include "Restore the original voter set"
-        The stderr should include "offlineInstances"
-        The stderr should include "instances"
-        The stderr should include "status.lastConfiguration.components"
-        The stderr should include "Do not delete quorum-state"
-      End
-
-      It "reports scale-out drift"
-        KAFKA_CFG_CONTROLLER_QUORUM_VOTERS+=",3@d:9093"
-        When run check_combined_quorum_voters
-        The status should be failure
-        The stderr should include "voter set mismatch: configured [0,1,2,3] vs quorum-state currentVoters [0,1,2]"
-        The contents of file "$quorum_state" should equal "$stored_state"
-      End
-
-      It "detects a different voter even when the set sizes agree"
-        echo '{"data_version":0,"currentVoters":[{"voterId":2},{"voterId":0},{"voterId":3}]}' > "$quorum_state"
-        When run check_combined_quorum_voters
-        The status should be failure
-        The stderr should include "voter set mismatch: configured [0,1,2] vs quorum-state currentVoters [2,0,3]"
-      End
-
-      It "compares decimal IDs as sets in multiline JSON"
-        echo '{
-          "data_version": 0,
-          "currentVoters": [ {"voterId": 8}, {"voterId": 0}, {"voterId": 8} ]
-        }' > "$quorum_state"
-        KAFKA_CFG_CONTROLLER_QUORUM_VOTERS="0@a:9093,08@b:9093,0@a:9093,8@b:9093"
-        When run check_combined_quorum_voters
-        The status should be success
-        The output should include "voter set matches quorum-state"
-      End
-
-      Describe "incompatible quorum-state"
-        Parameters
-          'version 1' '{"data_version":1}'
-          'unsupported version with voters' '{"data_version":1,"currentVoters":[{"voterId":0}]}'
-          'missing version' '{"currentVoters":[{"voterId":0}]}'
-          'missing voters' '{"data_version":0}'
-          'empty voters' '{"data_version":0,"currentVoters":[]}'
-          'null voters' '{"data_version":0,"currentVoters":null}'
-          'no voter IDs' '{"data_version":0,"currentVoters":[{}]}'
-        End
-
-        It "skips $1"
-          echo "$2" > "$quorum_state"
-          When run check_combined_quorum_voters
-          The status should be success
-          The output should include "[guard]"
-          The output should include "skip"
-          The contents of file "$quorum_state" should equal "$2"
-        End
-      End
-
-      Describe "invalid voter configuration"
-        Parameters
-          'empty configuration' ''
-          'non-numeric ID' '0@a:9093,x@b:9093'
-          'missing last ID' '0@a:9093,'
-        End
-
-        It "skips $1"
-          KAFKA_CFG_CONTROLLER_QUORUM_VOTERS="$2"
-          When run check_combined_quorum_voters
-          The status should be success
-          The output should include "skip"
-        End
-      End
-
-      check_with_errexit() (
-        set -e
-        check_combined_quorum_voters
-        echo "guard completed"
-      )
-
-      It "skips an absent quorum-state under set -e"
-        rm "$quorum_state"
-        When run check_with_errexit
-        The status should be success
-        The output should include "skip"
-        The output should include "guard completed"
-        The file "$quorum_state" should not be exist
-      End
-
-      It "accepts matching voters under set -e"
-        When run check_with_errexit
-        The status should be success
-        The output should include "voter set matches quorum-state"
-        The output should include "guard completed"
-      End
-    End
-  End
-
   Describe "set_cfg_metadata()"
     It "removes quorum-state file when broker restarts"
       KAFKA_CFG_PROCESS_ROLES="broker"
@@ -326,6 +177,18 @@ Describe "Kafka Server Setup Script Tests"
       The status should be failure
       The output should include "[action]Removing quorum-state file when restart."
       The stderr should include "Failed to get current pod"
+    End
+
+    It "keeps quorum-state file when a combined node restarts"
+      KAFKA_CFG_PROCESS_ROLES="broker,controller"
+      KAFKA_CFG_METADATA_LOG_DIR="$kafka_cfg_dir/log"
+      mkdir -p "$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0"
+      touch "$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0/quorum-state"
+      When run set_cfg_metadata
+      The status should be failure
+      The stderr should include "Failed to get current pod"
+      The output should not include "Removing quorum-state"
+      The file "$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0/quorum-state" should be exist
     End
 
     It "sets advertised.listeners for broker role"
