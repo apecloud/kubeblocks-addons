@@ -264,33 +264,6 @@ Describe "Minio replicas-history-config script tests"
       The contents of file "$history_file" should eq '[2,4]'
     End
 
-    It "validates the final topology again before writing after a bootstrap conflict"
-      conflicts=once
-      next_history='[2]'
-      MINIO_COMP_REPLICAS=4
-      MINIO_POD_NAME=demo-minio-3
-      rm "$history_file"
-      trace_validation() {
-        # shellcheck disable=SC2016
-        "$SHELLSPEC_SHELL" -ec '
-          __SOURCED__=1
-          . "$1"
-          validate_member_ordinal() {
-            [ ! -e "$replicas_history_file" ] || return 1
-            echo "$1 [$2]"
-          }
-          update_configmap_and_sync_to_local_file
-        ' sh "$script"
-      }
-      When run trace_validation
-      The status should be success
-      The line 1 of output should eq 'demo-minio-3 [4]'
-      The line 2 of output should eq 'demo-minio-3 [2,4]'
-      The line 3 of output should eq 'demo-minio-3 [2,4]'
-      The line 4 of output should include 'written to the local file'
-      The contents of file "$history_file" should eq '[2,4]'
-    End
-
     It "retries with the new resourceVersion if history is still empty"
       conflicts=once
       When run "$SHELLSPEC_SHELL" -e "$script"

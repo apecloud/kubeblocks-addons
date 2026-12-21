@@ -300,18 +300,28 @@ complete the scale-out.
 2. Verify that **none** of the new data disks has `/data/.minio.sys/format.json`.
    A single marker means a pool has formed, even if every Pod has since
    restarted and reports `initializing`. Check each bound disk (Pods 2 and 3 here).
-   Confirm absence by listing the mounted directory and, if present,
-   `/data/.minio.sys`. An exec or permission error cannot establish absence.
+   List `/data` first. If it contains `.minio.sys`, list that directory too.
 
    ```bash
-   kubectl -n demo exec minio-cluster-minio-2 -c minio -- test -f /data/.minio.sys/format.json
+   kubectl -n demo exec minio-cluster-minio-2 -c minio -- ls -la /data
+   # Run only if the first listing shows .minio.sys
+   kubectl -n demo exec minio-cluster-minio-2 -c minio -- ls -la /data/.minio.sys
    ```
+
+   This check passes only if each required command exits with status 0 and
+   the listings confirm that `.minio.sys` is absent or contains no `format.json`.
+   An exec or permission error cannot establish absence.
 
 3. Check the **data PVC** of each new Pod with `kubectl -n demo get pvc`.
    A missing or not-yet-bound claim counts as unused. For every `Bound` claim
    you must be able to inspect the disk in step 2. **Do not cancel** if a
    Pod with a bound claim is inaccessible, even if the Pod is Pending.
    Pod restart counts cannot tell you whether the disk was used.
+
+Do not edit or patch `Cluster.spec.componentSpecs[].replicas` to reduce the
+replica count while scale-out is pending. If you must roll back directly,
+first pass all three checks above because `scaleIn` also skips `memberLeave`
+and deletes new Pods with `MemberJoined=false`.
 
 Cancel immediately after checking. Do not restart any Pod between checking
 and cancellation. A pool could still form before cancellation takes effect.
