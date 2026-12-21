@@ -8,6 +8,13 @@ import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
+SWITCHED_TOPOLOGY = '''[
+  {"Key":{"Hostname":"mysql-0"},"MasterKey":{"Hostname":"mysql-1"},
+   "ReadOnly":true,"ReplicationIOThreadRuning":true,"ReplicationSQLThreadRuning":true,
+   "IsLastCheckValid":true,"IsRecentlyChecked":true},
+  {"Key":{"Hostname":"mysql-1"},"MasterKey":{"Hostname":""},
+   "ReadOnly":false,"IsCoMaster":false,"IsLastCheckValid":true,"IsRecentlyChecked":true}
+]'''
 
 
 class AliasTests(unittest.TestCase):
@@ -23,9 +30,11 @@ class AliasTests(unittest.TestCase):
             source = source.replace('/orc-scripts/orchestrator-client', str(client))
             path = root / 'script'
             path.write_text(source)
-            return subprocess.run(['bash', '-c', 'sleep() { :; }; source "$1"; ' + body,
+            mock_sleep = 'sleep() { SECONDS=$((SECONDS + ${1%%.*})); }'
+            return subprocess.run(['bash', '-c', mock_sleep + '; source "$1"; ' + body,
                                    'test', str(path)], text=True, capture_output=True,
                                   env={**os.environ, 'TEST_STATE': str(root / 'discovered'), 'CLUSTER_NAME': 'business',
+                                       'TEST_TOPOLOGY': SWITCHED_TOPOLOGY,
                                        'POD_NAME': 'mysql-2', 'MYSQL_POD_FQDN_LIST': 'mysql-0,mysql-1,mysql-2',
                                        **env})
 
@@ -74,15 +83,8 @@ esac
         result = self.run_shell('orc-switchover.sh', '', '''
 case "$*" in
   '-c which-cluster-master -i mysql-0') echo mysql-0:3306;;
-  '-c which-cluster-instances -i mysql-0') printf 'mysql-0:3306\\nmysql-1:3306\\n';;
   '-c graceful-master-takeover-auto -i mysql-0 -d mysql-1') echo TAKEN_OVER;;
-  '-c api -path cluster/instance/mysql-0/3306')
-    echo '[{"Key":{"Hostname":"mysql-0"},"MasterKey":{"Hostname":"mysql-1"},
-            "ReplicationIOThreadRuning":true,"ReplicationSQLThreadRuning":true,
-            "IsLastCheckValid":true,"IsRecentlyChecked":true},
-           {"Key":{"Hostname":"mysql-1"},"MasterKey":{"Hostname":""},
-            "ReadOnly":false,"IsCoMaster":false,
-            "IsLastCheckValid":true,"IsRecentlyChecked":true}]';;
+  '-c api -path cluster/instance/mysql-0/3306') echo "$TEST_TOPOLOGY";;
   '-c set-cluster-alias -i mysql-0 -alias business') echo REPAIRED;;
   *) exit 99;;
 esac
@@ -91,11 +93,11 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('REPAIRED', result.stdout)
 
-
     def test_switchover_retry_repairs_alias_without_another_takeover(self):
         result = self.run_shell('orc-switchover.sh', '', """
 case "$*" in
   '-c which-cluster-master -i mysql-0') echo mysql-1:3306;;
+  '-c api -path cluster/instance/mysql-0/3306') echo "$TEST_TOPOLOGY";;
   '-c set-cluster-alias -i mysql-0 -alias business') echo REPAIRED;;
   *) exit 99;;
 esac
@@ -107,6 +109,7 @@ esac
         result = self.run_shell('orc-switchover.sh', '', """
 case "$*" in
   '-c which-cluster-master -i mysql-0') echo mysql-1:3306;;
+  '-c api -path cluster/instance/mysql-0/3306') echo "$TEST_TOPOLOGY";;
   *) exit 1;;
 esac
 """, KB_SWITCHOVER_ROLE='primary', KB_SWITCHOVER_CURRENT_NAME='mysql-0')
