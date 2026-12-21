@@ -15,8 +15,12 @@ Describe "galera-prestop.sh"
     echo 0 > "$TEST_DIR/reads"
     views=(1)
     probe_ms=()
+    wake_delay_ms=0
   }
-  cleanup() { rm -rf "${TEST_DIR:?}"; }
+  cleanup() {
+    if [[ -d "$TEST_DIR/readonly" ]]; then chmod u+w "$TEST_DIR/readonly"; fi
+    rm -rf "${TEST_DIR:?}"
+  }
   BeforeEach "setup"
   AfterEach "cleanup"
 
@@ -28,7 +32,7 @@ Describe "galera-prestop.sh"
     local fraction=000
     if [[ $1 == *.* ]]; then fraction="${1#*.}000"; fi
     echo "${1%.000}" >> "$TEST_DIR/sleeps"
-    advance_ms "$(( ${1%%.*} * 1000 + 10#${fraction:0:3} ))"
+    advance_ms "$(( ${1%%.*} * 1000 + 10#${fraction:0:3} + wake_delay_ms ))"
   }
   timeout() {
     local probe_seconds=$1
@@ -71,22 +75,38 @@ Describe "galera-prestop.sh"
     return 1  # Even a failed shutdown must leave the hook successful.
   }
 
-  It "shuts down a non-waiter after one read without sleeping"
-    views=("3 1")
+  It "shuts down the tail after one read without sleeping"
+    views=("3 2")
     When call main
     The status should be success
     The output should equal "shutdown 0"
     The contents of file "$TEST_DIR/reads" should equal 1
     The path "$TEST_DIR/sleeps" should not be exist
-    The contents of file "$TEST_DIR/log" should equal "galera-prestop outcome=not-waiter waited=0 size=3 index=1 status=Primary state=4"
+    The contents of file "$TEST_DIR/log" should match pattern "galera-prestop at=????-??-??T??:??:??Z outcome=tail waited=0 size=3 index=2 status=Primary state=4"
+  End
+
+  Context "when a member starts in the middle of the view"
+    Parameters
+      1 3 "3 1" "3 1" "3 1" "2 1"
+      2 2 "5 2" "4 2" "3 2"
+    End
+    It "keeps index $1 running until it observes the new tail at $2 seconds"
+      views=("${@:3}")
+      When call main
+      The status should be success
+      The output should equal "shutdown $2"
+      The contents of file "$TEST_DIR/reads" should equal "$(($2 + 1))"
+      The contents of file "$TEST_DIR/shutdown_ms" should equal "$(($2 * 1000))"
+      The contents of file "$TEST_DIR/log" should include "outcome=tail waited=$2 size=$(($1 + 1)) index=$1"
+    End
   End
 
   Context "when peers leave in sequence"
     Parameters
       Synced 3 2 1
-      Donor "3 0 Primary 2" "2 1 Primary 1" 1
+      Donor "3 0 Primary 2" "2 0 Primary 1" 1
     End
-    It "lets the $1 waiter observe 3 -> 2 -> 1 without re-electing on later reads"
+    It "checks $1 eligibility only on the first read and follows 3 -> 2 -> 1"
       views=("${@:2}")
       When call main
       The status should be success
@@ -103,11 +123,11 @@ Describe "galera-prestop.sh"
     The contents of file "$TEST_DIR/log" should include "outcome=not-primary"
   End
 
-  It "stops when the waiter loses Primary even if only one member remains"
-    views=(3 "1 0 non-Primary")
+  It "stops on loss of Primary even if only one member remains"
+    views=(3 2 "1 0 non-Primary")
     When call main
     The status should be success
-    The output should equal "shutdown 1"
+    The output should equal "shutdown 2"
     The contents of file "$TEST_DIR/log" should include "outcome=not-primary"
   End
 
@@ -124,6 +144,7 @@ Describe "galera-prestop.sh"
       last-member 5 error missing 3 bad error 1
       unreadable 2 error missing bad
       unreadable 3 3 missing "3 x" "3 0 Primary x"
+      unreadable 4 3 2 error missing bad
     End
     It "counts only consecutive failed or malformed reads ($1 at $2 seconds)"
       views=("${@:3}")
@@ -134,30 +155,62 @@ Describe "galera-prestop.sh"
     End
   End
 
-  It "bounds a single deletion and shortens the last probes"
-    views=(3)
+  It "reports an unreadable view when the first probe uses the entire budget"
+    export GALERA_PRESTOP_MAX_WAIT_SECONDS=2
+    views=(slow)
+    When call main
+    The status should be success
+    The output should equal "shutdown 2"
+    The contents of file "$TEST_DIR/shutdown_ms" should equal 2000
+    The contents of file "$TEST_DIR/log" should include "outcome=unreadable waited=2 size=unknown"
+    The path "$TEST_DIR/sleeps" should not be exist
+  End
+
+  It "keeps index 1 in a stable three-member view until the single deletion budget expires"
+    views=("3 1")
     When call main
     The status should be success
     The output should equal "shutdown 15"
+    The contents of file "$TEST_DIR/shutdown_ms" should equal 15000
     The contents of file "$TEST_DIR/log" should include "outcome=no-peer-leaving waited=15"
     The contents of file "$TEST_DIR/probes" should include "13:2"
     The contents of file "$TEST_DIR/probes" should include "14:1"
     The contents of file "$TEST_DIR/reads" should equal 15
   End
 
-  It "allows 45 seconds from entry if only one peer leaves"
+  It "times out at the original deadline when the view sticks at two members"
     views=(3 2)
     When call main
     The status should be success
-    The output should equal "shutdown 45"
-    The contents of file "$TEST_DIR/log" should include "outcome=timeout waited=45 size=2"
-    The contents of file "$TEST_DIR/probes" should include "44:1"
+    The output should equal "shutdown 15"
+    The contents of file "$TEST_DIR/shutdown_ms" should equal 15000
+    The contents of file "$TEST_DIR/log" should include "outcome=timeout waited=15 size=2"
+    The contents of file "$TEST_DIR/probes" should include "14:1"
   End
 
-  Context "when the second successful probe finishes at or after the first deadline"
+  It "keeps the single deletion budget when a peer is evicted and the view grows again"
+    views=(3 3 2 3)
+    When call main
+    The status should be success
+    The output should equal "shutdown 15"
+    The contents of file "$TEST_DIR/shutdown_ms" should equal 15000
+    The contents of file "$TEST_DIR/log" should include "outcome=timeout waited=15 size=3"
+  End
+
+  It "keeps room for a final probe when sleep repeatedly wakes 160 ms late"
+    views=(3 2)
+    wake_delay_ms=160
+    When call main
+    The status should be success
+    The output should equal "shutdown 14"
+    The contents of file "$TEST_DIR/shutdown_ms" should equal 14160
+    The contents of file "$TEST_DIR/log" should include "outcome=timeout waited=14 size=2"
+  End
+
+  Context "when the second successful probe finishes at or after the deadline"
     Parameters
-      2 no-peer-leaving 1000
-      2 no-peer-leaving 1001
+      2 timeout 1000
+      2 timeout 1001
       1 last-member 1000
       1 last-member 1001
     End
@@ -170,19 +223,22 @@ Describe "galera-prestop.sh"
       The output should equal "shutdown 15"
       The contents of file "$TEST_DIR/shutdown_ms" should equal "$((14000 + $3))"
       The contents of file "$TEST_DIR/reads" should equal 2
+      The contents of file "$TEST_DIR/sleeps" should equal 14
       The contents of file "$TEST_DIR/log" should include "outcome=$2 waited=15 size=$1"
     End
   End
 
-  It "extends the wait for a shrink completed one millisecond before the first deadline"
+  It "stops immediately when the first shrink is observed at 14999 ms"
     export GALERA_PRESTOP_POLL_SECONDS=14
     views=(3 2 1)
     probe_ms[1]=999
     When call main
     The status should be success
-    The output should equal "shutdown 28"
-    The contents of file "$TEST_DIR/shutdown_ms" should equal 28999
-    The contents of file "$TEST_DIR/log" should include "outcome=last-member"
+    The output should equal "shutdown 14"
+    The contents of file "$TEST_DIR/shutdown_ms" should equal 14999
+    The contents of file "$TEST_DIR/reads" should equal 2
+    The contents of file "$TEST_DIR/sleeps" should equal 14
+    The contents of file "$TEST_DIR/log" should include "outcome=timeout waited=14 size=2"
   End
 
   Context "when peers have already left"
@@ -190,17 +246,17 @@ Describe "galera-prestop.sh"
       1000
       1001
     End
-    It "does not wait again when the probe started at 44 seconds takes $1 ms"
-      export GALERA_PRESTOP_POLL_SECONDS=11
+    It "does not wait again when the probe started at 14 seconds takes $1 ms"
+      export GALERA_PRESTOP_POLL_SECONDS=7
       views=(3 2)
-      probe_ms[4]=$1
+      probe_ms[2]=$1
       When call main
       The status should be success
-      The output should equal "shutdown 45"
-      The contents of file "$TEST_DIR/shutdown_ms" should equal "$((44000 + $1))"
-      The contents of file "$TEST_DIR/probes" should include "44:1"
-      The contents of file "$TEST_DIR/reads" should equal 5
-      The contents of file "$TEST_DIR/log" should include "outcome=timeout waited=45 size=2"
+      The output should equal "shutdown 15"
+      The contents of file "$TEST_DIR/shutdown_ms" should equal "$((14000 + $1))"
+      The contents of file "$TEST_DIR/probes" should include "14:1"
+      The contents of file "$TEST_DIR/reads" should equal 3
+      The contents of file "$TEST_DIR/log" should include "outcome=timeout waited=15 size=2"
     End
   End
 
@@ -259,7 +315,7 @@ Describe "galera-prestop.sh"
     When call main
     The status should be success
     The output should equal "shutdown 0"
-    The contents of file "$TEST_DIR/log" should include "outcome=not-waiter"
+    The contents of file "$TEST_DIR/log" should include "outcome=tail"
   End
 
   Context "when creating the shutdown marker"
@@ -278,13 +334,50 @@ Describe "galera-prestop.sh"
     End
   End
 
-  It "keeps replication settings intact and credentials out of the log"
+  It "persists one timestamped outcome without credentials and keeps replication settings intact"
     When call main
     The status should be success
     The output should equal "shutdown 0"
+    The contents of file "$DATA_DIR/.galera-prestop-outcome" should match pattern "galera-prestop at=????-??-??T??:??:??Z outcome=last-member waited=0 size=1 index=0 status=Primary state=4"
+    The contents of file "$DATA_DIR/.galera-prestop-outcome" should not include "$MARIADB_ROOT_PASSWORD"
     The contents of file ../scripts/galera-prestop.sh should not include "wsrep_on"
     The contents of file ../scripts/galera-prestop.sh should not include "wsrep_desync"
     The contents of file "$TEST_DIR/log" should not include "$MARIADB_ROOT_PASSWORD"
+  End
+
+  It "replaces an outcome symlink without writing to its target"
+    echo untouched > "$TEST_DIR/target"
+    ln -s "$TEST_DIR/target" "$DATA_DIR/.galera-prestop-outcome"
+    When call main
+    The status should be success
+    The output should equal "shutdown 0"
+    The contents of file "$TEST_DIR/target" should equal untouched
+    The path "$DATA_DIR/.galera-prestop-outcome" should be file
+    The path "$DATA_DIR/.galera-prestop-outcome" should not be symlink
+    The contents of file "$DATA_DIR/.galera-prestop-outcome" should include "outcome=last-member"
+  End
+
+  It "still logs and shuts down when the data directory is read-only"
+    DATA_DIR="$TEST_DIR/readonly"
+    mkdir -m 500 "$DATA_DIR"
+    # A privileged test runner can bypass mode 0500.
+    if [[ -w $DATA_DIR ]]; then mktemp() { return 1; }; fi
+    When call main
+    The status should be success
+    The output should equal "shutdown 0"
+    The path "$DATA_DIR/.galera-prestop-outcome" should not be exist
+    The contents of file "$TEST_DIR/log" should include "outcome=last-member"
+  End
+
+  It "cleans up a failed replacement and preserves the previous outcome"
+    echo previous > "$DATA_DIR/.galera-prestop-outcome"
+    mv() { echo "$2" > "$TEST_DIR/temp-path"; return 1; }
+    When call main
+    The status should be success
+    The output should equal "shutdown 0"
+    The contents of file "$DATA_DIR/.galera-prestop-outcome" should equal previous
+    The contents of file "$TEST_DIR/temp-path" should include ".galera-prestop-outcome."
+    The path "$(<"$TEST_DIR/temp-path")" should not be exist
   End
 
   It "falls back to a single stderr line if the log sink cannot be opened"
@@ -292,13 +385,22 @@ Describe "galera-prestop.sh"
     When call main
     The status should be success
     The output should equal "shutdown 0"
-    The error should equal "galera-prestop outcome=last-member waited=0 size=1 index=0 status=Primary state=4"
+    The error should match pattern "galera-prestop at=????-??-??T??:??:??Z outcome=last-member waited=0 size=1 index=0 status=Primary state=4"
+    The contents of file "$DATA_DIR/.galera-prestop-outcome" should include "outcome=last-member"
+  End
+
+  It "keeps a parseable result if the timestamp is unavailable"
+    date() { return 1; }
+    When call main
+    The status should be success
+    The output should equal "shutdown 0"
+    The contents of file "$DATA_DIR/.galera-prestop-outcome" should include "galera-prestop at=unknown outcome=last-member"
   End
 
   Context "with invalid overrides"
     Parameters
       no-peer-leaving 15 3
-      timeout 45 3 2
+      timeout 15 3 2
       unreadable 2 error
     End
     It "falls back to default limits on invalid overrides ($1)"
@@ -311,6 +413,24 @@ Describe "galera-prestop.sh"
       The status should be success
       The output should equal "shutdown $2"
       The contents of file "$TEST_DIR/log" should include "outcome=$1 waited=$2"
+    End
+  End
+
+  Context "when overriding the wait limits"
+    Parameters
+      30 45 15
+      15 60 15
+      30 60 15
+      5 60 5
+    End
+    It "caps a single deletion at $3 seconds with first=$1 and max_wait=$2"
+      export GALERA_PRESTOP_FIRST_SHRINK_SECONDS=$1 GALERA_PRESTOP_MAX_WAIT_SECONDS=$2
+      views=(3)
+      When call main
+      The status should be success
+      The output should equal "shutdown $3"
+      The contents of file "$TEST_DIR/shutdown_ms" should equal "$(($3 * 1000))"
+      The contents of file "$TEST_DIR/log" should include "outcome=no-peer-leaving"
     End
   End
 
@@ -334,6 +454,67 @@ Describe "galera-prestop.sh"
     The output should equal "shutdown 2"
     The contents of file "$TEST_DIR/sleeps" should equal 2
     The contents of file "$TEST_DIR/log" should include "outcome=no-peer-leaving"
+  End
+End
+
+Describe "parallel Galera preStop hooks"
+  Include ../scripts/galera-prestop.sh
+
+  setup_view() {
+    MODEL_DIR=$(mktemp -d)
+    echo "0 1 2" > "$MODEL_DIR/view"
+  }
+  cleanup_view() { rm -rf "${MODEL_DIR:?}"; }
+  BeforeEach setup_view
+  AfterEach cleanup_view
+
+  timeout() { shift; "$@"; }
+  mariadb() {
+    local view i
+    read -ra view < "$MODEL_DIR/view"
+    for i in "${!view[@]}"; do
+      if [[ ${view[i]} == "$member" ]]; then
+        printf 'wsrep_cluster_status\tPrimary\nwsrep_cluster_size\t%s\n' "${#view[@]}"
+        printf 'wsrep_local_index\t%s\nwsrep_local_state\t4\n' "$i"
+        return 0
+      fi
+    done
+    return 1
+  }
+  mysqladmin() {
+    local view
+    read -ra view < "$MODEL_DIR/view"
+    # Record every call against the live view before simulating the leave delay.
+    echo "$member:${view[*]}" >> "$MODEL_DIR/calls"
+    [[ ${view[-1]} == "$member" ]] || return 1
+    sleep 0.1
+    unset 'view[-1]'
+    echo "${view[*]}" > "$MODEL_DIR/next"
+    mv "$MODEL_DIR/next" "$MODEL_DIR/view"
+  }
+
+  stop_all() {
+    local member pid start pids=()
+    local MARIADB_ROOT_USER=root MARIADB_ROOT_PASSWORD=""
+    local GALERA_PRESTOP_POLL_SECONDS=1 GALERA_PRESTOP_FIRST_SHRINK_SECONDS=15 GALERA_PRESTOP_MAX_WAIT_SECONDS=15
+    start=$(_now_ms)
+    for member in 0 1 2; do
+      mkdir "$MODEL_DIR/$member"
+      DATA_DIR="$MODEL_DIR/$member" GALERA_PRESTOP_LOG_PATH="$MODEL_DIR/$member/log" main &
+      pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do wait "$pid" || return 1; done
+    (( $(_now_ms) - start < 10000 ))
+  }
+
+  It "shuts down only the current tail in each shared view within ten seconds"
+    When call stop_all
+    The status should be success
+    The contents of file "$MODEL_DIR/calls" should equal "$(printf '2:0 1 2\n1:0 1\n0:0')"
+    The contents of file "$MODEL_DIR/view" should equal ""
+    The contents of file "$MODEL_DIR/2/.galera-prestop-outcome" should include "outcome=tail "
+    The contents of file "$MODEL_DIR/1/.galera-prestop-outcome" should include "outcome=tail "
+    The contents of file "$MODEL_DIR/0/.galera-prestop-outcome" should include "outcome=last-member "
   End
 End
 
