@@ -60,9 +60,6 @@ Common annotations
 
 {{/*
 API version annotation.
-Do not add apps.kubeblocks.io/skip-immutable-check. The ComponentDefinition controller marks a
-ComponentDefinition Unavailable when immutable spec fields change in place. Bump the chart version
-when changing them so each new ComponentDefinition name sorts last lexicographically for its prefix.
 */}}
 {{- define "kafka.apiVersion" -}}
 kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
