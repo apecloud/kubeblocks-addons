@@ -1274,14 +1274,37 @@ prepare_current_primary_for_switchover() {
   return 0
 }
 
+user_facing_root_bypass_absent() {
+  # A duplicate handoff must verify every configured root host without writing.
+  local root_user="${MARIADB_ROOT_USER:-root}"
+  local hosts host grants rc
+  hosts=$(enumerate_user_facing_root_hosts) || return 1
+  while IFS= read -r host; do
+    [ -z "${host}" ] && continue
+    grants=$(_grants_for_host_via_internal "${host}")
+    rc=$?
+    if [ "${rc}" -ne 0 ]; then
+      case "${grants}" in
+        *1141*|*"no such grant"*) continue ;;
+      esac
+      log_switchover_error "Switchover idempotent closeout root fence check: reason=show_grants_failed ${root_user}@${host} rc=${rc} out=${grants}"
+      return 1
+    fi
+    if printf '%s\n' "${grants}" | grep -qE "$(root_read_only_bypass_pattern_for_host "${host}")"; then
+      log_switchover_error "Switchover idempotent closeout root fence check: reason=root_bypass_present ${root_user}@${host} disallowed_privs=$(root_read_only_bypass_label_for_host "${host}")"
+      return 1
+    fi
+  done <<EOF_HOSTS
+${hosts}
+EOF_HOSTS
+  return 0
+}
+
 revoke_user_facing_root_admin_privileges_for_secondary() {
-  # alpha.60 v2 hard contract (Jack 23:52 v2 blocker review):
-  # Each bypass privilege MUST be revoked individually so 1141 on one cannot
-  # mask the continued presence of others. After all per-privilege REVOKEs for
-  # a host, we re-issue SHOW GRANTS and assert no bypass privilege remains;
-  # if one does, this host is fail-closed (`revoke_residual_bypass`). 1141
-  # on a single privilege only marks THAT privilege already-fenced - never
-  # the host as a whole.
+  # NO_LOCK_NO_ADMIN rejects even a redundant REVOKE with error 1290.
+  # Revoke privileges individually only if SHOW GRANTS reveals a bypass.
+  # After a successful initial query, always re-check for residual bypass
+  # privileges, even on hosts that needed no REVOKE.
   #
   # post-DCS read_only=ON does not fence user-facing root that holds READ_ONLY
   # ADMIN / SUPER. It also does not fence non-local root hosts that hold BINLOG
@@ -1337,37 +1360,42 @@ revoke_user_facing_root_admin_privileges_for_secondary() {
           ;;
       esac
     fi
-    # Per-privilege REVOKE. 1141 on one priv is local-skip, NEVER host-wide.
-    local priv privs
-    privs=$(root_post_dcs_revoke_privilege_list_for_host "${host}")
-    while IFS= read -r priv; do
-      [ -z "${priv}" ] && continue
-      out=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
-        --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
-        -P3306 -h127.0.0.1 -N -s -e "
-          SET SESSION sql_log_bin=0;
-          REVOKE ${priv} ON *.* FROM '${root_user}'@'${host}';
-          SET SESSION sql_log_bin=1;
-        " 2>&1)
-      rc=$?
-      if [ "${rc}" -eq 0 ]; then
-        log_switchover_info "Switchover post-DCS root revoke: reason=revoked ${root_user}@${host} priv=${priv}"
-        host_revoked=$((host_revoked + 1))
-      else
-        case "${out}" in
-          *1141*|*"no such grant"*|*"There is no such grant"*)
-            log_switchover_info "Switchover post-DCS root revoke: reason=privilege_absent_already_fenced ${root_user}@${host} priv=${priv} (1141 on REVOKE)"
-            host_already=$((host_already + 1))
-            ;;
-          *)
-            log_switchover_error "Switchover failed: post-DCS root revoke: reason=revoke_failed ${root_user}@${host} priv=${priv} rc=${rc} out=${out}"
-            host_failed=$((host_failed + 1))
-          ;;
-        esac
-      fi
-    done <<EOF_PRIVS
+    if ! printf '%s\n' "${grants}" | grep -qE "$(root_read_only_bypass_pattern_for_host "${host}")"; then
+      log_switchover_info "Switchover post-DCS root revoke: reason=no_bypass_privilege_skip_revoke ${root_user}@${host} (initial SHOW GRANTS)"
+      host_already=$((host_already + 1))
+    else
+      # Per-privilege REVOKE. 1141 on one priv is local-skip, NEVER host-wide.
+      local priv privs
+      privs=$(root_post_dcs_revoke_privilege_list_for_host "${host}")
+      while IFS= read -r priv; do
+        [ -z "${priv}" ] && continue
+        out=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
+          --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
+          -P3306 -h127.0.0.1 -N -s -e "
+            SET SESSION sql_log_bin=0;
+            REVOKE ${priv} ON *.* FROM '${root_user}'@'${host}';
+            SET SESSION sql_log_bin=1;
+          " 2>&1)
+        rc=$?
+        if [ "${rc}" -eq 0 ]; then
+          log_switchover_info "Switchover post-DCS root revoke: reason=revoked ${root_user}@${host} priv=${priv}"
+          host_revoked=$((host_revoked + 1))
+        else
+          case "${out}" in
+            *1141*|*"no such grant"*|*"There is no such grant"*)
+              log_switchover_info "Switchover post-DCS root revoke: reason=privilege_absent_already_fenced ${root_user}@${host} priv=${priv} (1141 on REVOKE)"
+              host_already=$((host_already + 1))
+              ;;
+            *)
+              log_switchover_error "Switchover failed: post-DCS root revoke: reason=revoke_failed ${root_user}@${host} priv=${priv} rc=${rc} out=${out}"
+              host_failed=$((host_failed + 1))
+              ;;
+          esac
+        fi
+      done <<EOF_PRIVS
 ${privs}
 EOF_PRIVS
+    fi
     # Per-host post-revoke residual check. If any bypass priv survived,
     # the host is fail-closed regardless of per-priv counts.
     grants=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
@@ -1412,17 +1440,21 @@ EOF_HOSTS
   # FLUSH PRIVILEGES emit). kb_internal_root has BINLOG ADMIN per alpha.66+
   # so SET sql_log_bin=0 succeeds; FLUSH PRIVILEGES still executes against
   # local mysql.user but emit to binlog suppressed.
-  out=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
-    --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
-    -P3306 -h127.0.0.1 -N -s -e "
-      SET SESSION sql_log_bin=0;
-      FLUSH PRIVILEGES;
-      SET SESSION sql_log_bin=1;
-    " 2>&1)
-  rc=$?
-  if [ "${rc}" -ne 0 ]; then
-    log_switchover_error "Switchover failed: post-DCS root revoke: FLUSH PRIVILEGES failed rc=${rc} out=${out}; fail-closed"
-    return 1
+  if [ "${total_revoked}" -gt 0 ]; then
+    out=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
+      --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
+      -P3306 -h127.0.0.1 -N -s -e "
+        SET SESSION sql_log_bin=0;
+        FLUSH PRIVILEGES;
+        SET SESSION sql_log_bin=1;
+      " 2>&1)
+    rc=$?
+    if [ "${rc}" -ne 0 ]; then
+      log_switchover_error "Switchover failed: post-DCS root revoke: FLUSH PRIVILEGES failed rc=${rc} out=${out}; fail-closed"
+      return 1
+    fi
+  else
+    log_switchover_info "Switchover post-DCS root revoke: FLUSH PRIVILEGES skipped (no REVOKE executed)"
   fi
   snapshot=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
     --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
@@ -2260,6 +2292,10 @@ run_switchover() {
   log_switchover_info "Switchover: creating syncer DCS switchover primary=${current_name} candidate=${candidate_name}"
   if ! syncerctl_switchover "${current_name}" "${candidate_name}" "${dcs_budget}"; then
     if switchover_final_state_already_reached "${current_name}" "${candidate_name}" "${candidate_fqdn}"; then
+      if ! user_facing_root_bypass_absent; then
+        log_switchover_error "Switchover failed: reason=idempotent_closeout_root_fence_unverified current=${current_name} candidate=${candidate_name}; fail-closed (DCS handoff observed; no rollback)"
+        return 1
+      fi
       return 0
     fi
     rollback_current_primary_switchover_guard || true
