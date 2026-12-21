@@ -15,17 +15,21 @@ Describe 'ClickHouse memberJoin schema sync'
     check_db="target:SELECT count() FROM system.databases WHERE name='db1'"
     check_table="target:SELECT count() FROM system.tables WHERE database='db1' AND name='events'"
     check_mv="target:SELECT count() FROM system.tables WHERE database='db1' AND name='mv'"
+    check_wv="target:SELECT count() FROM system.tables WHERE database='db1' AND name='wv'"
     check_archive="target:SELECT count() FROM system.tables WHERE database='db1' AND name='events archive'"
     check_space="target:SELECT count() FROM system.databases WHERE name='db1 '"
-    show_db='donor:SHOW CREATE DATABASE db1 FORMAT TabSeparatedRaw'
-    show_table='donor:SHOW CREATE TABLE db1.events FORMAT TabSeparatedRaw'
-    show_mv='donor:SHOW CREATE TABLE db1.mv FORMAT TabSeparatedRaw'
-    show_archive='donor:SHOW CREATE TABLE db1.events archive FORMAT TabSeparatedRaw'
-    show_space='donor:SHOW CREATE DATABASE db1  FORMAT TabSeparatedRaw'
-    inner="donor:SELECT uuid FROM system.tables WHERE database = 'db1' AND name = '.inner_id.mv-id'"
+    show_db="donor:SHOW CREATE DATABASE \`db1\` FORMAT TabSeparatedRaw"
+    show_table="donor:SHOW CREATE TABLE \`db1\`.\`events\` FORMAT TabSeparatedRaw"
+    show_mv="donor:SHOW CREATE TABLE \`db1\`.\`mv\` FORMAT TabSeparatedRaw"
+    show_wv="donor:SHOW CREATE TABLE \`db1\`.\`wv\` FORMAT TabSeparatedRaw"
+    show_archive="donor:SHOW CREATE TABLE \`db1\`.\`events archive\` FORMAT TabSeparatedRaw"
+    show_space="donor:SHOW CREATE DATABASE \`db1 \` FORMAT TabSeparatedRaw"
+    show_mv_uuid="$show_mv SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1"
+    show_wv_uuid="$show_wv SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1"
     create_db='target:CREATE DATABASE db1;'
     create_table="target:CREATE TABLE db1.events ENGINE = ReplicatedMergeTree('/table-id', '{replica}');"
-    create_mv="target:CREATE MATERIALIZED VIEW db1.mv UUID 'mv-id' TO INNER UUID 'inner-id' AS SELECT * FROM db1.events;"
+    mv_ddl="CREATE MATERIALIZED VIEW db1.mv UUID 'mv-id' TO INNER UUID 'inner-id' AS SELECT * FROM db1.events"
+    create_mv="target:$mv_ddl;"
     locate="donor:SELECT table, zookeeper_path FROM system.replicas WHERE database='db1' AND table IN ('events','.inner_id.table-id')"
     check_active="donor:SELECT count() FROM system.zookeeper WHERE path='/table-id/replicas/ch-2' AND name='is_active'"
     drop="donor:SYSTEM DROP REPLICA 'ch-2' FROM TABLE \`db1\`.\`events\`"
@@ -57,10 +61,12 @@ Describe 'ClickHouse memberJoin schema sync'
       "$check_db") count_result "$db_exists" ;;
       "$check_table") count_result "$table_exists" ;;
       "$check_mv") count_result "$mv_exists" ;;
+      "$check_wv") echo 0 ;;
       "$show_db") echo 'CREATE DATABASE db1' ;;
       "$show_table") echo "CREATE TABLE db1.events ENGINE = ReplicatedMergeTree('/{uuid}', '{replica}')" ;;
       "$show_mv") echo 'CREATE MATERIALIZED VIEW db1.mv AS SELECT * FROM db1.events' ;;
-      "$inner") echo inner-id ;;
+      "$show_mv_uuid") echo "$mv_ddl" ;;
+      "$show_wv") echo 'CREATE WINDOW VIEW db1.wv AS SELECT * FROM db1.events' ;;
       "$create_db") db_exists=$after_create; return "$create_rc" ;;
       "$create_mv") mv_exists=1 ;;
       "$create_table")
@@ -84,13 +90,13 @@ Describe 'ClickHouse memberJoin schema sync'
     create_databases donor && create_tables donor
   }
 
-  It 'creates and verifies the schema, rewrites UUIDs and skips both kinds of inner tables'
+  It 'creates and verifies the schema, preserves UUIDs and skips both kinds of inner tables'
     tables+=$'\ndb1\t.inner_id.mv-id\tinner-id\ndb1\t.inner.mv\told-id\n'"$mv_row"
     When call sync_schema
     The status should equal 0
     The output should include 'Skip inner table: .inner_id.mv-id'
     The output should include 'Skip inner table: .inner.mv'
-    The contents of file "$calls" should equal "$(printf '%s\n' "$db_sync" "$table_sync" "$check_mv" "$show_mv" "$inner" "$create_mv" "$check_mv")"
+    The contents of file "$calls" should equal "$(printf '%s\n' "$db_sync" "$table_sync" "$check_mv" "$show_mv" "$show_mv_uuid" "$create_mv" "$check_mv")"
   End
 
   It 'only reads the lists and checks existence on a full replay'
@@ -119,13 +125,17 @@ Describe 'ClickHouse memberJoin schema sync'
       create_tables list_tables
       create_tables check_table
       create_tables show_table
-      create_tables inner
+      create_tables show_mv_uuid
+      create_tables show_wv_uuid
     End
     It "stops at the failed $2 query"
       databases+=$'\nlater'
-      [[ "$2" != inner ]] || tables=$mv_row
-      tables+=$'\ndb1\tlater\tlater-id'
       fail_query=${!2}
+      case "$fail_query" in
+        "$show_mv_uuid") tables=$mv_row ;;
+        "$show_wv_uuid") tables=$'db1\twv\twv-id' ;;
+      esac
+      tables+=$'\ndb1\tlater\tlater-id'
       When call "$1" donor
       The status should equal 1
       The output should include 'Creating'
