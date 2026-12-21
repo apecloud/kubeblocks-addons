@@ -8,8 +8,9 @@
 # addresses (NodePort / LoadBalancer) can differ from pod FQDNs.
 #
 # Without a candidate, request FAILOVER from the first accepting Sentinel.
-# In both cases verify the new primary on the data plane. Keep the bias until
-# verification finishes, then restore the original priorities even on failure.
+# In both cases request coordinated failover first and verify both promotion
+# and demotion on the data plane. Keep the bias until verification finishes,
+# then restore the original priorities even on failure.
 #
 # KubeBlocks injects before calling switchover:
 #   KB_SWITCHOVER_ROLE            - "primary"
@@ -67,8 +68,8 @@ sentinel_cli_for() {
   fi
 }
 
-# Targeted snapshot checks and live rechecks share a deadline. Once started,
-# FAILOVER retains the full per-call cap.
+# Targeted confirmation and data-plane verification each set a local deadline
+# for their probes. Once started, FAILOVER retains the full per-call cap.
 run_with_timeout() {
   local limit=5 remaining
   if [ -n "${target_deadline:-}" ]; then
@@ -389,7 +390,7 @@ execute_sentinel_failover() {
   local deadline="${target_deadline:-}" target_deadline=""
   local master_name="${1:-${VALKEY_COMPONENT_NAME}}"
   local -a sentinel_fqdns=()
-  local s_fqdn output rc
+  local s_fqdn mode output rc
   local inprog_re='^(\(error\) )?-?INPROG'
   if [ "$#" -gt 1 ]; then
     sentinel_fqdns=("$2")
@@ -403,24 +404,37 @@ execute_sentinel_failover() {
       # Without a targeted snapshot, probe reachability before attempting a write.
       run_with_timeout "${_sentinel_cli[@]}" PING >/dev/null 2>&1 || continue
     fi
-    if [ -n "$deadline" ] && (( SECONDS >= deadline )); then return 1; fi
 
-    rc=0
-    output=$(run_with_timeout "${_sentinel_cli[@]}" SENTINEL FAILOVER "$master_name" 2>/dev/null) || rc=$?
-    if [ "$rc" -ne 0 ]; then
-      echo "WARNING: Sentinel FAILOVER on $s_fqdn returned no reply (exit $rc); outcome unknown, not dispatching to another Sentinel" >&2
-      return 2
-    fi
-    output="${output//$'\r'/}"
-    if [ "$output" = "OK" ]; then
-      echo "Sentinel FAILOVER accepted by $s_fqdn"
-      return 0
-    fi
-    if [[ $output =~ $inprog_re ]]; then
-      echo "WARNING: failover already in progress on $s_fqdn; not dispatching to another Sentinel" >&2
-      return 2
-    fi
-    echo "WARNING: Sentinel FAILOVER rejected by $s_fqdn: $output" >&2
+    for mode in coordinated legacy; do
+      if [ -n "$deadline" ] && (( SECONDS >= deadline )); then return 1; fi
+
+      rc=0
+      if [ "$mode" = coordinated ]; then
+        output=$(run_with_timeout "${_sentinel_cli[@]}" SENTINEL FAILOVER "$master_name" COORDINATED 2>/dev/null) || rc=$?
+      else
+        output=$(run_with_timeout "${_sentinel_cli[@]}" SENTINEL FAILOVER "$master_name" 2>/dev/null) || rc=$?
+      fi
+      if [ "$rc" -ne 0 ]; then
+        echo "WARNING: Sentinel FAILOVER on $s_fqdn returned no reply (exit $rc); outcome unknown, not dispatching to another Sentinel" >&2
+        return 2
+      fi
+      output="${output//$'\r'/}"
+      if [ "$output" = "OK" ]; then
+        if [ "$mode" = legacy ]; then
+          echo "WARNING: Sentinel FAILOVER mode=legacy (Valkey < 9.0 Sentinel): acknowledged writes during switchover are bounded by async replication RPO" >&2
+        fi
+        echo "Sentinel FAILOVER accepted by $s_fqdn (mode=$mode)"
+        return 0
+      fi
+      if [[ $output =~ $inprog_re ]]; then
+        echo "WARNING: failover already in progress on $s_fqdn; not dispatching to another Sentinel" >&2
+        return 2
+      fi
+      # Only an 8.x arity error permits a plain retry on this Sentinel.
+      if [[ $mode = coordinated && $output == *"wrong number of arguments"* ]]; then continue; fi
+      echo "WARNING: Sentinel FAILOVER rejected by $s_fqdn: $output" >&2
+      break
+    done
   done
   if [ "$#" -lt 2 ]; then
     echo "ERROR: all Sentinel FAILOVER attempts failed" >&2
@@ -473,49 +487,45 @@ wait_and_execute_targeted_failover() {
 # ── data-plane verification ──────────────────────────────────────────────────
 
 # check_switchover_result <expected_fqdn> <initial_master_fqdn>
-# Polls the pods until the requested candidate reports role:master.  Without a
-# candidate, any master other than the initial one counts.  The old master is
-# skipped while it is still stepping down, so a stale role:master answer from it
-# is never mistaken for the new topology.
+# Wait for the requested candidate (or any new primary) to report master
+# and for the old primary to report slave.
 check_switchover_result() {
   local expected_fqdn="${1}" initial_master="${2}"
-  local max_wait=300 wait_interval=5 elapsed=0
-  local current_master=""
+  local max_wait=300 wait_interval=5 remaining
+  local deadline=$((SECONDS + max_wait))
+  local target_deadline=$deadline fqdn role pod_fqdns=()
   local candidate_pod="${expected_fqdn%%.*}"
   local initial_pod="${initial_master%%.*}"
 
-  while [ "${elapsed}" -lt "${max_wait}" ]; do
+  while (( SECONDS < deadline )); do
     IFS=',' read -ra pod_fqdns <<< "$(pod_fqdns_with_candidate "${expected_fqdn}")"
-    current_master=""
-    local fqdn role pod
     for fqdn in "${pod_fqdns[@]}"; do
+      (( SECONDS < deadline )) || break
       [ -n "${fqdn}" ] || continue
-      role=$(valkey_role "${fqdn}") || true
+      # Probe the old primary only after finding a new one.
+      [ "${fqdn%%.*}" != "$initial_pod" ] || continue
+      role=$(valkey_role "${fqdn}") || continue
       [ "${role}" = "master" ] || continue
-      pod="${fqdn%%.*}"
-      # The old master may still report role:master during stepdown.
-      if ! is_empty "${initial_pod}" && [ "${pod}" = "${initial_pod}" ]; then
-        continue
+
+      if [ -n "$expected_fqdn" ] && [ "${fqdn%%.*}" != "$candidate_pod" ]; then
+        echo "Waiting for ${expected_fqdn} to be promoted (current primary: ${fqdn})..."
+        break
       fi
-      current_master="${fqdn}"
-      break
+      if [ -n "$initial_master" ] && { ! role=$(valkey_role "$initial_master") || [ "$role" != slave ]; }; then
+        echo "Waiting for old primary $initial_master to step down"
+        break
+      fi
+      if [ -n "$expected_fqdn" ]; then
+        echo "Switchover successful: ${fqdn} is now the primary."
+      else
+        echo "Switchover successful: new primary is ${fqdn}."
+      fi
+      return 0
     done
 
-    if ! is_empty "${current_master}"; then
-      if ! is_empty "${expected_fqdn}"; then
-        if [ "${current_master%%.*}" = "${candidate_pod}" ]; then
-          echo "Switchover successful: ${current_master} is now the primary."
-          return 0
-        fi
-        echo "Waiting for ${expected_fqdn} to be promoted (current primary: ${current_master})..."
-      else
-        echo "Switchover successful: new primary is ${current_master}."
-        return 0
-      fi
-    fi
-
-    sleep_when_ut_mode_false "${wait_interval}"
-    elapsed=$((elapsed + wait_interval))
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || break
+    sleep_when_ut_mode_false "$((remaining < wait_interval ? remaining : wait_interval))"
   done
 
   if ! is_empty "${expected_fqdn}"; then
@@ -545,9 +555,10 @@ switchover_with_candidate() {
     return 1
   fi
   if [ "${candidate_role}" = "master" ]; then
-    # KB can fire a second switchover call after the first succeeded (optimistic
-    # lock retry), or an automatic failover already promoted this candidate.
-    # The goal state is reached either way, so report success.
+    # A retry can observe the promotion before the old primary has stepped down.
+    if [ -n "${KB_SWITCHOVER_CURRENT_FQDN:-}" ] && [ "${KB_SWITCHOVER_CURRENT_FQDN%%.*}" != "${candidate_fqdn%%.*}" ]; then
+      check_switchover_result "$candidate_fqdn" "$KB_SWITCHOVER_CURRENT_FQDN" || return $?
+    fi
     echo "Candidate ${candidate_fqdn} is already the primary — switchover target achieved (idempotent)."
     return 0
   fi
@@ -591,7 +602,15 @@ switchover_with_candidate() {
 }
 
 switchover_without_candidate() {
-  local initial_master
+  local initial_master old_role
+  # On a retry, discovering the new primary first could trigger a second failover.
+  if [ -n "${KB_SWITCHOVER_CURRENT_FQDN:-}" ] &&
+    old_role=$(valkey_role "$KB_SWITCHOVER_CURRENT_FQDN") && [ "$old_role" = slave ]; then
+    echo "Old primary $KB_SWITCHOVER_CURRENT_FQDN already stepped down; verifying without dispatch"
+    check_switchover_result "" "$KB_SWITCHOVER_CURRENT_FQDN" || return $?
+    return 0
+  fi
+
   initial_master=$(valkey_kernel_status) || return 1
 
   local rc=0
