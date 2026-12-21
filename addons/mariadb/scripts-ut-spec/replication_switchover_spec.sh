@@ -658,24 +658,24 @@ EOF_MOCK
   Describe "read_only compatibility across MariaDB 11.4 and 12.0.2"
     Context "read_only_state()"
       Parameters
-        1                read_only
-        ON               read_only
-        on               read_only
-        " ON "           read_only
-        NO_LOCK          read_only
-        NO_LOCK_NO_ADMIN read_only
-        0                writable
-        OFF              writable
-        off              writable
-        ""               unknown
-        2                unknown
-        YES              unknown
-        "ERROR 2013"     unknown
+        read_only 1
+        read_only ON
+        read_only on
+        read_only " ON "
+        read_only NO_LOCK
+        read_only NO_LOCK_NO_ADMIN
+        writable  0
+        writable  OFF
+        writable  off
+        unknown   ""
+        unknown   2
+        unknown   YES
+        unknown   "ERROR 2013"
       End
-      It "classifies '$1' as $2"
-        When call read_only_state "$1"
+      It "classifies '$2' as $1"
+        When call read_only_state "$2"
         The status should be success
-        The output should equal "$2"
+        The output should equal "$1"
       End
     End
 
@@ -686,30 +686,30 @@ EOF_MOCK
       set_local_read_only() { record_call "set=$1"; }
 
       Context "local_read_only_is()"
-        # Raw value, expected status for read-only, expected status for writable.
+        # Expected status for read-only, expected status for writable, raw value.
         Parameters
-          1                0 1
-          ON               0 1
-          " on "           0 1
-          NO_LOCK          0 1
-          NO_LOCK_NO_ADMIN 0 1
-          0                1 0
-          OFF              1 0
-          ""               1 1
-          YES              1 1
+          0 1 1
+          0 1 ON
+          0 1 " on "
+          0 1 NO_LOCK
+          0 1 NO_LOCK_NO_ADMIN
+          1 0 0
+          1 0 OFF
+          1 1 ""
+          1 1 YES
         End
-        It "checks '$1' against the read-only expectation and saves the raw value"
-          local_value="$1"
+        It "checks '$3' against the read-only expectation and saves the raw value"
+          local_value="$3"
           When call local_read_only_is "1"
-          The status should equal "$2"
-          The variable SWITCHOVER_LAST_READ_ONLY should equal "$1"
+          The status should equal "$1"
+          The variable SWITCHOVER_LAST_READ_ONLY should equal "$3"
         End
 
-        It "checks '$1' against the writable expectation and saves the raw value"
-          local_value="$1"
+        It "checks '$3' against the writable expectation and saves the raw value"
+          local_value="$3"
           When call local_read_only_is "0"
-          The status should equal "$3"
-          The variable SWITCHOVER_LAST_READ_ONLY should equal "$1"
+          The status should equal "$2"
+          The variable SWITCHOVER_LAST_READ_ONLY should equal "$3"
         End
       End
 
@@ -732,18 +732,18 @@ EOF_MOCK
 
         Context "when the current primary is writable or its state is unknown"
           Parameters
-            OFF     OFF
-            " off " OFF
-            0       0
-            ""      "<empty>"
-            YES     YES
+            enum    OFF     OFF
+            padded  " off " OFF
+            numeric 0       0
+            empty   ""      "<empty>"
+            unknown YES     YES
           End
-          It "reports the final '$1' without revoking privileges"
-            local_value="$1"
+          It "reports the final $1 value '$2' without revoking privileges"
+            local_value="$2"
             When call fence_current_primary_local_writes_after_dcs
             The status should be failure
             The output should include "retrying (attempt=10/10)"
-            The stderr should equal "Switchover failed: current primary read_only=ON was not stable after 10 attempts last_reason=read_only_unexpected:$2"
+            The stderr should equal "Switchover failed: current primary read_only=ON was not stable after 10 attempts last_reason=read_only_unexpected:$3"
             The contents of file "${TEST_DIR}/calls" should not include "revoke"
             The contents of file "${TEST_DIR}/calls" should not include "verify"
           End
