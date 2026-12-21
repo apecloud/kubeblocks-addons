@@ -247,6 +247,146 @@ Describe "Valkey Switchover Bash Script Tests"
 
 
   Describe "execute_sentinel_failover()"
+    Context "when negotiating the failover mode"
+      setup_failover() {
+        VALKEY_COMPONENT_NAME=vk
+        SENTINEL_POD_FQDN_LIST=s0,s1
+        unset VALKEY_CLI_TLS_ARGS SENTINEL_PASSWORD
+        calls="${SHELLSPEC_TMPBASE}/failover-commands"
+        : > "$calls"
+        first_reply=OK
+        reply_at=0
+        legacy_reply=OK
+        legacy_rc=0
+      }
+      Before "setup_failover"
+
+      run_with_timeout() {
+        local host="$4"
+        shift 6 # valkey-cli --no-auth-warning -h HOST -p PORT
+        echo "$host $*" >> "$calls"
+        echo "TLS diagnostic" >&2
+        case "$host $*" in
+          "s0 PING"|"s1 PING") echo PONG ;;
+          "s0 SENTINEL FAILOVER vk COORDINATED")
+            [ "$first_reply" != offline ] || return 1
+            while (( SECONDS < reply_at )); do sleep 0.1; done
+            printf '%s\r\n' "$first_reply" ;;
+          "s0 SENTINEL FAILOVER vk")
+            printf '%s\r\n' "$legacy_reply"
+            return "$legacy_rc" ;;
+          "s1 SENTINEL FAILOVER vk COORDINATED") echo OK ;;
+          *) return 1 ;;
+        esac
+      }
+
+      It "uses only coordinated failover on a 9.x Sentinel"
+        When call execute_sentinel_failover
+        The status should be success
+        The stdout should eq "Sentinel FAILOVER accepted by s0 (mode=coordinated)"
+        The contents of file "$calls" should eq $'s0 PING\ns0 SENTINEL FAILOVER vk COORDINATED'
+      End
+
+      It "retries once on the same 8.x Sentinel and warns about asynchronous replication"
+        first_reply="ERR wrong number of arguments for 'sentinel|failover' command"
+        When call execute_sentinel_failover s0
+        The status should be success
+        The stdout should eq "Sentinel FAILOVER accepted by s0 (mode=legacy)"
+        The stderr should include "WARNING:"
+        The stderr should include "mode=legacy (Valkey < 9.0 Sentinel): acknowledged writes during switchover are bounded by async replication RPO"
+        The contents of file "$calls" should eq $'s0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk'
+      End
+
+      It "does not retry a rejected legacy command"
+        first_reply="ERR wrong number of arguments"
+        legacy_reply="ERR wrong number of arguments"
+        When call execute_sentinel_failover s0
+        The status should eq 1
+        The stderr should eq "WARNING: Sentinel FAILOVER rejected by s0: $legacy_reply"
+        The contents of file "$calls" should eq $'s0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk'
+      End
+
+      It "tries the next Sentinel in coordinated mode after an explicit legacy rejection"
+        first_reply="ERR wrong number of arguments"
+        legacy_reply=-NOGOODSLAVE
+        When call execute_sentinel_failover
+        The status should be success
+        The stderr should eq "WARNING: Sentinel FAILOVER rejected by s0: $legacy_reply"
+        The stdout should eq "Sentinel FAILOVER accepted by s1 (mode=coordinated)"
+        The contents of file "$calls" should eq $'s0 PING\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk\ns1 PING\ns1 SENTINEL FAILOVER vk COORDINATED'
+      End
+
+      Context "when the legacy outcome is unknown"
+        Parameters
+          OK 124 "returned no reply (exit 124)"
+          INPROG 0 "failover already in progress"
+        End
+        It "stops after the plain command on the same Sentinel ($1, exit $2)"
+          first_reply="ERR wrong number of arguments"
+          legacy_reply=$1
+          legacy_rc=$2
+          When call execute_sentinel_failover
+          The status should eq 2
+          The stderr should include "$3"
+          The stderr should not include "mode=legacy"
+          The contents of file "$calls" should eq $'s0 PING\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk'
+        End
+      End
+
+      It "does not send a plain command if the arity error arrives at the deadline"
+        # Keep the real clock ticking across the CLI command substitution.
+        first_reply="ERR wrong number of arguments"
+        SECONDS=0
+        target_deadline=2
+        reply_at=$target_deadline
+        When call execute_sentinel_failover s0
+        The status should eq 1
+        The contents of file "$calls" should eq "s0 SENTINEL FAILOVER vk COORDINATED"
+      End
+
+      Context "when the first Sentinel rejects the command"
+        Parameters:value -NOGOODPRIMARY -NOGOODSLAVE ""
+        It "fails on the selected Sentinel without falling back for '$1'"
+          first_reply=$1
+          When call execute_sentinel_failover s0
+          The status should eq 1
+          The stderr should eq "WARNING: Sentinel FAILOVER rejected by s0: $first_reply"
+          The contents of file "$calls" should eq "s0 SENTINEL FAILOVER vk COORDINATED"
+        End
+
+        It "tries the next Sentinel in coordinated mode for '$1' without a target"
+          first_reply=$1
+          When call execute_sentinel_failover
+          The status should be success
+          The stderr should eq "WARNING: Sentinel FAILOVER rejected by s0: $first_reply"
+          The stdout should eq "Sentinel FAILOVER accepted by s1 (mode=coordinated)"
+          The contents of file "$calls" should eq $'s0 PING\ns0 SENTINEL FAILOVER vk COORDINATED\ns1 PING\ns1 SENTINEL FAILOVER vk COORDINATED'
+        End
+      End
+
+      Context "when the coordinated outcome is unknown"
+        Parameters
+          "-INPROG" "failover already in progress"
+          offline "returned no reply (exit 1)"
+        End
+        It "stops on the selected Sentinel without falling back for '$1'"
+          first_reply=$1
+          When call execute_sentinel_failover s0
+          The status should eq 2
+          The stderr should include "$2"
+          The contents of file "$calls" should eq "s0 SENTINEL FAILOVER vk COORDINATED"
+        End
+
+        It "does not fall back or try another Sentinel for '$1' without a target"
+          first_reply=$1
+          When call execute_sentinel_failover
+          The status should eq 2
+          The stderr should include "$2"
+          The contents of file "$calls" should eq $'s0 PING\ns0 SENTINEL FAILOVER vk COORDINATED'
+        End
+      End
+    End
+
     Context "when first Sentinel accepts the failover"
       setup() {
         export VALKEY_COMPONENT_NAME="mycluster-valkey"
@@ -342,7 +482,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The status should eq 2
         The stderr should include "outcome unknown"
         The contents of file "$calls" should include "sentinel-0.headless.default.svc.cluster.local -p 26379 PING"
-        The contents of file "$calls" should end with "sentinel-0.headless.default.svc.cluster.local -p 26379 SENTINEL FAILOVER mycluster-valkey"
+        The contents of file "$calls" should end with "sentinel-0.headless.default.svc.cluster.local -p 26379 SENTINEL FAILOVER mycluster-valkey COORDINATED"
         The contents of file "$calls" should not include "sentinel-1"
       End
 
@@ -403,17 +543,72 @@ Describe "Valkey Switchover Bash Script Tests"
     }
     After "teardown"
 
-    Context "when candidate is already master (idempotent — target state achieved)"
-      It "returns success immediately without calling execute_sentinel_failover"
-        valkey-cli() {
-          printf 'role:master\n'
-        }
-        execute_sentinel_failover() { echo "SHOULD_NOT_BE_CALLED"; }
-        When call switchover_with_sentinel "valkey-1.headless.default.svc.cluster.local"
+    Context "when the candidate is already master"
+      setup_idempotent() {
+        unset SECONDS
+        SECONDS=0
+        candidate=valkey-1.headless.default.svc.cluster.local
+        old_role=master
+        calls="${SHELLSPEC_TMPBASE}/idempotent-calls"
+        : > "$calls"
+      }
+      Before "setup_idempotent"
+
+      valkey-cli() {
+        case "$3" in
+          valkey-1.*) printf 'role:master\n' ;;
+          valkey-0.*) printf 'role:%s\n' "$old_role" ;;
+          *) return 1 ;;
+        esac
+      }
+      sleep_when_ut_mode_false() {
+        SECONDS=$((SECONDS + $1))
+        old_role=slave
+      }
+      execute_sentinel_failover() { echo failover >> "$calls"; }
+      set_replica_priority() { echo bias >> "$calls"; }
+      restore_replica_priorities() { echo restore >> "$calls"; }
+
+      It "waits for the old primary to step down without another failover or priority changes"
+        When call switchover_with_sentinel "$candidate"
         The status should be success
         The stderr should include "already master"
         The stderr should include "idempotent"
-        The stdout should not include "SHOULD_NOT_BE_CALLED"
+        The stdout should eq "Waiting for old primary $KB_SWITCHOVER_CURRENT_FQDN to step down"$'\n'"New primary confirmed: $candidate"
+        The variable SECONDS should eq 3
+        The contents of file "$calls" should eq ""
+      End
+
+      It "times out when the old primary stays master"
+        get_role() { echo master; }
+        sleep_when_ut_mode_false() { SECONDS=$((SECONDS + $1)); }
+        When call switchover_with_sentinel "$candidate"
+        The status should eq 1
+        The stderr should include "could not confirm new primary within 300s"
+        The stdout should include "Waiting for old primary"
+        The stdout should not include "New primary confirmed"
+        The variable SECONDS should eq 300
+        The contents of file "$calls" should eq ""
+      End
+
+      Context "without a distinct old primary"
+        Parameters:value "" valkey-1.other.svc
+        It "returns immediately when the current FQDN is empty or the same pod ('$1')"
+          KB_SWITCHOVER_CURRENT_FQDN=$1
+          wait_for_new_master() { echo verify >> "$calls"; }
+          When call switchover_with_sentinel "$candidate"
+          The status should be success
+          The stderr should include "idempotent"
+          The contents of file "$calls" should eq ""
+        End
+      End
+
+      It "passes the final check's exit status through unchanged"
+        wait_for_new_master() { echo "verify $*" >> "$calls"; return 17; }
+        When call switchover_with_sentinel "$candidate"
+        The status should eq 17
+        The stderr should not include "returning success"
+        The contents of file "$calls" should eq "verify $candidate $KB_SWITCHOVER_CURRENT_FQDN"
       End
     End
 
@@ -660,7 +855,7 @@ Describe "Valkey Switchover Bash Script Tests"
           printf '%s\r\n' "${reply//$'\n'/$'\r\n'}"
           [ "$scenario" != replicas-timeout ] || return 124
           ;;
-        *" SENTINEL FAILOVER vk")
+        *" SENTINEL FAILOVER vk COORDINATED")
           echo "$host" >> "$sends"
           [ "$host" != reject ] || { echo "ERR failover in progress"; return; }
           [ "$host" != inprog ] || { printf '%s Failover already in progress\r\n' "$inprog"; return; }
@@ -690,7 +885,8 @@ Describe "Valkey Switchover Bash Script Tests"
       VALKEY_DEFAULT_PASSWORD="valkeypass"
       When call switchover_with_sentinel vk-1.svc
       The status should be success
-      The stdout should include "FAILOVER accepted by ready"
+      The stdout should include "FAILOVER accepted by ready (mode=coordinated)"
+      The value "$(grep ' SENTINEL FAILOVER ' "$calls")" should eq "ready SENTINEL FAILOVER vk COORDINATED"
       The contents of file "$sends" should eq "ready"
       The contents of file "$calls" should include "dead --raw SENTINEL MASTER vk"
       The contents of file "$calls" should include "stale --raw SENTINEL REPLICAS vk"
@@ -729,6 +925,7 @@ Describe "Valkey Switchover Bash Script Tests"
       The stdout should include "FAILOVER accepted by ready"
       The stderr should include "rejected by reject: ERR failover in progress"
       The contents of file "$sends" should eq $'reject\nready'
+      The value "$(grep ' SENTINEL FAILOVER ' "$calls")" should eq $'reject SENTINEL FAILOVER vk COORDINATED\nready SENTINEL FAILOVER vk COORDINATED'
       The contents of file "$calls" should include "ready --raw SENTINEL REPLICAS vk"
       The contents of file "$calls" should not include "sleep"
     End
@@ -744,7 +941,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stdout should include "Biasing"
         The stderr should include "outcome unknown"
         The contents of file "$sends" should eq "timeout"
-        The contents of file "$calls" should end with $'timeout SENTINEL FAILOVER vk\nverify vk-1.svc vk-0.svc\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+        The contents of file "$calls" should end with $'timeout SENTINEL FAILOVER vk COORDINATED\nverify vk-1.svc vk-0.svc\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
       End
     End
 
@@ -758,6 +955,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stdout should include "Biasing"
         The stderr should include "in progress"
         The contents of file "$sends" should eq "inprog"
+        The value "$(grep ' SENTINEL FAILOVER ' "$calls")" should eq "inprog SENTINEL FAILOVER vk COORDINATED"
         The contents of file "$calls" should include "verify vk-1.svc vk-0.svc"
       End
     End
@@ -1131,7 +1329,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The status should be success
         The stdout should include "FAILOVER accepted by s0"
         The contents of file "$calls" should include "timeout 1 valkey-cli --no-auth-warning -h vk-1.svc -p 6379 --raw CONFIG GET replica-priority"
-        The contents of file "$calls" should include "timeout 5 valkey-cli --no-auth-warning -h s0 -p 26379 SENTINEL FAILOVER vk"
+        The contents of file "$calls" should include "timeout 5 valkey-cli --no-auth-warning -h s0 -p 26379 SENTINEL FAILOVER vk COORDINATED"
         The contents of file "$sends" should eq "s0"
       End
 
@@ -1191,9 +1389,13 @@ Describe "Valkey Switchover Bash Script Tests"
 
   Describe "wait_for_new_master()"
     setup() {
+      unset SECONDS
+      SECONDS=0
       export VALKEY_POD_FQDN_LIST="valkey-0.headless.default.svc.cluster.local,valkey-1.headless.default.svc.cluster.local,valkey-2.headless.default.svc.cluster.local"
     }
     Before "setup"
+
+    sleep_when_ut_mode_false() { SECONDS=$((SECONDS + $1)); }
 
     teardown() {
       unset VALKEY_POD_FQDN_LIST
@@ -1231,38 +1433,45 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
-    Context "when no new master appears within max_wait (simulated via small limit)"
-      It "returns failure with a WARNING"
+    Context "when no new master appears"
+      It "times out after 300 seconds"
         get_role() { echo "slave"; }
-        # Override max_wait to 0 so the loop exits immediately
-        wait_for_new_master() {
-          local expected_fqdn="${1}" exclude_fqdn="${2}"
-          local max_wait=0 elapsed=0
-          while [ "${elapsed}" -lt "${max_wait}" ]; do
-            elapsed=$((elapsed + 3))
-          done
-          echo "WARNING: ${expected_fqdn} did not confirm master role within ${max_wait}s" >&2
-          return 1
-        }
         When call wait_for_new_master "valkey-1.headless.default.svc.cluster.local" ""
         The status should be failure
-        The stderr should include "WARNING"
+        The stderr should include "WARNING: could not confirm new primary within 300s"
+        The variable SECONDS should eq 300
       End
     End
 
-    Context "when exclude_fqdn matches the current master (old master still reporting master)"
-      It "skips the excluded FQDN and returns success when a different node becomes master"
+    Context "when the new primary is already master"
+      Parameters:value valkey-1.svc ""
+      It "waits for the old primary to report slave with expected FQDN '$1'"
+        VALKEY_POD_FQDN_LIST=valkey-0.svc,valkey-1.svc
         get_role() {
-          case "$1" in
-            *"valkey-0"*) echo "master" ;;
-            *"valkey-1"*) echo "master" ;;
-            *) echo "slave" ;;
-          esac
+          if [ "$1" = valkey-0.svc ] && (( SECONDS >= 3 )); then
+            echo slave
+          else
+            echo master
+          fi
         }
-        # valkey-0 is old master (excluded), valkey-1 is new master
-        When call wait_for_new_master "valkey-1.headless.default.svc.cluster.local" "valkey-0.headless.default.svc.cluster.local"
+        When call wait_for_new_master "$1" valkey-0.svc
         The status should be success
-        The stdout should include "valkey-1"
+        The stdout should eq $'Waiting for old primary valkey-0.svc to step down\nNew primary confirmed: valkey-1.svc'
+        The variable SECONDS should eq 3
+      End
+
+      It "cannot confirm a switchover with an unreachable old primary (expected '$1')"
+        VALKEY_POD_FQDN_LIST=valkey-1.svc
+        get_role() {
+          [ "$1" = valkey-1.svc ] || return 1
+          echo master
+        }
+        When call wait_for_new_master "$1" valkey-0.svc
+        The status should eq 1
+        The stdout should include "Waiting for old primary valkey-0.svc to step down"
+        The stdout should not include "New primary confirmed"
+        The stderr should include "WARNING: could not confirm new primary within 300s"
+        The variable SECONDS should eq 300
       End
     End
 
@@ -1297,7 +1506,7 @@ Describe "Valkey Switchover Bash Script Tests"
     End
   End
 
-  Describe "switchover_with_sentinel() — success path restore ordering"
+  Describe "switchover_with_sentinel() — priority restore ordering"
     get_run_id() { echo "cafe"; }
     get_replica_priority() { echo "100"; }
 
@@ -1318,6 +1527,35 @@ Describe "Valkey Switchover Bash Script Tests"
       unset KB_SWITCHOVER_CURRENT_FQDN
     }
     After "teardown"
+
+    It "counts slow old-primary probes toward the 300s deadline and restores only after timeout"
+      unset SECONDS
+      SECONDS=7
+      VALKEY_POD_FQDN_LIST=vk-0.svc,vk-1.svc
+      KB_SWITCHOVER_CURRENT_FQDN=vk-0.svc
+      calls="${SHELLSPEC_TMPBASE}/slow-probes"
+      : > "$calls"
+      promoted=false
+      wait_and_execute_targeted_failover() { promoted=true; }
+      get_role() {
+        if [ "$promoted" = false ]; then echo slave; return; fi
+        if [ "$1" = vk-1.svc ]; then echo master; return; fi
+        echo "probe $1" >> "$calls"
+        return 1
+      }
+      sleep_when_ut_mode_false() {
+        # Charge the 3s spent in each get_role subshell to the caller's clock.
+        SECONDS=$((SECONDS + 3 + $1))
+      }
+      set_replica_priority() { echo "$SECONDS set $*" >> "$calls"; }
+      When call switchover_with_sentinel vk-1.svc
+      The status should eq 1
+      The stdout should include "Waiting for old primary vk-0.svc to step down"
+      The stderr should include "WARNING: could not confirm new primary within 300s"
+      The variable SECONDS should eq 307
+      The value "$(grep -c '^probe vk-0.svc$' "$calls")" should eq 50
+      The contents of file "$calls" should end with $'probe vk-0.svc\n307 set vk-0.svc 100\n307 set vk-1.svc 100'
+    End
 
     Context "when FAILOVER accepted and correct candidate becomes master — priorities restored after wait_for_new_master succeeds"
       It "restores priorities only after wait_for_new_master (not before), and returns success"
@@ -1468,6 +1706,76 @@ Describe "Valkey Switchover Bash Script Tests"
       unset KB_SWITCHOVER_CURRENT_FQDN
     }
     After "teardown"
+
+    get_role() { echo master; }
+
+    Context "when checking the old primary before untargeted failover"
+      setup_guard() {
+        unset SECONDS VALKEY_CLI_TLS_ARGS SENTINEL_PASSWORD
+        SECONDS=0
+        VALKEY_COMPONENT_NAME=vk
+        SENTINEL_POD_FQDN_LIST=s0
+        VALKEY_POD_FQDN_LIST=vk-0.svc,vk-1.svc
+        KB_SWITCHOVER_CURRENT_FQDN=vk-0.svc
+        calls="${SHELLSPEC_TMPBASE}/untargeted-calls"
+        : > "$calls"
+        current_role=slave
+        other_role=master
+      }
+      Before "setup_guard"
+
+      sleep_when_ut_mode_false() { SECONDS=$((SECONDS + $1)); }
+      get_role() {
+        echo "role $1" >> "$calls"
+        case "$1" in
+          vk-0.svc) [ "$current_role" != offline ] || return 1; echo "$current_role" ;;
+          vk-1.svc) echo "$other_role" ;;
+          *) return 1 ;;
+        esac
+      }
+      valkey-cli() {
+        shift 5 # --no-auth-warning -h HOST -p PORT
+        echo "$*" >> "$calls"
+        echo OK
+      }
+
+      It "confirms another master without PING or FAILOVER after the old primary steps down"
+        When call switchover_with_sentinel ""
+        The status should be success
+        The stdout should eq $'Old primary vk-0.svc already stepped down; verifying without dispatch\nNew primary confirmed: vk-1.svc'
+        The contents of file "$calls" should eq $'role vk-0.svc\nrole vk-1.svc\nrole vk-0.svc'
+      End
+
+      It "times out without PING or FAILOVER if the old primary stepped down but no master appears"
+        other_role=slave
+        When call switchover_with_sentinel ""
+        The status should eq 1
+        The stdout should include "already stepped down; verifying without dispatch"
+        The stderr should include "could not confirm new primary within 300s"
+        The stderr should include "ERROR: no new primary confirmed after Sentinel failover request"
+        The variable SECONDS should eq 300
+        The contents of file "$calls" should not include "PING"
+        The contents of file "$calls" should not include "FAILOVER"
+        The value "$(grep -c '^role vk-1.svc$' "$calls")" should eq 100
+      End
+
+      Context "when the old primary has not been confirmed as a replica"
+        Parameters:value master offline "" no-fqdn
+        It "probes Sentinel and dispatches normally for '$1'"
+          current_role=$1
+          expected_probe=$'role vk-0.svc\n'
+          if [ "$1" = no-fqdn ]; then
+            KB_SWITCHOVER_CURRENT_FQDN=""
+            expected_probe=""
+          fi
+          wait_for_new_master() { echo verify >> "$calls"; }
+          When call switchover_with_sentinel ""
+          The status should be success
+          The stdout should eq "Sentinel FAILOVER accepted by s0 (mode=coordinated)"
+          The contents of file "$calls" should eq "$expected_probe"$'PING\nSENTINEL FAILOVER vk COORDINATED\nverify'
+        End
+      End
+    End
 
     Context "when no candidate specified — skips priority bias and delegates directly to Sentinel"
       It "calls execute_sentinel_failover without setting any replica priority"

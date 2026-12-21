@@ -118,6 +118,9 @@ Describe "Valkey Member-Leave Bash Script Tests"
       promoted_host=vk-0.svc
       promoted_id=id0
       failover_reply=OK
+      failover_rc=0
+      legacy_reply=OK
+      legacy_rc=0
       calls="${SHELLSPEC_TMPBASE}/member-leave-calls"
       : > "$calls"
     }
@@ -163,7 +166,14 @@ Describe "Valkey Member-Leave Bash Script Tests"
           ;;
         "SENTINEL get-master-addr-by-name vk") printf '%s\r\n6379\r\n' "$reported_host" ;;
         "SENTINEL MASTER vk") printf 'name\r\nvk\r\nrunid\r\n%s\r\nflags\r\nmaster\r\n' "$reported_id" ;;
-        "SENTINEL FAILOVER vk") echo "$failover_reply" ;;
+        "SENTINEL FAILOVER vk COORDINATED")
+          echo "TLS diagnostic" >&2
+          printf '%s\r\n' "$failover_reply"
+          return "$failover_rc" ;;
+        "SENTINEL FAILOVER vk")
+          echo "TLS diagnostic" >&2
+          printf '%s\r\n' "$legacy_reply"
+          return "$legacy_rc" ;;
         *) return 1 ;;
       esac
     }
@@ -283,10 +293,22 @@ Describe "Valkey Member-Leave Bash Script Tests"
         When call member_leave_main
         The status should be success
         The stdout should include "role: master"
-        The contents of file "$calls" should include "s-1.svc SENTINEL FAILOVER vk"
+        The value "$(grep 'SENTINEL FAILOVER' "$calls")" should eq "s-1.svc SENTINEL FAILOVER vk COORDINATED"
         The contents of file "$calls" should include "vk-0.svc INFO server replication"
         The contents of file "$calls" should not include "SENTINEL RESET"
         The value "$(grep -c '^sleep 3$' "$calls")" should eq 1
+      End
+
+      It "L11b retries on the same 8.x Sentinel before confirming the new primary"
+        mock_role=master
+        failover_reply="ERR wrong number of arguments for 'sentinel|failover' command"
+        When call member_leave_main
+        The status should be success
+        The stdout should include "New primary verified."
+        The stderr should include "WARNING:"
+        The stderr should include "mode=legacy (Valkey < 9.0 Sentinel): acknowledged writes during switchover are bounded by async replication RPO"
+        The value "$(grep -E 'SENTINEL FAILOVER|^sleep' "$calls")" should eq $'s-1.svc SENTINEL FAILOVER vk COORDINATED\ns-1.svc SENTINEL FAILOVER vk\nsleep 3'
+        The value "$(grep -c 'SENTINEL MASTER vk' "$calls")" should eq 2
       End
 
       It "L12 stops after ten three-second polls if the leaving master remains"
@@ -299,7 +321,7 @@ Describe "Valkey Member-Leave Bash Script Tests"
         The stderr should include "30s"
         The value "$(grep -c '^sleep 3$' "$calls")" should eq 10
         The value "$(grep -c 'SENTINEL MASTER vk' "$calls")" should eq 11
-        The value "$(grep -c 'SENTINEL FAILOVER' "$calls")" should eq 1
+        The value "$(grep 'SENTINEL FAILOVER' "$calls")" should eq "s-1.svc SENTINEL FAILOVER vk COORDINATED"
       End
 
       It "L12 rejects an address change without a matching surviving master"
@@ -310,6 +332,7 @@ Describe "Valkey Member-Leave Bash Script Tests"
         The stdout should include "role: master"
         The stderr should include "30s"
         The value "$(grep -c '^sleep 3$' "$calls")" should eq 10
+        The value "$(grep 'SENTINEL FAILOVER' "$calls")" should eq "s-1.svc SENTINEL FAILOVER vk COORDINATED"
       End
 
       It "L13 triggers failover on a matching IP even when the leaving role is unknown"
@@ -318,7 +341,7 @@ Describe "Valkey Member-Leave Bash Script Tests"
         When call member_leave_main
         The status should be success
         The stdout should include "role: unknown"
-        The contents of file "$calls" should include "SENTINEL FAILOVER vk"
+        The value "$(grep 'SENTINEL FAILOVER' "$calls")" should eq "s-1.svc SENTINEL FAILOVER vk COORDINATED"
         The contents of file "$calls" should include "vk-0.svc INFO server replication"
       End
 
@@ -369,7 +392,7 @@ Describe "Valkey Member-Leave Bash Script Tests"
         When call member_leave_main
         The status should be success
         The stdout should include "role: master"
-        The contents of file "$calls" should include "SENTINEL FAILOVER vk"
+        The value "$(grep 'SENTINEL FAILOVER' "$calls")" should eq "s-1.svc SENTINEL FAILOVER vk COORDINATED"
         The value "$(grep -c '^vk-1.svc INFO' "$calls")" should eq 1
       End
 
@@ -422,16 +445,55 @@ Describe "Valkey Member-Leave Bash Script Tests"
         The contents of file "$calls" should not include "FAILOVER"
       End
 
-      It "L18 stops immediately on a rejected failover identified by pod name"
-        unset KB_LEAVE_MEMBER_POD_NAME
+      Context "when valkey-cli returns a protocol error with exit status zero"
+        Parameters:value "ERR no suitable replica" INPROG NOGOODPRIMARY NOGOODSLAVE "" "OK extra"
+        It "L18 stops immediately on a rejected failover identified by pod name ('$1')"
+          unset KB_LEAVE_MEMBER_POD_NAME
+          mock_role=master
+          reported_id=""
+          failover_reply=$1
+          When call member_leave_main
+          The status should eq 1
+          The stdout should include "role: master"
+          The stderr should eq "ERROR: SENTINEL FAILOVER rejected — $failover_reply"
+          The value "$(grep 'SENTINEL FAILOVER' "$calls")" should eq "s-1.svc SENTINEL FAILOVER vk COORDINATED"
+          The contents of file "$calls" should not include "sleep"
+          The value "$(grep -c 'get-master-addr-by-name' "$calls")" should eq 1
+          The value "$(grep -c 'SENTINEL MASTER vk' "$calls")" should eq 1
+        End
+      End
+
+      It "L18b rejects partial output on CLI failure without fallback or confirmation"
         mock_role=master
-        reported_id=""
-        failover_reply="ERR no suitable replica"
+        failover_reply="ERR wrong number of arguments"
+        failover_rc=1
         When call member_leave_main
         The status should eq 1
         The stdout should include "role: master"
-        The stderr should include "SENTINEL FAILOVER rejected"
+        The stderr should eq "ERROR: SENTINEL FAILOVER command failed."
+        The value "$(grep 'SENTINEL FAILOVER' "$calls")" should eq "s-1.svc SENTINEL FAILOVER vk COORDINATED"
         The contents of file "$calls" should not include "sleep"
+        The value "$(grep -c 'SENTINEL MASTER vk' "$calls")" should eq 1
+      End
+
+      Context "when the 8.x fallback fails"
+        Parameters
+          INPROG 0 "rejected — INPROG"
+          OK 1 "command failed."
+        End
+        It "L18c does not confirm a failed legacy command ($1, exit $2)"
+          mock_role=master
+          failover_reply="ERR wrong number of arguments"
+          legacy_reply=$1
+          legacy_rc=$2
+          When call member_leave_main
+          The status should eq 1
+          The stdout should include "role: master"
+          The stderr should eq "ERROR: SENTINEL FAILOVER $3"
+          The value "$(grep 'SENTINEL FAILOVER' "$calls")" should eq $'s-1.svc SENTINEL FAILOVER vk COORDINATED\ns-1.svc SENTINEL FAILOVER vk'
+          The contents of file "$calls" should not include "sleep"
+          The value "$(grep -c 'SENTINEL MASTER vk' "$calls")" should eq 1
+        End
       End
     End
   End
