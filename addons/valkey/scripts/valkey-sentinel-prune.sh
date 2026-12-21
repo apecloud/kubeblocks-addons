@@ -216,9 +216,8 @@ check_peers() {
   (( ${#seen[@]} == ${#sentinels[@]} - 1 ))
 }
 
-# Return 1 for a transient/incomplete view, 2 for a veto. A RESET would
-# forget *all* entries, including a dead replica or an isolated former
-# primary, so never clean a subset of a blocked view.
+# RESET forgets every entry. Reject the whole view if any replica is
+# unaccounted for. Retry during discovery, but stop on a failed pre-RESET check.
 read_replicas() {
   local s=$1 name id flags key
   local -A seen=()
@@ -230,7 +229,7 @@ read_replicas() {
     id=${fields[runid]}
     [[ -z ${seen[$name]} && -n $flags ]] || return 1
     seen[$name]=1
-    [[ ,$flags, =~ ,(s_down|disconnected), ]] && return 2
+    [[ ,$flags, =~ ,(s_down|disconnected), ]] && return 1
     [[ ,$flags, =~ ,(reconf_[^,]*|promoted), ]] && return 1
     if [[ -n ${live[$name]} ]]; then
       [[ -n $id ]] || return 1
@@ -239,14 +238,14 @@ read_replicas() {
 
     # An alias outside L or a name bound to a different live replica.
     [[ $flags == slave && ${fields[role-reported]} == slave &&
-       ${fields[master-link-status]} == ok && -n $id && -n ${live_ids[$id]} ]] || return 2
+       ${fields[master-link-status]} == ok && -n $id && -n ${live_ids[$id]} ]] || return 1
     [[ ${fields[info-refresh]} =~ ^[0-9]+$ ]] || return 1
     key="$s/$name"
     candidates[$key]=$id
     ages[$key]=${fields[info-refresh]}
   done
   # num-slaves also counts hidden replicas omitted from REPLICAS.
-  [[ ${replica_count[$s]} == "${#seen[@]}" ]] || return 2
+  [[ ${replica_count[$s]} == "${#seen[@]}" ]] || return 1
   for name in "${!live[@]}"; do [[ -n ${seen[$name]} ]] || return 1; done
   return 0
 }
@@ -258,7 +257,7 @@ observe() {
   verify_master && read_live_replicas && read_sentinel_ids || return 1
   for s in "${sentinels[@]}"; do
     check_peers "$s" || return 1
-    read_replicas "$s" || return $?
+    read_replicas "$s" || return 1
   done
 }
 
@@ -283,7 +282,7 @@ same_candidates() {
 }
 
 wait_stable() {
-  local first=0 sampled key status
+  local first=0 sampled key
   while now && (( clock < deadline )); do
     sampled=$clock
     if observe; then
@@ -306,12 +305,6 @@ wait_stable() {
       if (( sampled - first >= 11 )) && same_live_set &&
          same_candidates "$(((sampled - first) * 1000))" ""; then
         return 0
-      fi
-    else
-      status=$?
-      if (( status == 2 )); then
-        log_prune "skip: blocked or hidden replica"
-        return 1
       fi
     fi
     first=0

@@ -143,6 +143,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
           epoch) epoch=8 ;;
           master_id) runid=cc ;;
           hidden) n=4 ;;
+          count_mismatch) if ((round == 1)); then n=4; fi ;;
           guard_epoch) if ((lists > 1)); then epoch=8; fi ;;
           post_epoch) if [[ -f $work/flushed ]]; then epoch=8; fi ;;
           post_address) if [[ -f $work/flushed ]]; then host=elsewhere; fi ;;
@@ -195,7 +196,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
 
     replicas() {
       local name3="$ip3:$port3" alias=valkey-1:6379 id=33 flags=slave role=slave link=ok age=100 id4=44
-      local count
+      local flags3=slave count
       [[ $ip3 == *:* ]] && name3="[$ip3]:$port3"
       if [[ -f $work/reset-$node ]]; then
         if [[ $scenario == timeout ]]; then return 0; fi
@@ -214,6 +215,8 @@ Describe "Valkey Sentinel pruning on data pod startup"
         promoted) replica "$name3" 33 promoted,slave; name3="" ;;
         stale) age=11000 ;;
         changing_id) if ((round % 2 == 0)); then id=44; fi ;;
+        valk21) if ((round < 3)); then flags=slave,s_down; id=ff; link=err; fi ;;
+        joining_disconnected) if ((round == 1)); then flags3=slave,disconnected; fi ;;
         dead) flags=slave,s_down ;;
         disconnected) flags=disconnected,slave ;;
         independent) id=ff ;;
@@ -230,7 +233,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
             fi
           fi ;;
       esac
-      if [[ -n $name3 ]]; then replica "$name3" 33; fi
+      if [[ -n $name3 ]]; then replica "$name3" 33 "$flags3"; fi
       if [[ $missing == false ]]; then replica "$ip4:6379" "$id4"; fi
       if [[ $scenario == mixed && $node == s2 ]]; then replica old:6379 ff slave,s_down; fi
       if [[ $alias_present == true ]]; then replica "$alias" "$id" "$flags" "$role" "$link" "$age"; fi
@@ -337,14 +340,17 @@ Describe "Valkey Sentinel pruning on data pod startup"
     }
 
     Context "stable views"
-      Parameters:value alias nodeport misbound ipv6 local_primary discovery takeover delay_once
+      Parameters:value alias nodeport misbound ipv6 local_primary discovery valk21 joining_disconnected count_mismatch takeover delay_once
       It "resets and persists one Sentinel at a time ($1)"
         scenario=$1
         checks=4
         retries=0
         waits=0
         if [[ $scenario == takeover ]]; then checks=5; retries=1; fi
-        if [[ $scenario == discovery ]]; then waits=2; fi
+        case "$scenario" in
+          discovery|valk21) waits=2 ;;
+          joining_disconnected|count_mismatch) waits=1 ;;
+        esac
         When run prune_main
         The status should be success
         The stdout should include "valkey-sentinel-prune: reset s2 converged"
@@ -367,9 +373,8 @@ Describe "Valkey Sentinel pruning on data pod startup"
       The value "$(writes)" should eq "$(printf '%s\n' lease 's1 RESET' 's1 FLUSHCONFIG' 's2 RESET' 's2 FLUSHCONFIG')"
     End
 
-    Context "ineligible or unstable views"
+    Context "persistently unsafe replica views"
       Parameters
-        clean
         mixed
         dead
         disconnected
@@ -379,6 +384,23 @@ Describe "Valkey Sentinel pruning on data pod startup"
         wrong_report
         link_down
         blocker_later
+        hidden
+      End
+      It "keeps observing until the 200s deadline without resetting or flushing ($1)"
+        scenario=$1
+        When run prune_main
+        The status should be success
+        The stdout should include "valkey-sentinel-prune: skip: no stable view before deadline"
+        The stdout should not include "secret"
+        The value "$(writes)" should eq lease
+        The value "$(awk '$5 == "REPLICAS" {last=$1} END {print (last >= 195 && last < 200)}' "$calls")" should eq 1
+        The value "$(awk '$1 > 200' "$work/elapsed")" should eq ""
+      End
+    End
+
+    Context "ineligible or unstable views"
+      Parameters
+        clean
         stale
         changing_id
         unready
@@ -403,7 +425,6 @@ Describe "Valkey Sentinel pruning on data pod startup"
         duplicate_myid
         peer_down
         peer_disconnected
-        hidden
         missing
         changing_live
         reconfig
