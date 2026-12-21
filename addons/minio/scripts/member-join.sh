@@ -14,6 +14,7 @@ else
 fi
 
 # Use the copy on the shared emptyDir for both GET and PATCH.
+# Global overrides can cause client-go to skip in-cluster configuration.
 kubectl() {
   kubectl_error='kubectl at /minio-config/bin/kubectl is not executable in the action container (a static binary is required)'
   if [ ! -x /minio-config/bin/kubectl ]; then
@@ -22,7 +23,7 @@ kubectl() {
   fi
 
   kubectl_rc=0
-  /minio-config/bin/kubectl --request-timeout=10s "$@" || kubectl_rc=$?
+  /minio-config/bin/kubectl "$@" || kubectl_rc=$?
   case "$kubectl_rc" in
     126|127) echo "$kubectl_error" >&2 ;;
   esac

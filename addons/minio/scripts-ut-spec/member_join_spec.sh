@@ -21,16 +21,29 @@ Describe "MinIO memberJoin"
           -e "s|/minio-config|$config_dir|g" \
           "../scripts/$file" > "$MINIO_SCRIPTS_DIR/$file"
     done
-    # Only the binary installed by init is available, with a timeout on every request.
+    # Only the binary installed by init is available. Reject client-go overrides.
     cat > "$config_dir/bin/kubectl" <<'KUBECTL'
 #!/bin/sh
-[ "$1" = --request-timeout=10s ] || exit 1
-shift
+for arg in "$@"; do
+  case "$arg" in
+    --request-timeout*|--server*|-s|--kubeconfig*|--token*|\
+    --certificate-authority*|--insecure-skip-tls-verify*|\
+    --context*|--cluster*|--user*)
+      printf 'forbidden client-go override: %s\n' "$arg" >&2
+      exit 1 ;;
+  esac
+done
+case "$1" in
+  get|patch) ;;
+  *) echo "unexpected kubectl $*" >&2; exit 1 ;;
+esac
 cm=demo-minio-minio-configuration
 case "$*" in
-  "version --client")
+  "get configmaps x -n y")
+    [ "$#" -eq 5 ] || exit 1
+    printf '<%s>' "$@" >> "$calls"
     printf 'client output'
-    exit "$version_status" ;;
+    exit "$get_status" ;;
   "get configmaps $cm -n test -o "'jsonpath={.metadata.resourceVersion}{"\n"}{.data.MINIO_REPLICAS_HISTORY}')
     printf 'get ' >> "$calls"
     if [ -f "$calls.patched" ]; then
@@ -187,12 +200,20 @@ MC
     The contents of file "$calls" should be blank
   End
 
+  It "passes kubectl arguments unchanged without global overrides"
+    # shellcheck disable=SC2016
+    When run action_shell -ec '__SOURCED__=1; . "$1"; kubectl get configmaps x -n y' sh "$script"
+    The status should be success
+    The output should eq 'client output'
+    The contents of file "$calls" should eq '<get><configmaps><x><-n><y>'
+  End
+
   Context "kubectl execution errors"
     Parameters:value 126 127
     It "diagnoses status $1 without changing the wrapper output or exit code"
-      export version_status="$1"
+      get_status=$1
       # shellcheck disable=SC2016
-      When run action_shell -ec '__SOURCED__=1; . "$1"; kubectl version --client' sh "$script"
+      When run action_shell -ec '__SOURCED__=1; . "$1"; kubectl get configmaps x -n y' sh "$script"
       The status should eq "$1"
       The output should eq 'client output'
       The stderr should eq "$kubectl_error"
