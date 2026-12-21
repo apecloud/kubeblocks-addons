@@ -1,6 +1,15 @@
 #!/bin/bash
 
-_now_seconds() { printf '%s\n' "$SECONDS"; }
+_now_ms() {
+  local stamp="${EPOCHREALTIME:-}"
+  if [[ $stamp =~ ^([0-9]+)[.,]([0-9]{3}) ]]; then
+    printf '%s%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  else
+    stamp=$(date +%s%N 2>/dev/null) || return 1
+    [[ $stamp =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$((stamp / 1000000))"
+  fi
+}
 
 _positive_or_default() {
   if [[ $1 =~ ^[1-9][0-9]*$ ]] && [ "$1" -gt 0 ] 2>/dev/null; then
@@ -29,23 +38,26 @@ _read_view() {
 }
 
 main() {
-  local started
-  started=$(_now_seconds)
+  local started now waited=0
+  started=$(_now_ms) || started=""
   touch "${DATA_DIR:-/var/lib/mysql}/.galera-shutting-down" 2>/dev/null || true
 
-  local budget max_wait limit poll remaining initial_size="" failures=0
+  local first max_wait limit poll remaining delay initial_size="" failures=0
   local status=unknown size=unknown index=unknown state=unknown outcome=unreadable line
-  budget=$(_positive_or_default "${GALERA_PRESTOP_FIRST_SHRINK_SECONDS:-}" 15)
+  first=$(_positive_or_default "${GALERA_PRESTOP_FIRST_SHRINK_SECONDS:-}" 15)
   max_wait=$(_positive_or_default "${GALERA_PRESTOP_MAX_WAIT_SECONDS:-}" 45)
   limit=$(_positive_or_default "${GALERA_PRESTOP_READ_FAILURE_LIMIT:-}" 3)
   poll=$(_positive_or_default "${GALERA_PRESTOP_POLL_SECONDS:-}" 1)
-  if (( budget > max_wait )); then budget=$max_wait; fi
+  if (( first > max_wait )); then first=$max_wait; fi
 
   # Both deadlines include the first probe and any retries.
-  while true; do
-    remaining=$((budget - ($(_now_seconds) - started)))
-    (( remaining > 0 )) || break
-    if _read_view "$((remaining < 3 ? remaining : 3))"; then
+  local first_deadline=$((started + first * 1000)) max_deadline=$((started + max_wait * 1000))
+  local deadline=$first_deadline
+  while [[ -n $started ]]; do
+    now=$(_now_ms) || break
+    remaining=$((deadline - now))
+    (( remaining >= 1000 )) || break
+    if _read_view "$((remaining < 3000 ? remaining / 1000 : 3))"; then
       failures=0
       if [[ $status != Primary ]]; then outcome=not-primary; break; fi
       # Elect once. The first member of the live view must be Synced or a Donor.
@@ -56,20 +68,27 @@ main() {
         outcome=no-peer-leaving
       fi
       if (( size <= 1 )); then outcome=last-member; break; fi
-      if (( size < initial_size )); then
-        budget=$max_wait
-        outcome=timeout
-      fi
     else
       failures=$((failures + 1))
       if (( failures >= limit )); then outcome=unreadable; break; fi
     fi
-    remaining=$((budget - ($(_now_seconds) - started)))
-    (( remaining > 0 )) || break
-    sleep "$((poll < remaining ? poll : remaining))" || break
+
+    # A probe started in time can still finish too late to extend the wait.
+    now=$(_now_ms) || break
+    if (( failures == 0 && now < first_deadline && size < initial_size )); then
+      deadline=$max_deadline
+      outcome=timeout
+    fi
+    remaining=$((deadline - now))
+    # If another probe cannot fit, there is no reason to sleep.
+    (( remaining >= 1000 )) || break
+    if (( remaining > poll * 1000 )); then remaining=$((poll * 1000)); fi
+    printf -v delay '%d.%03d' "$((remaining / 1000))" "$((remaining % 1000))"
+    sleep "$delay" || break
   done
 
-  line="galera-prestop outcome=$outcome waited=$(( $(_now_seconds) - started )) size=$size index=$index status=$status state=$state"
+  if [[ -n $started ]] && now=$(_now_ms); then waited=$(((now - started) / 1000)); fi
+  line="galera-prestop outcome=$outcome waited=$waited size=$size index=$index status=$status state=$state"
   { printf '%s\n' "$line" >> "${GALERA_PRESTOP_LOG_PATH:-/proc/1/fd/1}"; } 2>/dev/null ||
     printf '%s\n' "$line" >&2 2>/dev/null || true
   mysqladmin -u"$MARIADB_ROOT_USER" -p"$MARIADB_ROOT_PASSWORD" -h127.0.0.1 shutdown 2>/dev/null || true
