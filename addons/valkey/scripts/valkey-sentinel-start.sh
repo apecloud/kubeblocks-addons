@@ -229,7 +229,7 @@ _register_monitor() {
   _sentinel_cli SENTINEL MONITOR "${monitor_name}" "${master_fqdn}" "${data_port}" "${sentinel_monitor_quorum}"
   _sentinel_set_or_warn "${monitor_name}" down-after-milliseconds 20000
   _sentinel_set_or_warn "${monitor_name}" failover-timeout 60000
-  _sentinel_set_or_warn "${monitor_name}" parallel-syncs 1
+  _sentinel_set_or_warn "${monitor_name}" parallel-syncs 4
   if ! is_empty "${VALKEY_DEFAULT_PASSWORD}"; then
     _sentinel_set_or_warn "${monitor_name}" auth-user "${VALKEY_DEFAULT_USER:-default}"
     _sentinel_set_or_warn "${monitor_name}" auth-pass "${VALKEY_DEFAULT_PASSWORD}"
