@@ -28,7 +28,9 @@ function saveEndTime() {
     fi
     if [ -f $endTimeInfoFile ]; then
        oldMinRestoreSCN=$(json_get minRestoreSCN "$(cat ${endTimeInfoFile})")
-       [ $minRestoreSCN -gt ${oldMinRestoreSCN} ] && echo "{\"minRestoreSCN\":\"${minRestoreSCN}\",\"minRestoreTime\":\"${minRestoreTime}\"}" > ${endTimeInfoFile}
+       if [ $minRestoreSCN -gt ${oldMinRestoreSCN} ]; then
+          echo "{\"minRestoreSCN\":\"${minRestoreSCN}\",\"minRestoreTime\":\"${minRestoreTime}\"}" > ${endTimeInfoFile}
+       fi
     else
        echo "{\"minRestoreSCN\":\"${minRestoreSCN}\",\"minRestoreTime\":\"${minRestoreTime}\"}" > ${endTimeInfoFile}
     fi
@@ -138,6 +140,23 @@ function covertStringToOBArray() {
   echo "($val)"
 }
 
+# close the archive of tenants that did not have archive enabled before this backup.
+function closeNoArchivedTenants() {
+  if [[ ! -f $noArchivedTenantsFiles ]]; then
+     return 0
+  fi
+  IFS=$'\n'
+  for tenant_name in `cat $noArchivedTenantsFiles`; do
+    IFS=${OlD_IFS}
+    if [[ ! -z $tenant_name ]]; then
+      echo "INFO: start to close ${tenant_name} archive"
+      ${mysql_cmd} "ALTER SYSTEM NOARCHIVELOG TENANT=${tenant_name}"
+    fi
+  done
+  IFS=${OlD_IFS}
+  rm -f $noArchivedTenantsFiles
+}
+
 # if the script exits with a non-zero exit code, touch a file to indicate that the backup failed,
 # the sync progress container will check this file and exit if it exists
 function handle_exit() {
@@ -155,6 +174,8 @@ function handle_exit() {
   if [ $exit_code -ne 0 ]; then
     echo "failed with exit code $exit_code"
     touch "${DP_BACKUP_INFO_FILE}.exit"
+    # errexit is ignored in the function body here, so one failed tenant does not skip the others.
+    closeNoArchivedTenants || true
     exit 1
   fi
 }
@@ -297,16 +318,7 @@ ${mysql_cmd} "select tenant_id, backup_set_id from oceanbase.CDB_OB_BACKUP_JOB_H
 done
 
 # step 7 ==> close tenant archive if the tenant did not have archive enabled before this backup.
-if [[ -f $noArchivedTenantsFiles ]]; then
-   IFS=$'\n'
-   for tenant_name in `cat $noArchivedTenantsFiles`; do
-     IFS=${OlD_IFS}
-     if [[ ! -z $tenant_name ]]; then
-       echo "INFO: start to close ${tenant_name} archive"
-       ${mysql_cmd} "ALTER SYSTEM NOARCHIVELOG TENANT=${tenant_name}"
-     fi
-   done
-fi
+closeNoArchivedTenants
 
 if [[ -f ${archiveCheckpointFailedFile} ]]; then
    cat ${archiveCheckpointFailedFile}

@@ -47,7 +47,7 @@ function restoreTenant() {
       echo "INFO: drop init tenant ${tenant_name}"
       ${mysql_cmd} "SET SESSION ob_query_timeout=1000000000; DROP TENANT IF EXISTS ${TENANT_NAME} FORCE;"
     fi
-    echo "INFO: $sql"
+    echo "INFO: execute restore SQL for tenant ${tenant_name}"
     `${mysql_cmd} "${sql}"`
     if [[ $? -eq 0 ]]  ; then
       break
