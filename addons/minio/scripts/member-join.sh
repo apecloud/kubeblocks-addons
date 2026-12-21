@@ -15,7 +15,18 @@ fi
 
 # Use the copy on the shared emptyDir for both GET and PATCH.
 kubectl() {
-  /minio-config/bin/kubectl --request-timeout=10s "$@"
+  kubectl_error='kubectl at /minio-config/bin/kubectl is not executable in the action container (a static binary is required)'
+  if [ ! -x /minio-config/bin/kubectl ]; then
+    echo "$kubectl_error" >&2
+    return 1
+  fi
+
+  kubectl_rc=0
+  /minio-config/bin/kubectl --request-timeout=10s "$@" || kubectl_rc=$?
+  case "$kubectl_rc" in
+    126|127) echo "$kubectl_error" >&2 ;;
+  esac
+  return "$kubectl_rc"
 }
 
 check_online() (

@@ -16,6 +16,9 @@ image:
   registry: docker.io
   repository: coollabsio/minio
   pullPolicy: IfNotPresent
+  kubectl:
+    repository: apecloud/kubectl
+    tag: "1.29"
 
 ## @param versions MinIO versions configuration
 ## Array of versions with specific image tags and service versions

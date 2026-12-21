@@ -11,6 +11,8 @@ Describe "MinIO ComponentDefinition compatibility"
   BeforeAll 'build_dependencies'
 
   check_rendered_definition() {
+    expected_registry=$1
+    shift
     helm template minio "$(chart_path)" "$@" | ruby -ryaml -e '
       docs = YAML.load_stream(STDIN.read).compact
       definitions = docs.select { |doc| doc["kind"] == "ComponentDefinition" }
@@ -21,6 +23,7 @@ Describe "MinIO ComponentDefinition compatibility"
       abort "must not overwrite immutable fields on #{name}" if old_names.include?(name)
       abort "definition must be retained" unless definition.dig("metadata", "annotations", "helm.sh/resource-policy") == "keep"
       abort "enableServiceLinks must be boolean false" unless definition.dig("spec", "runtime", "enableServiceLinks") == false
+      abort "memberJoin must share minio mounts" unless definition.dig("spec", "lifecycleActions", "memberJoin", "exec", "container") == "minio"
 
       accounts = definition.fetch("spec").fetch("systemAccounts")
       expected = [{"name" => "root", "initAccount" => true, "passwordConfig" => {
@@ -30,14 +33,20 @@ Describe "MinIO ComponentDefinition compatibility"
 
       version = docs.find { |doc| doc["kind"] == "ComponentVersion" && doc.dig("metadata", "name") == "minio" }
       rules = version.fetch("spec").fetch("compatibilityRules")
-      version.fetch("spec").fetch("releases").each do |release|
+      releases = version.fetch("spec").fetch("releases")
+      versions = releases.map { |release| release.fetch("serviceVersion") }.sort
+      abort "unexpected service versions: #{versions}" unless versions == %w[2024.6.29 2025.10.15]
+      expected_init = "#{ARGV.fetch(0)}/apecloud/kubectl:1.29"
+      releases.each do |release|
+        init = release.dig("images", "init")
+        abort "expected #{expected_init} for #{release.fetch("name")}, got #{init}" unless init == expected_init
         patterns = rules.select { |rule| rule.fetch("releases").include?(release.fetch("name")) }
                         .flat_map { |rule| rule.fetch("compDefs") }
         [*old_names, name].each do |definition_name|
           abort "release #{release.fetch("name")} excludes #{definition_name}" unless patterns.any? { |pattern| Regexp.new(pattern).match?(definition_name) }
         end
       end
-    '
+    ' "$expected_registry"
   }
 
   check_supported_kubeblocks_versions() (
@@ -72,12 +81,17 @@ YAML
   )
 
   It "installs a retained definition that preserves the root password policy and disables service links"
-    When call check_rendered_definition
+    When call check_rendered_definition docker.io
     The status should be success
   End
 
   It "keeps old and new definitions compatible during addon upgrades"
-    When call check_rendered_definition --is-upgrade
+    When call check_rendered_definition docker.io --is-upgrade
+    The status should be success
+  End
+
+  It "uses the configured registry for the kubectl init image in both releases"
+    When call check_rendered_definition registry.example.com --set image.registry=registry.example.com
     The status should be success
   End
 
