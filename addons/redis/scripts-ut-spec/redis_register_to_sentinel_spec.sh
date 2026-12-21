@@ -203,12 +203,19 @@ Describe 'register_to_sentinel.sh'
       The output should include "redis sentinel register to redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local succeeded!"
     End
 
-    Context 'reconnecting the Sentinel command connection'
+    Context 'registering through the wrapper'
       setup_registration() {
         calls=$(mktemp)
         SERVICE_VERSION=6.2.17
         remote_version=6.2.17
         IS_REDIS5=false
+        FIXED_POD_IP_ENABLED=false
+        CURRENT_POD_IP=10.0.0.5
+        SENTINEL_POD_FQDN_LIST=sentinel
+        REDIS_COMPONENT_NAME=primary
+        REDIS_POD_NAME_LIST=redis-0,redis-1
+        pod_fqdn=redis-0.redis-headless.ct-test-ns.svc.cluster.local
+        REDIS_POD_FQDN_LIST="$pod_fqdn,redis-1.redis-headless.ct-test-ns.svc.cluster.local"
         REDIS_SENTINEL_USER=sentinel_user
         REDIS_SENTINEL_PASSWORD=test_pass
       }
@@ -216,19 +223,25 @@ Describe 'register_to_sentinel.sh'
       After 'rm -f "$calls"'
 
       sleep() { :; }
+      getent() { echo "10.0.0.8 $2"; }
       redis-cli() {
         local cmd="$*"
         echo "$cmd" >> "$calls"
         case "$cmd" in
-          *' PING') echo PONG ;;
+          *' PING')
+            if [[ -n $unreachable_host && $cmd == *"-h $unreachable_host "* ]]; then return 1; fi
+            echo PONG ;;
           *' INFO server') printf '# Server\r\nredis_version:%s\r\n' "$remote_version" ;;
+          *' INFO replication')
+            if [[ $info_error == true ]]; then return 1; fi
+            printf '# Replication\r\nrole:%s\r\nconnected_slaves:0\r\n' "${role:-master}" ;;
           *' get-master-addr-by-name '*) echo "$monitored_addr" ;;
           *' SENTINEL RESET '*) echo "${reset_count:-1}" ;;
           *) echo OK ;;
         esac
       }
 
-      register() { register_to_sentinel sentinel "${1:-primary}" redis 6379; }
+      register() { CUSTOM_SENTINEL_MASTER_NAME="$1" register_to_sentinel_wrapper; }
 
       It 'resets the new Redis 6 master after both credentials have been set'
         reset_count=2
@@ -252,12 +265,17 @@ Describe 'register_to_sentinel.sh'
         unset SERVICE_VERSION
         remote_version=5.0.12
         IS_REDIS5=true
+        SENTINEL_POD_FQDN_LIST=sentinel-0.sentinel-headless.ct-test-ns.svc.cluster.local
         When run register
         The status should be success
         The output should include 'succeeded!'
+        The contents of file "$calls" should include '-h 10.0.0.5 -p 6379 INFO replication'
+        The contents of file "$calls" should include 'SENTINEL monitor primary 10.0.0.5 6379 2'
+        The contents of file "$calls" should not include "SENTINEL monitor primary $pod_fqdn"
+        The contents of file "$calls" should not include 'auth-user'
         The contents of file "$calls" should include 'SENTINEL set primary auth-pass test_pass
--h sentinel -p 26379 SENTINEL RESET primary'
-        The contents of file "$calls" should include '-h sentinel -p 26379 INFO server'
+-h 10.0.0.8 -p 26379 SENTINEL RESET primary'
+        The contents of file "$calls" should include '-h 10.0.0.8 -p 26379 INFO server'
       End
 
       It 'skips RESET for Redis 5 with Sentinel 7.4'
@@ -267,8 +285,9 @@ Describe 'register_to_sentinel.sh'
         When run register
         The status should be success
         The output should include 'succeeded!'
-        The contents of file "$calls" should include '-h sentinel -p 26379 INFO server'
-        The contents of file "$calls" should include 'SENTINEL monitor primary'
+        The contents of file "$calls" should include '-h 10.0.0.8 -p 26379 INFO server'
+        The contents of file "$calls" should include "SENTINEL monitor primary $pod_fqdn 6379 2"
+        The contents of file "$calls" should not include 'INFO replication'
         The contents of file "$calls" should not include 'SENTINEL RESET'
       End
 
@@ -279,26 +298,115 @@ Describe 'register_to_sentinel.sh'
         The status should be success
         The output should include 'succeeded!'
         The contents of file "$calls" should include '-h sentinel -p 26379 INFO server'
+        The contents of file "$calls" should include "SENTINEL monitor primary $pod_fqdn 6379 2"
+        The contents of file "$calls" should not include 'INFO replication'
         The contents of file "$calls" should include 'SENTINEL set primary auth-user sentinel_user
 -h sentinel -p 26379 SENTINEL RESET primary'
       End
 
       It 'uses the remote Sentinel version in a 6.0 Ops job'
-        unset SERVICE_VERSION
+        unset SERVICE_VERSION IS_REDIS5
         remote_version=6.0.20
+        REDIS_CLI_TLS_CMD='--tls --insecure'
+        REDIS_DEFAULT_PASSWORD=redis_pass
         When run register
         The status should be success
         The output should include 'succeeded!'
         The contents of file "$calls" should include 'INFO server'
+        The contents of file "$calls" should include '--tls --insecure -h 10.0.0.5 -p 6379 -a redis_pass INFO replication'
+        The contents of file "$calls" should include 'SENTINEL monitor primary 10.0.0.5 6379 2'
+        The contents of file "$calls" should include 'SENTINEL set primary auth-user sentinel_user'
         The contents of file "$calls" should include 'SENTINEL RESET primary'
       End
 
+      It 'rebuilds a Sentinel without pinging the unavailable former primary'
+        remote_version=5.0.12
+        IS_REDIS5=true
+        unreachable_host=$pod_fqdn
+        When run register
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should not include "-h $pod_fqdn -p 6379 PING"
+        The contents of file "$calls" should include '-h 10.0.0.5 -p 6379 PING'
+        The contents of file "$calls" should include 'SENTINEL monitor primary 10.0.0.5 6379 2'
+      End
+
+      It 'registers a verified IPv6 primary'
+        remote_version=6.1.0
+        CURRENT_POD_IP=fd00::5
+        When run register
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include '-h fd00::5 -p 6379 INFO replication'
+        The contents of file "$calls" should include 'SENTINEL monitor primary fd00::5 6379 2'
+      End
+
+      Context "primary role verification"
+        Parameters
+          slave false
+          master true
+        End
+        It "fails before MONITOR for role $1 and INFO error $2"
+          remote_version=6.0.20
+          role=$1
+          info_error=$2
+          When run register
+          The status should eq 1
+          The stderr should include 'not the Redis primary'
+          The stderr should include 'failed after 3 retries'
+          The output should not include 'succeeded!'
+          The contents of file "$calls" should not include 'SENTINEL monitor'
+        End
+      End
+
+      Context "Pod IP validation"
+        Parameters
+          missing ''
+          hostname redis-0.redis-headless
+        End
+        It "rejects an invalid Pod IP ($1)"
+          remote_version=5.0.12
+          CURRENT_POD_IP=$2
+          When run register
+          The status should eq 1
+          The stderr should include 'CURRENT_POD_IP'
+          The output should not include 'succeeded!'
+          The contents of file "$calls" should not include 'INFO replication'
+          The contents of file "$calls" should not include 'SENTINEL monitor'
+        End
+      End
+
+      It 'keeps a fixed Pod IP without checking the role on Sentinel 5'
+        remote_version=5.0.12
+        IS_REDIS5=true
+        FIXED_POD_IP_ENABLED=true
+        When run register
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include 'SENTINEL monitor primary 10.0.0.5 6379 2'
+        The contents of file "$calls" should not include 'INFO replication'
+      End
+
+      It 'keeps the advertised address and port on Sentinel 5'
+        remote_version=5.0.12
+        REDIS_ADVERTISED_PORT=redis-advertised-0:31000
+        CURRENT_POD_HOST_IP=10.0.0.7
+        When run register
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include 'SENTINEL monitor primary 10.0.0.7 31000 2'
+        The contents of file "$calls" should not include 'INFO replication'
+      End
+
       It 'keeps existing Redis 6 monitoring state'
+        remote_version=6.0.20
         monitored_addr=10.0.0.1
         When run register
         The status should be success
         The output should include 'already monitoring'
         The contents of file "$calls" should not include 'INFO server'
+        The contents of file "$calls" should not include 'INFO replication'
+        The contents of file "$calls" should not include "-h $pod_fqdn -p 6379 PING"
         The contents of file "$calls" should not include 'SENTINEL monitor'
         The contents of file "$calls" should not include 'SENTINEL RESET'
       End
@@ -330,7 +438,8 @@ Describe 'register_to_sentinel.sh'
         When run register
         The status should be success
         The output should include 'succeeded!'
-        The contents of file "$calls" should include 'SENTINEL monitor primary'
+        The contents of file "$calls" should include "SENTINEL monitor primary $pod_fqdn 6379 2"
+        The contents of file "$calls" should not include 'INFO replication'
         The contents of file "$calls" should not include 'SENTINEL RESET'
       End
     End

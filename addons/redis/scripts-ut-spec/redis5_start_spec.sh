@@ -247,6 +247,212 @@ Describe "Redis5 Start Bash Script Tests"
     End
   End
 
+  Describe "build_replicaof_config()"
+    setup_replicaof() {
+      : > "$redis_real_conf"
+      calls=$(mktemp)
+      service_port=6379
+      CURRENT_POD_NAME=redis-0
+      CURRENT_POD_IP=10.0.0.3
+      REDIS_COMPONENT_NAME=redis
+      REDIS_DEFAULT_PASSWORD=test_pass
+      unset redis_announce_host_value redis_announce_port_value FIXED_POD_IP_ENABLED REDIS_CLI_TLS_CMD
+      reported_host=10.0.0.1
+      reported_port=6379
+      query_seconds=0
+      SECONDS=0
+    }
+    Before 'setup_replicaof'
+    After 'rm -f "$calls"'
+
+    sleep() {
+      echo "sleep $1" >> "$calls"
+      SECONDS=$((SECONDS + $1))
+    }
+
+    timeout() {
+      echo "timeout $*" >> "$calls"
+      shift
+      "$@"
+    }
+
+    redis-cli() {
+      case " $* " in
+        *' -h 10.0.0.1 '*)
+          case "$old_primary" in
+            timeout) printf 'role:master\r\n'; return 124 ;;
+            slave) printf '# Replication\r\nrole:slave\r\n' ;;
+            *) return 1 ;;
+          esac ;;
+        *' -h 10.0.0.2 '*|*' -h fd00::5 '*) printf '# Replication\r\nrole:master\r\nconnected_slaves:0\r\n' ;;
+        *) return 1 ;;
+      esac
+    }
+
+    Context "Sentinel responses during startup"
+      init_or_get_primary_from_redis_sentinel() {
+        echo query >> "$calls"
+        SECONDS=$((SECONDS + query_seconds))
+        if [[ $reported_host == fallback ]]; then
+          get_default_initialize_primary_node
+          return
+        fi
+        primary=$reported_host
+        primary_port=$reported_port
+        reported_host=${next_host:-$reported_host}
+      }
+
+      It "probes the primary once before following its IP"
+        reported_host=10.0.0.2
+        When run build_replicaof_config
+        The status should be success
+        The contents of file "$calls" should eq "query
+timeout 5 redis-cli -h 10.0.0.2 -p 6379 -a test_pass INFO replication"
+        The contents of file "$redis_real_conf" should eq "replicaof 10.0.0.2 6379"
+      End
+
+      Context "failover"
+        Parameters
+          unreachable
+          timeout
+          slave
+        End
+        It "waits for a new master when the old IP reports $1"
+          old_primary=$1
+          next_host=10.0.0.2
+          When run build_replicaof_config
+          The status should be success
+          The stdout should include "waiting for Sentinel failover"
+          The contents of file "$calls" should include "-h 10.0.0.1 -p 6379 -a test_pass INFO replication
+sleep 5
+query
+timeout 5 redis-cli -h 10.0.0.2 -p 6379 -a test_pass INFO replication"
+          The contents of file "$redis_real_conf" should eq "replicaof 10.0.0.2 6379"
+        End
+      End
+
+      It "refuses to start if the primary stays unreachable"
+        primary_wait_timeout_seconds=10
+        When run build_replicaof_config
+        The status should eq 1
+        The stderr should include "not a reachable master"
+        The stdout should include "waiting for Sentinel failover"
+        The contents of file "$redis_real_conf" should not include "replicaof"
+      End
+
+      It "counts Sentinel query time against the 180 second deadline"
+        query_seconds=60
+        When run build_replicaof_config
+        The status should eq 1
+        The stderr should include "not a reachable master"
+        The stdout should include "waiting for Sentinel failover"
+        The value "$(grep -c '^query$' "$calls")" should eq 3
+        The contents of file "$redis_real_conf" should not include "replicaof"
+      End
+
+      Context "fallback to the default primary while waiting"
+        Parameters
+          redis-1
+          redis-0
+        End
+        It "rejects the fallback FQDN even when running on $1"
+          CURRENT_POD_NAME=$1
+          REDIS_POD_NAME_LIST=redis-1,redis-0
+          REDIS_POD_FQDN_LIST=redis-1.redis-headless.test.svc,redis-0.redis-headless.test.svc
+          next_host=fallback
+          primary_wait_timeout_seconds=10
+          When run build_replicaof_config
+          The status should eq 1
+          The stderr should include "not a reachable master"
+          The stdout should include "ignoring non-numeric primary redis-0.redis-headless.test.svc"
+          The stdout should not include "current pod is primary"
+          The contents of file "$redis_real_conf" should not include "replicaof"
+        End
+      End
+
+      It "starts as primary when Sentinel switches to this Pod IP"
+        next_host=$CURRENT_POD_IP
+        When run build_replicaof_config
+        The status should be success
+        The stdout should include "current pod is primary with pod ip mapping"
+        The contents of file "$calls" should include "sleep 5"
+        The contents of file "$calls" should not include "-h $CURRENT_POD_IP"
+        The contents of file "$redis_real_conf" should not include "replicaof"
+      End
+
+      Context "stable addresses"
+        Parameters
+          nodeport
+          fixed
+        End
+        It "follows a $1 address without a probe"
+          if [[ $1 == nodeport ]]; then
+            redis_announce_host_value=10.0.0.4
+            redis_announce_port_value=31001
+            reported_port=31000
+          else
+            FIXED_POD_IP_ENABLED=true
+          fi
+          When run build_replicaof_config
+          The status should be success
+          The stdout should not include "waiting for Sentinel failover"
+          The contents of file "$calls" should eq "query"
+          The contents of file "$redis_real_conf" should eq "replicaof 10.0.0.1 $reported_port"
+        End
+      End
+
+      Context "the current Pod is already primary"
+        Parameters
+          redis-0.redis-headless.test.svc 6379
+          10.0.0.3 6379
+          10.0.0.4 31000
+        End
+        It "accepts its own address $1 without a probe or replicaof"
+          reported_host=$1
+          reported_port=$2
+          if [[ $2 == 31000 ]]; then
+            redis_announce_host_value=$1
+            redis_announce_port_value=$2
+          fi
+          When run build_replicaof_config
+          The status should be success
+          The stdout should include "current pod is primary"
+          The contents of file "$calls" should eq "query"
+          The contents of file "$redis_real_conf" should not include "replicaof"
+        End
+      End
+    End
+
+    Context "Sentinel vote parsing"
+      Parameters
+        fd00::5
+        10.0.0.2
+        redis-1.redis-headless.test.svc
+      End
+      It "preserves the host and port for $1 and only probes numeric addresses"
+        Skip if "Bash 4 or later required" should_skip_when_shell_type_and_version_invalid
+        SENTINEL_COMPONENT_NAME=redis-sentinel
+        SENTINEL_POD_FQDN_LIST=sentinel-0.headless.test.svc
+        voted_host=$1
+        getent() { echo "10.0.0.8 $2"; }
+        retry_get_master_addr_by_name_from_sentinel() {
+          REDIS_SENTINEL_PRIMARY_INFO=("$voted_host" 6379)
+        }
+        When call build_replicaof_config
+        The status should be success
+        The variable primary should eq "$voted_host"
+        The variable primary_port should eq 6379
+        The stdout should include "has master info"
+        The contents of file "$redis_real_conf" should eq "replicaof $voted_host 6379"
+        if [[ $voted_host == redis-* ]]; then
+          The contents of file "$calls" should not include "INFO replication"
+        else
+          The contents of file "$calls" should include "-h $voted_host -p 6379 -a test_pass INFO replication"
+        fi
+      End
+    End
+  End
+
   Describe "check_current_pod_is_primary()"
     Context "matching with pod name"
       un_setup() {

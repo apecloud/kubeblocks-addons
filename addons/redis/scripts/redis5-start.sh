@@ -28,6 +28,8 @@ redis_acl_file="/data/users.acl"
 redis_acl_file_bak="/data/users.acl.bak"
 retry_times=3
 retry_delay_second=2
+primary_wait_timeout_seconds=180
+primary_wait_interval_seconds=5
 
 extract_lb_host_by_svc_name() {
   local svc_name="$1"
@@ -95,13 +97,59 @@ build_redis_service_port() {
   echo "port $service_port" >> $redis_real_conf
 }
 
-build_replicaof_config() {
-  init_or_get_primary_from_redis_sentinel
-  if check_current_pod_is_primary; then
-    return
-  else
-    echo "replicaof $primary $primary_port" >> $redis_real_conf
+is_numeric_ip() {
+  [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || ( $1 == *:* && $1 =~ ^[0-9a-fA-F:.]+$ ) ]]
+}
+
+is_reachable_master() {
+  local host=$1 port=$2 info status=1
+  local -a tls_args auth=()
+  unset_xtrace_when_ut_mode_false
+  read -ra tls_args <<< "${REDIS_CLI_TLS_CMD:-}"
+  if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
+    auth=(-a "$REDIS_DEFAULT_PASSWORD")
   fi
+  if info=$(timeout 5 redis-cli "${tls_args[@]}" -h "$host" -p "$port" "${auth[@]}" INFO replication 2>/dev/null) &&
+     [[ $info =~ (^|$'\n')role:master($'\r'|$'\n'|$) ]]; then
+    status=0
+  fi
+  set_xtrace_when_ut_mode_false
+  return "$status"
+}
+
+primary_needs_liveness_check() {
+  is_empty "$redis_announce_host_value" && [ "$FIXED_POD_IP_ENABLED" != "true" ] && is_numeric_ip "$primary"
+}
+
+build_replicaof_config() {
+  local deadline=$((SECONDS + primary_wait_timeout_seconds))
+  init_or_get_primary_from_redis_sentinel
+  check_current_pod_is_primary && return 0
+  if ! primary_needs_liveness_check || is_reachable_master "$primary" "$primary_port"; then
+    echo "replicaof $primary $primary_port" >> "$redis_real_conf"
+    return 0
+  fi
+
+  # A rebuilt Pod may see its old IP until Sentinel completes failover.
+  while true; do
+    if (( SECONDS >= deadline )); then
+      echo "Error: primary $primary:$primary_port reported by Sentinel is not a reachable master, refusing to start" >&2
+      exit 1
+    fi
+    echo "waiting for Sentinel failover ..."
+    sleep "$primary_wait_interval_seconds"
+    init_or_get_primary_from_redis_sentinel
+    # The fallback FQDN can name this Pod even after a peer was promoted.
+    if ! is_numeric_ip "$primary"; then
+      echo "ignoring non-numeric primary $primary while waiting"
+      continue
+    fi
+    check_current_pod_is_primary && return 0
+    if is_reachable_master "$primary" "$primary_port"; then
+      echo "replicaof $primary $primary_port" >> "$redis_real_conf"
+      return 0
+    fi
+  done
 }
 
 init_or_get_primary_from_redis_sentinel() {
@@ -169,8 +217,8 @@ init_or_get_primary_from_redis_sentinel() {
   for host_port in "${!master_count_map[@]}"; do
     if (( ${master_count_map[$host_port]} > max_count )); then
       max_count=${master_count_map[$host_port]}
-      primary=$(echo $host_port | cut -d: -f1)
-      primary_port=$(echo $host_port | cut -d: -f2)
+      primary=${host_port%:*}
+      primary_port=${host_port##*:}
     fi
   done
 }

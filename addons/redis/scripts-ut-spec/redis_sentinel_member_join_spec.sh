@@ -37,23 +37,54 @@ Describe "Redis Sentinel Member Join Script Tests"
     setup_cli() {
       calls=$(mktemp)
       KB_JOIN_MEMBER_POD_FQDN=joining-sentinel
+      domain=sentinel-headless.ct-test-ns.svc.cluster.local
+      SENTINEL_POD_FQDN_LIST="joining-sentinel.$domain,down.$domain,noauth.$domain,good.$domain"
     }
     Before 'setup_cli'
     After 'rm -f "$calls"'
 
+    timeout() { shift; "$@"; }
     redis-cli() {
-      local cmd="$*"
+      local cmd="$*" host
+      host=${cmd#*-h }
+      host=${host%% *}
+      if [[ $cmd == *' SENTINEL get-master-addr-by-name '* ]]; then
+        echo "$cmd" >> "$calls"
+        case "$host" in
+          "$KB_JOIN_MEMBER_POD_FQDN") echo "$monitored_addr" ;;
+          down.*) return 1 ;;
+          noauth.*) echo 'NOAUTH Authentication required.' ;;
+          empty.*) return 0 ;;
+          fqdn.*) printf 'redis-0.redis-headless.test.svc\n6379\n' ;;
+          error.*) echo 'ERR unknown master' ;;
+          invalid.*) printf '10.0.0.8\n%s\n' "$invalid_port" ;;
+          old.*) printf '10.0.0.1\n6379\n' ;;
+          good.*) printf '10.0.0.9\n%s\n' "${peer_port:-6379}" ;;
+          *) return 1 ;;
+        esac
+        return 0
+      fi
+      if [[ $cmd == *' INFO replication' ]]; then
+        echo "$cmd" >> "$calls"
+        if [[ $host == 10.0.0.1 ]]; then
+          if [[ $old_primary == down ]]; then return 1; fi
+          echo 'role:slave'
+        else
+          printf '# Replication\r\nrole:master\r\nconnected_slaves:1\r\n'
+        fi
+        return 0
+      fi
+      [[ $host == "$KB_JOIN_MEMBER_POD_FQDN" ]] || return 1
       cmd="SENTINEL ${cmd#*SENTINEL }"
       echo "$cmd" >> "$calls"
       case "$cmd" in
-        'SENTINEL get-master-addr-by-name '*) echo "$monitored_addr" ;;
         'SENTINEL MONITOR '*) echo "${monitor_reply_mock:-OK}" ;;
         'SENTINEL RESET '*) echo "${reset_count:-1}" ;;
         *) echo OK ;;
       esac
     }
 
-    Context "register master with pod fqdn"
+    Context "register master on the joining Sentinel"
       setup() {
           REDIS_COMPONENT_NAME="redis-redis"
           REDIS_POD_NAME_LIST="redis-redis-0,redis-redis-1"
@@ -82,17 +113,28 @@ Describe "Redis Sentinel Member Join Script Tests"
       }
       After 'un_setup'
 
-      It "registers the default primary pod fqdn as master to local sentinel"
-        When call recover_registered_redis_servers
-        The status should be success
-        The contents of file "$calls" should include "SENTINEL MONITOR redis-redis redis-redis-0.redis-redis-headless.test.svc 6379 2"
-        The contents of file "$calls" should include "SENTINEL SET redis-redis down-after-milliseconds 20000"
-        The contents of file "$calls" should include "SENTINEL SET redis-redis failover-timeout 60000"
-        The contents of file "$calls" should include "SENTINEL SET redis-redis parallel-syncs 1"
-        The contents of file "$calls" should include "SENTINEL SET redis-redis auth-user sentinel_user"
-        The contents of file "$calls" should include "SENTINEL SET redis-redis auth-pass redis_sentinel_password"
-        The stdout should include "register master redis-redis to local sentinel succeeded!"
-        The contents of file "$calls" should not include "SENTINEL RESET"
+      Context "Sentinel hostname support"
+        Parameters
+          6.2.17
+          7.0.0
+        End
+        It "registers the default FQDN without querying peers on Sentinel $1"
+          SERVICE_VERSION=$1
+          When call recover_registered_redis_servers
+          The status should be success
+          The contents of file "$calls" should not include "$domain"
+          The contents of file "$calls" should not include "INFO replication"
+          The contents of file "$calls" should include "SENTINEL MONITOR redis-redis redis-redis-0.redis-redis-headless.test.svc 6379 2"
+          The contents of file "$calls" should include "SENTINEL SET redis-redis down-after-milliseconds 20000"
+          The contents of file "$calls" should include "SENTINEL SET redis-redis failover-timeout 60000"
+          The contents of file "$calls" should include "SENTINEL SET redis-redis parallel-syncs 1"
+          The contents of file "$calls" should include "SENTINEL SET redis-redis auth-user sentinel_user"
+          The contents of file "$calls" should include "SENTINEL SET redis-redis auth-pass redis_sentinel_password"
+          The stdout should include "register master redis-redis to local sentinel succeeded!"
+          if [[ $1 == 7.* ]]; then
+            The contents of file "$calls" should not include "SENTINEL RESET"
+          fi
+        End
       End
 
       It "resets only the literal custom master name"
@@ -134,69 +176,154 @@ Describe "Redis Sentinel Member Join Script Tests"
         The stdout should include "succeeded!"
       End
 
-      It "preserves existing monitoring state on Redis 6"
-        SERVICE_VERSION=6.2.17
-        monitored_addr=10.0.0.1
-        When call recover_registered_redis_servers
-        The status should be success
-        The stdout should include "master redis-redis is already monitored, skip SENTINEL MONITOR"
-        The contents of file "$calls" should include "SENTINEL SET redis-redis down-after-milliseconds 20000"
+      Context "existing and new Redis 6 masters"
+        Parameters
+          6.0.20
+          6.2.17
+        End
+        It "preserves existing monitoring state on Sentinel $1"
+          SERVICE_VERSION=$1
+          monitored_addr=10.0.0.1
+          When call recover_registered_redis_servers
+          The status should be success
+          The stdout should include "master redis-redis is already monitored, skip SENTINEL MONITOR"
+          The contents of file "$calls" should include "SENTINEL SET redis-redis down-after-milliseconds 20000"
+          The contents of file "$calls" should not include "$domain"
+          The contents of file "$calls" should not include "INFO replication"
+          The contents of file "$calls" should not include "SENTINEL MONITOR"
+          The contents of file "$calls" should not include "SENTINEL RESET"
+        End
+
+        It "resets a newly registered master after setting credentials on Redis $1"
+          SERVICE_VERSION=$1
+          reset_count=2
+          When call recover_registered_redis_servers
+          The status should be success
+          The stdout should include "succeeded!"
+          The contents of file "$calls" should include "SENTINEL SET redis-redis auth-user sentinel_user
+SENTINEL SET redis-redis auth-pass redis_sentinel_password
+SENTINEL RESET redis-redis"
+        End
+      End
+
+      Context "Sentinels requiring a numeric address"
+        Parameters
+          5.0.12
+          6.0.20
+        End
+        It "skips itself and failed peers, then registers the verified IP on Sentinel $1"
+          SERVICE_VERSION=$1
+          When call recover_registered_redis_servers
+          The status should be success
+          The stdout should include "succeeded!"
+          The value "$(grep -c -- '-h joining-sentinel' "$calls")" should eq 1
+          The contents of file "$calls" should not include "joining-sentinel.$domain"
+          The contents of file "$calls" should include "-h joining-sentinel -p 26379 -a sentinel_password SENTINEL get-master-addr-by-name redis-redis
+-h down.$domain -p 26379 -a sentinel_password SENTINEL get-master-addr-by-name redis-redis
+-h noauth.$domain -p 26379 -a sentinel_password SENTINEL get-master-addr-by-name redis-redis
+-h good.$domain -p 26379 -a sentinel_password SENTINEL get-master-addr-by-name redis-redis
+-h 10.0.0.9 -p 6379 -a redis_sentinel_password INFO replication
+SENTINEL MONITOR redis-redis 10.0.0.9 6379 2"
+          if [[ $1 == 5.* ]]; then
+            The contents of file "$calls" should not include "auth-user"
+          else
+            The contents of file "$calls" should include "SENTINEL SET redis-redis auth-user sentinel_user"
+          fi
+          The contents of file "$calls" should include "SENTINEL SET redis-redis auth-pass redis_sentinel_password
+SENTINEL RESET redis-redis"
+        End
+      End
+
+      It "fails without monitoring or resetting when no peer reports an IP"
+        SERVICE_VERSION=5.0.12
+        SENTINEL_POD_FQDN_LIST="empty.$domain,fqdn.$domain,error.$domain"
+        When run recover_registered_redis_servers_if_needed
+        The status should eq 1
+        The stderr should include "no existing Sentinel reports a numeric address for master redis-redis"
+        The stdout should not include "succeeded!"
+        The contents of file "$calls" should not include "INFO replication"
         The contents of file "$calls" should not include "SENTINEL MONITOR"
         The contents of file "$calls" should not include "SENTINEL RESET"
       End
 
-      Parameters
-        6.0.20
-        6.2.17
+      It "fails when the peer list is empty"
+        SERVICE_VERSION=6.0.20
+        SENTINEL_POD_FQDN_LIST=""
+        When run recover_registered_redis_servers_if_needed
+        The status should eq 1
+        The stderr should include "register master redis-redis failed"
+        The stdout should not include "succeeded!"
+        The contents of file "$calls" should not include "SENTINEL MONITOR"
+        The contents of file "$calls" should not include "SENTINEL RESET"
       End
-      It "resets a newly registered master after setting credentials on Redis $1"
-        SERVICE_VERSION=$1
-        reset_count=2
+
+      Context "port validation"
+        Parameters
+          0
+          65536
+          abc
+        End
+        It "skips an invalid peer port $1 before probing Redis"
+          SERVICE_VERSION=6.0.20
+          invalid_port=$1
+          SENTINEL_POD_FQDN_LIST="invalid.$domain,good.$domain"
+          When call recover_registered_redis_servers
+          The status should be success
+          The stdout should include "succeeded!"
+          The contents of file "$calls" should include "-h invalid.$domain"
+          The contents of file "$calls" should not include "-h 10.0.0.8"
+          The contents of file "$calls" should include "SENTINEL MONITOR redis-redis 10.0.0.9 6379 2"
+        End
+      End
+
+      Context "stale peer views"
+        Parameters
+          down
+          slave
+        End
+        It "tries another peer when the former primary is $1"
+          SERVICE_VERSION=6.0.20
+          old_primary=$1
+          SENTINEL_POD_FQDN_LIST="old.$domain,good.$domain"
+          When call recover_registered_redis_servers
+          The status should be success
+          The stdout should include "succeeded!"
+          The contents of file "$calls" should include "-h 10.0.0.1 -p 6379 -a redis_sentinel_password INFO replication"
+          The contents of file "$calls" should include "SENTINEL MONITOR redis-redis 10.0.0.9 6379 2"
+        End
+      End
+
+      It "continues to the next peer after a timeout"
+        SERVICE_VERSION=5.0.12
+        SENTINEL_POD_FQDN_LIST="slow.$domain,good.$domain"
+        timeout() {
+          echo "$*" >> "$calls"
+          if [[ $* == *"-h slow.$domain "* ]]; then return 124; fi
+          shift
+          "$@"
+        }
         When call recover_registered_redis_servers
         The status should be success
         The stdout should include "succeeded!"
-        The contents of file "$calls" should include "SENTINEL SET redis-redis auth-user sentinel_user
-SENTINEL SET redis-redis auth-pass redis_sentinel_password
-SENTINEL RESET redis-redis"
+        The contents of file "$calls" should include "5 redis-cli -h slow.$domain"
+        The contents of file "$calls" should include "5 redis-cli -h 10.0.0.9 -p 6379"
+        The contents of file "$calls" should include "SENTINEL MONITOR redis-redis 10.0.0.9 6379 2"
       End
-    End
 
-    Context "on redis 5"
-      setup() {
-          REDIS_COMPONENT_NAME="redis-redis"
-          REDIS_POD_NAME_LIST="redis-redis-0,redis-redis-1"
-          REDIS_POD_FQDN_LIST="redis-redis-0.redis-redis-headless.test.svc,redis-redis-1.redis-redis-headless.test.svc"
-          REDIS_SENTINEL_USER="sentinel_user"
-          REDIS_SENTINEL_PASSWORD="redis_sentinel_password"
-          SENTINEL_PASSWORD="sentinel_password"
-          SERVICE_VERSION="5.0.12"
-      }
-      Before 'setup'
-
-      un_setup() {
-        unset REDIS_COMPONENT_NAME
-        unset REDIS_POD_NAME_LIST
-        unset REDIS_POD_FQDN_LIST
-        unset REDIS_SENTINEL_USER
-        unset REDIS_SENTINEL_PASSWORD
-        unset SENTINEL_PASSWORD
-        unset SERVICE_VERSION
-        unset REDIS_ADVERTISED_PORT
-        unset REDIS_LB_ADVERTISED_PORT
-        unset REDIS_LB_ADVERTISED_HOST
-        unset CURRENT_POD_HOST_IP
-        redis_announce_host_value=""
-        redis_announce_port_value=""
-      }
-      After 'un_setup'
-      It "skips sentinel auth-user for redis 5"
+      It "uses the peer address over the Sentinel host and advertised port"
+        SERVICE_VERSION=6.0.20
+        REDIS_CLI_TLS_CMD='--tls --insecure'
+        SENTINEL_SERVICE_PORT=26380
+        REDIS_ADVERTISED_PORT=redis-redis-advertised-0:32024
+        CURRENT_POD_HOST_IP=10.13.25.17
+        peer_port=32001
         When call recover_registered_redis_servers
         The status should be success
-        The contents of file "$calls" should include "SENTINEL MONITOR redis-redis redis-redis-0.redis-redis-headless.test.svc 6379 2"
-        The contents of file "$calls" should include "SENTINEL SET redis-redis auth-pass redis_sentinel_password"
-        The contents of file "$calls" should not include "auth-user"
-        The contents of file "$calls" should include "SENTINEL RESET redis-redis"
         The stdout should include "succeeded!"
+        The contents of file "$calls" should include "--tls --insecure -h good.$domain -p 26380 -a sentinel_password SENTINEL get-master-addr-by-name"
+        The contents of file "$calls" should include "--tls --insecure -h 10.0.0.9 -p 32001 -a redis_sentinel_password INFO replication"
+        The contents of file "$calls" should include "SENTINEL MONITOR redis-redis 10.0.0.9 32001 2"
+        The contents of file "$calls" should not include "$CURRENT_POD_HOST_IP"
       End
     End
 

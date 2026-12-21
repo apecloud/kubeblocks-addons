@@ -100,6 +100,45 @@ sentinel_expect_ok() {
   echo "$reply"
 }
 
+sentinel_requires_numeric_ip() {
+  [[ $1 == [1-5].* || $1 == 6.[01].* ]]
+}
+
+is_numeric_ip() {
+  [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || ( $1 == *:* && $1 =~ ^[0-9a-fA-F:.]+$ ) ]]
+}
+
+# memberJoin runs on a Sentinel Pod, so ask its peers for the Redis primary.
+get_master_addr_from_peers() {
+  local master_name=$1 peer reply ip port info
+  local -a peers tls_args sentinel_auth=() redis_auth=()
+  IFS=',' read -ra peers <<< "${SENTINEL_POD_FQDN_LIST:-}"
+  read -ra tls_args <<< "$REDIS_CLI_TLS_CMD"
+  if ! is_empty "$SENTINEL_PASSWORD"; then
+    sentinel_auth=(-a "$SENTINEL_PASSWORD")
+  fi
+  if ! is_empty "$REDIS_SENTINEL_PASSWORD"; then
+    redis_auth=(-a "$REDIS_SENTINEL_PASSWORD")
+  fi
+
+  for peer in "${peers[@]}"; do
+    [[ -z $peer || ${peer%%.*} == "${KB_JOIN_MEMBER_POD_FQDN%%.*}" ]] && continue
+    reply=$(timeout 5 redis-cli "${tls_args[@]}" -h "$peer" -p "${SENTINEL_SERVICE_PORT:-26379}" \
+      "${sentinel_auth[@]}" SENTINEL get-master-addr-by-name "$master_name" 2>/dev/null) || continue
+    { read -r ip; read -r port; } <<< "$reply" || continue
+    is_numeric_ip "$ip" || continue
+    [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || continue
+
+    # During failover a peer may still report the former primary.
+    info=$(timeout 5 redis-cli "${tls_args[@]}" -h "$ip" -p "$port" "${redis_auth[@]}" INFO replication 2>/dev/null) || continue
+    [[ $info =~ (^|$'\n')role:master($'\r'|$'\n'|$) ]] || continue
+    echo "$ip $port"
+    return 0
+  done
+  echo "no existing Sentinel reports a numeric address for master $master_name" >&2
+  return 1
+}
+
 # Register the master to the local sentinel with dynamic commands.
 # Sentinel does not reload the configuration file at runtime and CONFIG REWRITE
 # would overwrite manual file changes, so the master must be registered via
@@ -123,6 +162,11 @@ register_master_to_sentinel() {
   local write_cmd=("${redis_cli_cmd[@]}")
   master_addr=$("${redis_cli_cmd[@]}" SENTINEL get-master-addr-by-name "$master_name" 2>/dev/null)
   if is_empty "$master_addr"; then
+    if sentinel_requires_numeric_ip "$SERVICE_VERSION"; then
+      local peer_master
+      peer_master=$(get_master_addr_from_peers "$master_name") || return 1
+      read -r master_ip master_port <<< "$peer_master" || return 1
+    fi
     if [[ $SERVICE_VERSION == [56].* ]]; then
       reset_after_auth=true
       write_cmd=(sentinel_expect_ok "${redis_cli_cmd[@]}")

@@ -341,6 +341,13 @@ spec:
               fieldRef:
                 apiVersion: v1
                 fieldPath: metadata.name
+          {{- if or (eq .major "5") (eq .major "6") }}
+          - name: CURRENT_POD_IP
+            valueFrom:
+              fieldRef:
+                apiVersion: v1
+                fieldPath: status.podIP
+          {{- end }}
           - name: KB_HOST_IP
             valueFrom:
               fieldRef:
@@ -353,10 +360,14 @@ spec:
           - name: KB_SERVICE_PORT
             value: "$(SERVICE_PORT)"
         container: redis
+        {{- if or (eq .major "5") (eq .major "6") }}
+        command: ["/bin/bash", "/scripts/redis-role-probe.sh"]
+        {{- else }}
         command:
           - /tools/dbctl
           - redis
           - getrole
+        {{- end }}
     postProvision:
       exec:
         container: redis

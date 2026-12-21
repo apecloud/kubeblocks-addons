@@ -183,6 +183,34 @@ get_sentinel_version() {
   fi
 }
 
+sentinel_requires_numeric_ip() {
+  [[ $1 == [1-5].* || $1 == 6.[01].* ]]
+}
+
+is_numeric_ip() {
+  [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || ( $1 == *:* && $1 =~ ^[0-9a-fA-F:.]+$ ) ]]
+}
+
+get_verified_primary_pod_ip() {
+  if ! is_numeric_ip "$CURRENT_POD_IP"; then
+    echo "CURRENT_POD_IP must be a numeric IP address" >&2
+    return 1
+  fi
+
+  local info
+  local -a tls_args auth=()
+  read -ra tls_args <<< "$REDIS_CLI_TLS_CMD"
+  if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
+    auth=(-a "$REDIS_DEFAULT_PASSWORD")
+  fi
+  if ! info=$(redis-cli "${tls_args[@]}" -h "$CURRENT_POD_IP" -p "$redis_default_service_port" "${auth[@]}" INFO replication) ||
+     [[ ! $info =~ (^|$'\n')role:master($'\r'|$'\n'|$) ]]; then
+    echo "$CURRENT_POD_IP is not the Redis primary" >&2
+    return 1
+  fi
+  echo "$CURRENT_POD_IP"
+}
+
 reset_sentinel_master() {
   local pattern count
   # RESET takes a glob. Match only this master, including custom names.
@@ -235,7 +263,7 @@ get_master_addr_by_name(){
   fi
 }
 
-# usage: register_to_sentinel <sentinel_host> <master_name> <redis_primary_host> <redis_primary_port>
+# usage: register_to_sentinel <sentinel_host> <master_name> <redis_primary_host> <redis_primary_port> [use_pod_ip_below_6_2]
 # redis sentinel configuration refer: https://redis.io/docs/management/sentinel/#configuring-sentinel
 register_to_sentinel() {
   local sentinel_host=$1
@@ -243,11 +271,10 @@ register_to_sentinel() {
   local sentinel_port=${SENTINEL_SERVICE_PORT:-26379}
   local redis_primary_host=$3
   local redis_primary_port=$4
+  local use_pod_ip_below_6_2=${5:-false}
 
   unset_xtrace_when_ut_mode_false
-  # Check connectivity to sentinel host and redis primary host
   call_func_with_retry 3 5 check_connectivity "$sentinel_host" "$sentinel_port" "$SENTINEL_PASSWORD" || exit 1
-  call_func_with_retry 3 5 check_connectivity "$redis_primary_host" "$redis_primary_port" "$REDIS_DEFAULT_PASSWORD" || exit 1
 
   # Check if Sentinel is already monitoring the Redis primary
   local master_addr sentinel_version
@@ -259,6 +286,11 @@ register_to_sentinel() {
   if is_empty "$master_addr"; then
     echo "Sentinel is not monitoring $master_name. Registering it..."
     sentinel_version=$(call_func_with_retry 3 5 get_sentinel_version "$sentinel_host" "$sentinel_port") || exit 1
+    if [[ $use_pod_ip_below_6_2 == true ]] && sentinel_requires_numeric_ip "$sentinel_version"; then
+      redis_primary_host=$(call_func_with_retry 3 5 get_verified_primary_pod_ip) || exit 1
+      echo "Using verified primary Pod IP $redis_primary_host for Sentinel $sentinel_version."
+    fi
+    call_func_with_retry 3 5 check_connectivity "$redis_primary_host" "$redis_primary_port" "$REDIS_DEFAULT_PASSWORD" || exit 1
     # Register the Redis primary with Sentinel
     construct_sentinel_sub_command monitor "$master_name" "$redis_primary_host" "$redis_primary_port" || exit 1
     call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "${sentinel_cli_cmd[@]}" || exit 1
@@ -301,7 +333,7 @@ function register_to_sentinel_for_redis5() {
     register_to_sentinel "$sentinel_pod_ip" "$master_name" "$CURRENT_POD_IP" "$redis_default_service_port"
   else
     echo "register to sentinel:$sentinel_pod_fqdn with pod fqdn: redis_default_primary_pod_fqdn=$redis_default_primary_pod_fqdn, redis_default_service_port=$redis_default_service_port"
-    register_to_sentinel "$sentinel_pod_ip" "$master_name" "$redis_default_primary_pod_fqdn" "$redis_default_service_port"
+    register_to_sentinel "$sentinel_pod_ip" "$master_name" "$redis_default_primary_pod_fqdn" "$redis_default_service_port" true
   fi
 }
 
@@ -316,7 +348,7 @@ function register_to_sentinel_for_redis() {
     register_to_sentinel "$sentinel_pod_fqdn" "$master_name" "$CURRENT_POD_IP" "$redis_default_service_port"
   else
     echo "register to sentinel:$sentinel_pod_fqdn with pod fqdn: redis_default_primary_pod_fqdn=$redis_default_primary_pod_fqdn, redis_default_service_port=$redis_default_service_port"
-    register_to_sentinel "$sentinel_pod_fqdn" "$master_name" "$redis_default_primary_pod_fqdn" "$redis_default_service_port"
+    register_to_sentinel "$sentinel_pod_fqdn" "$master_name" "$redis_default_primary_pod_fqdn" "$redis_default_service_port" true
   fi
 }
 
