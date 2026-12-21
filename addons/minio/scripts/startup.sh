@@ -76,7 +76,7 @@ build_startup_cmd() {
   replicas=$(read_replicas_history "$replicas_history_file")
   echo "the minio replicas history is $replicas" >&2
 
-  server=$(generate_server_pool $replicas)
+  server=$(generate_server_pool "$replicas")
   echo "the minio server pool is $server" >&2
 
   cmd="/usr/bin/docker-entrypoint.sh minio server $server -S $CERTS_PATH --address :$MINIO_API_PORT --console-address :$MINIO_CONSOLE_PORT"
