@@ -2,7 +2,8 @@
 
 replicas_history_file="/minio-config/MINIO_REPLICAS_HISTORY"
 
-name="{{ .MINIO_COMPONENT_NAME }}-minio-configuration"
+component="{{ .MINIO_COMPONENT_NAME }}"
+name="${component}-minio-configuration"
 namespace="{{ .CLUSTER_NAMESPACE }}"
 key="MINIO_REPLICAS_HISTORY"
 newline='
@@ -126,6 +127,26 @@ effective_history() {
   fi
 }
 
+# A stale replica count from envFrom can leave a new Pod outside its local pool list.
+validate_member_ordinal() {
+  ordinal=${1#"$component-"}
+  if [ -z "$component" ] || [ "$ordinal" = "$1" ]; then
+    printf 'Expected Pod name %s-<ordinal>, got %s\n' "$component" "$1" >&2
+    return 1
+  fi
+  case "$ordinal" in
+    0) ;;
+    ''|0*|*[!0-9]*)
+      printf 'Invalid ordinal for Pod %s\n' "$1" >&2
+      return 1 ;;
+  esac
+  topology_max=$(history_max "$2") || return 1
+  if ! [ "$ordinal" -lt "$topology_max" ] 2>/dev/null; then
+    printf 'Pod %s is outside topology [%s]\n' "$1" "$2" >&2
+    return 1
+  fi
+}
+
 update_configmap_and_sync_to_local_file() {
   replicas="${MINIO_COMP_REPLICAS:-}"
   validate_replica_count "$replicas" || return 1
@@ -135,11 +156,14 @@ update_configmap_and_sync_to_local_file() {
   # Only bootstrap the first pool here. memberJoin commits later pools.
   for attempt in 1 2 3; do
     get_cm_rv_and_history || return 1
+    effective=$(effective_history "$cm_history" "$replicas") || return 1
+    validate_member_ordinal "${MINIO_POD_NAME:-}" "$effective" || return 1
     [ -z "$cm_history" ] || break
 
     rc=0
     cas_set_history "$cm_rv" "$replicas" || rc=$?
     if [ "$rc" -eq 0 ]; then
+      cm_history=$replicas
       echo "configmap/$name updated successfully with $key=[$replicas]"
       break
     fi
@@ -151,6 +175,7 @@ update_configmap_and_sync_to_local_file() {
   done
 
   effective=$(effective_history "$cm_history" "$replicas") || return 1
+  validate_member_ordinal "${MINIO_POD_NAME:-}" "$effective" || return 1
   if ! printf '[%s]\n' "$effective" > "$replicas_history_file"; then
     echo "Failed to write $replicas_history_file" >&2
     return 1

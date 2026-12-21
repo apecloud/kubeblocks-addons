@@ -207,10 +207,13 @@ when `mc admin info local --json` succeeds and `info.mode` is `online`.
 
 Each Pod starts with a local pool list derived from the committed replica
 history (`MINIO_REPLICAS_HISTORY`) and the requested replica count. After
-initial cluster creation, only `memberJoin` extends the shared history. Once
-one new Pod confirms the pool is online, the others can recognize the
-committed topology without probing again. A server appearing in the server
-list only means it was configured.
+initial cluster creation, only `memberJoin` extends the shared history.
+It can confirm membership immediately only if the Pod's ordinal falls within
+its local topology and the local pool list matches a prefix of the committed
+history. A Pod outside its local topology cannot join. To add a new pool,
+`memberJoin` must first verify that the local MinIO server is online and then
+commit the expanded topology. A server appearing in the server list only
+means it was configured.
 
 When checking the logs of the new replicas, for example, minio-cluster-minio-2:
 
@@ -226,10 +229,15 @@ Error: grid: http://minio-cluster-minio-2.minio-cluster-minio-headless.demo.svc.
 
 #### Option1: Force a STOP-START to make sure the new replicas are running correctly
 
-Restart the cluster so all Pods use the new topology. **For successive
-scale-outs, restart every Pod**, including the Pods added by the previous
-request. For example, if an expansion from 4 to 8 has not committed and the
-target changes to 12, all Pods must start with `[4,12]`.
+Before changing the target of a pending scale-out, verify that **none** of
+the data disks on the Pods added by the previous request has
+`/data/.minio.sys/format.json`. If any disk has this file, complete the
+original scale-out before requesting a new target.
+
+**For successive scale-outs, restart every Pod**, including the Pods added by
+the previous request. For example, if an expansion from 4 to 8 has not
+committed, the new disks are unformatted and the target changes to 12, all
+Pods must start with `[4,12]`.
 
 1. Force a STOP request to stop the cluster
 
@@ -313,8 +321,13 @@ kubectl -n demo patch opsrequest minio-scale-out --type merge -p '{"spec":{"canc
 ```
 
 Wait for `Cancelled` and the original replica count. Restart any old Pods
-that already started with the expanded topology so they reload the original
-pools. Consider `whenScaled: Retain` for production data PVCs.
+that already started with the expanded topology. On each restarted Pod,
+verify that `/minio-config/MINIO_REPLICAS_HISTORY` matches the committed
+history from step 1. If stale `envFrom` values caused init to generate a
+larger topology, wait for the replica count to sync, then delete that Pod
+again and verify the file on its replacement.
+
+Consider `whenScaled: Retain` for production data PVCs.
 
 ### RebuildInstance
 

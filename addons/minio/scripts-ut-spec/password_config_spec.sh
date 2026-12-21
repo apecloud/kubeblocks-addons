@@ -13,6 +13,8 @@ Describe "MinIO ComponentDefinition compatibility"
   check_rendered_definition() {
     expected_registry=$1
     shift
+    # Match the literal port expansion in the rendered roleProbe.
+    # shellcheck disable=SC2016
     helm template minio "$(chart_path)" "$@" | ruby -ryaml -e '
       docs = YAML.load_stream(STDIN.read).compact
       definitions = docs.select { |doc| doc["kind"] == "ComponentDefinition" }
@@ -24,6 +26,11 @@ Describe "MinIO ComponentDefinition compatibility"
       abort "definition must be retained" unless definition.dig("metadata", "annotations", "helm.sh/resource-policy") == "keep"
       abort "enableServiceLinks must be boolean false" unless definition.dig("spec", "runtime", "enableServiceLinks") == false
       abort "memberJoin must share minio mounts" unless definition.dig("spec", "lifecycleActions", "memberJoin", "exec", "container") == "minio"
+      init_container = definition.dig("spec", "runtime", "initContainers").find { |c| c["name"] == "init" }
+      pod_name = init_container.fetch("env", []).find { |var| var["name"] == "MINIO_POD_NAME" }
+      abort "init must use the Pod name" unless pod_name&.dig("valueFrom", "fieldRef", "fieldPath") == "metadata.name"
+      command = definition.dig("spec", "lifecycleActions", "roleProbe", "exec", "command")
+      abort "roleProbe must use the MinIO API port" unless command.any? { |arg| arg.include?("127.0.0.1:${MINIO_API_PORT:-9000}") }
 
       accounts = definition.fetch("spec").fetch("systemAccounts")
       expected = [{"name" => "root", "initAccount" => true, "passwordConfig" => {

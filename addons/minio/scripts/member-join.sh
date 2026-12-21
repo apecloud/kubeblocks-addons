@@ -65,6 +65,7 @@ member_join() {
     echo "Empty local $key" >&2
     return 1
   fi
+  validate_member_ordinal "${KB_JOIN_MEMBER_POD_NAME:-}" "$effective" || return 1
 
   for attempt in 1 2 3; do
     get_cm_rv_and_history || return 1

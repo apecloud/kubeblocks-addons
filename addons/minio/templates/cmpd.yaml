@@ -149,7 +149,7 @@ spec:
               PROTOCOL="https"
               MC_INSECURE="--insecure"
             fi
-            mc alias set local ${PROTOCOL}://127.0.0.1:9000 $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD ${MC_INSECURE} >/dev/null 2>&1
+            mc alias set local ${PROTOCOL}://127.0.0.1:${MINIO_API_PORT:-9000} $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD ${MC_INSECURE} >/dev/null 2>&1
             if info=$(mc admin info local --json ${MC_INSECURE} 2>/dev/null); then
               case "$(printf '%s' "$info" | tr -d ' \t\r\n')" in
                 *'"mode":"online"'*) printf "%s" "readwrite"; exit 0 ;;
@@ -165,6 +165,11 @@ spec:
           - /bin/sh
           - -ce
           - /scripts/replicas-history-config.sh
+        env:
+          - name: MINIO_POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
         volumeMounts:
           - name: minio-script
             mountPath: /scripts

@@ -59,6 +59,7 @@ Describe "Minio replicas-history-config script tests"
       rm -f "$calls.patched"
       export probe=present create_error='' history='' read_error='' patch_error=''
       export MINIO_COMP_REPLICAS=2
+      export MINIO_POD_NAME=demo-minio-0
       if [ -d "$history_file" ]; then rmdir "$history_file"; fi
       : > "$calls"
       echo '[2,4]' > "$history_file"
@@ -97,6 +98,45 @@ Describe "Minio replicas-history-config script tests"
           if [ -n "$patch_error" ]; then echo "$patch_error" >&2; exit 1; fi ;;
         *) echo "unexpected kubectl $*" >> "$calls"; exit 1 ;;
       esac
+    End
+
+    Context "stale replica count"
+      Parameters:value '' '[2]'
+      It "rejects Pod 2 without patching or writing a local file for history '$1'"
+        history=$1
+        MINIO_POD_NAME=demo-minio-2
+        rm "$history_file"
+        When run "$SHELLSPEC_SHELL" -e "$script"
+        The status should eq 1
+        The stderr should eq 'Pod demo-minio-2 is outside topology [2]'
+        The contents of file "$calls" should eq 'probe read '
+        The file "$history_file" should not be exist
+      End
+    End
+
+    Context "invalid init Pod name"
+      Parameters:value other-minio-1 demo-minio-01 ''
+      It "rejects a missing or malformed name '$1' before bootstrap"
+        if [ -n "$1" ]; then MINIO_POD_NAME=$1; else unset MINIO_POD_NAME; fi
+        When run "$SHELLSPEC_SHELL" "$script"
+        The status should eq 1
+        The stderr should be present
+        The contents of file "$calls" should eq 'probe read '
+        The contents of file "$history_file" should eq '[2,4]'
+      End
+    End
+
+    Context "first pool"
+      Parameters:value demo-minio-0 demo-minio-3
+      It "bootstraps four replicas on $1"
+        MINIO_COMP_REPLICAS=4
+        MINIO_POD_NAME=$1
+        When run "$SHELLSPEC_SHELL" "$script"
+        The status should be success
+        The output should include "updated successfully"
+        The contents of file "$calls" should eq 'probe read patch {"metadata":{"resourceVersion":"17"},"data":{"MINIO_REPLICAS_HISTORY":"[4]"}}'
+        The contents of file "$history_file" should eq '[4]'
+      End
     End
 
     Context "empty history"
@@ -177,6 +217,33 @@ Describe "Minio replicas-history-config script tests"
       The status should be success
       The output should include "written to the local file"
       The contents of file "$calls" should eq 'probe read patch {"metadata":{"resourceVersion":"17"},"data":{"MINIO_REPLICAS_HISTORY":"[4]"}}read '
+      The contents of file "$history_file" should eq '[2,4]'
+    End
+
+    It "validates the final topology again before writing after a bootstrap conflict"
+      conflicts=once
+      next_history='[2]'
+      MINIO_COMP_REPLICAS=4
+      MINIO_POD_NAME=demo-minio-3
+      rm "$history_file"
+      trace_validation() {
+        # shellcheck disable=SC2016
+        "$SHELLSPEC_SHELL" -ec '
+          __SOURCED__=1
+          . "$1"
+          validate_member_ordinal() {
+            [ ! -e "$replicas_history_file" ] || return 1
+            echo "$1 [$2]"
+          }
+          update_configmap_and_sync_to_local_file
+        ' sh "$script"
+      }
+      When run trace_validation
+      The status should be success
+      The line 1 of output should eq 'demo-minio-3 [4]'
+      The line 2 of output should eq 'demo-minio-3 [2,4]'
+      The line 3 of output should eq 'demo-minio-3 [2,4]'
+      The line 4 of output should include 'written to the local file'
       The contents of file "$history_file" should eq '[2,4]'
     End
 

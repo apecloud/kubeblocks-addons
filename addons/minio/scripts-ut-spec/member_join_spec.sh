@@ -93,6 +93,7 @@ MC
     export history='[4]' next_history='[4]' get_status=0 patch_error='' patch_status=1 repeat_error=false
     export mode=online alias_status=0 info_status=0
     export MINIO_ROOT_USER=testuser MINIO_ROOT_PASSWORD=testpass TLS_ENABLED=false MINIO_API_PORT=''
+    export KB_JOIN_MEMBER_POD_NAME=demo-minio-0
     patch17='patch {"metadata":{"resourceVersion":"17"},"data":{"MINIO_REPLICAS_HISTORY":"[4,8]"}} '
     patch18='patch {"metadata":{"resourceVersion":"18"},"data":{"MINIO_REPLICAS_HISTORY":"[4,8]"}} '
     : > "$calls"
@@ -106,9 +107,37 @@ MC
     env PATH="$restricted_bin" "$shell_bin" "$@"
   }
 
+  Context "target outside the local topology"
+    Parameters
+      demo-minio-2 '[2]'
+      demo-minio-8 '[4,8]'
+    End
+    It "rejects $1 before GET even when $2 is committed"
+      KB_JOIN_MEMBER_POD_NAME=$1
+      history=$2
+      echo "$history" > "$history_file"
+      When run action_shell "$script"
+      The status should eq 1
+      The stderr should eq "Pod $1 is outside topology $2"
+      The contents of file "$calls" should be blank
+    End
+  End
+
+  Context "invalid member name"
+    Parameters:value other-minio-1 demo-minio- demo-minio-x demo-minio-01 ''
+    It "rejects '$1' before GET"
+      KB_JOIN_MEMBER_POD_NAME=$1
+      When run action_shell "$script"
+      The status should eq 1
+      The stderr should be present
+      The contents of file "$calls" should be blank
+    End
+  End
+
   Context "committed topology"
     Parameters:value '[4,8]' '[4,8,12]'
     It "returns without mc or a patch for $1"
+      KB_JOIN_MEMBER_POD_NAME=demo-minio-7
       history=$1
       When run action_shell "$script"
       The status should be success
