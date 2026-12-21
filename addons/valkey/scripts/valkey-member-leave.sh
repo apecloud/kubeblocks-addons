@@ -8,8 +8,8 @@
 #
 # When Sentinel is present:
 #   - If the leaving pod is a secondary: no Sentinel action is needed.
-#     Sentinel auto-detects the pod going down and excludes it from quorum
-#     and election decisions via down-after-milliseconds + replica-timeout.
+#     A down replica is excluded from elections but can still occupy a
+#     replica reconfiguration slot during failover (VALK-22).
 #   - For a primary or an unknown role, check Sentinel's view and verify
 #     the new primary by run ID before allowing the member to leave.
 #
@@ -174,21 +174,11 @@ sentinel_master_state() {
 #      window may fail quorum and fall through to the heuristic bootstrap
 #      path, which can create a second standalone master.
 #
-# The benefit RESET was buying — synchronous removal of the demoted master
-# from sentinel's slaves list — is unnecessary. Sentinel naturally marks the
-# deleted pod as s_down after down-after-milliseconds and excludes it from
-# all quorum and election decisions. The s_down ghost entry stays visible in
-# `SENTINEL slaves <master>` output (cosmetic only) until the next sentinel
-# restart, which is the standard behaviour of any production Redis sentinel
-# deployment.
-#
-# Trade-off summary:
-#   - Skip RESET (this version): cosmetic ghost slave entry until sentinel
-#     restart, no functional impact on failover, client routing, scale-out,
-#     scale-in, or self-heal.
-#   - Call RESET (previous behaviour): roughly 17 percent chance of stuck
-#     slave bound to deleted master via stale sentinel answer (real
-#     functional break observed in 12h smoke run R6).
+# Sentinel persists known replicas in its configuration, so stale entries
+# survive restarts. If an old address now points to a live replica,
+# valkey-sentinel-prune.sh checks its identity and cleans up aliases on
+# data pod startup (VALK-23). It leaves dead entries alone. memberLeave
+# never issues RESET, including after a successful failover.
 member_leave_main() {
   local leaving_fqdn="${KB_LEAVE_MEMBER_POD_FQDN}"
   if [ -z "$leaving_fqdn" ]; then

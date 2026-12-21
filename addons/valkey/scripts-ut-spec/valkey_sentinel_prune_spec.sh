@@ -1,0 +1,559 @@
+# shellcheck shell=bash
+# ShellSpec calls hooks and mocks by name and reads the script's variables.
+# shellcheck disable=SC2034,SC2329
+
+if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
+  echo "valkey_sentinel_prune_spec.sh requires Bash 4 or higher."
+  exit 0
+fi
+
+# shellcheck source=/dev/null
+source ./utils.sh
+common_library_file="$SHELLSPEC_TMPBASE/prune-common.sh"
+generate_common_library "$common_library_file"
+
+Describe "Valkey Sentinel pruning on data pod startup"
+  Include "$common_library_file"
+  Include ../scripts/valkey-sentinel-prune.sh
+
+  setup_cluster() {
+    ut_mode=true
+    HOSTNAME=valkey-3
+    VALKEY_COMPONENT_NAME=vk
+    SENTINEL_COMPONENT_NAME=sentinel
+    SENTINEL_POD_FQDN_LIST=s0,s1,s2
+    SERVICE_PORT=6379
+    SENTINEL_SERVICE_PORT=26379
+    VALKEY_DEFAULT_PASSWORD=data-secret
+    SENTINEL_PASSWORD=sentinel-secret
+    scenario="alias"
+    work="$SHELLSPEC_TMPBASE/prune"
+    mkdir -p "$work"
+    calls="$work/calls"
+    : > "$calls"
+    elapsed=0
+  }
+  Before "setup_cluster"
+
+  cleanup_cluster() {
+    rm -rf "$work"
+  }
+  After "cleanup_cluster"
+
+  Describe "CLI arguments"
+    timeout() { printf '%s\n' "$*"; }
+
+    It "bounds data queries and passes TLS and authentication to valkey-cli"
+      VALKEY_CLI_TLS_ARGS="--tls --cacert /tls/ca.crt"
+      When call prune_cli data 127.0.0.1 6380 INFO replication
+      The output should eq "3 valkey-cli --no-auth-warning --raw -h 127.0.0.1 -p 6380 -a data-secret --tls --cacert /tls/ca.crt INFO replication"
+    End
+
+    It "uses the separate Sentinel credentials and TLS"
+      VALKEY_CLI_TLS_ARGS="--tls"
+      When call prune_cli sentinel s0 26380 SENTINEL MYID
+      The output should eq "3 valkey-cli --no-auth-warning --raw -h s0 -p 26380 -a sentinel-secret --tls SENTINEL MYID"
+    End
+
+    It "omits authentication when no password is configured"
+      unset VALKEY_DEFAULT_PASSWORD VALKEY_CLI_TLS_ARGS
+      When call prune_cli data valkey-3 6379 INFO server
+      The output should eq "3 valkey-cli --no-auth-warning --raw -h valkey-3 -p 6379 INFO server"
+    End
+  End
+
+  Describe "prune_main()"
+    # Advance only the monotonic test clock. A delayed sample jumps on the
+    # second clock read, *after* the final MASTER reply was timestamped.
+    now() {
+      if [[ -s "$work/jump" ]]; then
+        read -r elapsed < "$work/jump"
+        : > "$work/jump"
+      fi
+      if [[ -s "$work/gap" ]]; then
+        echo "$((elapsed + 2))" > "$work/jump"
+        : > "$work/gap"
+      fi
+      clock=$((1000 + elapsed))
+      echo "$elapsed" > "$work/elapsed"
+    }
+
+    sleep_when_ut_mode_false() {
+      echo "$elapsed sleep $1" >> "$calls"
+      elapsed=$((elapsed + $1))
+      # Synchronize with the background reader without a real two-second wait.
+      if [[ $1 == 2 && ! -f $work/named ]]; then
+        local i
+        for ((i=0; i<100; i++)); do
+          [[ -f $work/named ]] && break
+          sleep 0.01
+        done
+      fi
+    }
+
+    # All command substitutions share the same on-disk call trace and state.
+    next_count() {
+      local file="$work/$1"
+      count=0
+      if [[ -s $file ]]; then read -r count < "$file"; fi
+      count=$((count + 1))
+      echo "$count" > "$file"
+    }
+
+    clients() {
+      local count own=10
+      next_count lists
+      echo "id=1 addr=local name=app db=0"
+      echo "id=100 addr=other name=valkey-sentinel-prune-other db=0"
+      case "$scenario" in
+        busy) echo "id=9 name=valkey-sentinel-prune-first" ;;
+        takeover) if ((count == 1)); then echo "id=9 name=valkey-sentinel-prune-first"; fi ;;
+        duplicate) echo "id=9 name=valkey-sentinel-prune-valkey-3" ;;
+        lost) if ((count > 1)); then return 0; fi ;;
+        smaller) if ((count > 1)); then echo "id=9 name=valkey-sentinel-prune-first"; fi ;;
+        second_connection) if ((count > 1)); then echo "id=11 name=valkey-sentinel-prune-valkey-3"; fi ;;
+        replaced) if ((count > 1)); then own=11; fi ;;
+        lost_after_first) if ((count > 2)); then return 0; fi ;;
+      esac
+      echo "id=$own addr=local name=valkey-sentinel-prune-valkey-3 db=0"
+    }
+
+    primary_info() {
+      local role=master id=aa state=online
+      case "$scenario" in
+        wrong_role) role=slave ;;
+        wrong_id) id=bb ;;
+        offline) state=wait_bgsave ;;
+      esac
+      printf '# Server\r\nrun_id:%s\r\n# Replication\r\nrole:%s\r\nconnected_slaves:2\r\n' "$id" "$role"
+      printf 'slave0:ip=%s,port=%s,state=%s,offset=1,lag=0\r\n' "$ip3" "$port3" "$state"
+      printf 'slave1:ip=%s,port=6379,state=online,offset=2,lag=0\r\n' "$ip4"
+    }
+
+    master_reply() {
+      local flags=master role=master host=primary port=6380 epoch=7 runid=aa ping=1999 down=5000 count
+      if [[ $node == s2 ]]; then
+        case "$scenario" in
+          unreachable) return 1 ;;
+          bad_reply) echo "NOAUTH $SENTINEL_PASSWORD"; return ;;
+          o_down|s_down|failover_in_progress|force_failover|master_reboot) flags="master,$scenario" ;;
+          reported_slave) role=slave ;;
+          address) host=elsewhere ;;
+          port) port=6381 ;;
+          epoch) epoch=8 ;;
+          master_id) runid=cc ;;
+          hidden) n=4 ;;
+          guard_epoch) if ((lists > 1)); then epoch=8; fi ;;
+          post_epoch) if [[ -f $work/flushed ]]; then epoch=8; fi ;;
+          post_address) if [[ -f $work/flushed ]]; then host=elsewhere; fi ;;
+        esac
+      fi
+      if [[ $node == s0 && $lists == 2 && ! -f $work/reset-s0 ]]; then
+        next_count guarded
+        if ((count > 1)); then
+          case "$scenario" in
+            ping) ping=2000 ;;
+            down) down=4999 ;;
+            final_flags) flags=master,s_down ;;
+            late|boundary) echo 260 > "$work/jump" ;;
+            delay) echo yes > "$work/gap" ;;
+            delay_once) if ((count == 2)); then echo yes > "$work/gap"; fi ;;
+          esac
+        fi
+      fi
+      if [[ $scenario == changed_epoch && -f $work/reset-s0 ]]; then epoch=8; fi
+      printf '%s\r\n' name vk ip "$host" port "$port" runid "$runid" flags "$flags" \
+        role-reported "$role" config-epoch "$epoch" num-slaves "$n" \
+        last-ok-ping-reply "$ping" down-after-milliseconds "$down"
+    }
+
+    peers() {
+      local peer id flags
+      for peer in s0 s1 s2; do
+        [[ $node == "$peer" ]] && continue
+        flags=sentinel
+        id="f${peer#s}"
+        if [[ $node == s2 && $peer == s1 ]]; then
+          case "$scenario" in
+            missing_peer) continue ;;
+            alien_peer) id=ff ;;
+            duplicate_peer) id=f0 ;;
+            self_peer) id=f2 ;;
+            peer_down) flags=sentinel,s_down ;;
+            peer_disconnected) flags=disconnected,sentinel ;;
+          esac
+        fi
+        if [[ $scenario == lost_peer && -f $work/reset-$node ]]; then continue; fi
+        printf '%s\r\n' name "advertised-$peer" runid "$id" flags "$flags"
+      done
+    }
+
+    replica() {
+      printf '%s\r\n' name "$1" runid "$2" flags "${3:-slave}" role-reported "${4:-slave}" \
+        master-link-status "${5:-ok}" info-refresh "${6:-100}"
+    }
+
+    replicas() {
+      local name3="$ip3:$port3" alias=valkey-1:6379 id=33 flags=slave role=slave link=ok age=100 id4=44
+      local count
+      [[ $ip3 == *:* ]] && name3="[$ip3]:$port3"
+      if [[ -f $work/reset-$node ]]; then
+        if [[ $scenario == timeout ]]; then return 0; fi
+        if [[ $scenario == boundary && $elapsed -lt 284 ]]; then return 0; fi
+        if [[ $scenario == still_wrong ]]; then id4=33; fi
+        replica "$name3" 33
+        replica "$ip4:6379" "$id4"
+        return
+      fi
+      case "$scenario" in
+        late) if ((elapsed == 260)); then echo 261 > "$work/jump"; fi ;;
+        nodeport) alias=10.0.0.1:30003 ;;
+        misbound) id4=33 ;;
+        unknown_member) id4=ff ;;
+        reconfig) replica "$name3" 33 slave,reconf_inprog; name3="" ;;
+        promoted) replica "$name3" 33 promoted,slave; name3="" ;;
+        stale) age=11000 ;;
+        changing_id) if ((round % 2 == 0)); then id=44; fi ;;
+        dead) flags=slave,s_down ;;
+        disconnected) flags=disconnected,slave ;;
+        independent) id=ff ;;
+        empty_id) id="" ;;
+        wrong_report) role=master ;;
+        link_down) link=err ;;
+        blocker_later) if ((round > 1)) && [[ $node == s2 ]]; then flags=slave,s_down; fi ;;
+        guard_dead) if ((lists > 1)) && [[ $node == s2 ]]; then flags=slave,s_down; fi ;;
+        final_stale|final_id)
+          if [[ $node == s0 && $lists == 2 ]]; then
+            next_count checked
+            if ((count > 1)); then
+              if [[ $scenario == final_stale ]]; then age=11000; else id=44; fi
+            fi
+          fi ;;
+      esac
+      if [[ -n $name3 ]]; then replica "$name3" 33; fi
+      if [[ $missing == false ]]; then replica "$ip4:6379" "$id4"; fi
+      if [[ $scenario == mixed && $node == s2 ]]; then replica old:6379 ff slave,s_down; fi
+      if [[ $alias_present == true ]]; then replica "$alias" "$id" "$flags" "$role" "$link" "$age"; fi
+    }
+
+    prune_cli() {
+      local mode=$1 node=$2 port=$3 count lists=0 round=0 ip3=valkey-3 port3=6379 ip4=valkey-4
+      local n=3 missing=false alias_present=true
+      shift 3
+      if [[ $mode == lease ]]; then
+        local command
+        IFS= read -r command || return 1
+        echo "$elapsed $node $port $command" >> "$calls"
+        echo "$BASHPID" > "$work/lease-pid"
+        : > "$work/named"
+        # Block until the task closes the lease.
+        IFS= read -r command
+        return
+      fi
+      echo "$elapsed $node $port $*" >> "$calls"
+      if [[ -s $work/lists ]]; then read -r lists < "$work/lists"; fi
+      if [[ $node == s0 && $* == "SENTINEL MASTER vk" && $lists -gt 0 ]]; then next_count rounds; fi
+      if [[ -s $work/rounds ]]; then read -r round < "$work/rounds"; fi
+      case "$scenario" in
+        nodeport) ip3=10.0.0.3; port3=30003 ;;
+        ipv6) ip3=2001:db8::3 ;;
+        changing_live) if ((round % 2 == 0)); then ip4=valkey-5; fi ;;
+        guard_live) if ((lists > 1)); then ip4=valkey-5; fi ;;
+        missing) missing=true ;;
+        discovery) if ((round < 3)); then missing=true; fi ;;
+        mixed) if [[ $node == s2 ]]; then n=4; fi ;;
+        clean|misbound) alias_present=false ;;
+        first_clean) if [[ $node == s0 ]]; then alias_present=false; fi ;;
+      esac
+      if [[ $missing == true ]]; then n=2; fi
+      if [[ -f $work/reset-$node || $alias_present == false ]]; then n=2; fi
+      if [[ $scenario == boundary && -f $work/flushed && $node == s2 ]]; then
+        echo "$((elapsed + 1))" > "$work/jump"
+      elif [[ ( $scenario == slow_flush || $scenario == boundary ) && -f $work/flushed ]]; then
+        echo "$((elapsed + 3))" > "$work/jump"
+      fi
+      case "$node $port $*" in
+        "127.0.0.1 6379 INFO replication")
+          case "$scenario" in
+            unready) printf 'role:slave\r\nmaster_link_status:down\r\n' ;;
+            local_primary) printf 'role:master\r\n' ;;
+            *) printf 'role:slave\r\nmaster_link_status:up\r\n' ;;
+          esac ;;
+        "primary 6380 INFO server replication") primary_info ;;
+        "primary 6380 CLIENT LIST TYPE normal") clients ;;
+        "valkey-3 6379 INFO server"|"10.0.0.3 30003 INFO server"|"2001:db8::3 6379 INFO server")
+          if [[ $scenario == missing_runid ]]; then echo "ERR $VALKEY_DEFAULT_PASSWORD"; return; fi
+          printf 'run_id:33\r\n' ;;
+        "valkey-4 6379 INFO server"|"valkey-5 6379 INFO server") printf 'run_id:44\r\n' ;;
+        s?" 26379 SENTINEL MASTER vk") master_reply ;;
+        s?" 26379 SENTINEL MYID")
+          if [[ $scenario == duplicate_myid && $node == s1 ]]; then echo f0; else echo "f${node#s}"; fi ;;
+        s?" 26379 SENTINEL SENTINELS vk") peers ;;
+        s?" 26379 SENTINEL REPLICAS vk") replicas ;;
+        s?" 26379 SENTINEL RESET vk")
+          case "$scenario" in
+            reset_err) echo "ERR $SENTINEL_PASSWORD"; return ;;
+            reset_zero) echo 0; return ;;
+          esac
+          : > "$work/reset-$node"
+          echo 1 ;;
+        s?" 26379 SENTINEL FLUSHCONFIG")
+          if [[ $scenario == flush_err ]]; then echo "ERR $SENTINEL_PASSWORD"; return; fi
+          : > "$work/flushed"
+          if [[ $scenario == slow_flush || $scenario == boundary ]]; then echo "$((elapsed + 3))" > "$work/jump"; fi
+          echo OK ;;
+        *) echo "unexpected $*" >> "$calls"; return 1 ;;
+      esac
+    }
+
+    writes() {
+      # Reject any other command, including additional arguments or a glob.
+      awk '
+        $4 == "INFO" && ($5 == "server" || $5 == "replication") && NF == 5 {next}
+        $4 " " $5 " " $6 == "INFO server replication" && NF == 6 {next}
+        $4 " " $5 " " $6 " " $7 == "CLIENT LIST TYPE normal" && NF == 7 {next}
+        $4 == "SENTINEL" && $5 == "MYID" && NF == 5 {next}
+        $4 == "SENTINEL" && $5 ~ /^(MASTER|SENTINELS|REPLICAS)$/ && $6 == "vk" && NF == 6 {next}
+        $4 == "SENTINEL" && $5 == "RESET" && $6 == "vk" && NF == 6 {print $2, $5; next}
+        $4 == "SENTINEL" && $5 == "FLUSHCONFIG" && NF == 5 {print $2, $5; next}
+        $2 " " $3 " " $4 " " $5 " " $6 == "primary 6380 CLIENT SETNAME valkey-sentinel-prune-valkey-3" && NF == 6 {print "lease"; next}
+        $2 == "sleep" {next}
+        {print "unexpected", $0}
+      ' "$calls"
+    }
+
+    verify_timing() {
+      awk '
+        $1 >= 300 {print "past task deadline"}
+        $5 == "RESET" {start=$1; node=$2; checked=0; if (start>260) print "late reset"}
+        $2 == node && $5 == "REPLICAS" {checked=1; if ($1-start>25) print "late convergence"}
+        $5 == "FLUSHCONFIG" {if ($2!=node || !checked) print "unchecked"; node=""}
+        start && $1-start > 35 {print "past reset budget"}
+      ' "$calls"
+    }
+
+    lease_state() {
+      if kill -0 "$(<"$work/lease-pid")" 2>/dev/null; then echo open; else echo closed; fi
+    }
+
+    Context "stable views"
+      Parameters:value alias nodeport misbound ipv6 local_primary discovery takeover delay_once
+      It "resets and persists one Sentinel at a time ($1)"
+        scenario=$1
+        checks=4
+        retries=0
+        waits=0
+        if [[ $scenario == takeover ]]; then checks=5; retries=1; fi
+        if [[ $scenario == discovery ]]; then waits=2; fi
+        When run prune_main
+        The status should be success
+        The stdout should include "valkey-sentinel-prune: reset s2 converged"
+        The stdout should not include "secret"
+        The value "$(writes)" should eq "$(printf '%s\n' lease 's0 RESET' 's0 FLUSHCONFIG' 's1 RESET' 's1 FLUSHCONFIG' 's2 RESET' 's2 FLUSHCONFIG')"
+        The value "$(verify_timing)" should eq ""
+        The value "$(grep -c 'CLIENT LIST' "$calls")" should eq "$checks"
+        The value "$(grep -c 'sleep 11' "$calls")" should eq 1
+        The value "$(grep -c 'sleep 5' "$calls" || true)" should eq "$waits"
+        The value "$(grep -c 'sleep 10' "$calls" || true)" should eq "$retries"
+        The value "$(lease_state)" should eq closed
+      End
+    End
+
+    It "starts at the first Sentinel with a candidate"
+      scenario=first_clean
+      When run prune_main
+      The status should be success
+      The stdout should include "reset s1 converged"
+      The value "$(writes)" should eq "$(printf '%s\n' lease 's1 RESET' 's1 FLUSHCONFIG' 's2 RESET' 's2 FLUSHCONFIG')"
+    End
+
+    Context "ineligible or unstable views"
+      Parameters
+        clean
+        mixed
+        dead
+        disconnected
+        independent
+        unknown_member
+        empty_id
+        wrong_report
+        link_down
+        blocker_later
+        stale
+        changing_id
+        unready
+        busy
+        duplicate
+        unreachable
+        bad_reply
+        o_down
+        s_down
+        failover_in_progress
+        force_failover
+        master_reboot
+        reported_slave
+        address
+        port
+        epoch
+        master_id
+        missing_peer
+        alien_peer
+        duplicate_peer
+        self_peer
+        duplicate_myid
+        peer_down
+        peer_disconnected
+        hidden
+        missing
+        changing_live
+        reconfig
+        promoted
+        wrong_role
+        wrong_id
+        offline
+        missing_runid
+      End
+      It "skips the entire task ($1)"
+        scenario=$1
+        When run prune_main
+        The status should be success
+        The stdout should include "valkey-sentinel-prune: skip:"
+        The stdout should not include "secret"
+        The contents of file "$calls" should not include "RESET"
+        The contents of file "$calls" should not include "FLUSHCONFIG"
+        The contents of file "$calls" should not include "unexpected"
+        The value "$(awk '$1 > 200' "$work/elapsed")" should eq ""
+      End
+    End
+
+    Context "rechecks before RESET"
+      Parameters:value lost smaller second_connection replaced guard_dead guard_live guard_epoch final_id final_stale ping down final_flags late
+      It "stops before issuing any RESET ($1)"
+        scenario=$1
+        When run prune_main
+        The status should be success
+        The stdout should include "valkey-sentinel-prune: stop:"
+        The stdout should not include "secret"
+        The value "$(writes)" should eq lease
+        The value "$(grep -c 'CLIENT LIST' "$calls")" should eq 2
+      End
+    End
+
+    It "abandons the target after three consecutive late samples"
+      scenario=delay
+      When run prune_main
+      The status should be success
+      The stdout should include "stop:"
+      The value "$(writes)" should eq lease
+      The contents of file "$work/guarded" should eq 4
+    End
+
+    Context "failed RESET or convergence"
+      Parameters:value reset_err reset_zero timeout still_wrong changed_epoch lost_peer
+      It "does not flush or reset another Sentinel ($1)"
+        scenario=$1
+        When run prune_main
+        The status should be success
+        The stdout should include "stop:"
+        The stdout should not include "secret"
+        The value "$(writes)" should eq "$(printf 'lease\ns0 RESET')"
+        The value "$(verify_timing)" should eq ""
+        The value "$(lease_state)" should eq closed
+      End
+    End
+
+    Context "stop after one target"
+      Parameters:value flush_err post_epoch post_address lost_after_first slow_flush
+      It "does not touch the next Sentinel ($1)"
+        scenario=$1
+        When run prune_main
+        The status should be success
+        The stdout should include "stop:"
+        The stdout should not include "secret"
+        The value "$(writes)" should eq "$(printf 'lease\ns0 RESET\ns0 FLUSHCONFIG')"
+        The value "$(verify_timing)" should eq ""
+      End
+    End
+
+    It "allows a RESET at 260s, 24s convergence and 10s of flush and verification"
+      scenario=boundary
+      When run prune_main
+      The status should be success
+      The stdout should include "reset s0 converged"
+      The stdout should include "stop:"
+      The value "$(writes)" should eq "$(printf 'lease\ns0 RESET\ns0 FLUSHCONFIG')"
+      The contents of file "$calls" should include "260 s0 26379 SENTINEL RESET vk"
+      The contents of file "$work/elapsed" should eq 294
+      The value "$(verify_timing)" should eq ""
+    End
+
+    It "ignores all arguments without connecting"
+      When run prune_main --apply
+      The status should be success
+      The contents of file "$calls" should eq ""
+      The stdout should include "skip:"
+    End
+
+    It "ignores arguments before sourcing the mounted library"
+      When run "$SHELLSPEC_SHELL" ../scripts/valkey-sentinel-prune.sh extra
+      The status should be success
+      The stdout should include "skip:"
+      The stderr should eq ""
+    End
+
+    It "does nothing in standalone mode"
+      SENTINEL_COMPONENT_NAME=""
+      When run prune_main
+      The status should be success
+      The contents of file "$calls" should eq ""
+      The stdout should include "skip:"
+    End
+
+    It "refuses a wildcard monitor name"
+      VALKEY_COMPONENT_NAME="*"
+      When run prune_main
+      The status should be success
+      The contents of file "$calls" should eq ""
+      The stdout should include "skip:"
+    End
+  End
+End
+
+Describe "valkey-start.sh pruning contract"
+  Include ../scripts/valkey-start.sh
+  timeout() { echo "$*" >> "$calls"; }
+  launch() {
+    calls="$SHELLSPEC_TMPBASE/prune-start"
+    : > "$calls"
+    SENTINEL_COMPONENT_NAME=$1 SENTINEL_POD_FQDN_LIST=$2 start_sentinel_prune_once || return 1
+    wait
+    cat "$calls"
+  }
+
+  It "launches a single bounded background task"
+    When call launch sentinel s0,s1,s2
+    The status should be success
+    The output should eq "300 /scripts/valkey-sentinel-prune.sh"
+    The value "$(grep -cFx '    timeout 300 /scripts/valkey-sentinel-prune.sh &' ../scripts/valkey-start.sh)" should eq 1
+    The value "$(grep -cx start_sentinel_prune_once ../scripts/valkey-start.sh)" should eq 1
+  End
+
+  Context "missing Sentinel configuration"
+    Parameters
+      'missing' s0
+      sentinel 'missing'
+      'missing' 'missing'
+    End
+    It "returns success without a background task ($1, $2)"
+      When call launch "${1%missing}" "${2%missing}"
+      The status should be success
+      The output should eq ""
+    End
+  End
+
+  It "does not configure the reboot threshold in product scripts"
+    When call grep -riF 'master-reboot-''down-after-period' ../scripts ../dataprotection
+    The status should eq 1
+    The output should eq ""
+  End
+End
