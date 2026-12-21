@@ -18,7 +18,7 @@ spec:
           valueFrom:
             versionMapping:
               {{- range .Values.versions }}
-              {{- if .observerRepository }}
+              {{- if .officialImage }}
               - serviceVersions: [{{ .serviceVersion | quote }}]
                 mappedValue: {{ include "oceanbase-ce.versionObserverImage" (dict "root" $ "ver" .) }}
               {{- end }}
