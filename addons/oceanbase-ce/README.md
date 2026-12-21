@@ -37,8 +37,10 @@ In-place changes to `serviceVersion`, including downgrades, are unsupported.
 
 When upgrading the addon manually, use `helm upgrade --reset-then-reuse-values`. Using `--reuse-values` alone can leave `versions` empty.
 
-`OB_IMAGE` is reserved and controls the restore Job image. Do not set it in the Cluster component environment.
-Grant permission to create Restore resources or edit Cluster environment variables only to principals trusted with database and backup credentials, or use an admission policy to restrict image sources.
+`OB_IMAGE` is reserved and controls the image of both backup and restore Jobs. Do not set it in the Cluster component environment.
+`env` in a BackupPolicy backup method takes precedence for backup Jobs, and each Backup records it for later restores. `Restore.spec.env` and the target Pod environment can override it for restore Jobs.
+Grant write access to BackupPolicy and Restore resources and Cluster environment variables only to principals trusted with database and backup credentials, or use an admission policy to restrict Job image sources.
+Before upgrading the addon, check BackupPolicy objects annotated with `dataprotection.kubeblocks.io/disable-sync-from-template: "true"`. They keep their existing backup methods, including any custom `env`, and do not receive the new `OB_IMAGE` mapping.
 
 ## Prerequisites
 

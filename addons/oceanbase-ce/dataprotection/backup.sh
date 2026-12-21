@@ -8,8 +8,6 @@ deferArchiveLogTenantsFiles="defer_archive_tenants.dp"
 archiveCheckpointFailedFile="archive_checkpoint_failed.dp"
 endTimeInfoFile="kb_end_time.info"
 
-detect_mysql_bin
-mysql_cmd="${OB_MYSQL_BIN} -u ${DP_DB_USER} -h ${DP_DB_HOST} -P${DP_DB_PORT} -p${DP_DB_PASSWORD} -N -e"
 OlD_IFS=$IFS
 time_zone_file="timezone.dp"
 archiveCheckpointTimeout="${ARCHIVE_CHECKPOINT_TIMEOUT_SECONDS:-600}"
@@ -181,6 +179,10 @@ function handle_exit() {
 }
 
 trap handle_exit EXIT
+
+# Register the EXIT trap first so client detection failures also write the .exit marker.
+detect_mysql_bin
+mysql_cmd="${OB_MYSQL_BIN} -u ${DP_DB_USER} -h ${DP_DB_HOST} -P${DP_DB_PORT} -p${DP_DB_PASSWORD} -N -e"
 
 # step 1===> prepare for data and archive backup
 # analysisToolConfig first

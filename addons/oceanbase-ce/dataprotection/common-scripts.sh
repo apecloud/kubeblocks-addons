@@ -147,18 +147,28 @@ function buildJsonString() {
     echo "${jsonString}\"${key}\":\"${value}\""
 }
 
+# datasafed.conf carries the BackupRepo region; DP_STORAGE_REGION is only a fallback.
+function getStorageRegion() {
+    echo "${region:-${DP_STORAGE_REGION:-}}"
+}
+
 # get the storage host by storage provider and endpoint
 function getStorageHost() {
     if [[ ! -z ${endpoint} ]]; then
        echo $(replaceK8sSVC "${endpoint#*//}")
        return
     fi
+    local storageRegion
+    storageRegion=$(getStorageRegion)
+    if [[ -z ${storageRegion} ]]; then
+       return
+    fi
     if [[ ${provider} == "Alibaba" ]];then
-       echo "oss-${DP_STORAGE_REGION}.aliyuncs.com"
+       echo "oss-${storageRegion}.aliyuncs.com"
     elif [[ ${provider} == "TencentCOS" ]];then
-       echo "cos.${DP_STORAGE_REGION}.myqcloud.com"
+       echo "cos.${storageRegion}.myqcloud.com"
     elif [[ ${provider} == "AWS" ]]; then
-       echo "s3.${DP_STORAGE_REGION}.amazonaws.com"
+       echo "s3.${storageRegion}.amazonaws.com"
     fi
 }
 
@@ -226,7 +236,7 @@ function getDestURL() {
   fi
   destUrl="${destPrefix}://${bucket}${destPath}/${tenantName}/${tenantId}?host=${host}&access_id=${access_key_id}&access_key=${secret_access_key}"
   if [[ ${destPrefix} == "s3" && ${provider} == "AWS" ]]; then
-     storageRegion=${region:-${DP_STORAGE_REGION:-}}
+     storageRegion=$(getStorageRegion)
      if [[ -z ${storageRegion} ]]; then
         echo "ERROR: s3_region is required for AWS S3 storage"
         exit 1
