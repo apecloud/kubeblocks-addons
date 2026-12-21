@@ -70,6 +70,43 @@ function waitArchiveCheckpoint() {
   done
 }
 
+function isBackupDestTimeout() {
+  local message=$1 timeout=false
+  local timeoutPattern='(^|[^[:alnum:]_])Timeout([^[:alnum:]_]|$)'
+  local codePattern='(^|[^[:alnum:]_])ERROR[[:space:]]+([0-9][[:alnum:]_]*)'
+  [[ $message =~ $timeoutPattern ]] && timeout=true
+  # Any other client error code takes precedence over timeout text.
+  while [[ $message =~ $codePattern ]]; do
+    [[ ${BASH_REMATCH[2]} == 4012 ]] || return 1
+    timeout=true
+    message=${message#*"${BASH_REMATCH[0]}"}
+  done
+  [[ $timeout == true ]]
+}
+
+function setTenantBackupDest() {
+  local tenant=$1 setting=$2 destination=$3
+  local attempt error
+  # Allow remote storage validation to outlive the default 10s session timeout.
+  local sql="SET SESSION ob_query_timeout=1000000000; ALTER SYSTEM SET ${setting}=\"${destination}\" TENANT=${tenant};"
+  for attempt in 1 2 3; do
+    # Capture only stderr for classification. Both streams may contain credentials.
+    if error=$(${mysql_cmd} "$sql" 2>&1 >/dev/null); then
+      return 0
+    fi
+    if ! isBackupDestTimeout "$error"; then
+      echo "ERROR: failed to set ${setting} for tenant ${tenant} (attempt ${attempt}/3)"
+      return 1
+    fi
+    if [[ $attempt == 3 ]]; then
+      echo "ERROR: timed out setting ${setting} for tenant ${tenant} (attempt ${attempt}/3)"
+      return 1
+    fi
+    echo "WARN: timed out setting ${setting} for tenant ${tenant} (attempt ${attempt}/3), retrying in 5s"
+    sleep 5
+  done
+}
+
 function prepareTenantLogArchive() {
   tenant_id=${1:?missing tenant id}
   tenant_name=${2:?missing tenant name}
@@ -80,18 +117,11 @@ function prepareTenantLogArchive() {
   save_defer_archivelog_tenants "${tenant_id}"
   destUrl=$(getDestURL archive ${tenant_name} ${tenant_id})
   echo "INFO: prepare log archive dest for tenant ${tenant_name}"
-  # Allow remote storage validation to outlive the default 10s session timeout.
-  result=`${mysql_cmd} "SET SESSION ob_query_timeout=1000000000; ALTER SYSTEM SET LOG_ARCHIVE_DEST=\"LOCATION=${destUrl}\" TENANT=${tenant_name};"`
-  if [[ $? -ne 0 ]];then
-     echo "ERROR: alert log_archive_dest for tenant ${tenant_name} failed: ${result}"
-     exit 1
-  fi
+  setTenantBackupDest "${tenant_name}" LOG_ARCHIVE_DEST "LOCATION=${destUrl}" || return 1
   # enable dest
-  echo "ALTER SYSTEM SET LOG_ARCHIVE_DEST_STATE='ENABLE' TENANT=${tenant_name};"
-  result=`${mysql_cmd} "ALTER SYSTEM SET LOG_ARCHIVE_DEST_STATE='ENABLE' TENANT=${tenant_name};"`
-  if [[ $? -ne 0 ]];then
-     echo "ERROR: enable log_archive_dest for tenant ${tenant_name} failed: ${result}"
-     exit 1
+  if ! ${mysql_cmd} "ALTER SYSTEM SET LOG_ARCHIVE_DEST_STATE='ENABLE' TENANT=${tenant_name};" >/dev/null 2>&1; then
+    echo "ERROR: enable log_archive_dest for tenant ${tenant_name} failed"
+    return 1
   fi
   # add recovery window to auto-clean backup.
   #deletePolicyCount=`${mysql_cmd} "SELECT count(*) FROM oceanbase.CDB_OB_BACKUP_DELETE_POLICY where TENANT_ID=${tenant_id};" |awk -F '\t' '{print}'`
@@ -105,11 +135,7 @@ function prepareTenantDataBackup() {
   tenant_name=${1:?missing tenant name}
   destUrl=$(getDestURL data ${tenant_name})
   echo "INFO: prepare data backup dest for tenant ${tenant_name}"
-  result=`${mysql_cmd} "ALTER SYSTEM SET DATA_BACKUP_DEST=\"${destUrl}\" TENANT=${tenant_name};"`
-  if [[ $? -ne 0 ]];then
-     echo "ERROR: alert data_backup_dest for tenant ${tenant_name} failed: ${result}"
-     exit 1
-  fi
+  setTenantBackupDest "${tenant_name}" DATA_BACKUP_DEST "${destUrl}"
 }
 
 function saveUnitCreateStatement(){
