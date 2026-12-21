@@ -32,8 +32,10 @@ donor $drop"
   ch_query() {
     case "$1 $2" in
       "donor SELECT database,name, uuid FROM system.tables "*) echo "$donor_table"; return ;;
+      "donor SHOW CREATE TABLE \`db1\`.\`mv\` FORMAT TabSeparatedRaw SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1")
+        echo "$mv_ddl"; return ;;
+      "donor SHOW CREATE TABLE "*" SETTINGS "*) return 1 ;;
       "donor SHOW CREATE TABLE "*) echo "$ddl"; return ;;
-      "donor SELECT uuid FROM system.tables "*) echo inner-id; return ;;
     esac
     # Keep the target checks and cleanup sequence across query subshells.
     printf '%s %s\n' "$1" "$2" >> "$calls"
@@ -67,7 +69,7 @@ target $check_table"
     donor_table=$'db1\tmv\tmv-id'
     ddl='CREATE MATERIALIZED VIEW db1.mv AS SELECT * FROM db1.events'
     check_table="SELECT count() FROM system.tables WHERE database='db1' AND name='mv'"
-    create_mv="CREATE MATERIALIZED VIEW db1.mv UUID 'mv-id' TO INNER UUID 'inner-id' AS SELECT * FROM db1.events;"
+    mv_ddl="CREATE MATERIALIZED VIEW db1.mv UUID 'mv-id' TO INNER UUID 'inner-id' AS SELECT * FROM db1.events"
     replica_rows=$'.inner_id.mv-id\t/tables/mv'
     locate="SELECT table, zookeeper_path FROM system.replicas WHERE database='db1' AND table IN ('mv','.inner_id.mv-id')"
     check="SELECT count() FROM system.zookeeper WHERE path='/tables/mv/replicas/ch-1' AND name='is_active'"
@@ -76,12 +78,12 @@ target $check_table"
     The status should be success
     The output should include 'CREATE MATERIALIZED VIEW'
     The contents of file "$calls" should equal "target $check_table
-target $create_mv
+target $mv_ddl;
 target $check_table
 donor $locate
 donor $check
 donor $drop
-target $create_mv
+target $mv_ddl;
 target $check_table"
   End
 

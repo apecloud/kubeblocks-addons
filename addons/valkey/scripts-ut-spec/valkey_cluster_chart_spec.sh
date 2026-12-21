@@ -4,7 +4,7 @@
 Describe "Valkey Cluster chart contract"
   chart=../../../addons-cluster/valkey
   build_dependencies() {
-    helm dependency build .. >/dev/null && helm dependency build "$chart" >/dev/null
+    helm dependency build --skip-refresh .. >/dev/null && helm dependency build --skip-refresh "$chart" >/dev/null
   }
   BeforeAll 'build_dependencies'
   render_cluster() {
@@ -65,6 +65,32 @@ Describe "Valkey Cluster chart contract"
     The stdout should include "replicas: 2"
   End
 
+  It "mirrors all major 9 releases and the configured component service version"
+    check_versions() {
+      local manifest expected actual version
+      manifest=$(render_addon cmpd-valkey-cluster) || return 1
+      expected=$(jq -r '.valkeyVersions[] | select(.major=="9") | .mirrorVersions[].version' ../values.yaml) || return 1
+      actual=$(awk '/^  releases:/ {releases=1} releases && /^    - name:/ {print $3}' <<< "$manifest")
+      [ -n "$expected" ] && [ "$actual" = "$expected" ] || return 1
+      for version in 9.0.0 9.0.4 9.1.0; do
+        grep -Fxq "$version" <<< "$actual" || return 1
+      done
+      version=$(jq -r '.valkeyVersions[] | select(.major=="9") | .serviceVersion' ../values.yaml) || return 1
+      [ "$(awk '/^  serviceVersion:/ {print $2}' <<< "$manifest")" = "$version" ] || return 1
+      for version in $expected 9.8 9.99.42; do
+        render_cluster --set-string "version=$version" | grep -Fq "serviceVersion: \"$version\"" || return 1
+      done
+    }
+    When call check_versions
+    The status should be success
+  End
+
+  It "has no legacy or cancellation commands in the Cluster scripts"
+    When call grep -Ein -- '(--cluster|cluster_cli)[[:space:]]+(check|fix|reshard|rebalance)|SETSLOT|(^|[[:space:]])MIGRATE[[:space:]]|CANCELSLOTMIGRATIONS' ../cluster-scripts/*.sh
+    The status should eq 1
+    The stdout should eq ""
+  End
+
   It "uses an independent versioned script bundle with every mounted command"
     When call render_addon cluster-scripts-template
     The status should be success
@@ -93,6 +119,7 @@ Describe "Valkey Cluster chart contract"
     When call render_addon cluster-scripts-template
     The status should be success
     The stdout should include "cluster-allow-replica-migration no"
+    The stdout should not include "cluster-databases"
     The stdout should not include "/data/nodes.conf"
     The stdout should not include "/data/running.log"
     The stdout should not include "dir /data"
@@ -115,25 +142,20 @@ Describe "Valkey Cluster chart contract"
     The stdout should include "shared: true"
     The stdout should include "/scripts/manage.sh --shard-remove"
     The stdout should include "fieldPath: metadata.name"
-  End
-
-  It "sets both migration actions to 30 seconds above the shared soft deadline"
-    action_timeouts() {
-      { render_addon shardingdefinition; render_addon cmpd-valkey-cluster; } | awk '
-        /^    [a-zA-Z]+:$/ {action=$1}
-        /^      timeoutSeconds:/ && (action=="shardRemove:" || action=="postProvision:") {print action, $2}'
-      grep -F 'VALKEY_CLUSTER_SOFT_DEADLINE:-20' ../cluster-scripts/roster.sh >/dev/null
-    }
-    When call action_timeouts
-    The status should be success
-    The stdout should eq "shardRemove: 30
-postProvision: 30"
+    The stdout should include 'name: VALKEY_CLUSTER_SOFT_DEADLINE
+            value: "120"'
+    The stdout should include "nonBlocking: true"
+    The stdout should include "timeoutSeconds: 600"
+    The stdout should include "maxRetries: 20"
+    The stdout should include "retryIntervalSeconds: 5"
+    The stdout should not include "retryInterval:"
   End
 
   It "limits the component to Valkey 9 and the supported lifecycle"
     When call render_addon cmpd-valkey-cluster
     The status should be success
     The stdout should include "name: valkey-cluster-9"
+    The stdout should not include "retryInterval:"
     The stdout should not include "name: valkey-cluster-8"
     The stdout should include "template: valkey-cluster-scripts-template-"
     The stdout should include "template: valkey-cluster-config-template"
@@ -160,6 +182,9 @@ postProvision: 30"
       /requireAllComponentObjects: true/ { required++ }
       /^    [a-zA-Z]+:$/ { action=$1 }
       /targetPodSelector: Any/ { print action, "Any" }
+      /^      timeoutSeconds:/ && action=="postProvision:" { print action, "timeout", $2 }
+      /maxRetries:/ { retries=$2 }
+      /retryIntervalSeconds:/ { print action, retries, $2 }
       /name: CURRENT_POD_NAME/ && action=="postProvision:" { identity++ }
       /periodSeconds: 2$/ && action=="roleProbe:" { period++ }
       /timeoutSeconds: 2$/ && action=="roleProbe:" { timeout++ }
@@ -188,8 +213,12 @@ valkey-cluster:"
     When call lifecycle_contract
     The status should be success
     The stdout should eq "memberJoin: Any
+memberJoin: 10 3
 memberLeave: Any
+memberLeave: 10 3
+postProvision: timeout 30
 postProvision: Any
+postProvision: 20 5
 2 2 2 1 1 1"
   End
 End

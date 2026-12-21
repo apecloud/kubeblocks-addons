@@ -24,7 +24,7 @@ Describe "Valkey Cluster shard removal after HARD RESET"
   # only its new local identity, even when the old IDs still circulate.
   host_resolves() { [ "$1" != "${missing:-}" ]; }
   nodes() {
-    local host=$1 row flags addr id slot
+    local host=$1 row flags id slot departing
     if [ -f "$sandbox/reset.$host" ]; then
       if [ "${fault:-}" = drift ] && [ -f "$sandbox/checked.$host" ]; then local_slots=9; fi
       touch "$sandbox/checked.$host"
@@ -40,6 +40,37 @@ Describe "Valkey Cluster shard removal after HARD RESET"
         after) if [ -f "$sandbox/forgot.$host.old-0" ]; then return 1; fi ;;
       esac
     fi
+    if [ -f "$sandbox/drain" ]; then
+      local a="0-4095" b="5462-9557" c="10923-15018" receiver=b
+      departing="4096-5461 9558-10922 15019-16383"
+      if [ -f "$sandbox/partial" ]; then
+        b="5462-10922"
+        departing="4096-5461 15019-16383"
+      fi
+      if [ -n "${promoted:-}" ]; then receiver=b2; fi
+      case "${fault:-}" in
+        gap) c="10923-15017" ;;
+        overlap) c="10922-15017" ;;
+        missing) b="" ;;
+      esac
+      for row in a-0.h b-0.h c-0.h; do
+        flags=master
+        [ "$host" != "$row" ] || flags=myself,master
+        case "$row" in
+          a-0.h) id=a; slot=$a ;;
+          b-0.h) id=$receiver; slot=$b ;;
+          c-0.h) id=c; slot=$c ;;
+        esac
+        echo "$id $row:6379@16379 $flags - 0 0 9 connected $slot"
+      done
+    else
+      departing=""
+      drained_nodes "$host"
+    fi
+    leaving_nodes "$host"
+  }
+  drained_nodes() {
+    local host=$1 row slot flags
     for row in a-0.h b-0.h c-0.h; do
       flags=master
       [ "$host" != "$row" ] || flags=myself,master
@@ -48,18 +79,27 @@ Describe "Valkey Cluster shard removal after HARD RESET"
         b-0.h) slot=5500-10999 ;;
         c-0.h) slot=11000-16383 ;;
       esac
+      if [ -f "$sandbox/partial" ]; then
+        case "$row" in
+          a-0.h) slot="0-4095 4097-5461" ;;
+          b-0.h) slot="4096 5462-10922" ;;
+          c-0.h) slot=10923-16383 ;;
+        esac
+      fi
       if [ "${fault:-}" = overlap ] && [ "$host" = c-0.h ] && [ "$row" = "$host" ]; then
         # The arithmetic count is 16384 but one slot is missing and one is duplicated.
         slot=10999-16382
       fi
-      if [ "${fault:-}" = disagree ] && [ "$host" = b-0.h ]; then
-        case "$row" in b-0.h) slot=5500-12001 ;; c-0.h) slot=12002-16383 ;; esac
-      fi
-      if [[ "${fault:-}" == open || "${fault:-}" == disagree ]] && [ "$host" = c-0.h ] && [ "$row" = "$host" ]; then
+      if [ "${fault:-}" = open ] && [ "$host" = c-0.h ] && [ "$row" = "$host" ]; then
         slot="$slot [12001->-a]"
       fi
-      echo "${row%%-*} $row:6379@16379 $flags - 0 0 9 connected $slot"
+      local id=${row%%-*}
+      if [ "$id" = b ] && [ -n "${promoted:-}" ]; then id=b2; fi
+      echo "$id $row:6379@16379 $flags - 0 0 9 connected $slot"
     done
+  }
+  leaving_nodes() {
+    local host=$1 row flags addr id slot
     for row in d-0.h d-1.h; do
       id=old-${row:2:1}
       if [ -f "$sandbox/forgot.$host.$id" ] && [ "${fault:-}" != residue ]; then continue; fi
@@ -68,13 +108,9 @@ Describe "Valkey Cluster shard removal after HARD RESET"
       [ "$row" != "$host" ] || flags="myself,$flags"
       if [ ! -f "$sandbox/reset.$row" ]; then
         if [ "$row" = d-1.h ]; then
-          slot=""
-          if [[ "${fault:-}" == stable && "$row" == "$host" && ! -f "$sandbox/cleared" ]]; then
-            slot="[12001->-c]"
-          fi
-          echo "$id $row:6379@16379 $flags old-0 0 0 9 connected $slot"
+          echo "$id $row:6379@16379 $flags old-0 0 0 9 connected"
         else
-          echo "$id $row:6379@16379 $flags - 0 0 9 connected"
+          echo "$id $row:6379@16379 $flags - 0 0 9 connected $departing"
         fi
         continue
       fi
@@ -87,7 +123,7 @@ Describe "Valkey Cluster shard removal after HARD RESET"
       fi
       if [ "$host" = c-0.h ] && [ "$row" = d-0.h ]; then
         case "${fault:-}" in
-          conflict) addr=b-0.h:6379@16379 ;;
+          conflict) addr="b-0.h:6379@16379" ;;
           hidden) addr=:0@0; flags=master,noaddr,fail; slot=7 ;;
           foreign) echo "other :0@0 master,noaddr - 0 0 1 disconnected" ;;
           owned) slot=100 ;;
@@ -104,13 +140,16 @@ Describe "Valkey Cluster shard removal after HARD RESET"
     case "$*" in
       "CLUSTER INFO") printf 'cluster_state:ok\ncluster_slots_assigned:16384\ncluster_known_nodes:5\n' ;;
       "CLUSTER NODES") nodes "$host" ;;
-      "CLUSTER COUNTKEYSINSLOT "*) echo 0 ;;
-      "CLUSTER SETSLOT "*)
-        echo "setslot $host $*" >> "$writes"
-        fault=cleared
-        touch "$sandbox/cleared"
+      "CLUSTER MIGRATESLOTS "*)
+        echo "$host $*" >> "$writes"
+        if [ ! -f "$sandbox/partial" ]; then
+          touch "$sandbox/partial"
+        else
+          rm "$sandbox/drain"
+        fi
         echo OK ;;
       "CLUSTER RESET HARD")
+        if [ -f "$sandbox/drain" ]; then echo unsafe >> "$writes"; return 1; fi
         echo "reset $host" >> "$writes"
         touch "$sandbox/reset.$host"
         echo OK ;;
@@ -123,36 +162,40 @@ Describe "Valkey Cluster shard removal after HARD RESET"
       *) return 1 ;;
     esac
   }
-  cluster_cli() {
-    echo "$*" >> "$writes"
-    return 1
-  }
 
-  It "never calls fix or writes markers with an unhealthy zero-slot master"
-    touch "$sandbox/reset.d-0.h" "$sandbox/reset.d-1.h"
-    fault=open
-    When call shard_remove
-    The status should be failure
-    The stderr should include "phase=open-unknown retry_safe=no"
-    The stderr should include "old-0"
-    The contents of file "$writes" should eq ""
-  End
-
-  It "waits for agreeing owners before changing any markers"
-    fault=disagree
-    When call shard_remove
-    The status should be failure
-    The stderr should include "phase=open-view retry_safe=yes"
-    The contents of file "$writes" should eq ""
-  End
-
-  It "clears a replica-only marker through its zero-slot primary before purge"
-    fault=stable
-    When call shard_remove
+  It "replans after B alone succeeds and a new B primary takes over"
+    resume_drain() {
+      touch "$sandbox/drain"
+      VALKEY_CLUSTER_SOFT_DEADLINE=1
+      shard_remove && return 1
+      grep -Eq 'reset|forget|unsafe' "$writes" && return 1
+      promoted=1
+      shard_remove || return 1
+      head -4 "$writes"
+    }
+    When call resume_drain
     The status should be success
-    The contents of file "$writes" should include "setslot d-0.h CLUSTER SETSLOT 12001 STABLE
-reset d-0.h"
-    The contents of file "$writes" should not include "setslot d-1.h"
+    The stderr should include "phase=progress retry_safe=yes detail=remaining=2731"
+    The stdout should eq "d-0.h CLUSTER MIGRATESLOTS SLOTSRANGE 4096 5461 NODE a SLOTSRANGE 9558 10922 NODE b SLOTSRANGE 15019 16383 NODE c
+d-0.h CLUSTER MIGRATESLOTS SLOTSRANGE 4096 4096 NODE b2 SLOTSRANGE 4097 5461 NODE a SLOTSRANGE 15019 16383 NODE c
+reset d-0.h
+reset d-1.h"
+  End
+
+  Context "unsafe drain"
+    Parameters
+      gap
+      overlap
+      missing
+    End
+    It "rejects $1 before migrating or resetting"
+      touch "$sandbox/drain"
+      fault=$1
+      When call shard_remove
+      The status should be failure
+      The stderr should include "phase=migrate-plan retry_safe=yes"
+      The contents of file "$writes" should eq ""
+    End
   End
 
   Context "interrupted FORGET sweep"
@@ -194,6 +237,7 @@ reset d-0.h"
       partial
       drift
       overlap
+      open
       importing
       owned
       conflict
@@ -214,7 +258,7 @@ reset d-0.h"
 
   It "cannot skip a remaining peer whose DNS is missing"
     touch "$sandbox/reset.d-0.h" "$sandbox/reset.d-1.h"
-    missing=b-0.h
+    missing="b-0.h"
     When call shard_remove
     The status should be failure
     The stderr should include "retry_safe=yes"

@@ -25,7 +25,13 @@ The backup methods below apply to standalone and replication only. Phase 1 of th
 | Major Version | Supported service versions |
 | --- | --- |
 | 8.x | 8.0.0, 8.0.1, 8.0.9, 8.1.0, 8.1.3, 8.1.8 |
-| 9.x | 9.0.0, 9.0.4, 9.1.0 |
+| 9.x | 9.0.0, 9.0.4, 9.0.9, 9.1.0, 9.1.5, 9.2.2 |
+
+> **Pin `serviceVersion` explicitly.** If you omit it when creating a 9.x cluster, KubeBlocks selects the highest compatible release, currently 9.2.2. You cannot downgrade from 9.2.x to 9.0.x or 9.1.x.
+>
+> **Back up before upgrading to 9.2.x.** All 9.x releases share the same `valkey-9` compatibility rule, so the control plane does not block a downgrade `OpsRequest`. With the default `rdb-version-check strict` setting, 9.0.x and 9.1.x fail at startup when loading RDB v81 files written by 9.2.x. To roll back, restore a pre-upgrade backup. Restore 9.2.x backups only to Valkey 9.2 or later.
+>
+> For 9.1 deployments, use 9.1.5. Avoid upgrading to 9.1.0 because of a listpack compatibility bug ([issue #4818](https://github.com/valkey-io/valkey/issues/4818), [fix #4819](https://github.com/valkey-io/valkey/pull/4819)).
 
 ## Prerequisites
 
@@ -63,7 +69,13 @@ kubectl apply -f examples/valkey/cluster-standalone.yaml
 
 ### Create a sharded Valkey Cluster
 
-Use Valkey 9 and a cluster-aware client with access to the Pod DNS names.
+Use Valkey 9, a cluster-aware client with access to the Pod DNS names, and
+KubeBlocks with [#10725](https://github.com/apecloud/kubeblocks/pull/10725)
+for non-blocking shard removal. Pin `serviceVersion` explicitly. The example
+uses `9.0.9`. You cannot downgrade from 9.2.x. Phase 1 has no sharded
+backup or restore, so the backup-based rollback procedure above applies
+only to standalone and replication deployments.
+
 The example creates three shards with two Pods each. Each shard has one
 primary and one replica. A single shared Secret supplies the default
 account on all Pods, including new shards and replicas.
@@ -80,14 +92,43 @@ automatic failover or planned switchover.
 
 ```bash
 helm template valkey-sharding addons-cluster/valkey -n demo \
-  --set mode=cluster,cluster.shards=3,cluster.replicas=2
+  --set mode=cluster,version=9.0.9,cluster.shards=3,cluster.replicas=2
 ```
 
-- Wait for each topology change to complete before starting the next OpsRequest.
-  Scaling out automatically moves slots to the new primary before attaching
-  its replicas. Scaling in drains the departing shard before removal.
-  Large datasets can take several attempts. Provisioning and shard removal
-  retry up to 20 times at five-second intervals, resuming from engine state.
+#### Version selection and scaling
+
+All 9.x versions remain selectable. We recommend **9.0.9, 9.1.5 or 9.2.2**
+for their fixes to atomic slot migration (`CLUSTER MIGRATESLOTS`).
+Upgrade older releases before scaling. Known issues in 9.0.0, 9.0.4 and
+9.1.0 include loss of pending Stream consumer group entries
+([#4973](https://github.com/valkey-io/valkey/issues/4973)), a primary crash
+on retry after a snapshot fork failure
+([#5359](https://github.com/valkey-io/valkey/issues/5359)) and unintended
+key deletion during failover
+([#5534](https://github.com/valkey-io/valkey/issues/5534)).
+On 9.1.0, `MSETEX` updates can also be missed after the snapshot
+([#4951](https://github.com/valkey-io/valkey/issues/4951)). Slot ownership
+can change successfully even when data is missing.
+
+- Run one topology change at a time. Do not scale during an upgrade.
+  Scaling in drains the departing primary before removal. Provisioning and
+  shard removal retry up to 20 times at five-second intervals, using current
+  slot ownership. Allow memory for copy-on-write during snapshot creation.
+- During takeover a crash or partition can let the source resume writes
+  before the target's ownership announcement arrives. Those writes can be
+  lost. Check engine logs for `Write loss risk!`.
+- Takeover does not wait for replica acknowledgement or an AOF fsync.
+  Scale-out moves slots before attaching replicas. Until the first replica
+  finishes syncing, the new primary holds the only copy of the migrated
+  data. A crash can lose even pre-existing keys that have yet to reach
+  durable storage. Wait for replicas to sync before the next change.
+  A single-Pod shard always has only one copy.
+- Sustained writes can keep a job in `waiting-to-pause` and cause repeated
+  `progress` responses until the OpsRequest times out. Reduce writes to
+  the affected slots and retry.
+- Legacy importing or migrating slot markers (`[...]`) stop the action
+  with `manual-migration`. Inspect the cluster and run
+  `valkey-cli --cluster fix <host>:<port>` to clear them before retrying.
 - Leave slot placement to the lifecycle actions. Manual rebalancing can
   block the join queue if an existing primary owns fewer slots than its
   balanced share. Restore a balanced distribution before retrying.

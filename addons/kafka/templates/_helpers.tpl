@@ -60,13 +60,9 @@ Common annotations
 
 {{/*
 API version annotation.
-skip-immutable-check: KB webhook rejects CmpD upgrades that add or change lifecycleActions,
-runtime, and similar fields classified as immutable. This annotation bypasses that check so
-addon chart upgrades can land new fields (e.g. memberJoin/memberLeave for hscale blocking).
 */}}
 {{- define "kafka.apiVersion" -}}
 kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
-apps.kubeblocks.io/skip-immutable-check: "true"
 {{- end }}
 
 {{/*

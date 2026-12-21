@@ -19,7 +19,8 @@ spec:
       shared: true
   lifecycleActions:
     shardRemove:
-      timeoutSeconds: 30
+      nonBlocking: true
+      timeoutSeconds: 600
       exec:
         container: valkey-cluster
         command:
@@ -27,6 +28,8 @@ spec:
           - -c
           - /scripts/manage.sh --shard-remove
         env:
+          - name: VALKEY_CLUSTER_SOFT_DEADLINE
+            value: "120"
           - name: CURRENT_POD_NAME
             valueFrom:
               fieldRef:
@@ -34,4 +37,4 @@ spec:
                 fieldPath: metadata.name
       retryPolicy:
         maxRetries: 20
-        retryInterval: 5
+        retryIntervalSeconds: 5

@@ -1,0 +1,4 @@
+Disk Nodes
+
+rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test
+rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test

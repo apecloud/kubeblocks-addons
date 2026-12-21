@@ -186,7 +186,7 @@ spec:
           - /scripts/member.sh --join
       retryPolicy:
         maxRetries: 10
-        retryInterval: 3
+        retryIntervalSeconds: 3
     memberLeave:
       exec:
         container: valkey-cluster
@@ -197,7 +197,7 @@ spec:
           - /scripts/member.sh --leave
       retryPolicy:
         maxRetries: 10
-        retryInterval: 3
+        retryIntervalSeconds: 3
     # Any selects a single driver per shard, even before pods are Ready.
     postProvision:
       timeoutSeconds: 30
@@ -216,7 +216,7 @@ spec:
                 fieldPath: metadata.name
       retryPolicy:
         maxRetries: 20
-        retryInterval: 5
+        retryIntervalSeconds: 5
 
   runtime:
     containers:

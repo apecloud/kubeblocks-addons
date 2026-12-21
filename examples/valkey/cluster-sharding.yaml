@@ -19,7 +19,7 @@ spec:
       shards: 3
       template:
         name: shard
-        serviceVersion: "9.0.0"
+        serviceVersion: "9.0.9"
         replicas: 2
         resources:
           limits:
