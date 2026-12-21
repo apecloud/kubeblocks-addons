@@ -223,6 +223,10 @@ Describe "Kafka Server Setup Script Tests"
         The stderr should include "Error: combined KRaft voter set mismatch: configured [1,0] vs quorum-state currentVoters [0,1,2]"
         The stderr should include "spec.cancel: true"
         The stderr should include "spec.componentSpecs[].replicas"
+        The stderr should include "Restore the original voter set"
+        The stderr should include "offlineInstances"
+        The stderr should include "instances"
+        The stderr should include "status.lastConfiguration.components"
         The stderr should include "Do not delete quorum-state"
       End
 

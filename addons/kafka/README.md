@@ -379,13 +379,21 @@ the request becomes `Aborted` when the timeout expires. The Cluster spec keeps t
 
 Undo the change promptly, before restarting any combined Pods.
 
-- For a `Running` OpsRequest, set `spec.cancel: true` on the OpsRequest.
-- If the OpsRequest is `Aborted` or you edited the Cluster directly, restore the original
-  `spec.componentSpecs[].replicas` value for `kafka-combine` on the Cluster.
+- If the OpsRequest is `Running`, set `spec.cancel: true` on it. KubeBlocks restores `replicas`,
+  `offlineInstances` and `instances` together.
+- If the OpsRequest is `Aborted`, restore the original `spec.componentSpecs[].replicas` for
+  `kafka-combine`. If the request specified instances to take offline (for example, via
+  `scaleIn.onlineInstancesToOffline`) or instance templates, also restore `offlineInstances` and `instances`.
+  Read the original values from the OpsRequest's `status.lastConfiguration.components.kafka-combine`.
+  Copy `replicas` and `offlineInstances` to the same fields on the Cluster component and
+  `instanceTemplates` to `instances`. A missing field means the original value was empty.
+  Clear the corresponding field on the Cluster.
+- If you edited the Cluster directly, restore every field you changed.
 
-An existing combined Pod that restarts while its configured voter IDs differ from the IDs in
-`quorum-state` refuses to start. Leave the file intact. The Pod can start again once the original
-voter set is restored.
+Restoring only `replicas` leaves any changes to `offlineInstances` in place. KubeBlocks may then
+recreate Pods with different ordinals. A combined Pod still refuses to start if its configured voter
+IDs differ from those in `quorum-state`. Leave the file intact and restore the original voter set
+so the Pod can start again.
 
 ### Vertical scaling
 

@@ -284,7 +284,7 @@ check_combined_quorum_voters() {
   fi
 
   echo "Error: combined KRaft voter set mismatch: configured [${configured_ids[*]}] vs quorum-state currentVoters [${state_ids[*]}]" >&2
-  echo "Combined KRaft does not support horizontal scaling. Set spec.cancel: true on a Running OpsRequest. Otherwise, restore spec.componentSpecs[].replicas to its original value." >&2
+  echo "Combined KRaft does not support horizontal scaling. Restore the original voter set. Set spec.cancel: true on a Running OpsRequest. Otherwise, restore spec.componentSpecs[].replicas and, if changed, offlineInstances and instances to their original values (see the OpsRequest's status.lastConfiguration.components)." >&2
   echo "Do not delete quorum-state unless performing a manual repair." >&2
   return 1
 }

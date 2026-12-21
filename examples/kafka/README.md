@@ -86,12 +86,20 @@ during scale-in. During scale-out, a new Pod may already be running when `Member
 The OpsRequest stays `Running` until canceled or until `spec.timeoutSeconds` expires, if set.
 On timeout, the status changes to `Aborted` and the Cluster spec keeps the requested replica count.
 
-- While the OpsRequest is `Running`, set `spec.cancel: true` on it.
-- If it is `Aborted` or you edited the Cluster directly, restore the original
-  `spec.componentSpecs[].replicas` value for `kafka-combine` on the Cluster.
+- If the OpsRequest is `Running`, set `spec.cancel: true` on it. KubeBlocks restores `replicas`,
+  `offlineInstances` and `instances` together.
+- If the OpsRequest is `Aborted`, restore the original `spec.componentSpecs[].replicas` for
+  `kafka-combine`. If the request specified instances to take offline (for example, via
+  `scaleIn.onlineInstancesToOffline`) or instance templates, also restore `offlineInstances` and `instances`.
+  Read the original values from the OpsRequest's `status.lastConfiguration.components.kafka-combine`.
+  Copy `replicas` and `offlineInstances` to the same fields on the Cluster component and
+  `instanceTemplates` to `instances`. A missing field means the original value was empty.
+  Clear the corresponding field on the Cluster.
+- If you edited the Cluster directly, restore every field you changed.
 
-Undo the change before restarting combined Pods. A Pod whose configured voter IDs differ from
-`quorum-state` refuses to start until the original voter set is restored. Leave `quorum-state` intact.
+Restore the original voter set before restarting combined Pods. Restoring only `replicas` leaves
+any changes to `offlineInstances` in place. A Pod still refuses to start if its configured voter
+IDs differ from those in `quorum-state`. Leave `quorum-state` intact.
 
 #### [Scale-out](scale-out.yaml)
 
