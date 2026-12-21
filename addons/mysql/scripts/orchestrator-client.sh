@@ -167,15 +167,38 @@ function check_requirements {
 }
 
 function bounded_curl {
-  local -a auth
-  read -r -a auth <<< "$2"
   local cap=$1 left=$((request_deadline - SECONDS))
-  shift 2
+  shift
   (( left > 0 )) || return 75
   if (( cap > 0 && left > cap )); then
     left=$cap
   fi
-  curl -m "$left" "${auth[@]}" "$@" || return 75
+  curl -m "$left" "${bounded_auth[@]}" "$@" || return 75
+}
+
+# Build argv once from the original values. Splitting a password or header
+# on whitespace could turn part of it into another URL for curl.
+function init_bounded_auth {
+  local help
+  bounded_auth=()
+  if [[ $basic_auth != ":" ]]; then
+    help=$(bounded_curl 2 --help 2>&1) || exit 75
+    bounded_auth=(--basic --user "$basic_auth")
+    if [[ $help == *disallow-username-in-url* ]]; then
+      bounded_auth+=(--disallow-username-in-url)
+    fi
+  fi
+  if [[ -n $headers_auth ]]; then
+    bounded_auth+=(-H "$headers_auth")
+  fi
+}
+
+function probe_bounded_api {
+  local headers
+  headers=$(bounded_curl 2 -s --head "${orchestrator_api%% *}") || exit 75
+  if [[ $headers == *"$unauthorized_401"* ]]; then
+    fail "Cannot access orchestrator ($unauthorized_401)"
+  fi
 }
 
 function get_curl_auth_params {
@@ -184,14 +207,8 @@ function get_curl_auth_params {
   if [[ "${basic_auth}" != ":" ]]; then
     requires_auth="--basic --user "${basic_auth}""
 
-    if [[ -n $request_deadline ]]; then
-      local help
-      help=$(bounded_curl 2 "" --help 2>&1) || return 75
-      [[ $help == *disallow-username-in-url* ]] && requires_auth+=" --disallow-username-in-url"
-    else
-      curl --help 2>&1 | fgrep -q 'disallow-username-in-url' && \
-        requires_auth+=" --disallow-username-in-url"
-    fi
+    curl --help 2>&1 | fgrep -q 'disallow-username-in-url' && \
+      requires_auth+=" --disallow-username-in-url"
   fi
 
   if [[ -n "${headers_auth}" ]]; then
@@ -199,18 +216,9 @@ function get_curl_auth_params {
   fi
 
   # Test API access
-  if [[ -n $request_deadline ]]; then
-    local headers
-    headers=$(bounded_curl 2 "$requires_auth" -s --head "${orchestrator_api%% *}") || return 75
-    if [[ $headers == *"$unauthorized_401"* ]]; then
-      echo "$unauthorized_401"
-      return
-    fi
-  else
-    curl "${requires_auth}" -s --head "${orchestrator_api}" 2>&1 | fgrep -q "$unauthorized_401" && \
-      echo "$unauthorized_401" && \
-      return
-  fi
+  curl "${requires_auth}" -s --head "${orchestrator_api}" 2>&1 | fgrep -q "$unauthorized_401" && \
+    echo "$unauthorized_401" && \
+    return
 
   echo "${requires_auth}"
 }
@@ -256,7 +264,7 @@ function normalize_orchestrator_api {
 function check_leader {
   local curl_auth_params=$1 status
   if [[ -n $request_deadline ]]; then
-    status=$(bounded_curl 1 "$curl_auth_params" -s -o /dev/null -w "%{http_code}" "$2") || exit 75
+    status=$(bounded_curl 1 -s -o /dev/null -w "%{http_code}" "$2") || exit 75
   else
     status=$(curl ${curl_auth_params} -m 1 -s -o /dev/null -w "%{http_code}" "$2")
   fi
@@ -269,8 +277,12 @@ function detect_leader_api {
   # or it may be a space delimited list, such as "http://host1:3000/api http://host2:3000/api http://host3:3000/api "
   # - in which case we figure out which of the URLs is the leader
   # Prevent leaking passwords if the URL has credentials like: http://<user>:<password>@host:3000/api
-  local curl_auth_params
-  curl_auth_params=$(get_curl_auth_params) || exit 75
+  local curl_auth_params=""
+  if [[ -n $request_deadline ]]; then
+    probe_bounded_api
+  else
+    curl_auth_params=$(get_curl_auth_params)
+  fi
 
   if [ "${curl_auth_params}" == "$unauthorized_401" ] ; then
     santised_api=$(echo "${orchestrator_api}" | sed -e 's|:[^:^@^ ]*@|:<REMOVED>@|g')
@@ -307,8 +319,12 @@ function urlencode {
 }
 
 function api {
-  local curl_auth_params
-  curl_auth_params=$(get_curl_auth_params) || exit 75
+  local curl_auth_params=""
+  if [[ -n $request_deadline ]]; then
+    probe_bounded_api
+  else
+    curl_auth_params=$(get_curl_auth_params)
+  fi
 
   path="$1"
   raw_output="${2:-}"
@@ -322,7 +338,7 @@ function api {
     api_call_result=1
   elif [[ -n $request_deadline ]]; then
     # HTTP 500 can carry an explicit Orchestrator ERROR. Keep its body.
-    api_response=$(bounded_curl 0 "$curl_auth_params" -s "$uri" | jq '.') || exit 75
+    api_response=$(bounded_curl 0 -s "$uri" | jq '.') || exit 75
   else
     for sleep_time in 0.1 0.2 0.5 1 2 2.5 5 0 ; do
       api_response=$(curl ${curl_auth_params} -s "$uri" | jq '.')
@@ -362,6 +378,13 @@ function print_response {
 
 function print_details {
   echo $api_details
+}
+
+# An extraction error leaves the outcome unknown. Explicit Orchestrator
+# errors have already exited with status 1 in api().
+function extraction_failed {
+  [[ -z $request_deadline ]] || exit 75
+  return "$1"
 }
 
 function filter_key {
@@ -591,24 +614,32 @@ function set_cluster_alias {
   assert_nonempty "instance" "$instance"
   assert_nonempty "alias" "$alias"
   api "cluster-info/$instance"
-  local cluster_name
-  cluster_name=$(print_response | jq -r '.ClusterName // empty')
+  local cluster_name encoded_name encoded_alias
+  cluster_name=$(print_response | jq -r '.ClusterName // empty') || extraction_failed "$?"
+  if [[ -n $request_deadline && -z $cluster_name ]]; then
+    exit 75
+  fi
   assert_nonempty "cluster name" "$cluster_name"
-  api "set-cluster-alias/$(urlencode "$cluster_name")?alias=$(urlencode "$alias")"
-  print_response | jq -e '.Code == "OK"' >/dev/null || fail "Could not persist cluster alias"
+  encoded_name=$(urlencode "$cluster_name") || extraction_failed "$?"
+  encoded_alias=$(urlencode "$alias") || extraction_failed "$?"
+  api "set-cluster-alias/$encoded_name?alias=$encoded_alias"
+  print_response | jq -e '.Code == "OK"' >/dev/null || {
+    [[ -z $request_deadline ]] || exit 75
+    fail "Could not persist cluster alias"
+  }
   print_response
 }
 
 function which_cluster_master {
   assert_nonempty "instance|alias" "${alias:-$instance}"
   api "master/${alias:-$instance}"
-  print_response | jq -r '.ClusterName'
+  print_response | jq -r '.ClusterName' || extraction_failed "$?"
 }
 
 function which_cluster_instances {
   assert_nonempty "instance|alias" "${alias:-$instance}"
   api "cluster/${alias:-$instance}"
-  print_response | filter_keys | print_key
+  print_response | filter_keys | print_key || extraction_failed "$?"
 }
 
 function all_clusters_masters {
@@ -888,7 +919,7 @@ function graceful_master_takeover_auto {
       jq -e '.Code=="OK" and (.Details.SuccessorKey.Hostname // "") != ""' \
         <<< "$api_response" >/dev/null || exit 75
   fi
-  print_details | jq '.SuccessorKey' | print_key
+  print_details | jq '.SuccessorKey' | print_key || extraction_failed "$?"
 }
 
 function force_master_failover {
@@ -1107,6 +1138,9 @@ function run_command {
 
 function main {
 
+  if [[ -n $request_deadline ]]; then
+    init_bounded_auth
+  fi
   detect_leader_api
 
   instance_hostport=$(to_hostport $instance)

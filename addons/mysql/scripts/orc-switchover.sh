@@ -138,8 +138,8 @@ result=$(orc "$((deadline - start - 9))" "${takeover[@]}" 2>&1)
 rc=$?
 echo "Takeover ended at $(TZ=CST-8 date '+%Y-%m-%dT%H:%M:%S+08:00') elapsed=$((SECONDS - start))s rc=$rc" >&2
 case $rc in
-  0|75) confirm_switched ;;
-  *) mysql_error "ERROR[orc-explicit]: takeover failed (rc=$rc) ${result%%$'\n'*}" ;;
+  1) mysql_error "ERROR[orc-explicit]: takeover failed (rc=$rc) ${result%%$'\n'*}" ;;
+  *) confirm_switched ;;
 esac
 
 persist_cluster_alias

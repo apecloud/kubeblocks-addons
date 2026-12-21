@@ -4,6 +4,7 @@ Describe "MySQL ORC switchover"
   setup_orc() {
     fixture=$(mktemp -d)
     export fixture PATH="$fixture:$PATH" ORCHESTRATOR_API=http://test/api
+    export TEST_BASH="$BASH"
     export KB_SWITCHOVER_ROLE=primary KB_SWITCHOVER_CURRENT_NAME=mysql-0
     export KB_SWITCHOVER_CANDIDATE_NAME=mysql-1 CLUSTER_NAME=business
     unset ORC_CLIENT_REQUEST_TIMEOUT ORC_SWITCHOVER_BUDGET_SECONDS
@@ -42,7 +43,7 @@ SH
 now=$(<"$fixture/clock")
 echo "$now $ORC_CLIENT_REQUEST_TIMEOUT $*" >> "$fixture/calls"
 if [[ -n $use_curl ]]; then
-  exec "$fixture/orchestrator-client" "$@"
+  exec "$TEST_BASH" "$fixture/orchestrator-client" "$@"
 fi
 case "$*" in
   '-c which-cluster-master -i mysql-0')
@@ -67,7 +68,12 @@ SH
     cat > "$fixture/curl" <<'SH'
 #!/bin/bash
 echo "$*" >> "$fixture/args"
+{ printf '<%s>' "$@"; echo; } >> "$fixture/argv"
 path=${!#}
+if [[ $path == --help ]]; then
+  [[ $response == old_curl ]] || echo '--disallow-username-in-url'
+  exit 0
+fi
 path=${path#*/api/}
 limit=none
 while (( $# )); do
@@ -97,8 +103,11 @@ case "$path" in
   HEAD) [[ $response == unauthorized ]] && echo 'HTTP/1.1 401 Unauthorized'
         [[ $response != head_failure ]] ;;
   leader-check) echo 200 ;;
-  master/mysql-0) echo '{"ClusterName":"mysql-0:3306"}' ;;
-  cluster/mysql-0|cluster/instance/mysql-0/3306) echo "$topology" ;;
+  master/mysql-0)
+    if [[ $response == bad_master ]]; then echo '[]'; else echo '{"ClusterName":"mysql-0:3306"}'; fi ;;
+  cluster/mysql-0)
+    if [[ $response == bad_instances ]]; then echo null; else echo "$topology"; fi ;;
+  cluster/instance/mysql-0/3306) echo "$topology" ;;
   graceful-master-takeover-auto/mysql-0*)
     case "$response" in
       timeout) exit 28 ;;
@@ -108,11 +117,19 @@ case "$path" in
       object) echo '{}' ;;
       missing) echo '{"Code":"OK","Details":{}}' ;;
       blank) echo '{"Code":"OK","Details":{"SuccessorKey":{"Hostname":""}}}' ;;
+      bad_key) echo '{"Code":"OK","Details":{"SuccessorKey":[]}}' ;;
+      bad_host) echo '{"Code":"OK","Details":{"SuccessorKey":{"Hostname":42,"Port":3306}}}' ;;
       unknown) echo '{"Code":"UNKNOWN","Details":{"SuccessorKey":{"Hostname":"mysql-1"}}}' ;;
       *) echo '{"Code":"OK","Details":{"SuccessorKey":{"Hostname":"mysql-1","Port":3306}}}' ;;
     esac ;;
-  cluster-info/mysql-0) echo '{"ClusterName":"mysql-1:3306"}' ;;
-  'set-cluster-alias/mysql-1%3A3306?alias=business') echo '{"Code":"OK"}' ;;
+  cluster-info/mysql-0)
+    if [[ $response == bad_lookup ]]; then echo '[]'; else echo '{"ClusterName":"mysql-1:3306"}'; fi ;;
+  'set-cluster-alias/mysql-1%3A3306?alias=business')
+    case "$response" in
+      bad_alias) echo '[]' ;;
+      alias_error) echo '{"Code":"ERROR","Message":"alias refused"}' ;;
+      *) echo '{"Code":"OK"}' ;;
+    esac ;;
   *) exit 99 ;;
 esac
 SH
@@ -221,6 +238,40 @@ SH
     The stderr should include "ERROR[orc-explicit]"
     The contents of file "$fixture/calls" should not include "api -path"
     The contents of file "$fixture/calls" should not include set-cluster-alias
+  End
+
+  It "checks topology after an unexpected client exit without resending takeover"
+    export takeover_rc=5
+    When call switchover
+    The status should equal 0
+    The stderr should include "rc=5"
+    The stderr should not include "ERROR[orc-explicit]"
+    The stdout should include REPAIRED
+    The value "$(grep -c graceful-master "$fixture/calls")" should equal 1
+    The contents of file "$fixture/calls" should include "api -path cluster/instance/mysql-0/3306"
+  End
+
+  Describe "malformed precheck API responses"
+    Parameters
+      bad_master which-cluster-master
+      bad_instances which-cluster-instances
+    End
+    It "returns 75 when $2 cannot extract the requested fields"
+      export response="$1" ORC_CLIENT_REQUEST_TIMEOUT=3
+      When run "$BASH" "$fixture/orchestrator-client" -c "$2" -i mysql-0
+      The status should equal 75
+      The stderr should not include "Cannot access orchestrator"
+    End
+    It "retries $2 until the precheck budget expires"
+      export response="$1" use_curl=yes
+      When call switchover
+      The status should equal 1
+      The stderr should include "ERROR[precheck]"
+      The value "$(grep -c "$2" "$fixture/calls")" should equal 8
+      The contents of file "$fixture/calls" should include "7 1 -c $2"
+      The contents of file "$fixture/calls" should not include graceful-master
+      The contents of file "$fixture/calls" should not include set-cluster-alias
+    End
   End
 
   Describe "invalid precheck results"
@@ -334,6 +385,47 @@ SH
     The stdout should be blank
   End
 
+  Describe "curl argument boundaries"
+    auth_fixture() {
+      export ORCHESTRATOR_AUTH_USER=fixture ORCHESTRATOR_AUTH_PASSWORD="two words"
+      export ORCHESTRATOR_AUTH_USER_HEADER="X-Username: sample"
+      ORCHESTRATOR_API="http://one/api http://two/api"
+    }
+    BeforeEach 'auth_fixture'
+
+    It "retains the original argv when the timeout is unset"
+      head='<--basic --user fixture:two words --disallow-username-in-url -H X-Username: sample><-s><--head><http://one/api http://two/api>'
+      auth='<--basic><--user><fixture:two><words><--disallow-username-in-url><-H><X-Username:><sample>'
+      When call takeover
+      The status should equal 0
+      The stdout should equal "mysql-1:3306"
+      The contents of file "$fixture/argv" should equal "<--help>
+$head
+${auth}<-m><1><-s><-o></dev/null><-w><%{http_code}><http://one/api/leader-check>
+<--help>
+$head
+${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>"
+    End
+
+    Parameters
+      supported '<--disallow-username-in-url>'
+      old_curl ''
+    End
+    It "keeps each spaced auth value intact for both HEADs, discovery and takeover ($1)"
+      export ORC_CLIENT_REQUEST_TIMEOUT=7 response="$1"
+      auth="<--basic><--user><fixture:two words>$2<-H><X-Username: sample>"
+      head="<-m><2>${auth}<-s><--head><http://one/api>"
+      When call takeover
+      The status should equal 0
+      The stdout should equal "mysql-1:3306"
+      The contents of file "$fixture/argv" should equal "<-m><2><--help>
+$head
+<-m><1>${auth}<-s><-o></dev/null><-w><%{http_code}><http://one/api/leader-check>
+$head
+<-m><7>${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>"
+    End
+  End
+
   It "returns only the successor key for a valid single request"
     export ORC_CLIENT_REQUEST_TIMEOUT=7
     When call takeover
@@ -359,6 +451,8 @@ SH
       object 75
       missing 75
       blank 75
+      bad_key 75
+      bad_host 75
       unknown 75
       error 1
     End
@@ -427,17 +521,37 @@ SH
     The contents of file "$fixture/clock" should equal 4
   End
 
+  Describe "alias response errors"
+    Parameters
+      bad_lookup 75
+      bad_alias 75
+      alias_error 1
+    End
+    It "maps $1 to $2"
+      export response="$1" ORC_CLIENT_REQUEST_TIMEOUT=4
+      When run "$BASH" "$fixture/orchestrator-client" -c set-cluster-alias -i mysql-0 -alias business
+      The status should equal "$2"
+      The stderr should not include "Cannot access orchestrator"
+      if [[ $1 == bad_lookup ]]; then
+        The contents of file "$fixture/http" should not include "set-cluster-alias/"
+      fi
+    End
+  End
+
   Describe "unacknowledged requests"
     Parameters
       empty
       object
       missing
+      bad_key
+      bad_host
     End
     It "confirms topology on '$1' before persisting the alias"
       export use_curl=yes response="$1"
       When call switchover
       The status should equal 0
       The stderr should include "rc=75"
+      The stderr should not include "ERROR[orc-explicit]"
       The stdout should include '"OK"'
       The value "$(grep -c graceful-master "$fixture/http")" should equal 1
       The contents of file "$fixture/http" should include "cluster/instance/mysql-0/3306"
