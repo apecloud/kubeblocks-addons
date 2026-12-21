@@ -1294,9 +1294,12 @@ user_facing_root_bypass_absent() {
       log_switchover_error "Switchover idempotent closeout root fence check: reason=root_bypass_present ${root_user}@${host} disallowed_privs=$(root_read_only_bypass_label_for_host "${host}")"
       return 1
     fi
-  done <<EOF_HOSTS
+  done <<EOF_HOSTS || {
 ${hosts}
 EOF_HOSTS
+    log_switchover_error "Switchover idempotent closeout root fence check: reason=root_host_loop_input_failed; fail-closed"
+    return 1
+  }
   return 0
 }
 
@@ -1305,6 +1308,11 @@ revoke_user_facing_root_admin_privileges_for_secondary() {
   # Revoke privileges individually only if SHOW GRANTS reveals a bypass.
   # After a successful initial query, always re-check for residual bypass
   # privileges, even on hosts that needed no REVOKE.
+  #
+  # alpha.60 v2: revoke each bypass privilege separately so a 1141 on one
+  # cannot mask the others. It marks only that privilege as already fenced.
+  # Repeat SHOW GRANTS for each host after revocation and fail closed if
+  # any bypass privilege remains (revoke_residual_bypass).
   #
   # post-DCS read_only=ON does not fence user-facing root that holds READ_ONLY
   # ADMIN / SUPER. It also does not fence non-local root hosts that hold BINLOG
@@ -1423,9 +1431,12 @@ EOF_PRIVS
     fi
     total_revoked=$((total_revoked + host_revoked))
     total_already_fenced=$((total_already_fenced + host_already))
-  done <<EOF_HOSTS
+  done <<EOF_HOSTS || {
 ${hosts}
 EOF_HOSTS
+    log_switchover_error "Switchover failed: post-DCS root revoke: reason=root_host_loop_input_failed; fail-closed"
+    return 1
+  }
   if [ "${total_failed_hosts}" -gt 0 ]; then
     log_switchover_error "Switchover failed: post-DCS root revoke summary revoked=${total_revoked} already_fenced=${total_already_fenced} failed_hosts=${total_failed_hosts}; fail-closed"
     return 1

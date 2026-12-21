@@ -699,6 +699,22 @@ EOF
     chmod +x "${TEST_DIR}/mariadb"
   }
 
+  with_zero_file_size_limit() {
+    # Capture mock calls through a pipe since the file limit also blocks log writes.
+    # Shells that pipe small here-docs still have to reject the bypass on 10.0.%.
+    local calls rc
+    calls=$(
+      append_switchover_trace() { :; }
+      trap '' XFSZ
+      ulimit -f 0 || exit 2
+      export MOCK_REVOKE_CALLS=/dev/fd/3
+      "$@" 3>&1 >/dev/null 2>&1
+    )
+    rc=$?
+    printf '%s\n' "$calls" > "${MOCK_REVOKE_CALLS}"
+    return "$rc"
+  }
+
   Describe "read_only compatibility across MariaDB 11.4 and 12.0.2"
     Context "read_only_state()"
       Parameters
@@ -967,6 +983,20 @@ EOF
         The stderr should include "reason=idempotent_closeout_root_fence_unverified"
         The stderr should include "no rollback"
         The contents of file "${TEST_DIR}/calls" should not include "rollback"
+      End
+
+      It "rejects duplicate closeout without rollback under a zero file size limit"
+        setup_revoke_env
+        make_closeout_client custom
+        syncerctl_switchover() { return 1; }
+        switchover_final_state_already_reached() { return 0; }
+        log_switchover_error() { printf '%s\n' "$*" >> "$MOCK_REVOKE_CALLS"; }
+        rollback_current_primary_switchover_guard() { echo ROLLBACK >> "$MOCK_REVOKE_CALLS"; }
+        When call with_zero_file_size_limit run_switchover "mdb-mariadb-1" "$candidate_host"
+        The status should equal 1
+        The contents of file "$MOCK_REVOKE_CALLS" should include "SELECT Host FROM mysql.user"
+        The contents of file "$MOCK_REVOKE_CALLS" should include "reason=idempotent_closeout_root_fence_unverified"
+        The contents of file "$MOCK_REVOKE_CALLS" should not include "ROLLBACK"
       End
     End
 
@@ -1467,6 +1497,13 @@ EOF
     select_hosts="SELECT Host FROM mysql.user WHERE User='root';"
     show_remote="SHOW GRANTS FOR 'root'@'%';"
 
+    It "does not silently skip the host loop under a zero file size limit"
+      make_closeout_client custom
+      When call with_zero_file_size_limit user_facing_root_bypass_absent
+      The status should equal 1
+      The contents of file "$MOCK_REVOKE_CALLS" should include "$select_hosts"
+    End
+
     It "rejects READ_ONLY ADMIN on a non-default host"
       make_closeout_client custom
       expected="$select_hosts
@@ -1515,6 +1552,14 @@ $show_remote"
   # sql_log_bin=0 paths because it does not bypass read_only by itself.
   Describe "revoke_user_facing_root_admin_privileges_for_secondary()"
     Before "setup_revoke_env"
+
+    It "fails without flushing if the host loop cannot verify root under a zero file size limit"
+      make_closeout_client custom
+      When call with_zero_file_size_limit revoke_user_facing_root_admin_privileges_for_secondary
+      The status should equal 1
+      The contents of file "$MOCK_REVOKE_CALLS" should include "SELECT Host FROM mysql.user"
+      The contents of file "$MOCK_REVOKE_CALLS" should not include "FLUSH"
+    End
 
     It "skips with reason=root_account_not_found when mysql.user has no rows"
       cat > "${TEST_DIR}/mariadb" <<'EOF'
