@@ -2,7 +2,7 @@
 # shellcheck disable=SC2034
 
 # validate_shell_type_and_version defined in shellspec/spec_helper.sh used to validate the expected shell type and version this script needs to run.
-if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
+if ! validate_shell_type_and_version "bash" 4 >/dev/null 2>&1; then
   echo "initialize_patch_configmap_spec.sh skip cases because dependency bash version 4 or higher is not installed."
   exit 0
 fi
