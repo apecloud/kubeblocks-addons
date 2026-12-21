@@ -17,6 +17,11 @@ image:
     tag: 4.2.1
 
 versions:
+  - name: 4.4.2
+    serviceVersion: "4.4.2"
+    observerTag: 4.4.2-lts
+    metricsTag: 4.2.1-100000092023101717
+    obtoolsTag: 4.2.1
   - name: 4.3.5
     serviceVersion: "4.3.5"
     observerTag: 4.3.5-lts
@@ -29,7 +34,7 @@ versions:
     obtoolsTag: 4.2.1
   - name: 4.2.1
     serviceVersion: "4.2.1"
-    observerTag: 4.2.1-lts
+    observerTag: 4.2.1.10-110010012025041414
     metricsTag: 4.2.1-100000092023101717
     obtoolsTag: 4.2.1
 

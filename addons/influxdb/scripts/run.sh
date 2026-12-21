@@ -25,6 +25,13 @@ if [[ "$NODE_TYPE" == "meta" ]]; then
     echo "INFLUXDB_META_CONFIG_PATH=$INFLUXDB_META_CONFIG_PATH"
     export INFLUXDB_META_CONFIG_PATH
 else
+    if [[ "${TLS_ENABLED:-}" == "true" ]]; then
+        export INFLUXDB_HTTP_HTTPS_ENABLED=true
+        export INFLUXDB_HTTP_HTTPS_CERTIFICATE="${TLS_MOUNT_PATH:?}/tls.crt"
+        export INFLUXDB_HTTP_HTTPS_PRIVATE_KEY="${TLS_MOUNT_PATH:?}/tls.key"
+    else
+        export INFLUXDB_HTTP_HTTPS_ENABLED=false
+    fi
     influxd config > /var/lib/influxdb/influxdb.generated.conf
     INFLUXDB_CONFIG_PATH=/var/lib/influxdb/influxdb.generated.conf
     echo "INFLUXDB_CONFIG_PATH=$INFLUXDB_CONFIG_PATH"

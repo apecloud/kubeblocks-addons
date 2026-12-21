@@ -57,7 +57,6 @@ spec:
       - threads
       - tables
       - databasePairs
-      - trx_tables
       - drop_table
       - no_data
     postReady:

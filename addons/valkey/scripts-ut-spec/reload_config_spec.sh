@@ -27,6 +27,7 @@ CONF
     cat > "${_spec_dir}/reload-parameter.sh" <<'SH'
 #!/bin/sh
 echo "RELOAD: $1 $2" >> "${RELOAD_LOG}"
+printf "ARGS: %s %s '%s'\n" "$#" "$1" "$2" >> "${RELOAD_LOG}"
 [ -n "${APPLIED_VALUES:-}" ] && echo "$1 $2" >> "$APPLIED_VALUES"
 exit "${FAKE_RELOAD_RC:-0}"
 SH
@@ -77,24 +78,28 @@ HOSTSH
 #!/bin/sh
 _key="$3"
 if [ "$_key" = "${VERIFY_EMPTY_KEY:-}" ]; then
-  echo "$_key"; echo ""; exit 0
+  exit 0
 fi
-if [ -f "${APPLIED_VALUES:-}" ] 2>/dev/null; then
-  _val=$(grep "^${_key} " "$APPLIED_VALUES" 2>/dev/null | tail -1 | cut -d' ' -f2-)
-  if [ -n "$_val" ]; then
-    if [ -f "${NORMALIZE_MAP:-/dev/null}" ]; then
-      _norm=$(grep "^${_key} " "$NORMALIZE_MAP" 2>/dev/null | head -1 | cut -d' ' -f2-)
-      [ -n "$_norm" ] && { echo "$_key"; echo "$_norm"; exit 0; }
-    fi
-    echo "$_key"; echo "$_val"; exit 0
+# A matching record ending in a space represents an explicitly empty value.
+if grep -q "^${_key} " "${APPLIED_VALUES:-/dev/null}" 2>/dev/null; then
+  case "${BAD_REPLY:-}" in
+    absent) exit 0 ;;
+    single-line) printf '%s\n' "$_key"; exit 0 ;;
+    extra-line) printf '%s\nextra\n900 1\n' "$_key"; exit 0 ;;
+    wrong-key) printf 'other\n900 1\n'; exit 0 ;;
+    failed) printf '%s\n900 1\n' "$_key"; exit 1 ;;
+  esac
+  if grep -q "^${_key} " "${NORMALIZE_MAP:-/dev/null}"; then
+    _val=$(grep "^${_key} " "$NORMALIZE_MAP" | head -1 | cut -d' ' -f2-)
+  else
+    _val=$(grep "^${_key} " "$APPLIED_VALUES" | tail -1 | cut -d' ' -f2-)
   fi
+elif grep -q "^${_key} " "${VERIFY_VALUES:-/dev/null}"; then
+  _val=$(grep "^${_key} " "$VERIFY_VALUES" | head -1 | cut -d' ' -f2-)
+else
+  exit 0
 fi
-if [ -f "${VERIFY_VALUES:-/dev/null}" ]; then
-  _val=$(grep "^${_key} " "$VERIFY_VALUES" 2>/dev/null | head -1 | cut -d' ' -f2-)
-  [ -n "$_val" ] && { echo "$_key"; echo "$_val"; exit 0; }
-fi
-echo "$_key"
-echo ""
+printf '%s\n%s\n' "$_key" "$_val"
 SH
     chmod +x "${_spec_dir}/verify-cmd.sh"
 
@@ -126,7 +131,7 @@ SH
     unset RELOAD_LOG FAKE_MTIME FAKE_NOW CONFIG_FILE DATA_LINK
     unset RELOAD_PARAM_SCRIPT RELOAD_VERIFY_CMD MAX_WAIT
     unset FAKE_RELOAD_RC VERIFY_VALUES APPLIED_VALUES
-    unset GLOBAL_DEADLINE VERIFY_EMPTY_KEY NORMALIZE_MAP FAKE_NOW_COUNTER
+    unset GLOBAL_DEADLINE VERIFY_EMPTY_KEY NORMALIZE_MAP FAKE_NOW_COUNTER BAD_REPLY
     unset MARKER_FILE FAKE_HOSTNAME
   }
   After "cleanup"
@@ -604,6 +609,68 @@ SH
   End
 
   Describe "CONFIG GET read-back verification"
+    It "matches an empty runtime value without applying it again"
+      export FAKE_NOW=1000 FAKE_MTIME=995
+      printf '%s\n' 'notify-keyspace-events ""' > "$CONFIG_FILE"
+      printf '%s\n' 'notify-keyspace-events ' > "$VERIFY_VALUES"
+      When run /bin/sh ../scripts/reload-config.sh
+      The status should be success
+      The stderr should include "pre-check notify-keyspace-events: match actual=''"
+      The file "$RELOAD_LOG" should not be exist
+    End
+
+    It "passes an explicit empty argument to SET and verifies it"
+      printf '%s\n' 'save ""' > "$CONFIG_FILE"
+      printf '%s\n' 'save 900 1' > "$VERIFY_VALUES"
+      When run /bin/sh ../scripts/reload-config.sh
+      The status should be success
+      The contents of file "$RELOAD_LOG" should include "ARGS: 2 save ''"
+      The stderr should include "verify save: actual='' expected='' → ok"
+      The file "$MARKER_FILE" should be exist
+    End
+
+    It "does not treat an unknown key as a matching empty value"
+      export MAX_WAIT=0
+      printf '%s\n' 'unknown-key ""' > "$CONFIG_FILE"
+      When run /bin/sh ../scripts/reload-config.sh
+      The status should be failure
+      The stderr should include "pre-check unknown-key: uncheckable"
+      The file "$MARKER_FILE" should not be exist
+    End
+
+    It "rejects a stale non-empty readback after clearing a value"
+      printf '%s\n' 'save ""' > "$CONFIG_FILE"
+      printf '%s\n' 'save 900 1' > "$VERIFY_VALUES"
+      export NORMALIZE_MAP="$VERIFY_VALUES"
+      When run /bin/sh ../scripts/reload-config.sh
+      The status should be failure
+      The stderr should include "VERIFY FAIL: save: runtime='900 1' desired=''"
+      The file "$MARKER_FILE" should not be exist
+    End
+
+    It "rejects an empty readback for a non-empty target"
+      printf '%s\n' 'save 900 1' > "$CONFIG_FILE"
+      printf '%s\n' 'save ' > "$VERIFY_VALUES"
+      export NORMALIZE_MAP="$VERIFY_VALUES"
+      When run /bin/sh ../scripts/reload-config.sh
+      The status should be failure
+      The stderr should include "VERIFY FAIL: save: runtime='' desired='900 1'"
+      The file "$MARKER_FILE" should not be exist
+    End
+
+    Context "invalid readbacks"
+      Parameters:value absent single-line extra-line wrong-key failed
+      It "rejects CONFIG GET during verification ($1)"
+        export BAD_REPLY="$1"
+        printf '%s\n' 'save 900 1' > "$CONFIG_FILE"
+        printf '%s\n' 'save 300 10' > "$VERIFY_VALUES"
+        When run /bin/sh ../scripts/reload-config.sh
+        The status should be failure
+        The stderr should include "VERIFY FAIL: save: CONFIG GET returned empty or failed"
+        The file "$MARKER_FILE" should not be exist
+      End
+    End
+
     It "succeeds when Valkey normalizes unit-suffixed values"
       export FAKE_NOW=1000
       export FAKE_MTIME=995
@@ -903,14 +970,6 @@ SH
 echo "${FAKE_HOSTNAME:-$(uname -n)}"
 SH
       chmod +x "${_td}/bin/hostname"
-
-      cat > "${_td}/bin/mktemp" <<SH
-#!/bin/sh
-f="${_td}/verify-tmp"
-touch "\$f"
-echo "\$f"
-SH
-      chmod +x "${_td}/bin/mktemp"
 
       # Verify mock: all params differ (to pass pre-check)
       cat > "${_td}/verify-cmd.sh" <<'SH'

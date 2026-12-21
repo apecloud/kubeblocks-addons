@@ -1,5 +1,4 @@
 [mysqld]
-binlog_format=ROW
 binlog_checksum=NONE
 plugin_load_add='group_replication.so'
 plugin_load_add='mysql_clone.so'

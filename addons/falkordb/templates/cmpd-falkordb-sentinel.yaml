@@ -194,6 +194,7 @@ spec:
         args:
           - /scripts/redis-sentinel-account-provision.sh
     memberLeave:
+      timeoutSeconds: 60
       exec:
         container: falkordb-sent
         command:
