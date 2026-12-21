@@ -2,10 +2,20 @@
 
 replicas_history_file="/minio-config/MINIO_REPLICAS_HISTORY"
 
-create_cm_if_not_exist() {
-  name="$1"
-  namespace="$2"
+name="{{ .MINIO_COMPONENT_NAME }}-minio-configuration"
+namespace="{{ .CLUSTER_NAMESPACE }}"
+key="MINIO_REPLICAS_HISTORY"
+newline='
+'
 
+install_kubectl() {
+  mkdir -p /minio-config/bin || return 1
+  src=$(command -v kubectl) || return 1
+  cp "$src" /minio-config/bin/kubectl || return 1
+  chmod 0755 /minio-config/bin/kubectl || return 1
+}
+
+create_cm_if_not_exist() {
   # Only NotFound produces a successful, empty result.
   existing=$(kubectl get configmaps "$name" -n "$namespace" --ignore-not-found -o name) || return 1
   if [ -n "$existing" ]; then
@@ -58,74 +68,94 @@ history_max() {
   printf '%s' "$max"
 }
 
-get_cm_key_value() {
-  name="$1"
-  namespace="$2"
-  key="$3"
-
-  # A sentinel keeps command substitution from stripping trailing newlines.
-  if ! value=$(kubectl get configmaps "$name" -n "$namespace" -o jsonpath="{.data.$key}" && printf .); then
-    echo "Failed to read $key from configmap/$name" >&2
-    return 1
-  fi
-  value=${value%.}
-  case "$value" in
+# Use comma-separated entries internally. Only storage uses brackets.
+parse_history() {
+  case "$1" in
     ''|'[]') return 0 ;;
-    \[*\]) value=${value#\[}; value=${value%\]} ;;
-    *) echo "Invalid $key in configmap/$name" >&2; return 1 ;;
+    \[*\]) value=${1#\[}; value=${value%\]} ;;
+    *) echo "Invalid $key format" >&2; return 1 ;;
   esac
   history_max "$value" >/dev/null || return 1
   printf '%s' "$value"
 }
 
-update_cm_key_value() {
-  name="$1"
-  namespace="$2"
-  key="$3"
-  new_value="$4"
-
-  kubectl patch configmap "$name" -n "$namespace" --type strategic -p "{\"data\":{\"$key\":\"$new_value\"}}"
+# Read a single snapshot into cm_rv and cm_history. The sentinel preserves
+# the separator for empty history and any invalid trailing newlines.
+get_cm_rv_and_history() {
+  if ! snapshot=$(kubectl get configmaps "$name" -n "$namespace" \
+    -o 'jsonpath={.metadata.resourceVersion}{"\n"}{.data.MINIO_REPLICAS_HISTORY}' && printf .); then
+    echo "Failed to read $key from configmap/$name" >&2
+    return 1
+  fi
+  snapshot=${snapshot%.}
+  case "$snapshot" in
+    *"$newline"*) cm_rv=${snapshot%%"$newline"*} ;;
+    *) echo "Missing history separator in configmap/$name" >&2; return 1 ;;
+  esac
+  case "$cm_rv" in
+    ''|*[!0-9]*) echo "Invalid resourceVersion in configmap/$name" >&2; return 1 ;;
+  esac
+  cm_history=$(parse_history "${snapshot#*"$newline"}") || return 1
 }
 
-get_cm_key_new_value() {
-  cur="$1"
-  replicas="$2"
+# Both arguments have already been validated as numeric fields.
+cas_set_history() {
+  patch=$(printf '{"metadata":{"resourceVersion":"%s"},"data":{"%s":"[%s]"}}' "$1" "$key" "$2")
+  if result=$(kubectl patch configmap "$name" -n "$namespace" --type merge -p "$patch" 2>&1); then
+    return 0
+  fi
+  case "$result" in
+    *Conflict*|*"the object has been modified"*) return 2 ;;
+    *) printf 'Failed to patch configmap/%s: %s\n' "$name" "$result" >&2; return 1 ;;
+  esac
+}
 
-  validate_replica_count "$replicas" || return 1
-  if [ -z "$cur" ]; then
-    printf "[%s]" "$replicas"
+effective_history() {
+  validate_replica_count "$2" || return 1
+  if [ -z "$1" ]; then
+    printf '%s' "$2"
+    return 0
+  fi
+
+  # Never drop a committed pool, even when the requested count decreases.
+  max=$(history_max "$1") || return 1
+  if [ "$2" -gt "$max" ]; then
+    printf '%s,%s' "$1" "$2"
   else
-    # MinIO only supports scale-out: only append if replicas exceeds current max.
-    # Scale-in must not be recorded; doing so generates invalid pool ranges on restart.
-    max=$(history_max "$cur") || return 1
-    if [ "$replicas" -le "$max" ]; then
-      printf "[%s]" "$cur"
-    else
-      printf "[%s,%s]" "$cur" "$replicas"
-    fi
+    printf '%s' "$1"
   fi
 }
 
 update_configmap_and_sync_to_local_file() {
-  namespace="{{ .CLUSTER_NAMESPACE }}"
-  name="{{ .MINIO_COMPONENT_NAME }}-minio-configuration"
-  key="MINIO_REPLICAS_HISTORY"
   replicas="${MINIO_COMP_REPLICAS:-}"
-
   validate_replica_count "$replicas" || return 1
-  create_cm_if_not_exist "$name" "$namespace" || return 1
+  install_kubectl || return 1
+  create_cm_if_not_exist || return 1
 
-  cur=$(get_cm_key_value "$name" "$namespace" "$key") || return 1
-  new=$(get_cm_key_new_value "$cur" "$replicas") || return 1
+  # Only bootstrap the first pool here. memberJoin commits later pools.
+  for attempt in 1 2 3; do
+    get_cm_rv_and_history || return 1
+    [ -z "$cm_history" ] || break
 
-  update_cm_key_value "$name" "$namespace" "$key" "$new" || return 1
-  echo "configmap/$name updated successfully with $key=$new"
+    rc=0
+    cas_set_history "$cm_rv" "$replicas" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      echo "configmap/$name updated successfully with $key=[$replicas]"
+      break
+    fi
+    [ "$rc" -eq 2 ] || return 1
+    if [ "$attempt" -eq 3 ]; then
+      echo "Conflict initializing $key after three attempts" >&2
+      return 1
+    fi
+  done
 
-  if ! printf '%s\n' "$new" > "$replicas_history_file"; then
+  effective=$(effective_history "$cm_history" "$replicas") || return 1
+  if ! printf '[%s]\n' "$effective" > "$replicas_history_file"; then
     echo "Failed to write $replicas_history_file" >&2
     return 1
   fi
-  echo "the new value $new has been written to the local file $replicas_history_file"
+  echo "[$effective] has been written to the local file $replicas_history_file"
 }
 
 # This is magic for shellspec ut framework.
