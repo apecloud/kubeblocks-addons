@@ -232,9 +232,8 @@ function check_leader {
 function fail_api_access {
   local address=$1
   if [[ $orchestrator_api == *@* ]]; then
-    # A space in userinfo can leave only part of a password in the selected
-    # endpoint. Redact the original list, up to the last @ in each authority.
-    address=$(printf '%s\n' "$orchestrator_api" | sed -E 's#://[^/]*@#://<REMOVED>@#g')
+    # Userinfo can occur without a scheme or span space-delimited fields.
+    address='<redacted>'
   fi
   fail "Cannot access orchestrator at ${address}.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
 }

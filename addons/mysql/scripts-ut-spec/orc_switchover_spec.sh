@@ -419,7 +419,7 @@ SH
     export response=timeout
     When call takeover
     The status should equal 1
-    The stderr should include "Cannot access orchestrator"
+    The stderr should include "Cannot access orchestrator at http://test/api.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
     The value "$(grep -Fxc -- '-s --head http://test/api' "$fixture/args")" should equal 1
     The value "$(grep -Fxc -- '-s http://test/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306' "$fixture/args")" should equal 8
     The contents of file "$fixture/sleeps" should equal $'0.1\n0.2\n0.5\n1\n2\n2.5\n5\n0'
@@ -519,7 +519,7 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
       When call takeover
       The status should equal "$2"
       if [[ $1 == unauthorized ]]; then
-        The stderr should include "Cannot access orchestrator at http://test/api"
+        The stderr should include "Cannot access orchestrator at http://test/api.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
       else
         The stderr should be blank
       fi
@@ -535,12 +535,20 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
       unauthorized spaced 7 1
       unauthorized multiple '' 1
       unauthorized multiple 7 1
+      unauthorized schemeless '' 1
+      unauthorized schemeless 7 1
+      unauthorized mixed '' 1
+      unauthorized mixed 7 1
       timeout single '' 1
       timeout single 7 75
       timeout spaced '' 1
       timeout spaced 7 75
       timeout multiple '' 1
       timeout multiple 7 75
+      timeout schemeless '' 1
+      timeout schemeless 7 75
+      timeout mixed '' 1
+      timeout mixed 7 75
     End
     It "omits all userinfo on $1 with $2 endpoints and timeout '$3'"
       export response="$1" ORC_CLIENT_REQUEST_TIMEOUT="$3"
@@ -551,15 +559,37 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
         single) ORCHESTRATOR_API=$first ;;
         spaced) ORCHESTRATOR_API=$second ;;
         multiple) ORCHESTRATOR_API="$first $second" ;;
+        schemeless) ORCHESTRATOR_API=${first#http://} ;;
+        mixed) ORCHESTRATOR_API="$first canaryOther:canaryFour@b:3000/api" ;;
       esac
       When call takeover
       The status should equal "$4"
       The stderr should not include canary
       if [[ $4 == 1 ]]; then
-        The stderr should include "Cannot access orchestrator"
+        The stderr should include "Cannot access orchestrator at <redacted>.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
       else
         The stderr should be blank
       fi
+    End
+  End
+
+  Describe "endpoint credentials during switchover"
+    Parameters
+      schemeless
+      mixed
+    End
+    It "redacts $1 endpoints on every 401 precheck retry"
+      export use_curl=yes response=unauthorized
+      ORCHESTRATOR_API='canaryUser:canaryOne^canaryTwo@b:3000/api'
+      if [[ $1 == mixed ]]; then
+        ORCHESTRATOR_API="http://a:3000/api $ORCHESTRATOR_API"
+      fi
+      When call switchover
+      The status should equal 1
+      The stderr should include "ERROR[precheck]"
+      The stderr should include "Cannot access orchestrator at <redacted>."
+      The stderr should not include canary
+      The value "$(grep -c ' HEAD$' "$fixture/http")" should equal 8
     End
   End
 
