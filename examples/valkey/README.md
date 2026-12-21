@@ -25,7 +25,11 @@ Valkey is an open source, in-memory data store compatible with the Redis protoco
 | 8.x | 8.0.0, 8.0.1, 8.0.9, 8.1.0, 8.1.3, 8.1.8 |
 | 9.x | 9.0.0, 9.0.4, 9.0.9, 9.1.0, 9.1.5, 9.2.2 |
 
-> **Valkey 9.2.x uses a newer RDB format and cannot be downgraded to 9.0.x or 9.1.x.** Restore 9.2.x backups only to Valkey 9.2 or later. For 9.1 deployments, use 9.1.5 to avoid the listpack compatibility issue in 9.1.0 ([upstream #4819](https://github.com/valkey-io/valkey/issues/4819)).
+> **Pin `serviceVersion` explicitly.** If you omit it when creating a 9.x cluster, KubeBlocks selects the highest compatible release, currently 9.2.2. You cannot downgrade from 9.2.x to 9.0.x or 9.1.x.
+>
+> **Back up before upgrading to 9.2.x.** All 9.x releases share the same `valkey-9` compatibility rule, so the control plane does not block a downgrade `OpsRequest`. With the default `rdb-version-check strict` setting, 9.0.x and 9.1.x fail at startup when loading RDB v81 files written by 9.2.x. To roll back, restore a pre-upgrade backup. Restore 9.2.x backups only to Valkey 9.2 or later.
+>
+> For 9.1 deployments, use 9.1.5. Avoid upgrading to 9.1.0 because of a listpack compatibility bug ([issue #4818](https://github.com/valkey-io/valkey/issues/4818), [fix #4819](https://github.com/valkey-io/valkey/pull/4819)).
 
 ## Prerequisites
 
