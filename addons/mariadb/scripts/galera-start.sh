@@ -478,7 +478,8 @@ setup_data_dir() {
 _report_previous_prestop_outcome() {
   local f="${DATA_DIR}/.galera-prestop-outcome" line="" LC_ALL=C
   { [ -f "$f" ] && [ ! -L "$f" ]; } || return 0
-  line=$(head -c 512 -- "$f" 2>/dev/null | head -n 1) || line=""
+  # Bash strips NUL in command substitutions. Map it to a byte the ASCII check rejects.
+  line=$(head -c 512 -- "$f" 2>/dev/null | head -n 1 | LC_ALL=C tr '\000' '\001') || line=""
   if [[ $line == "galera-prestop at="* && $line != *[^\ -~]* ]]; then
     echo "Galera previous preStop: ${line}" || true
   else

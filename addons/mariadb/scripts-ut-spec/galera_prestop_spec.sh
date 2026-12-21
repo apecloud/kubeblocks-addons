@@ -345,7 +345,7 @@ Describe "galera-prestop.sh"
     The contents of file "$TEST_DIR/log" should not include "$MARIADB_ROOT_PASSWORD"
   End
 
-  It "replaces an outcome symlink without writing to its target"
+  It "replaces an outcome symlink to a file without writing to its target"
     echo untouched > "$TEST_DIR/target"
     ln -s "$TEST_DIR/target" "$DATA_DIR/.galera-prestop-outcome"
     When call main
@@ -355,6 +355,32 @@ Describe "galera-prestop.sh"
     The path "$DATA_DIR/.galera-prestop-outcome" should be file
     The path "$DATA_DIR/.galera-prestop-outcome" should not be symlink
     The contents of file "$DATA_DIR/.galera-prestop-outcome" should include "outcome=last-member"
+  End
+
+  It "replaces an outcome symlink to a directory without moving files into it"
+    mkdir "$TEST_DIR/logs"
+    echo untouched > "$TEST_DIR/logs/keep"
+    ln -s "$TEST_DIR/logs" "$DATA_DIR/.galera-prestop-outcome"
+    When call main
+    The status should be success
+    The output should equal "shutdown 0"
+    The value "$(ls -A "$TEST_DIR/logs")" should equal keep
+    The contents of file "$TEST_DIR/logs/keep" should equal untouched
+    The path "$DATA_DIR/.galera-prestop-outcome" should be file
+    The path "$DATA_DIR/.galera-prestop-outcome" should not be symlink
+    The contents of file "$DATA_DIR/.galera-prestop-outcome" should include "outcome=last-member"
+  End
+
+  It "leaves an existing outcome directory intact and removes temporary files"
+    mkdir "$DATA_DIR/.galera-prestop-outcome"
+    echo untouched > "$DATA_DIR/.galera-prestop-outcome/keep"
+    When call main
+    The status should be success
+    The output should equal "shutdown 0"
+    The value "$(ls -A "$DATA_DIR/.galera-prestop-outcome")" should equal keep
+    The contents of file "$DATA_DIR/.galera-prestop-outcome/keep" should equal untouched
+    The value "$(find "$DATA_DIR" -name '.galera-prestop-outcome.*')" should equal ""
+    The contents of file "$TEST_DIR/log" should include "outcome=last-member"
   End
 
   It "still logs and shuts down when the data directory is read-only"

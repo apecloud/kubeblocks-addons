@@ -98,10 +98,14 @@ main() {
   at=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || at=unknown
   line="galera-prestop at=$at outcome=$outcome waited=$waited size=$size index=$index status=$status state=$state"
   # Keep the result for the next startup even if PID 1's stdout is inaccessible.
+  local result_file="$data_dir/.galera-prestop-outcome" mv_flags=-fT
+  # macOS mv uses -h to replace directory symlinks but still accepts real directories.
+  if [[ $OSTYPE == darwin* ]]; then mv_flags=-fh; fi
   {
-    tmp=$(mktemp "$data_dir/.galera-prestop-outcome.XXXXXX") &&
+    tmp=$(mktemp "$result_file.XXXXXX") &&
+      [[ -L $result_file || ! -d $result_file ]] &&
       printf '%s\n' "$line" > "$tmp" &&
-      mv -f "$tmp" "$data_dir/.galera-prestop-outcome"
+      mv "$mv_flags" "$tmp" "$result_file"
   } 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
   { printf '%s\n' "$line" >> "${GALERA_PRESTOP_LOG_PATH:-/proc/1/fd/1}"; } 2>/dev/null ||
     printf '%s\n' "$line" >&2 2>/dev/null || true

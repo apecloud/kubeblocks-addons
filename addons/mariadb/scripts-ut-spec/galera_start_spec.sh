@@ -575,6 +575,8 @@ EOF
         prefix
         control
         non-ASCII
+        nul-in-prefix
+        nul-in-body
         unreadable
       End
       It "reports only the ignored notice for $1 and continues startup"
@@ -582,11 +584,14 @@ EOF
           prefix) echo "unrecognized" > "$report_file" ;;
           control) printf '%s\tunexpected\n' "$line" > "$report_file" ;;
           non-ASCII) printf '%s\xc3\xa9\n' "$line" > "$report_file" ;;
+          nul-in-prefix) printf 'galera-prest\000op at=X outcome=tail\n' > "$report_file" ;;
+          nul-in-body) printf 'galera-prestop at=X outcome=ta\000il\n' > "$report_file" ;;
           unreadable) echo "$line" > "$report_file"; head() { return 1; } ;;
         esac
         When call report_and_capture
         The status should be success
         The output should equal "Galera previous preStop: ignored (unexpected content)"
+        The error should equal ""
         The path "$report_file" should be file
         The path "$DATA_DIR/.galera-bootstrap-pending" should be file
       End
