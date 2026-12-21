@@ -29,6 +29,29 @@ Minio is a high performance open source relational database management system th
   kubectl create ns demo
   ```
 
+## Addon upgrades
+
+Chart 1.1.0-alpha.1 creates `minio-1.1.0-alpha.1` with
+`spec.runtime.enableServiceLinks: false` because `spec.runtime` is immutable.
+Helm retains `minio-1.1.0-alpha.0` by default through its
+`helm.sh/resource-policy: keep` annotation. The ComponentVersion remains
+compatible with both definitions.
+
+KubeBlocks stores the full `componentDef` name in the Cluster spec. Upgrading
+the addon alone does not migrate existing Clusters or rotate root credentials.
+Setting `componentDef: minio-1.1.0-alpha.1` switches to the new definition and
+recreates Pods in a rolling update. Reapplying the prefix `componentDef: minio`
+via GitOps, `kubectl apply`, or `helm upgrade` can trigger the same switch. To
+defer migration, pin `componentDef: minio-1.1.0-alpha.0` in the Cluster
+manifest before reapplying it.
+
+Plan a maintenance window for multi-replica clusters. If Kubernetes injected
+`MINIO_*` service-link variables into the old Pods, MinIO's environment
+consistency check can fail while old and new Pods coexist. If the rollout
+stalls, run [Stop](#stop) then [Start](#start) on the entire cluster or delete
+all remaining old Pods together so every replica starts without the injected
+variables.
+
 ## Examples
 
 ### Create
