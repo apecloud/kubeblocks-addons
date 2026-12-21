@@ -229,17 +229,29 @@ function check_leader {
   (( rc == 0 )) && [[ $status == 200 ]]
 }
 
+function fail_api_access {
+  local address=$1
+  if [[ $orchestrator_api == *@* ]]; then
+    # A space in userinfo can leave only part of a password in the selected
+    # endpoint. Redact the original list, up to the last @ in each authority.
+    address=$(printf '%s\n' "$orchestrator_api" | sed -E 's#://[^/]*@#://<REMOVED>@#g')
+  fi
+  fail "Cannot access orchestrator at ${address}.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
+}
+
 function detect_leader_api {
-  local headers rc=0 sanitized_api i check api
+  local headers rc=0 head_cap=0 i check api
   local -a apis
   read -r -a apis <<< "$orchestrator_api"
 
   # Check credentials once. An unreachable first node may have healthy peers.
-  headers=$(orc_curl 0 -s --head "${apis[0]}") || rc=$?
+  if [[ -n $request_deadline ]]; then
+    head_cap=2
+  fi
+  headers=$(orc_curl "$head_cap" -s --head "${apis[0]}") || rc=$?
   (( rc != 75 )) || exit 75
   if [[ $headers == *"$unauthorized_401"* ]]; then
-    sanitized_api=$(echo "$orchestrator_api" | sed -e 's|:[^:^@^ ]*@|:<REMOVED>@|g')
-    fail "Cannot access orchestrator at ${sanitized_api}.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
+    fail_api_access "$orchestrator_api"
   fi
 
   # The first normalized endpoint is also the fallback if no leader responds.
@@ -287,7 +299,7 @@ function api {
     done
   fi
   if [ $api_call_result -ne 0 ] ; then
-    fail "Cannot access orchestrator at ${leader_api}.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
+    fail_api_access "$leader_api"
   fi
 
   if [ "$(echo $api_response | jq -r 'type')" == "array" ] ; then

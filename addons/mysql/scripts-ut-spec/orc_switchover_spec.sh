@@ -43,6 +43,9 @@ SH
 now=$(<"$fixture/clock")
 echo "$now $ORC_CLIENT_REQUEST_TIMEOUT $*" >> "$fixture/calls"
 if [[ -n $use_curl ]]; then
+  if [[ $latency == takeover_head_timeout && $2 == graceful-master-takeover-auto ]]; then
+    export latency=head_timeout
+  fi
   exec "$TEST_BASH" "$fixture/orchestrator-client" "$@"
 fi
 case "$*" in
@@ -90,6 +93,12 @@ case "$latency" in
   full) cost=$limit ;;
   slow_lookup) cost=0; [[ $path == cluster-info/* ]] && cost=$limit ;;
   discovery) cost=1 ;;
+  head_timeout)
+    if [[ $url == http://a/api || $url == http://a/api/leader-check ]]; then
+      echo "$((now + limit))" > "$fixture/clock"
+      exit 28
+    fi
+    cost=0 ;;
   slow)
     case "$path" in
       HEAD|cluster-info/*) cost=1 ;;
@@ -432,10 +441,10 @@ SH
     BeforeEach 'auth_fixture'
 
     Parameters
-      supported '<--disallow-username-in-url>' '' ''
-      supported '<--disallow-username-in-url>' 7 '<-m><7>'
-      old_curl  '' '' ''
-      old_curl  '' 7 '<-m><7>'
+      supported '<--disallow-username-in-url>' '' '' ''
+      supported '<--disallow-username-in-url>' 7 '<-m><7>' '<-m><2>'
+      old_curl  '' '' '' ''
+      old_curl  '' 7 '<-m><7>' '<-m><2>'
     End
     It "keeps spaced auth values intact for HEAD, discovery and takeover ($1, timeout=$3)"
       export response="$1" ORC_CLIENT_REQUEST_TIMEOUT="$3"
@@ -444,7 +453,7 @@ SH
       The status should equal 0
       The stdout should equal "mysql-1:3306"
       The contents of file "$fixture/argv" should equal "$4<--disallow-username-in-url><--version>
-$4${auth}<-s><--head><http://one/api>
+$5${auth}<-s><--head><http://one/api>
 <-m><1>${auth}<-s><-o></dev/null><-w><%{http_code}><http://one/api/leader-check>
 $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>"
     End
@@ -462,7 +471,7 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     When call takeover
     The status should equal 0
     The stdout should equal "mysql-1:3306"
-    The contents of file "$fixture/args" should equal "-m 7 -s --head http://test
+    The contents of file "$fixture/args" should equal "-m 2 -s --head http://test
 -m 7 -s http://test/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
   End
 
@@ -514,8 +523,76 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
       else
         The stderr should be blank
       fi
-      The contents of file "$fixture/http" should equal "0 7 HEAD"
+      The contents of file "$fixture/http" should equal "0 2 HEAD"
     End
+  End
+
+  Describe "endpoint credentials in client diagnostics"
+    Parameters
+      unauthorized single '' 1
+      unauthorized single 7 1
+      unauthorized spaced '' 1
+      unauthorized spaced 7 1
+      unauthorized multiple '' 1
+      unauthorized multiple 7 1
+      timeout single '' 1
+      timeout single 7 75
+      timeout spaced '' 1
+      timeout spaced 7 75
+      timeout multiple '' 1
+      timeout multiple 7 75
+    End
+    It "omits all userinfo on $1 with $2 endpoints and timeout '$3'"
+      export response="$1" ORC_CLIENT_REQUEST_TIMEOUT="$3"
+      # Mark each fragment separately so partial redaction fails the test.
+      first='http://canaryUser:canaryOne^canaryTwo:canaryThree@a:3000/api'
+      second='http://canaryOther:canaryFour canaryFive@b:3000/api'
+      case "$2" in
+        single) ORCHESTRATOR_API=$first ;;
+        spaced) ORCHESTRATOR_API=$second ;;
+        multiple) ORCHESTRATOR_API="$first $second" ;;
+      esac
+      When call takeover
+      The status should equal "$4"
+      The stderr should not include canary
+      if [[ $4 == 1 ]]; then
+        The stderr should include "Cannot access orchestrator"
+      else
+        The stderr should be blank
+      fi
+    End
+  End
+
+  It "reaches b after a consumes the full HEAD cap and fails its leader check"
+    export ORCHESTRATOR_API="http://a/api http://b/api" ORC_CLIENT_REQUEST_TIMEOUT=7
+    export latency=head_timeout
+    When call takeover
+    The status should equal 0
+    The stdout should equal "mysql-1:3306"
+    The contents of file "$fixture/args" should equal "-m 2 -s --head http://a/api
+-m 1 -s -o /dev/null -w %{http_code} http://a/api/leader-check
+-m 1 -s -o /dev/null -w %{http_code} http://b/api/leader-check
+-m 4 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+    The contents of file "$fixture/clock" should equal 3
+  End
+
+  It "sends takeover exactly once to b after a times out during the takeover HEAD"
+    export ORCHESTRATOR_API="http://a/api http://b/api" use_curl=yes latency=takeover_head_timeout
+    When call switchover
+    The status should equal 0
+    The stderr should include "elapsed=3s rc=0"
+    The stdout should include '"OK"'
+    The value "$(grep -c graceful-master "$fixture/http")" should equal 1
+    The contents of file "$fixture/args" should include "-m 43 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+    The contents of file "$fixture/calls" should include "3 3 -c api -path cluster/instance/mysql-0/3306"
+    The contents of file "$fixture/calls" should include "3 4 -c set-cluster-alias -i mysql-0 -alias business"
+  End
+
+  It "shortens HEAD when less than two seconds remain"
+    export ORC_CLIENT_REQUEST_TIMEOUT=1 latency=full
+    When call takeover
+    The status should equal 75
+    The contents of file "$fixture/http" should equal "0 1 HEAD"
   End
 
   It "discovers b after both HEAD and leader-check fail on a"
@@ -524,7 +601,7 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     When call takeover
     The status should equal 0
     The stdout should equal "mysql-1:3306"
-    The contents of file "$fixture/args" should equal "-m 5 -s --head http://a/api
+    The contents of file "$fixture/args" should equal "-m 2 -s --head http://a/api
 -m 1 -s -o /dev/null -w %{http_code} http://a/api/leader-check
 -m 1 -s -o /dev/null -w %{http_code} http://b/api/leader-check
 -m 2 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
@@ -545,7 +622,7 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     export response=leader_expired
     When call takeover
     The status should equal 75
-    The contents of file "$fixture/http" should equal "0 5 HEAD
+    The contents of file "$fixture/http" should equal "0 2 HEAD
 0 1 leader-check"
   End
 
@@ -568,13 +645,15 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     End
   End
 
-  It "stops when each HEAD consumes its entire timeout during precheck"
-    export use_curl=yes latency=full
+  It "keeps failed prechecks within budget when every curl consumes its full timeout"
+    export use_curl=yes latency=full response=bad_master
     When call switchover
     The status should equal 1
     The stderr should include "ERROR[precheck]"
-    The contents of file "$fixture/http" should equal "0 3 HEAD
-4 3 HEAD"
+    The contents of file "$fixture/http" should equal "0 2 HEAD
+2 1 master/mysql-0
+4 2 HEAD
+6 1 master/mysql-0"
     The contents of file "$fixture/clock" should equal 7
   End
 
@@ -582,7 +661,7 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     export latency=slow_lookup ORC_CLIENT_REQUEST_TIMEOUT=4
     When run "$BASH" "$fixture/orchestrator-client" -c set-cluster-alias -i mysql-0 -alias business
     The status should equal 75
-    The contents of file "$fixture/http" should equal "0 4 HEAD
+    The contents of file "$fixture/http" should equal "0 2 HEAD
 0 4 cluster-info/mysql-0"
     The contents of file "$fixture/clock" should equal 4
   End
@@ -631,13 +710,13 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     The stdout should include '"OK"'
     The stderr should include "started at 2026-12-20T22:57:03+08:00"
     The stderr should include "ended at 2026-12-20T22:57:46+08:00 elapsed=43s rc=75"
-    The contents of file "$fixture/http" should equal "0 3 HEAD
+    The contents of file "$fixture/http" should equal "0 2 HEAD
 1 2 master/mysql-0
-3 43 HEAD
+3 2 HEAD
 4 42 graceful-master-takeover-auto/mysql-0/mysql-1/3306
-46 3 HEAD
+46 2 HEAD
 47 2 cluster/instance/mysql-0/3306
-49 4 HEAD
+49 2 HEAD
 50 3 cluster-info/mysql-0
 51 2 set-cluster-alias/mysql-1%3A3306?alias=business"
     The contents of file "$fixture/clock" should equal 53
