@@ -371,8 +371,8 @@ reset a-1.h"
   End
   Context "switchover after the current pod loses its primary label"
     Parameters:matrix
-      "" secondary
-      "" explicit
+      secondary ""
+      explicit ""
     End
     It "confirms a completed switch (role=$1, candidate=$2)"
       KB_SWITCHOVER_ROLE=$1
