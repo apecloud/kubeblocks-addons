@@ -332,6 +332,7 @@ start_server() {
   set_cfg_metadata
   set_log_config
 
+  export JMX_PORT=5555
   exec /entrypoint.sh /run.sh
 }
 
