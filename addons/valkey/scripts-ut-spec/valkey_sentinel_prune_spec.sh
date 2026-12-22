@@ -40,6 +40,29 @@ Describe "Valkey Sentinel pruning on data pod startup"
   }
   After "cleanup_cluster"
 
+  Describe "monotonic clock"
+    read_uptime() { uptime=$stamp; }
+
+    Context "fractional uptime"
+      Parameters
+        1000.08 100008
+        1000.09 100009
+      End
+      It "parses $1 in decimal centiseconds"
+        stamp=$1
+        When call now
+        The status should be success
+        The value "$clock" should eq "$2"
+      End
+    End
+
+    It "rejects malformed uptime"
+      stamp=1000.xx
+      When call now
+      The status should be failure
+    End
+  End
+
   Describe "CLI arguments"
     timeout() { printf '%s\n' "$*"; }
 
@@ -60,27 +83,58 @@ Describe "Valkey Sentinel pruning on data pod startup"
       When call prune_cli data valkey-3 6379 INFO server
       The output should eq "3 valkey-cli --no-auth-warning --raw -h valkey-3 -p 6379 INFO server"
     End
+
+    Context "remaining budget"
+      timeout() { echo "$1"; }
+
+      Context "positive budget"
+        Parameters
+          1 0.01
+          109 1.09
+          299 2.99
+          300 3
+          301 3
+        End
+        It "limits the CLI to $2 seconds for $1 centiseconds remaining"
+          clock=1000
+          deadline=$((clock + $1))
+          When call prune_cli data valkey-3 6379 INFO server
+          The status should be success
+          The output should eq "$2"
+        End
+      End
+
+      It "does not invoke timeout with an exhausted budget"
+        clock=1000
+        deadline=$clock
+        When call prune_cli data valkey-3 6379 INFO server
+        The status should be failure
+        The output should eq ""
+      End
+    End
   End
 
   Describe "prune_main()"
     # Advance only the monotonic test clock. A delayed sample jumps on the
     # second clock read, *after* the final MASTER reply was timestamped.
-    now() {
+    read_uptime() {
       if [[ -s "$work/jump" ]]; then
         read -r elapsed < "$work/jump"
         : > "$work/jump"
       fi
       if [[ -s "$work/gap" ]]; then
-        echo "$((elapsed + 2))" > "$work/jump"
+        local gap
+        read -r gap < "$work/gap"
+        echo "$((elapsed + gap))" > "$work/jump"
         : > "$work/gap"
       fi
-      clock=$((1000 + elapsed))
+      printf -v uptime '%d.%02d' "$((1000 + elapsed / 100))" "$((elapsed % 100))"
       echo "$elapsed" > "$work/elapsed"
     }
 
     sleep_when_ut_mode_false() {
       echo "$elapsed sleep $1" >> "$calls"
-      elapsed=$((elapsed + $1))
+      elapsed=$((elapsed + $1 * 100))
       # Synchronize with the background reader without a real two-second wait.
       if [[ $1 == 2 && ! -f $work/named ]]; then
         local i
@@ -113,7 +167,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
         smaller) if ((count > 1)); then echo "id=9 name=valkey-sentinel-prune-first"; fi ;;
         second_connection) if ((count > 1)); then echo "id=11 name=valkey-sentinel-prune-valkey-3"; fi ;;
         replaced) if ((count > 1)); then own=11; fi ;;
-        lost_after_first) if ((count > 2)); then return 0; fi ;;
+        lost_after_first|delay_lost) if ((count > 2)); then return 0; fi ;;
       esac
       echo "id=$own addr=local name=valkey-sentinel-prune-valkey-3 db=0"
     }
@@ -149,16 +203,18 @@ Describe "Valkey Sentinel pruning on data pod startup"
           post_address) if [[ -f $work/flushed ]]; then host=elsewhere; fi ;;
         esac
       fi
-      if [[ $node == s0 && $lists == 2 && ! -f $work/reset-s0 ]]; then
-        next_count guarded
+      # The first MASTER per lease check belongs to observe, then comes the target sample.
+      if [[ $node == s0 && $lists -gt 1 && ! -f $work/reset-s0 ]]; then
+        next_count "guarded-$lists"
         if ((count > 1)); then
+          next_count samples
           case "$scenario" in
             ping) ping=2000 ;;
             down) down=4999 ;;
             final_flags) flags=master,s_down ;;
-            late|boundary) echo 260 > "$work/jump" ;;
-            delay) echo yes > "$work/gap" ;;
-            delay_once) if ((count == 2)); then echo yes > "$work/gap"; fi ;;
+            delay) echo 200 > "$work/gap" ;;
+            delay_once|delay_lost|delay_dead|delay_id) if ((count == 1)); then echo 200 > "$work/gap"; fi ;;
+            gap_*) if ((count == 1)); then echo "${scenario#gap_}" > "$work/gap"; fi ;;
           esac
         fi
       fi
@@ -200,14 +256,26 @@ Describe "Valkey Sentinel pruning on data pod startup"
       [[ $ip3 == *:* ]] && name3="[$ip3]:$port3"
       if [[ -f $work/reset-$node ]]; then
         if [[ $scenario == timeout ]]; then return 0; fi
-        if [[ $scenario == boundary && $elapsed -lt 284 ]]; then return 0; fi
+        if [[ $scenario == boundary && $elapsed -lt 28400 ]]; then return 0; fi
         if [[ $scenario == still_wrong ]]; then id4=33; fi
         replica "$name3" 33
         replica "$ip4:6379" "$id4"
         return
       fi
       case "$scenario" in
-        late) if ((elapsed == 260)); then echo 261 > "$work/jump"; fi ;;
+        late|late_01|late_92|boundary)
+          # Finish the global check at 260s, then delay the target REPLICAS reply.
+          if [[ $node == s2 && $lists == 2 ]]; then
+            echo 26000 > "$work/jump"
+          elif [[ $node == s0 && $elapsed == 26000 ]]; then
+            case "$scenario" in
+              late) echo 26100 > "$work/jump" ;;
+              late_01) echo 26001 > "$work/jump" ;;
+              late_92) echo 26092 > "$work/jump" ;;
+            esac
+          fi ;;
+        delay_dead) if [[ $node == s2 && -f $work/samples ]]; then flags=slave,s_down; fi ;;
+        delay_id) if [[ $node == s2 && -f $work/samples ]]; then id=44; fi ;;
         nodeport) alias=10.0.0.1:30003 ;;
         misbound) id4=33 ;;
         unknown_member) id4=ff ;;
@@ -271,9 +339,9 @@ Describe "Valkey Sentinel pruning on data pod startup"
       if [[ $missing == true ]]; then n=2; fi
       if [[ -f $work/reset-$node || $alias_present == false ]]; then n=2; fi
       if [[ $scenario == boundary && -f $work/flushed && $node == s2 ]]; then
-        echo "$((elapsed + 1))" > "$work/jump"
+        echo "$((elapsed + 100))" > "$work/jump"
       elif [[ ( $scenario == slow_flush || $scenario == boundary ) && -f $work/flushed ]]; then
-        echo "$((elapsed + 3))" > "$work/jump"
+        echo "$((elapsed + 300))" > "$work/jump"
       fi
       case "$node $port $*" in
         "127.0.0.1 6379 INFO replication")
@@ -303,7 +371,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
         s?" 26379 SENTINEL FLUSHCONFIG")
           if [[ $scenario == flush_err ]]; then echo "ERR $SENTINEL_PASSWORD"; return; fi
           : > "$work/flushed"
-          if [[ $scenario == slow_flush || $scenario == boundary ]]; then echo "$((elapsed + 3))" > "$work/jump"; fi
+          if [[ $scenario == slow_flush || $scenario == boundary ]]; then echo "$((elapsed + 300))" > "$work/jump"; fi
           echo OK ;;
         *) echo "unexpected $*" >> "$calls"; return 1 ;;
       esac
@@ -327,11 +395,13 @@ Describe "Valkey Sentinel pruning on data pod startup"
 
     verify_timing() {
       awk '
-        $1 >= 300 {print "past task deadline"}
-        $5 == "RESET" {start=$1; node=$2; checked=0; if (start>260) print "late reset"}
-        $2 == node && $5 == "REPLICAS" {checked=1; if ($1-start>25) print "late convergence"}
+        $1 >= 30000 {print "past task deadline"}
+        $5 == "MASTER" {sampled[$2]=$1}
+        $5 == "RESET" && $1-sampled[$2]>100 {print "stale sample", sampled[$2], $1}
+        $5 == "RESET" {start=$1; node=$2; checked=0; if (start>26000) print "late reset"}
+        $2 == node && $5 == "REPLICAS" {checked=1; if ($1-start>2500) print "late convergence"}
         $5 == "FLUSHCONFIG" {if ($2!=node || !checked) print "unchecked"; node=""}
-        start && $1-start > 35 {print "past reset budget"}
+        start && $1-start > 3500 {print "past reset budget"}
       ' "$calls"
     }
 
@@ -340,7 +410,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
     }
 
     Context "stable views"
-      Parameters:value alias nodeport misbound ipv6 local_primary discovery valk21 joining_disconnected count_mismatch takeover delay_once
+      Parameters:value alias nodeport misbound ipv6 local_primary discovery valk21 joining_disconnected count_mismatch takeover delay_once gap_100 gap_101 gap_179
       It "resets and persists one Sentinel at a time ($1)"
         scenario=$1
         checks=4
@@ -348,6 +418,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
         waits=0
         if [[ $scenario == takeover ]]; then checks=5; retries=1; fi
         case "$scenario" in
+          delay_once|gap_101|gap_179) checks=5 ;;
           discovery|valk21) waits=2 ;;
           joining_disconnected|count_mismatch) waits=1 ;;
         esac
@@ -393,8 +464,8 @@ Describe "Valkey Sentinel pruning on data pod startup"
         The stdout should include "valkey-sentinel-prune: skip: no stable view before deadline"
         The stdout should not include "secret"
         The value "$(writes)" should eq lease
-        The value "$(awk '$5 == "REPLICAS" {last=$1} END {print (last >= 195 && last < 200)}' "$calls")" should eq 1
-        The value "$(awk '$1 > 200' "$work/elapsed")" should eq ""
+        The value "$(awk '$5 == "REPLICAS" {last=$1} END {print (last >= 19500 && last < 20000)}' "$calls")" should eq 1
+        The value "$(awk '$1 > 20000' "$work/elapsed")" should eq ""
       End
     End
 
@@ -443,12 +514,12 @@ Describe "Valkey Sentinel pruning on data pod startup"
         The contents of file "$calls" should not include "RESET"
         The contents of file "$calls" should not include "FLUSHCONFIG"
         The contents of file "$calls" should not include "unexpected"
-        The value "$(awk '$1 > 200' "$work/elapsed")" should eq ""
+        The value "$(awk '$1 > 20000' "$work/elapsed")" should eq ""
       End
     End
 
     Context "rechecks before RESET"
-      Parameters:value lost smaller second_connection replaced guard_dead guard_live guard_epoch final_id final_stale ping down final_flags late
+      Parameters:value lost smaller second_connection replaced guard_dead guard_live guard_epoch final_id final_stale ping down final_flags late late_01 late_92
       It "stops before issuing any RESET ($1)"
         scenario=$1
         When run prune_main
@@ -460,13 +531,33 @@ Describe "Valkey Sentinel pruning on data pod startup"
       End
     End
 
+    Context "changes during a slow sample"
+      Parameters
+        delay_lost 'lease lost' 3
+        delay_dead 'topology changed' 4
+        delay_id 'topology changed' 4
+      End
+      It "rechecks the lease and all views before sampling again ($1)"
+        scenario=$1
+        When run prune_main
+        The status should be success
+        The stdout should include "stop: $2"
+        The value "$(writes)" should eq lease
+        The contents of file "$work/lists" should eq 3
+        The value "$(grep -c 's2 26379 SENTINEL REPLICAS' "$calls")" should eq "$3"
+        The contents of file "$work/samples" should eq 1
+      End
+    End
+
     It "abandons the target after three consecutive late samples"
       scenario=delay
       When run prune_main
       The status should be success
       The stdout should include "stop:"
       The value "$(writes)" should eq lease
-      The contents of file "$work/guarded" should eq 4
+      The contents of file "$work/lists" should eq 4
+      The value "$(grep -c 's2 26379 SENTINEL REPLICAS' "$calls")" should eq 5
+      The contents of file "$work/samples" should eq 3
     End
 
     Context "failed RESET or convergence"
@@ -503,8 +594,8 @@ Describe "Valkey Sentinel pruning on data pod startup"
       The stdout should include "reset s0 converged"
       The stdout should include "stop:"
       The value "$(writes)" should eq "$(printf 'lease\ns0 RESET\ns0 FLUSHCONFIG')"
-      The contents of file "$calls" should include "260 s0 26379 SENTINEL RESET vk"
-      The contents of file "$work/elapsed" should eq 294
+      The contents of file "$calls" should include "26000 s0 26379 SENTINEL RESET vk"
+      The contents of file "$work/elapsed" should eq 29400
       The value "$(verify_timing)" should eq ""
     End
 
