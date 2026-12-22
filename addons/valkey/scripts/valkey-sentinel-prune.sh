@@ -10,15 +10,21 @@ log_prune() {
   printf 'valkey-sentinel-prune: %s\n' "$1"
 }
 
+read_uptime() {
+  read -r uptime _ < /proc/uptime
+}
+
+# All monotonic timestamps and deadlines use /proc/uptime's centiseconds.
 now() {
   local uptime
-  read -r uptime _ < /proc/uptime || return 1
-  clock=${uptime%%.*}
+  read_uptime || return 1
+  [[ $uptime =~ ^([0-9]+)\.([0-9]{2})$ ]] || return 1
+  clock=$((10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]}))
 }
 
 pause_for() {
   local seconds=$1
-  now && (( clock + seconds <= deadline )) || return 1
+  now && (( clock + seconds * 100 <= deadline )) || return 1
   sleep_when_ut_mode_false "$seconds"
   now && (( clock < deadline ))
 }
@@ -26,7 +32,7 @@ pause_for() {
 # The lease reader is the only long-lived connection. Its stdin stays open
 # until the task exits, bounded by the entrypoint's timeout 300.
 prune_cli() {
-  local mode=$1 host=$2 port=$3 password=${VALKEY_DEFAULT_PASSWORD:-} limit=3
+  local mode=$1 host=$2 port=$3 password=${VALKEY_DEFAULT_PASSWORD:-} limit=300 duration
   shift 3
   local -a cmd=(valkey-cli --no-auth-warning --raw -h "$host" -p "$port") tls=()
   if [[ $mode == sentinel ]]; then password=${SENTINEL_PASSWORD:-}; fi
@@ -39,7 +45,13 @@ prune_cli() {
   if [[ -n ${deadline:-} ]] && (( deadline - clock < limit )); then
     limit=$((deadline - clock))
   fi
-  timeout "$limit" "${cmd[@]}" "$@"
+  (( limit > 0 )) || return 1
+  if (( limit % 100 == 0 )); then
+    duration=$((limit / 100))
+  else
+    printf -v duration '%d.%02d' "$((limit / 100))" "$((limit % 100))"
+  fi
+  timeout "$duration" "${cmd[@]}" "$@"
 }
 
 query() {
@@ -61,7 +73,7 @@ sentinel() {
 }
 
 wait_local_ready() {
-  deadline=$((started + 60))
+  deadline=$((started + 6000))
   while :; do
     if query data 127.0.0.1 "${SERVICE_PORT:-6379}" INFO replication; then
       if [[ $reply =~ (^|$'\n')role:master($|$'\n') ]] ||
@@ -302,8 +314,8 @@ wait_stable() {
       fi
       # Use the end of the first sample and start of the second. A fresh
       # INFO must have arrived across this gap, even with slow queries.
-      if (( sampled - first >= 11 )) && same_live_set &&
-         same_candidates "$(((sampled - first) * 1000))" ""; then
+      if (( sampled - first >= 1100 )) && same_live_set &&
+         same_candidates "$(((sampled - first) * 10))" ""; then
         return 0
       fi
     fi
@@ -331,6 +343,14 @@ wait_converged() {
 reset_target() {
   local s=$1 attempt sampled peer
   for attempt in 1 2 3; do
+    # query uses an exclusive start bound. Allow reads at exactly 260.00s.
+    deadline=$((started + 26001))
+    verify_lease || { log_prune "stop: lease lost or deadline reached"; return 1; }
+    if ! observe || ! same_live_set || ! same_candidates 0 ""; then
+      log_prune "stop: topology changed before $s"
+      return 1
+    fi
+
     candidates=()
     read_master "$s" || { log_prune "stop: $s primary not confirmed"; return 1; }
     sampled=$clock
@@ -343,21 +363,21 @@ reset_target() {
       log_prune "stop: $s replicas changed or stale"
       return 1
     fi
-    if ! now || (( clock > started + 260 )); then
+    if ! now || (( clock > started + 26000 )); then
       log_prune "stop: RESET deadline reached"
       return 1
     fi
-    if (( clock - sampled > 1 )); then continue; fi
+    if (( clock - sampled > 100 )); then continue; fi
 
     # Use the clock just checked. Include the command itself in the 25s
     # budget so a slow reply cannot push verification past 35s.
-    deadline=$((clock + 25))
+    deadline=$((clock + 2500))
     if ! send_query sentinel "$s" "${SENTINEL_SERVICE_PORT:-26379}" SENTINEL RESET "$master_name" || [[ $reply != 1 ]]; then
       log_prune "stop: $s RESET failed"
       return 1
     fi
     wait_converged "$s" || { log_prune "stop: $s did not converge"; return 1; }
-    deadline=$((clock + 10))
+    deadline=$((clock + 1000))
     if ! sentinel "$s" FLUSHCONFIG || [[ $reply != OK ]]; then
       log_prune "stop: $s FLUSHCONFIG failed"
       return 1
@@ -380,12 +400,6 @@ prune_targets() {
       if [[ $key == "$s/"* ]]; then target=$s; break; fi
     done
     [[ -n $target ]] || continue
-    deadline=$((started + 261))
-    verify_lease || { log_prune "stop: lease lost or deadline reached"; return; }
-    if ! observe || ! same_live_set || ! same_candidates 0 ""; then
-      log_prune "stop: topology changed before $s"
-      return
-    fi
     reset_target "$s" || return 1
     for key in "${!expected[@]}"; do
       if [[ $key == "$s/"* ]]; then unset 'expected[$key]'; fi
@@ -413,7 +427,7 @@ prune_main() (
   now || { log_prune "skip: no monotonic clock"; exit 0; }
   started=$clock
   wait_local_ready || { log_prune "skip: local instance not ready"; exit 0; }
-  deadline=$((started + 200))
+  deadline=$((started + 20000))
   verify_master || { log_prune "skip: primary not confirmed"; exit 0; }
   acquire_lease || { log_prune "skip: no lease"; exit 0; }
   if wait_stable; then prune_targets || exit 0; fi
