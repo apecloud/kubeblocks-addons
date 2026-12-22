@@ -16,6 +16,11 @@ trap handle_exit EXIT
 
 export PATH="$PATH:$DP_DATASAFED_BIN_PATH"
 export DATASAFED_BACKEND_BASE_PATH="$DP_BACKUP_BASE_PATH"
+# Redis 5 instances cannot rejoin the cluster after being rebuilt yet, fail before the original volume is replaced.
+if [ "${SERVICE_VERSION%%.*}" = "5" ]; then
+  echo "ERROR: rebuilding instance from backup is not supported for Redis 5"
+  exit 1
+fi
 cd ${DATA_DIR}
 if [ -f ./nodes.conf ]; then
   datasafed push ./nodes.conf "nodes.conf"
