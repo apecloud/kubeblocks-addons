@@ -77,8 +77,8 @@ switchover() {
   local action=switchover candidate="${KB_SWITCHOVER_CANDIDATE_FQDN:-}"
   local current="${KB_SWITCHOVER_CURRENT_FQDN:-}" topology host master owner
   local CURRENT_SHARD_POD_FQDN_LIST="${CURRENT_SHARD_POD_FQDN_LIST:-}"
-  if [[ "${KB_SWITCHOVER_ROLE:-}" != primary ]] || ! add_switchover_host "$current"; then
-    classify env-contract no 'expected primary and current in-shard pod'
+  if ! add_switchover_host "$current"; then
+    classify env-contract no 'expected current in-shard pod'
     return 1
   fi
   if [[ -n "$candidate" ]] && { [[ "$current" == "$candidate" ]] || ! add_switchover_host "$candidate"; }; then
@@ -89,15 +89,19 @@ switchover() {
   while read -r _ host _; do
     add_switchover_host "$host" || continue
   done <<< "$topology"
-  if [ -z "$candidate" ]; then
-    # A timed-out automatic switch can be replayed with the old current
-    # pod. Confirm the observed promotion instead of choosing a new one.
-    if master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST"); then
-      read -r _ owner _ <<< "$master"
-      if [ "$owner" != "$current" ] && switchover_converged "$owner" "$current"; then return 0; fi
-    fi
-    candidate=$(pick_candidate "$current") || return 1
+  # The controller can replay a finished switch with the old current pod,
+  # whose live role label is by then empty or secondary. Confirm the observed
+  # promotion first. Only a pod still labeled primary may start a new one.
+  owner=$candidate
+  if [ -z "$owner" ] && master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST"); then
+    read -r _ owner _ <<< "$master"
   fi
+  if [[ -n "$owner" && "$owner" != "$current" ]] && switchover_converged "$owner" "$current"; then return 0; fi
+  if [[ "${KB_SWITCHOVER_ROLE:-}" != primary ]]; then
+    classify env-contract no "$current is not labeled primary and no completed switchover is confirmed"
+    return 1
+  fi
+  if [ -z "$candidate" ]; then candidate=$(pick_candidate "$current") || return 1; fi
   promote_replica "$candidate" "$current"
 }
 

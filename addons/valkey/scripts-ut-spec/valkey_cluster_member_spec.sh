@@ -369,11 +369,46 @@ reset a-1.h"
     The stderr should not include "phase=candidate-state"
     The contents of file "$writes" should eq ""
   End
-  It "refuses non-primary switches"
+  Context "switchover after the current pod loses its primary label"
+    Parameters:matrix
+      "" secondary
+      "" explicit
+    End
+    It "confirms a completed switch (role=$1, candidate=$2)"
+      KB_SWITCHOVER_ROLE=$1
+      KB_SWITCHOVER_CANDIDATE_FQDN=${2:+a-1.h}
+      echo a-1.h > "$sandbox/primary"
+      When call switchover
+      The status should be success
+      The contents of file "$writes" should eq ""
+    End
+    It "refuses a new switch while current owns the slots (role=$1, candidate=$2)"
+      KB_SWITCHOVER_ROLE=$1
+      KB_SWITCHOVER_CANDIDATE_FQDN=${2:+a-1.h}
+      When call switchover
+      The status should be failure
+      The stderr should include "phase=env-contract retry_safe=no"
+      The contents of file "$writes" should eq ""
+    End
+    It "rejects an unhealthy former primary (role=$1, candidate=$2)"
+      KB_SWITCHOVER_ROLE=$1
+      KB_SWITCHOVER_CURRENT_FQDN=a-1.h
+      KB_SWITCHOVER_CANDIDATE_FQDN=${2:+a-2.h}
+      echo a-2.h > "$sandbox/primary"
+      failed=1
+      When call switchover
+      The status should be failure
+      The stderr should include "phase=env-contract retry_safe=no"
+      The contents of file "$writes" should eq ""
+    End
+  End
+  It "rejects a replay when another pod owns the candidate's expected slots"
     KB_SWITCHOVER_ROLE=secondary
+    KB_SWITCHOVER_CANDIDATE_FQDN=a-1.h
+    echo a-2.h > "$sandbox/primary"
     When call switchover
     The status should be failure
-    The stderr should include "retry_safe=no"
+    The stderr should include "phase=env-contract retry_safe=no"
     The contents of file "$writes" should eq ""
   End
   It "does not assume a successful FAILOVER reply proves slot transfer"
