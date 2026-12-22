@@ -159,12 +159,12 @@ cluster_info() {
 read_view() {
   local response
   response=$(command_on "$1" CLUSTER NODES) || return 1
-  parse_view "$response" "${2:-}"
+  parse_view "$response" "${2:-}" "$1"
 }
 
 # Planning and slot selection must use the same CLUSTER NODES snapshot.
 parse_view() {
-  LC_ALL=C awk -v complete="${2:-}" '
+  LC_ALL=C awk -v complete="${2:-}" -v expected="${3:-}" '
     function flag(name) { return index("," $3 ",", "," name ",") > 0 }
     { sub(/\r$/, "") }
     NF == 0 { next }
@@ -175,6 +175,7 @@ parse_view() {
       if (!host) { host=addr[1]; sub(/:[0-9]+@.*/, "", host) }
       if (!host || (flag("noaddr") && !addr[2] && host ~ /^[0-9.:]+$/)) host="-"
       me=flag("myself")
+      if (me && expected != "" && host != expected) exit 1
       selves+=me
       role=flag("master") ? "master" : (flag("slave") ? "slave" : "unknown")
       if (flag("master") && flag("slave")) exit 1
@@ -376,6 +377,7 @@ attach_replica() {
   local via=$1 target=$2 master_id=$3 topology own
   topology=$(read_view "$via") || { classify join-view yes "$via is unreadable"; return 1; }
   if ! awk -v host="$target" '$2==host {seen=1} END{exit !seen}' <<< "$topology"; then
+    read_view "$target" >/dev/null || { classify join-view yes "cannot verify $target"; return 1; }
     cluster_cli add-node "$target:$SERVICE_PORT" "$via:$SERVICE_PORT" \
       --cluster-slave --cluster-master-id "$master_id" >/dev/null 2>&1 || true
     topology=$(read_view "$via") || { classify join-view yes "cannot verify $target"; return 1; }

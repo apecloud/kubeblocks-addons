@@ -36,6 +36,13 @@ Describe "Valkey Cluster member changes and switchover"
       PING) echo PONG ;;
       "CLUSTER INFO") printf 'cluster_state:ok\ncluster_slots_assigned:16384\ncluster_known_nodes:4\n' ;;
       "CLUSTER NODES")
+        if [ "$host" = a-1.h ]; then
+          host=${responder:-$host}
+          if [ -n "${absent:-}" ] && [ ! -f "$sandbox/met" ]; then
+            echo "${host%%.*} 10.0.0.1:6379@16379,$host myself,master - 0 0 0 connected"
+            return
+          fi
+        fi
         if [ -f "$sandbox/forgot" ] && [ "$host" = b-0.h ]; then
           case "${bad_read:-}" in
             error) return 1 ;;
@@ -54,6 +61,7 @@ Describe "Valkey Cluster member changes and switchover"
           owner="${primary%%.*}"
           case "$fqdn" in
             b-0.h|"${other:-}") flags=master; slots=5-16383; owner=- ;;
+            b-1.h) owner=b-0 ;;
             "$primary") flags=master; slots=0-4; owner=- ;;
             a-1.h)
               if [ -n "${absent:-}" ] && [ ! -f "$sandbox/met" ]; then continue; fi
@@ -91,6 +99,36 @@ Describe "Valkey Cluster member changes and switchover"
     touch "$sandbox/met"
     return 1
   }
+
+  Context "stale DNS for a-1.h"
+    It "refuses to add a different unjoined pod as a replica"
+      absent=1
+      responder=b-1.h
+      When call member_join
+      The status should be failure
+      The stderr should include "phase=join-view retry_safe=yes"
+      The contents of file "$writes" should eq ""
+    End
+    It "refuses to reset another shard's replica"
+      pods="a-0.h a-1.h a-2.h b-0.h b-1.h"
+      ALL_SHARDS_POD_FQDN_MAP+=",b-1.h"
+      responder=b-1.h
+      When call member_leave
+      The status should be failure
+      The stderr should include "phase=remove-reset retry_safe=yes"
+      The contents of file "$writes" should eq ""
+    End
+    It "refuses to promote another shard's replica"
+      pods="a-0.h a-1.h a-2.h b-0.h b-1.h"
+      ALL_SHARDS_POD_FQDN_MAP+=",b-1.h"
+      responder=b-1.h
+      KB_SWITCHOVER_CANDIDATE_FQDN=a-1.h
+      When call switchover
+      The status should be failure
+      The stderr should include "phase=candidate-state retry_safe=yes"
+      The contents of file "$writes" should eq ""
+    End
+  End
 
   It "replays a join that already succeeded"
     When call member_join

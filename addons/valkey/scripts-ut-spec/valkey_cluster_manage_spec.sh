@@ -99,7 +99,7 @@ Describe "Valkey Cluster formation and shard membership"
       "CLUSTER NODES")
         [ "$host" != "${broken_view:-}" ] || return 1
         if ! grep -qF " $host " "$db"; then
-          echo "fresh $host:6379@16379 myself,master - 0 0 0 connected"
+          echo "fresh ${fresh_responder:-$host}:6379@16379 myself,master - 0 0 0 connected"
           return
         fi
         if [ -f "$sandbox/pending" ]; then
@@ -414,6 +414,15 @@ create"
     When call post_provision
     The status should be success
     The contents of file "$changes" should eq "replicate a-1.h a"
+  End
+
+  It "refuses to add a different unjoined pod when ordinal zero has stale DNS"
+    add_shard d
+    fresh_responder=e-0.h
+    When call post_provision
+    The status should be failure
+    The stderr should include "phase=join-view retry_safe=yes"
+    The contents of file "$changes" should eq ""
   End
 
   It "continues after add-node committed, then resharding was interrupted"
