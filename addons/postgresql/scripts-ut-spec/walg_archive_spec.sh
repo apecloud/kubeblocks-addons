@@ -187,6 +187,46 @@ EOF
       The output should include "Cannot list ready WAL files"
     End
 
+    Describe "when find returns a ready WAL and then fails"
+      partial_scan() {
+        segment=000000010000000000000003
+        ready_wal "${segment}"
+        find() {
+          if [[ $3 == '*.ready' ]]; then
+            echo "${LOG_DIR}/archive_status/${segment}.ready"
+            return 1
+          fi
+          command find "$@"
+        }
+      }
+      BeforeEach 'partial_scan'
+
+      It "uploads the found WAL and withholds status during polling"
+        When run run_archive_round
+        The status should eq 0
+        The output should include "Cannot list ready WAL files"
+        The result of function wal_g_call_count should eq 1
+        The result of function call_log should include "wal-g wal-push ${LOG_DIR}/${segment}"
+        The path "${LOG_DIR}/archive_status/${segment}.ready" should not be exist
+        The path "${LOG_DIR}/archive_status/${segment}.done" should be exist
+        The result of function call_log should not include "status-published"
+      End
+
+      It "uploads the found WAL and withholds status on shutdown"
+        export PSQL_EXIT=1
+        sleep() { :; }
+        save_backup_status() { echo status-published >> "${CALL_LOG}"; }
+        When run check_pg_process
+        The status should eq 1
+        The output should include "Cannot list ready WAL files"
+        The result of function wal_g_call_count should eq 1
+        The result of function call_log should include "wal-g wal-push ${LOG_DIR}/${segment}"
+        The path "${LOG_DIR}/archive_status/${segment}.ready" should not be exist
+        The path "${LOG_DIR}/archive_status/${segment}.done" should be exist
+        The result of function call_log should not include "status-published"
+      End
+    End
+
     It "succeeds when the archive status directory is empty"
       When call uploadMissingLogs
       The status should eq 0

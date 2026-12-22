@@ -148,7 +148,7 @@ function uploadMissingLogs() {
   local mode="${1:-}" tracked incomplete=0
   if ! ready_files=$(set -o pipefail; find "${LOG_DIR}/archive_status/" -name "*.ready" -type f | sort); then
     DP_error_log "Cannot list ready WAL files"
-    return 1
+    incomplete=1
   fi
 
   # Rescue later segments even if one fails, but never publish past a known gap.
