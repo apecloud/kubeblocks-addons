@@ -96,3 +96,25 @@ printf "%s\0" "$@"
     The status should be success
   End
 End
+
+Describe "NebulaGraph parameter scope"
+  validate_minloglevel_scope() {
+    helm template kb-addon-nebula .. | ruby -ryaml -e '
+      definitions = YAML.load_stream($stdin.read).compact.select { |d| d["kind"] == "ParametersDefinition" }
+      %w[graphd metad storaged].each do |component|
+        definition = definitions.find { |d| d.dig("metadata", "name") == "nebula-#{component}-pd" }
+        spec = definition.fetch("spec")
+        expected = component == "storaged" ? "staticParameters" : "dynamicParameters"
+        %w[staticParameters dynamicParameters immutableParameters].each do |scope|
+          count = spec.fetch(scope).count("--minloglevel")
+          abort "#{component}: unexpected --minloglevel count in #{scope}: #{count}" unless count == (scope == expected ? 1 : 0)
+        end
+      end
+    '
+  }
+
+  It "makes --minloglevel static only for storaged and dynamic for graphd and metad"
+    When call validate_minloglevel_scope
+    The status should be success
+  End
+End
