@@ -8,7 +8,6 @@ deferArchiveLogTenantsFiles="defer_archive_tenants.dp"
 archiveCheckpointFailedFile="archive_checkpoint_failed.dp"
 endTimeInfoFile="kb_end_time.info"
 
-mysql_cmd="mysql -u ${DP_DB_USER} -h ${DP_DB_HOST} -P${DP_DB_PORT} -p${DP_DB_PASSWORD} -N -e"
 OlD_IFS=$IFS
 time_zone_file="timezone.dp"
 archiveCheckpointTimeout="${ARCHIVE_CHECKPOINT_TIMEOUT_SECONDS:-600}"
@@ -26,8 +25,10 @@ function saveEndTime() {
       return
     fi
     if [ -f $endTimeInfoFile ]; then
-       oldMinRestoreSCN=$(cat ${endTimeInfoFile} | jq -r ".minRestoreSCN" )
-       [ $minRestoreSCN -gt ${oldMinRestoreSCN} ] && echo "{\"minRestoreSCN\":\"${minRestoreSCN}\",\"minRestoreTime\":\"${minRestoreTime}\"}" > ${endTimeInfoFile}
+       oldMinRestoreSCN=$(json_get minRestoreSCN "$(cat ${endTimeInfoFile})")
+       if [ $minRestoreSCN -gt ${oldMinRestoreSCN} ]; then
+          echo "{\"minRestoreSCN\":\"${minRestoreSCN}\",\"minRestoreTime\":\"${minRestoreTime}\"}" > ${endTimeInfoFile}
+       fi
     else
        echo "{\"minRestoreSCN\":\"${minRestoreSCN}\",\"minRestoreTime\":\"${minRestoreTime}\"}" > ${endTimeInfoFile}
     fi
@@ -137,6 +138,23 @@ function covertStringToOBArray() {
   echo "($val)"
 }
 
+# close the archive of tenants that did not have archive enabled before this backup.
+function closeNoArchivedTenants() {
+  if [[ ! -f $noArchivedTenantsFiles ]]; then
+     return 0
+  fi
+  IFS=$'\n'
+  for tenant_name in `cat $noArchivedTenantsFiles`; do
+    IFS=${OlD_IFS}
+    if [[ ! -z $tenant_name ]]; then
+      echo "INFO: start to close ${tenant_name} archive"
+      ${mysql_cmd} "ALTER SYSTEM NOARCHIVELOG TENANT=${tenant_name}"
+    fi
+  done
+  IFS=${OlD_IFS}
+  rm -f $noArchivedTenantsFiles
+}
+
 # if the script exits with a non-zero exit code, touch a file to indicate that the backup failed,
 # the sync progress container will check this file and exit if it exists
 function handle_exit() {
@@ -154,11 +172,17 @@ function handle_exit() {
   if [ $exit_code -ne 0 ]; then
     echo "failed with exit code $exit_code"
     touch "${DP_BACKUP_INFO_FILE}.exit"
+    # errexit is ignored in the function body here, so one failed tenant does not skip the others.
+    closeNoArchivedTenants || true
     exit 1
   fi
 }
 
 trap handle_exit EXIT
+
+# Register the EXIT trap first so client detection failures also write the .exit marker.
+detect_mysql_bin
+mysql_cmd="${OB_MYSQL_BIN} -u ${DP_DB_USER} -h ${DP_DB_HOST} -P${DP_DB_PORT} -p${DP_DB_PASSWORD} -N -e"
 
 # step 1===> prepare for data and archive backup
 # analysisToolConfig first
@@ -271,7 +295,7 @@ ${mysql_cmd} "select tenant_id, backup_set_id from oceanbase.CDB_OB_BACKUP_JOB_H
       # record time zone
       userName="root"
       timezone_sql="select @@time_zone;"
-      mysql_tenant_cmd="mysql -u ${userName}@${tenantName} -h ${DP_DB_HOST} -P${DP_DB_PORT} -N -e"
+      mysql_tenant_cmd="${OB_MYSQL_BIN} -u ${userName}@${tenantName} -h ${DP_DB_HOST} -P${DP_DB_PORT} -N -e"
       # get time zone
       timeZone=$(${mysql_tenant_cmd} "${timezone_sql}")
       echo $(getTimeZoneOffset "${timeZone}") > ${time_zone_file}
@@ -296,16 +320,7 @@ ${mysql_cmd} "select tenant_id, backup_set_id from oceanbase.CDB_OB_BACKUP_JOB_H
 done
 
 # step 7 ==> close tenant archive if the tenant did not have archive enabled before this backup.
-if [[ -f $noArchivedTenantsFiles ]]; then
-   IFS=$'\n'
-   for tenant_name in `cat $noArchivedTenantsFiles`; do
-     IFS=${OlD_IFS}
-     if [[ ! -z $tenant_name ]]; then
-       echo "INFO: start to close ${tenant_name} archive"
-       ${mysql_cmd} "ALTER SYSTEM NOARCHIVELOG TENANT=${tenant_name}"
-     fi
-   done
-fi
+closeNoArchivedTenants
 
 if [[ -f ${archiveCheckpointFailedFile} ]]; then
    cat ${archiveCheckpointFailedFile}
@@ -325,7 +340,7 @@ done < ${tenantFile}
 # get stop time
 STOP_TIME=$(date -u "+%Y-%m-%dT%H:%M:%SZ")
 if [ -f ${endTimeInfoFile} ]; then
-   stop_scn=$(cat ${endTimeInfoFile} | jq -r ".minRestoreSCN")
+   stop_scn=$(json_get minRestoreSCN "$(cat ${endTimeInfoFile})")
    if [ "${stop_scn}" != "NULL" ]; then
       stop_timestamp=$((${stop_scn}/1000000000))
       STOP_TIME=$(date -d @$stop_timestamp -u "+%Y-%m-%dT%H:%M:%SZ")
