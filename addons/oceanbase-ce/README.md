@@ -30,21 +30,50 @@ When you create a cluster without specifying `serviceVersion`, KubeBlocks select
 
 ## KubeBlocks compatibility
 
-Chart `1.2.0-alpha.1` targets KubeBlocks 1.2 and later. The `root` initialization
+Chart `1.2.0-alpha.2` targets KubeBlocks 1.2 and later. The `root` initialization
 account uses `passwordConfig` with the existing generation rules: length 10,
 5 digits, 0 symbols, and mixed-case letters. In the current KubeBlocks API,
 omitting `passwordConfig` means a passwordless account; the removed
 `passwordGenerationPolicy` field does not request password generation.
 
-The chart version bump creates `oceanbase-ce-1.2.0-alpha.1`, so the changed
-immutable account configuration has a new ComponentDefinition identity.
-For an existing installation, retain the old definition while Components still
-reference it and plan their migration before upgrading the addon. The existing
-default `extra.keepResource: true` retains the definition with Helm's `keep`
-annotation; installations that disabled it need their own retention plan.
-This change does not provide an automatic credential migration or password
-rotation procedure.
-The release-1.0 and release-1.1 chart branches retain their own API contracts.
+### Before upgrading to 1.2.0-alpha.2
+
+You can upgrade directly from the official `1.2.0-alpha.0` release or the
+`1.2.0-alpha.1` chart on `main`. Migrate first if you use a 1.0.x or 1.1.x
+chart, or an early alpha.0 snapshot that lacks the required script mounts or
+reconfigure command.
+
+The chart creates a new immutable ComponentDefinition, `oceanbase-ce-1.2.0-alpha.2`.
+Keep the old definition while any Component references it. The default
+`extra.keepResource: true` retains it through Helm's `keep` annotation.
+If you disabled this option, arrange retention before upgrading. Upgrading
+does not migrate or rotate credentials.
+
+This release removes 74 read-only, session-only or Oracle-only system variables.
+Run `kubectl get componentparameters -A -o yaml` and compare the system variables
+in each OceanBase CE object's `spec.initial` and `spec.desired` with the
+[new variable list](config/oceanbase-sysvars-effect-scope.yaml). Leftover entries
+such as `lower_case_table_names`, `nls_date_format` or `timestamp` can block
+all subsequent parameter updates.
+
+- If `spec.initial` contains a removed variable, **stop the upgrade**. This field
+  is immutable. Migrate the data to a cluster created without these entries first.
+- If only `spec.desired` contains removed variables, edit the ComponentParameter
+  directly to remove those entries before upgrading. A parameter deletion
+  request cannot clean them up.
+
+### Rolling back
+
+Both ParametersDefinition resources match all 1.2.x ComponentDefinitions so existing
+clusters retain their ComponentParameter and configuration ConfigMaps.
+**Do not run `helm rollback` to alpha.1 after creating an alpha.2 cluster.**
+The old definitions exclude alpha.2, which can cause KubeBlocks to delete
+those resources.
+
+Before merge, the entire change can be reverted. After release, roll back
+the scripts by publishing a higher chart version that retains the 1.2.x
+matching rule. Restore previous parameter values explicitly in OceanBase.
+Rolling back the chart leaves applied values in place.
 
 ## Prerequisites
 
@@ -439,12 +468,23 @@ spec:
 
 ### Reconfigure
 
-A database reconfiguration is the process of modifying database parameters, settings, or configurations to improve performance, security, or availability. The reconfiguration can be either:
+Dynamic changes take effect without a restart. For static observer parameters
+such as `stack_size`, KubeBlocks writes the value to OceanBase before restarting
+each Pod. The new value takes effect on restart. If the write fails, the Pod
+does not restart. Submit a valid value to let the operation proceed.
 
-- Dynamic: Applied without restart
-- Static: Requires database restart
+An upgrade does not replay static changes that previously failed to take effect.
+Resubmitting the same value produces no change. Apply a different valid value
+first and then the desired value, or ask a DBA to apply it with `ALTER SYSTEM SET`.
 
-Reconfigure parameters with the specified components in the cluster
+Always supply a value. Use `value: ""` to set an empty string where supported.
+Online deletion and automatic reset to defaults are unsupported. A controller
+may report a deletion as successful without forwarding it to the script, leaving
+OceanBase unchanged. The script rejects key-only requests, including rollback
+of a failed addition with no previous explicit value. To undo a change, set
+the previous value explicitly.
+
+For example, update `system_memory` with this OpsRequest.
 
 ```yaml
 # cat examples/oceanbase-ce/configure.yaml
@@ -466,8 +506,6 @@ spec:
   - componentName: oceanbase
     parameters:
     - key: system_memory
-      # Represents the parameter values that are to be updated.
-      # If set to nil, the parameter defined by the Key field will be removed from the configuration file.
       value: 2G
   # Specifies the maximum number of seconds the OpsRequest will wait for its start conditions to be met before aborting. If set to 0 (default), the start conditions must be met immediately for the OpsRequest to proceed.
   preConditionDeadlineSeconds: 0

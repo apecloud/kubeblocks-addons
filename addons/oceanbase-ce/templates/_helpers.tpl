@@ -95,13 +95,17 @@ reconfigure:
       - |
         set -eu
 
-        /scripts/{{ .script }} "$1" "$2"
+        /scripts/{{ .script }} "$@"
       - --
 {{- end -}}
 
 
 {{- define "oceanbase-ce.compDefName" -}}
 oceanbase-ce-{{ .Chart.Version }}
+{{- end -}}
+
+{{- define "oceanbase-ce.cmpdRegexpPattern" -}}
+^oceanbase-ce-1\.2\.
 {{- end -}}
 
 {{- define "oceanbase-ce.componentDefNamePrefix" -}}
