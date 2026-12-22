@@ -27,6 +27,19 @@ _redis_cli_operation() {
 Describe "Redis Reconfigure Config (argv-based)"
   Include ../scripts/redis-reconfigure-config.sh
 
+  setup_trace() {
+    trace_dir=$(mktemp -d)
+    calls="$trace_dir/calls"
+    : > "$calls"
+    service_port=6379
+    unset SERVICE_PORT REDIS_CLI_TLS_CMD REDIS_DEFAULT_PASSWORD REDISCLI_AUTH
+  }
+
+  cleanup_trace() {
+    rm -rf "$trace_dir"
+    unset REDIS_DEFAULT_PASSWORD REDISCLI_AUTH REDIS_CLI_TLS_CMD
+  }
+
   Describe "to_bytes()"
     It "passes plain numbers through"
       When call to_bytes "67108864"
@@ -61,6 +74,29 @@ Describe "Redis Reconfigure Config (argv-based)"
     It "passes non-numeric strings through"
       When call to_bytes "yes"
       The output should eq "yes"
+    End
+  End
+
+  Describe "memory suffixes and invalid prefixes"
+    Parameters
+      2k 2000
+      2K 2000
+      2m 2000000
+      2M 2000000
+      3g 3000000000
+      3G 3000000000
+      2b 2
+      2B 2
+      2MB 2097152
+      3gb 3221225472
+      Kg Kg
+      1.5gb 1.5gb
+      08mb 08mb
+    End
+
+    It "only converts integer sizes with valid prefixes"
+      When call to_bytes "$1"
+      The output should eq "$2"
     End
   End
 
@@ -112,6 +148,11 @@ Describe "Redis Reconfigure Config (argv-based)"
       The status should be success
     End
 
+    It "distinguishes decimal megabytes from binary megabytes"
+      When call values_match "2m" "2097152"
+      The status should be failure
+    End
+
     It "rejects mismatched byte values"
       When call values_match "67108864" "1gb"
       The status should be failure
@@ -129,6 +170,9 @@ Describe "Redis Reconfigure Config (argv-based)"
   End
 
   Describe "apply_parameter()"
+    Before "setup_trace"
+    After "cleanup_trace"
+
     Context "successful CONFIG SET with matching readback"
       redis-cli() {
         local op
@@ -146,12 +190,6 @@ Describe "Redis Reconfigure Config (argv-based)"
             return 0 ;;
         esac
       }
-
-      setup() {
-        service_port=6379
-        auth_arg=""
-      }
-      Before "setup"
 
       It "applies maxclients and verifies readback"
         When call apply_parameter "maxclients" "10003"
@@ -180,17 +218,136 @@ Describe "Redis Reconfigure Config (argv-based)"
         esac
       }
 
-      setup() {
-        service_port=6379
-        auth_arg=""
-      }
-      Before "setup"
-
       It "matches 1gb value against byte readback"
         When call apply_parameter "maxmemory" "1gb"
         The status should be success
         The stdout should include "OK"
         The stderr should include "applied and verified"
+      End
+    End
+
+    Context "rejected SET replies"
+      redis-cli() {
+        printf '%s\n' "$(_redis_cli_operation "$@")" >> "$calls"
+        printf '%s\n' "$reply"
+        return "$cli_status"
+      }
+
+      Parameters
+        ERR "ERR private-request" 0 ERR
+        NOAUTH "NOAUTH private-request" 0 NOAUTH
+        WRONGPASS "WRONGPASS private-request" 0 WRONGPASS
+        NOPERM "NOPERM private-request" 0 NOPERM
+        empty "" 0 "unexpected reply"
+        lowercase "error private-request" 0 "unexpected reply"
+        unknown "ERR1 private-request" 0 "unexpected reply"
+        extra "OK extra" 0 OK
+        nonzero "OK" 1 OK
+      End
+
+      It "returns failure without exposing the reply or calling GET ($1)"
+        reply="$2"
+        cli_status="$3"
+        export REDIS_DEFAULT_PASSWORD="private-password"
+        init_reconfigure_env
+        When call apply_parameter "masterauth" "private-request"
+        The status should eq 1
+        The stdout should be blank
+        The stderr should eq "ERROR: CONFIG SET masterauth failed ($4)"
+        The contents of file "$calls" should eq SET
+      End
+    End
+
+    Context "readback validation"
+      redis-cli() {
+        case "$(_redis_cli_operation "$@")" in
+          SET) echo OK ;;
+          GET) printf '%s\n' "$reply" ;;
+        esac
+      }
+
+      Context "missing or incorrect GET key"
+        Parameters
+          auth-empty "" "NOAUTH Authentication required."
+          auth-value "10003" "NOAUTH Authentication required."
+          missing-empty "" ""
+          missing-value "10003" ""
+          wrong-empty "" "wrongkey"
+          wrong-value "10003" $'wrongkey\n10003'
+        End
+
+        It "rejects the response even when the second line matches ($1)"
+          reply="$3"
+          When call apply_parameter "maxclients" "$2"
+          The status should eq 1
+          The stdout should eq "OK"
+          The stderr should eq "ERROR: CONFIG GET maxclients returned nothing after SET"
+        End
+      End
+
+      Context "equivalent values"
+        Parameters
+          MaxMemory 2m $'MaxMemory\n2000000'
+          MaxMemory 2m $'maxmemory\n2000000'
+          notify-keyspace-events KEA $'notify-keyspace-events\nAKE'
+          Notify-Keyspace-Events Ex $'notify-keyspace-events\nxE'
+          "client-output-buffer-limit normal" "2m 1m 60" $'client-output-buffer-limit\nnormal 2000000 1000000 60'
+          "client-output-buffer-limit slave" "2m 1m 60" $'client-output-buffer-limit\nreplica 2000000 1000000 60'
+        End
+
+        It "accepts compatible key and value representations"
+          reply="$3"
+          When call apply_parameter "$1" "$2"
+          The status should be success
+          The stdout should eq "OK"
+          The stderr should include "applied and verified"
+        End
+      End
+
+      Context "unequal values"
+        Parameters
+          notify-keyspace-events "" $'notify-keyspace-events\nxE'
+          notify-keyspace-events Ex "notify-keyspace-events"
+          repl-backlog-size 1 $'repl-backlog-size\n16384'
+          "client-output-buffer-limit normal" "2m 1m 6" $'client-output-buffer-limit\nnormal 2000000 1000000 60'
+          "client-output-buffer-limit replica" "2m 1m 6" $'client-output-buffer-limit\nslave 2000000 1000000 60'
+        End
+
+        It "rejects different values or incomplete words"
+          reply="$3"
+          When call apply_parameter "$1" "$2"
+          The status should eq 1
+          The stdout should eq "OK"
+          The stderr should include "ERROR"
+          The stderr should not include "2m 1m 6"
+        End
+      End
+
+      It "redacts both values and the password on mismatch"
+        export REDIS_DEFAULT_PASSWORD="private-password"
+        init_reconfigure_env
+        reply=$'masterauth\nprivate-readback'
+        When call apply_parameter "masterauth" "private-request"
+        The status should eq 1
+        The stdout should eq "OK"
+        The stderr should eq "ERROR: CONFIG SET masterauth readback mismatch"
+      End
+    End
+
+    Context "redis-cli diagnostics"
+      redis-cli() {
+        case "$(_redis_cli_operation "$@")" in
+          SET) echo "SET warning" >&2; echo OK ;;
+          GET) echo "GET warning" >&2; printf 'maxclients\n10003\n' ;;
+        esac
+      }
+
+      It "keeps stderr separate from both replies"
+        When call apply_parameter maxclients 10003
+        The status should be success
+        The stdout should eq "OK"
+        The stderr should include "SET warning"
+        The stderr should include "GET warning"
       End
     End
 
@@ -204,16 +361,11 @@ Describe "Redis Reconfigure Config (argv-based)"
         esac
       }
 
-      setup() {
-        service_port=6379
-        auth_arg=""
-      }
-      Before "setup"
-
       It "returns failure when CONFIG SET returns error"
         When call apply_parameter "maxclients" "10003"
         The status should be failure
-        The stdout should include "ERR unknown command"
+        The stdout should be blank
+        The stderr should not include "unknown command"
         The stderr should include "CONFIG SET maxclients failed"
       End
     End
@@ -230,19 +382,13 @@ Describe "Redis Reconfigure Config (argv-based)"
         esac
       }
 
-      setup() {
-        service_port=6379
-        auth_arg=""
-      }
-      Before "setup"
-
       It "returns failure when readback does not match"
         When call apply_parameter "maxclients" "10003"
         The status should be failure
         The stdout should include "OK"
         The stderr should include "readback mismatch"
-        The stderr should include "engine='10001'"
-        The stderr should include "expected='10003'"
+        The stderr should not include "10001"
+        The stderr should not include "10003"
       End
     End
 
@@ -252,15 +398,9 @@ Describe "Redis Reconfigure Config (argv-based)"
         op=$(_redis_cli_operation "$@")
         case "$op" in
           SET) echo "OK"; return 0 ;;
-          GET) printf 'boguskey\n'; return 0 ;;
+          GET) printf 'maxclients\n'; return 0 ;;
         esac
       }
-
-      setup() {
-        service_port=6379
-        auth_arg=""
-      }
-      Before "setup"
 
       It "returns failure when CONFIG GET returns no value"
         When call apply_parameter "maxclients" "10003"
@@ -270,190 +410,98 @@ Describe "Redis Reconfigure Config (argv-based)"
       End
     End
 
-    Context "with auth password"
-      _captured_auth=""
+    Context "redis-cli arguments and environment"
       redis-cli() {
-        local op
-        op=$(_redis_cli_operation "$@")
-        for i in $(seq 1 $#); do
-          if [ "${!i}" = "-a" ]; then
-            local next=$((i + 1))
-            _captured_auth="${!next}"
-            break
+        # Check the exported environment in a child process for both calls.
+        /bin/sh -c '
+          if [ -n "$REDIS_DEFAULT_PASSWORD" ]; then
+            [ "$REDISCLI_AUTH" = "$REDIS_DEFAULT_PASSWORD" ]
+          else
+            [ "${REDISCLI_AUTH+set}" != set ]
           fi
-        done
-        case "$op" in
-          SET) echo "OK"; return 0 ;;
-          GET) printf 'maxclients\n10003\n'; return 0 ;;
+        ' || return 1
+        printf '%s\n' "$*" >> "$calls"
+        case "$(_redis_cli_operation "$@")" in
+          SET) echo "OK" ;;
+          GET) printf 'maxclients\n10003\n' ;;
         esac
       }
 
-      setup() {
-        service_port=6379
-        export REDIS_DEFAULT_PASSWORD="secret123"
-        auth_arg="-a secret123"
-        _captured_auth=""
-      }
-      Before "setup"
-
-      cleanup() {
-        unset REDIS_DEFAULT_PASSWORD
-      }
-      After "cleanup"
-
-      It "passes auth flag to redis-cli"
+      It "exports the complete password without passing -a or the password in argv"
+        export REDIS_DEFAULT_PASSWORD='p w*$x'
+        init_reconfigure_env
         When call apply_parameter "maxclients" "10003"
         The status should be success
-        The stdout should include "OK"
-        The stderr should include "applied and verified"
-        The variable _captured_auth should eq "secret123"
+        The stdout should eq "OK"
+        The stderr should eq "INFO: CONFIG SET maxclients applied and verified"
+        The contents of file "$calls" should eq $'-p 6379 CONFIG SET maxclients 10003\n-p 6379 CONFIG GET maxclients'
       End
-    End
 
-    Context "with TLS"
-      _captured_tls=""
-      redis-cli() {
-        _captured_tls=""
-        for arg in "$@"; do
-          case "$arg" in
-            --tls|--cert|--key|--cacert) _captured_tls="yes"; break ;;
-          esac
-        done
-        local op
-        op=$(_redis_cli_operation "$@")
-        case "$op" in
-          SET) echo "OK"; return 0 ;;
-          GET) printf 'maxclients\n10003\n'; return 0 ;;
-        esac
-      }
+      Context "without a password"
+        Parameters
+          unset ""
+          unset stale
+          empty ""
+          empty stale
+        End
 
-      setup() {
-        service_port=6379
-        auth_arg=""
-        export REDIS_CLI_TLS_CMD="--tls --cert /certs/tls.crt --key /certs/tls.key --cacert /certs/ca.crt"
-        _captured_tls=""
-      }
-      Before "setup"
-
-      cleanup() {
-        unset REDIS_CLI_TLS_CMD
-      }
-      After "cleanup"
+        It "removes inherited auth even if it is empty"
+          if [ "$1" = empty ]; then export REDIS_DEFAULT_PASSWORD=""; fi
+          export REDISCLI_AUTH="$2"
+          init_reconfigure_env
+          When call apply_parameter "maxclients" "10003"
+          The status should be success
+          The stdout should eq "OK"
+          The stderr should include "applied and verified"
+          The contents of file "$calls" should eq $'-p 6379 CONFIG SET maxclients 10003\n-p 6379 CONFIG GET maxclients'
+        End
+      End
 
       It "passes TLS flags to redis-cli"
+        REDIS_CLI_TLS_CMD="--tls --cert /certs/tls.crt --key /certs/tls.key --cacert /certs/ca.crt"
         When call apply_parameter "maxclients" "10003"
         The status should be success
-        The stdout should include "OK"
+        The stdout should eq "OK"
         The stderr should include "applied and verified"
-        The variable _captured_tls should eq "yes"
+        The contents of file "$calls" should include "$REDIS_CLI_TLS_CMD -p 6379 CONFIG SET"
+        The contents of file "$calls" should include "$REDIS_CLI_TLS_CMD -p 6379 CONFIG GET"
       End
-    End
-
-    Context "with custom port"
-      _captured_port=""
-      redis-cli() {
-        for i in $(seq 1 $#); do
-          if [ "${!i}" = "-p" ]; then
-            local next=$((i + 1))
-            _captured_port="${!next}"
-            break
-          fi
-        done
-        local op
-        op=$(_redis_cli_operation "$@")
-        case "$op" in
-          SET) echo "OK"; return 0 ;;
-          GET) printf 'maxclients\n10003\n'; return 0 ;;
-        esac
-      }
-
-      setup() {
-        service_port=6380
-        auth_arg=""
-        _captured_port=""
-      }
-      Before "setup"
 
       It "uses the configured service port"
+        service_port=6380
         When call apply_parameter "maxclients" "10003"
         The status should be success
-        The stdout should include "OK"
+        The stdout should eq "OK"
         The stderr should include "applied and verified"
-        The variable _captured_port should eq "6380"
+        The contents of file "$calls" should eq $'-p 6380 CONFIG SET maxclients 10003\n-p 6380 CONFIG GET maxclients'
       End
     End
 
-    Context "subkey parameter (e.g. client-output-buffer-limit normal)"
-      _captured_set_args=""
+    Context "subkey arguments and slave alias"
       redis-cli() {
-        local op
-        op=$(_redis_cli_operation "$@")
-        case "$op" in
+        case "$(_redis_cli_operation "$@")" in
           SET)
-            local n=$#
-            local val="${!n}"
-            local prev=$((n - 1))
-            local key="${!prev}"
-            _captured_set_args="$key|$val"
-            echo "OK"; return 0
-            ;;
+            printf '%s|%s\n' "${@: -2:1}" "${@: -1}" > "$calls"
+            echo "OK" ;;
           GET)
-            printf 'client-output-buffer-limit\nnormal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60\n'
-            return 0
-            ;;
+            printf 'client-output-buffer-limit\nnormal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60\n' ;;
         esac
       }
-
-      setup() {
-        service_port=6379
-        auth_arg=""
-        _captured_set_args=""
-      }
-      Before "setup"
 
       It "splits subkey from key and prepends to value in CONFIG SET"
         When call apply_parameter "client-output-buffer-limit normal" "0 0 0"
         The status should be success
-        The stdout should include "OK"
+        The stdout should eq "OK"
         The stderr should include "applied and verified"
-        The variable _captured_set_args should eq "client-output-buffer-limit|normal 0 0 0"
+        The contents of file "$calls" should eq "client-output-buffer-limit|normal 0 0 0"
       End
-    End
-
-    Context "subkey replica with slave alias in readback (Redis returns slave for replica)"
-      _captured_set_args=""
-      redis-cli() {
-        local op
-        op=$(_redis_cli_operation "$@")
-        case "$op" in
-          SET)
-            local n=$#
-            local val="${!n}"
-            local prev=$((n - 1))
-            local key="${!prev}"
-            _captured_set_args="$key|$val"
-            echo "OK"; return 0
-            ;;
-          GET)
-            printf 'client-output-buffer-limit\nnormal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60\n'
-            return 0
-            ;;
-        esac
-      }
-
-      setup() {
-        service_port=6379
-        auth_arg=""
-        _captured_set_args=""
-      }
-      Before "setup"
 
       It "matches replica memory-unit value against slave bytes readback"
         When call apply_parameter "client-output-buffer-limit replica" "256mb 64mb 60"
         The status should be success
-        The stdout should include "OK"
+        The stdout should eq "OK"
         The stderr should include "applied and verified"
-        The variable _captured_set_args should eq "client-output-buffer-limit|replica 256mb 64mb 60"
+        The contents of file "$calls" should eq "client-output-buffer-limit|replica 256mb 64mb 60"
       End
     End
 
@@ -469,12 +517,6 @@ Describe "Redis Reconfigure Config (argv-based)"
             ;;
         esac
       }
-
-      setup() {
-        service_port=6379
-        auth_arg=""
-      }
-      Before "setup"
 
       It "matches replica memory-unit value against replica bytes readback"
         When call apply_parameter "client-output-buffer-limit replica" "256mb 64mb 60"
@@ -497,12 +539,6 @@ Describe "Redis Reconfigure Config (argv-based)"
         esac
       }
 
-      setup() {
-        service_port=6379
-        auth_arg=""
-      }
-      Before "setup"
-
       It "matches pubsub memory-unit value against bytes readback"
         When call apply_parameter "client-output-buffer-limit pubsub" "32mb 8mb 60"
         The status should be success
@@ -524,12 +560,6 @@ Describe "Redis Reconfigure Config (argv-based)"
         esac
       }
 
-      setup() {
-        service_port=6379
-        auth_arg=""
-      }
-      Before "setup"
-
       It "fails when subkey value not found in readback"
         When call apply_parameter "client-output-buffer-limit normal" "999 999 999"
         The status should be failure
@@ -547,12 +577,6 @@ Describe "Redis Reconfigure Config (argv-based)"
           GET) printf 'notify-keyspace-events\n\n'; return 0 ;;
         esac
       }
-
-      setup() {
-        service_port=6379
-        auth_arg=""
-      }
-      Before "setup"
 
       It "handles empty value CONFIG SET and readback"
         When call apply_parameter "notify-keyspace-events" ""
@@ -579,12 +603,6 @@ Describe "Redis Reconfigure Config (argv-based)"
         esac
       }
 
-      setup() {
-        service_port=6379
-        auth_arg=""
-      }
-      Before "setup"
-
       It "returns failure when CONFIG GET returns error"
         When call apply_parameter "notify-keyspace-events" ""
         The status should be failure
@@ -594,7 +612,60 @@ Describe "Redis Reconfigure Config (argv-based)"
     End
   End
 
+  Describe "script entry point"
+    setup_script() {
+      setup_trace
+      export calls
+      export PATH="$trace_dir:$PATH"
+      unset __SOURCED__
+      script="$trace_dir/reconfigure.sh"
+      sed "s|/scripts/|$trace_dir/|g" ../scripts/redis-reconfigure-config.sh > "$script"
+      echo 'echo TLS >> "$calls"' > "$trace_dir/redis-cli-tls.sh"
+      cat > "$trace_dir/redis-cli" <<'EOF'
+#!/bin/sh
+echo "$4" >> "$calls"
+case "$4" in
+  SET) [ "$#" -eq 6 ] && [ -z "$6" ] && echo OK ;;
+  GET) printf '%s\n\n' "$5" ;;
+esac
+EOF
+      chmod +x "$trace_dir/redis-cli"
+    }
+    Before "setup_script"
+    After "cleanup_trace"
+
+    Context "invalid arguments"
+      Parameters
+        0
+        1 maxclients
+        3 maxclients 10003 extra
+        2 "" 10003
+      End
+
+      It "fails before loading TLS or calling redis-cli"
+        shift
+        When run /bin/sh "$script" "$@"
+        The status should eq 1
+        The stderr should include "ERROR"
+        The contents of file "$calls" should eq ""
+      End
+    End
+
+    It "passes an explicit empty value as the second argument"
+      When run /bin/sh "$script" notify-keyspace-events ""
+      The status should be success
+      The stdout should eq "OK"
+      The stderr should include "applied and verified"
+      The contents of file "$calls" should eq $'TLS\nSET\nGET'
+    End
+  End
+
   Describe "init_reconfigure_env()"
+    cleanup_env() {
+      unset SERVICE_PORT REDIS_DEFAULT_PASSWORD REDISCLI_AUTH
+    }
+    After "cleanup_env"
+
     Context "with defaults"
       setup() {
         unset SERVICE_PORT
@@ -602,10 +673,11 @@ Describe "Redis Reconfigure Config (argv-based)"
       }
       Before "setup"
 
-      It "sets default port and empty auth"
+      It "sets default port and unsets auth"
         When call init_reconfigure_env
         The variable service_port should eq "6379"
-        The variable auth_arg should eq ""
+        The status should be success
+        The variable REDISCLI_AUTH should be undefined
       End
     End
 
@@ -616,16 +688,10 @@ Describe "Redis Reconfigure Config (argv-based)"
       }
       Before "setup"
 
-      cleanup() {
-        unset SERVICE_PORT
-        unset REDIS_DEFAULT_PASSWORD
-      }
-      After "cleanup"
-
       It "uses custom port and sets auth"
         When call init_reconfigure_env
         The variable service_port should eq "6380"
-        The variable auth_arg should eq "-a mypass"
+        The variable REDISCLI_AUTH should eq "mypass"
       End
     End
   End
