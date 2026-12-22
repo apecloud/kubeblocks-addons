@@ -1,7 +1,6 @@
 #!/bin/sh
 
-# Controller passes one [key, value] pair per invocation via argv.
-# $1 = parameter name, $2 = parameter value.
+# CONFIG SET requires a value, including when that value is empty.
 
 init_reconfigure_env() {
   service_port=${SERVICE_PORT:-6379}
@@ -49,16 +48,26 @@ apply_parameter() {
   esac
 
   # shellcheck disable=SC2086
-  redis-cli ${REDIS_CLI_TLS_CMD:-} -p "$service_port" $auth_arg CONFIG SET "$_ap_key" "$_ap_value" || {
+  _ap_reply=$(redis-cli ${REDIS_CLI_TLS_CMD:-} -p "$service_port" $auth_arg CONFIG SET "$_ap_key" "$_ap_value") || {
     echo "ERROR: CONFIG SET $_ap_key failed (redis-cli exit $?)" >&2
     return 1
   }
+
+  if [ "$_ap_reply" != OK ]; then
+    echo "ERROR: CONFIG SET $_ap_key failed" >&2
+    return 1
+  fi
+  echo OK
 
   # shellcheck disable=SC2086
   _ap_get_output=$(redis-cli ${REDIS_CLI_TLS_CMD:-} -p "$service_port" $auth_arg CONFIG GET "$_ap_key" 2>/dev/null) || {
     echo "ERROR: CONFIG GET $_ap_key failed (redis-cli exit $?)" >&2
     return 1
   }
+  if [ "$(printf '%s\n' "$_ap_get_output" | head -1)" != "$_ap_key" ]; then
+    echo "ERROR: CONFIG GET $_ap_key returned nothing after SET" >&2
+    return 1
+  fi
   _ap_actual=$(printf '%s\n' "$_ap_get_output" | awk 'NR==2 {print}')
   if [ -n "$_ap_subkey" ]; then
     _ap_norm_expected="$(normalize_tokens "$_ap_value")"
@@ -78,7 +87,7 @@ apply_parameter() {
       esac
     fi
     [ "$_ap_readback_ok" = 1 ] || {
-      echo "ERROR: CONFIG SET $_ap_key readback does not contain '$_ap_value'" >&2; return 1
+      echo "ERROR: CONFIG SET $_ap_key readback does not contain the requested value" >&2; return 1
     }
   else
     if [ -z "$_ap_actual" ] && [ -n "$_ap_value" ]; then
@@ -86,19 +95,19 @@ apply_parameter() {
       return 1
     fi
     if ! values_match "$_ap_actual" "$_ap_value"; then
-      echo "ERROR: CONFIG SET $_ap_key readback mismatch: engine='$_ap_actual', expected='$_ap_value'" >&2
+      echo "ERROR: CONFIG SET $_ap_key readback mismatch" >&2
       return 1
     fi
   fi
 
-  echo "INFO: CONFIG SET $_ap_key='$_ap_value' applied and verified" >&2
+  echo "INFO: CONFIG SET $_ap_key applied and verified" >&2
   return 0
 }
 
 ${__SOURCED__:+false} : || return 0
 
-if [ $# -lt 2 ]; then
-  echo "ERROR: reconfigure requires key and value arguments (received $# args)" >&2
+if [ "$#" -ne 2 ] || [ -z "$1" ]; then
+  echo "Redis CONFIG SET requires key and value; online removal is unsupported" >&2
   exit 1
 fi
 
