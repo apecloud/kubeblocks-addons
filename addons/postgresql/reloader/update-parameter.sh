@@ -30,12 +30,10 @@ patroni_api() {
         return 1
     fi
     http_code=$(printf '%s\n' "$response" | tail -n 1)
-    body=$(printf '%s\n' "$response" | sed '$d')
-    [ -n "$body" ] && echo "patroni ${method} ${endpoint} response: ${body}"
     case "$http_code" in
         2*) return 0 ;;
         *)
-            echo "ERROR: patroni API ${method} ${endpoint} failed with HTTP ${http_code}: ${body}" >&2
+            echo "ERROR: patroni API ${method} ${endpoint} failed with HTTP ${http_code}" >&2
             return 1
             ;;
     esac
@@ -51,24 +49,27 @@ update_parameter() {
 
     command="reload"
     paramName="${1:?missing param name}"
-    if [ "$#" -lt 2 ]; then
-        echo "missing value" >&2
-        return 1
-    fi
-    paramValue=$2
-    case "$paramValue" in
-        \'*\')
-            paramValue=${paramValue#\'}
-            paramValue=${paramValue%\'}
+    case "$#" in
+        1)
+            json_params=$(jq -n --arg k "$paramName" '{($k): null}')
+            ;;
+        2)
+            paramValue=$2
+            case "$paramValue" in
+                \'*\')
+                    paramValue=${paramValue#\'}
+                    paramValue=${paramValue%\'}
+                    ;;
+            esac
+            json_params=$(jq -n --arg k "$paramName" --arg v "$paramValue" '{($k): $v}')
+            ;;
+        *)
+            echo "expected a parameter name and an optional value" >&2
+            return 1
             ;;
     esac
-
-    json_params="{}"
-    if in_array "$paramName" "$patroni_params"; then
-        json_params=$(echo "$json_params" | jq --arg k "$paramName" --arg v "$paramValue" '. + {($k): $v}')
-    else
-        pg_params=$(echo "{}" | jq --arg k "$paramName" --arg v "$paramValue" '. + {($k): $v}')
-        json_params=$(echo "$json_params" | jq --argjson params "$pg_params" '. + {postgresql: {parameters: $params}}')
+    if ! in_array "$paramName" "$patroni_params"; then
+        json_params=$(printf '%s' "$json_params" | jq '{postgresql: {parameters: .}}')
     fi
 
     in_array "$paramName" "$restart_params" && command="restart"

@@ -262,10 +262,48 @@ EOF
     The output should eq "all PostgreSQL backends validated"
   End
 
-  It "renders exactly one CmpD reconfigure action per PostgreSQL major"
-    When call render_count '^[[:space:]]*reconfigure:$'
+  check_reconfigure_actions() {
+    render_chart | ruby -ryaml -rtmpdir -ropen3 -rshellwords -e '
+      definitions = YAML.load_stream(STDIN.read).compact.select do |doc|
+        doc["kind"] == "ComponentDefinition" && doc.dig("spec", "serviceKind") == "postgresql"
+      end
+      majors = definitions.map { |doc| doc.dig("spec", "serviceVersion").to_i }
+      abort "unexpected PostgreSQL majors: #{majors}" unless majors.sort == (12..18).to_a
+
+      Dir.mktmpdir do |dir|
+        stub = File.join(dir, "update-parameter.sh")
+        File.write(stub, %q{#!/bin/sh
+printf "%s\n" "$#" "$@"
+})
+        File.chmod(0700, stub)
+        definitions.each do |doc|
+          name = doc.dig("metadata", "name")
+          configs = doc.dig("spec", "configs").select { |config| config.key?("reconfigure") }
+          abort "#{name}: unexpected reconfigure binding" unless configs.length == 1 &&
+            configs.first["name"] == "postgresql-configuration"
+          action = configs.first.dig("reconfigure", "exec")
+          abort "#{name}: unexpected exec target" unless action["container"] == "postgresql" &&
+            action["targetPodSelector"] == "Role" && action["matchingKey"] == "primary" && !action.key?("image")
+
+          command = action.fetch("command").dup
+          script = "/kb-scripts/update-parameter.sh"
+          abort "#{name}: unexpected wrapper" unless command.length == 4 &&
+            command.first(2) == ["/bin/sh", "-c"] && command.last == "--" &&
+            command[2].include?(%q{/kb-scripts/update-parameter.sh "$@"})
+          command[2] = command[2].sub(script) { Shellwords.escape(stub) }
+          [["key"], ["key", ""], ["key", "a  b"]].each do |args|
+            output, status = Open3.capture2(*command, *args)
+            abort "#{name}: changed #{args.inspect}" unless status.success? &&
+              output == [args.length, *args].join("\n") + "\n"
+          end
+        end
+      end
+    '
+  }
+
+  It "preserves reconfigure arguments and exec targets for PostgreSQL 12 through 18"
+    When call check_reconfigure_actions
     The status should eq 0
-    The output should eq "7"
   End
 
   It "does not render the legacy PD reloadAction path"
@@ -276,12 +314,6 @@ EOF
 
   It "binds every PD to the KB 1.2 config entry"
     When call render_count '^[[:space:]]*templateName: postgresql-configuration$'
-    The status should eq 0
-    The output should eq "7"
-  End
-
-  It "uses the projected KB scripts path for all CmpD actions"
-    When call render_count '/kb-scripts/update-parameter.sh "\$1" "\$2"'
     The status should eq 0
     The output should eq "7"
   End

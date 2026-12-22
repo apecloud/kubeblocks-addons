@@ -15,6 +15,8 @@ Describe "reloader/update-parameter.sh"
     : > "${CURL_LOG}"
     export PATH CURL_LOG
     unset CURL_EXIT PATCH_BODY PATCH_CODE RELOAD_BODY RELOAD_CODE RESTART_BODY RESTART_CODE 2>/dev/null || true
+    export PATCH_BODY='{"secret":"sentinel-secret"}'
+    export RELOAD_BODY="$PATCH_BODY" RESTART_BODY="$PATCH_BODY"
     write_curl_stub
   }
 
@@ -31,12 +33,19 @@ Describe "reloader/update-parameter.sh"
   write_curl_stub() {
     cat > "${bindir}/curl" <<'EOF'
 #!/bin/sh
-printf '%s\n' "$*" >> "${CURL_LOG}"
+while [ "$#" -gt 1 ]; do
+  case "$1" in
+    -X) method=$2; shift ;;
+    --data) printf '%s' "$2" > "$CURL_LOG.data"; shift ;;
+  esac
+  shift
+done
+url=$1
+[ ! -s "$CURL_LOG" ] || printf ' ' >> "$CURL_LOG"
+printf '%s %s' "$method" "${url#http://localhost:8008}" >> "$CURL_LOG"
 if [ -n "${CURL_EXIT:-}" ]; then
   exit "${CURL_EXIT}"
 fi
-url=""
-for arg; do url="$arg"; done
 case "$url" in
   */config)  printf '%s\n%s' "${PATCH_BODY:-}"   "${PATCH_CODE:-200}" ;;
   */reload)  printf '%s\n%s' "${RELOAD_BODY:-}"  "${RELOAD_CODE:-202}" ;;
@@ -48,103 +57,184 @@ EOF
   }
 
   curl_log() {
-    cat "${CURL_LOG}"
+    cat "$CURL_LOG"
+  }
+
+  payload() {
+    jq -cS . "$CURL_LOG.data"
   }
 
   Describe "parameter routing"
-    It "routes a PostgreSQL GUC into postgresql.parameters and reloads"
-      When run sh "$(script_path)" "work_mem" "64MB"
+    It "removes a Patroni parameter"
+      When run sh "$(script_path)" loop_wait
       The status should eq 0
-      The result of function curl_log should include '-X PATCH'
-      The result of function curl_log should include 'http://localhost:8008/config'
-      The result of function curl_log should include '"postgresql"'
-      The result of function curl_log should include '"work_mem": "64MB"'
-      The result of function curl_log should include 'http://localhost:8008/reload'
+      The output should be blank
+      The error should be blank
+      The result of function payload should eq '{"loop_wait":null}'
+      The result of function curl_log should eq "PATCH /config POST /reload"
     End
 
-    It "preserves embedded single quotes in a PostgreSQL GUC value"
-      When run sh "$(script_path)" "archive_command" "test ! -f '/archive/%f' && cp '%p' '/archive/%f'"
+    It "removes a PostgreSQL override"
+      When run sh "$(script_path)" commit_delay
       The status should eq 0
-      The result of function curl_log should include '"archive_command": "test ! -f '\''/archive/%f'\'' && cp '\''%p'\'' '\''/archive/%f'\''"'
-      The result of function curl_log should include 'http://localhost:8008/reload'
+      The output should be blank
+      The error should be blank
+      The result of function payload should eq '{"postgresql":{"parameters":{"commit_delay":null}}}'
+      The result of function curl_log should eq "PATCH /config POST /reload"
     End
 
-    It "removes one surrounding quote pair from a PostgreSQL literal"
-      When run sh "$(script_path)" "archive_command" "'/bin/true'"
+    It "restarts after removing a restart-class override"
+      When run sh "$(script_path)" shared_buffers
       The status should eq 0
-      The result of function curl_log should include '"archive_command": "/bin/true"'
-      The result of function curl_log should not include '"archive_command": "'\''/bin/true'\''"'
+      The output should be blank
+      The error should be blank
+      The result of function payload should eq '{"postgresql":{"parameters":{"shared_buffers":null}}}'
+      The result of function curl_log should eq "PATCH /config POST /restart"
     End
 
-    It "passes an explicit empty PostgreSQL GUC value to Patroni"
-      When run sh "$(script_path)" "archive_command" ""
+    It "sets a PostgreSQL string"
+      When run sh "$(script_path)" work_mem '64MB'
       The status should eq 0
-      The result of function curl_log should include '"archive_command": ""'
-      The result of function curl_log should include 'http://localhost:8008/reload'
+      The output should be blank
+      The error should be blank
+      The result of function payload should eq '{"postgresql":{"parameters":{"work_mem":"64MB"}}}'
+      The result of function curl_log should eq "PATCH /config POST /reload"
     End
 
-    It "routes a patroni DCS parameter at top level and reloads"
-      When run sh "$(script_path)" "loop_wait" "10"
+    It "keeps numeric Patroni values as strings"
+      When run sh "$(script_path)" loop_wait '10'
       The status should eq 0
-      The result of function curl_log should include '"loop_wait": "10"'
-      The result of function curl_log should not include '"postgresql"'
-      The result of function curl_log should include 'http://localhost:8008/reload'
+      The output should be blank
+      The error should be blank
+      The result of function payload should eq '{"loop_wait":"10"}'
+      The result of function curl_log should eq "PATCH /config POST /reload"
     End
 
-    It "restarts instead of reloading for a restart-class parameter"
-      When run sh "$(script_path)" "shared_buffers" "2GB"
+    It "preserves an empty string"
+      When run sh "$(script_path)" archive_command ''
       The status should eq 0
-      The result of function curl_log should include '"shared_buffers": "2GB"'
-      The result of function curl_log should include 'http://localhost:8008/restart'
-      The result of function curl_log should not include 'http://localhost:8008/reload'
+      The output should be blank
+      The error should be blank
+      The result of function payload should eq '{"postgresql":{"parameters":{"archive_command":""}}}'
+      The result of function curl_log should eq "PATCH /config POST /reload"
+    End
+
+    It "keeps literal null as a string"
+      When run sh "$(script_path)" search_path 'null'
+      The status should eq 0
+      The output should be blank
+      The error should be blank
+      The result of function payload should eq '{"postgresql":{"parameters":{"search_path":"null"}}}'
+      The result of function curl_log should eq "PATCH /config POST /reload"
+    End
+
+    It "strips one outer quote pair"
+      When run sh "$(script_path)" archive_command "'/bin/true'"
+      The status should eq 0
+      The output should be blank
+      The error should be blank
+      The result of function payload should eq '{"postgresql":{"parameters":{"archive_command":"/bin/true"}}}'
+      The result of function curl_log should eq "PATCH /config POST /reload"
+    End
+
+    It "preserves embedded quotes and backslashes"
+      When run sh "$(script_path)" archive_command 'cp '\''%p'\'' "a\new\target"'
+      The status should eq 0
+      The output should be blank
+      The error should be blank
+      The result of function payload should eq '{"postgresql":{"parameters":{"archive_command":"cp '\''%p'\'' \"a\\new\\target\""}}}'
+      The result of function curl_log should eq "PATCH /config POST /reload"
+    End
+
+    It "restarts after setting a restart-class parameter"
+      When run sh "$(script_path)" shared_buffers '2GB'
+      The status should eq 0
+      The output should be blank
+      The error should be blank
+      The result of function payload should eq '{"postgresql":{"parameters":{"shared_buffers":"2GB"}}}'
+      The result of function curl_log should eq "PATCH /config POST /restart"
     End
   End
 
   Describe "patroni API error propagation"
-    It "fails and skips reload when patroni rejects the config PATCH"
+    It "fails on PATCH /config HTTP 400 without leaking the response"
       export PATCH_CODE=400
-      export PATCH_BODY='{"error":"invalid parameter"}'
-      When run sh "$(script_path)" "work_mem" "nonsense"
+      When run sh "$(script_path)" work_mem 64MB
       The status should be failure
-      The error should include "HTTP 400"
-      The output should include "invalid parameter"
-      The result of function curl_log should not include 'http://localhost:8008/reload'
-      The result of function curl_log should not include 'http://localhost:8008/restart'
+      The output should be blank
+      The error should include "PATCH /config failed with HTTP 400"
+      The error should not include "sentinel-secret"
+      The result of function curl_log should eq "PATCH /config"
     End
 
-    It "fails when patroni is unreachable"
+    It "fails on PATCH /config HTTP 503 without leaking the response"
+      export PATCH_CODE=503
+      When run sh "$(script_path)" work_mem 64MB
+      The status should be failure
+      The output should be blank
+      The error should include "PATCH /config failed with HTTP 503"
+      The error should not include "sentinel-secret"
+      The result of function curl_log should eq "PATCH /config"
+    End
+
+    It "fails on a connection failure without leaking the response"
       export CURL_EXIT=7
-      When run sh "$(script_path)" "work_mem" "64MB"
+      When run sh "$(script_path)" work_mem 64MB
       The status should be failure
-      The error should include "cannot reach patroni API"
+      The output should be blank
+      The error should include "cannot reach patroni API: PATCH /config"
+      The error should not include "sentinel-secret"
+      The result of function curl_log should eq "PATCH /config"
     End
 
-    It "fails when the reload call fails"
+    It "fails on POST /reload HTTP 503 without leaking the response"
       export RELOAD_CODE=503
-      When run sh "$(script_path)" "work_mem" "64MB"
+      When run sh "$(script_path)" work_mem 64MB
       The status should be failure
-      The error should include "HTTP 503"
+      The output should be blank
+      The error should include "POST /reload failed with HTTP 503"
+      The error should not include "sentinel-secret"
+      The result of function curl_log should eq "PATCH /config POST /reload"
     End
 
-    It "fails when the restart call fails"
+    It "fails on POST /restart HTTP 503 without leaking the response"
       export RESTART_CODE=503
-      When run sh "$(script_path)" "shared_buffers" "2GB"
+      When run sh "$(script_path)" shared_buffers 2GB
       The status should be failure
-      The error should include "HTTP 503"
+      The output should be blank
+      The error should include "POST /restart failed with HTTP 503"
+      The error should not include "sentinel-secret"
+      The result of function curl_log should eq "PATCH /config POST /restart"
     End
   End
 
   Describe "argument validation"
-    It "fails when the parameter name is missing"
+    It "rejects no arguments before calling Patroni"
       When run sh "$(script_path)"
       The status should be failure
       The error should include "missing param name"
+      The result of function curl_log should be blank
     End
 
-    It "fails when the parameter value is missing"
-      When run sh "$(script_path)" "work_mem"
+    It "rejects an empty name before calling Patroni"
+      When run sh "$(script_path)" "" 64MB
       The status should be failure
-      The error should include "missing value"
+      The error should include "missing param name"
+      The result of function curl_log should be blank
+    End
+
+    It "rejects extra arguments before calling Patroni"
+      When run sh "$(script_path)" work_mem 64MB unexpected
+      The status should be failure
+      The error should eq "expected a parameter name and an optional value"
+      The result of function curl_log should be blank
+    End
+
+    It "rejects extra empty arguments before calling Patroni"
+      When run sh "$(script_path)" work_mem "" ""
+      The status should be failure
+      The error should eq "expected a parameter name and an optional value"
+      The result of function curl_log should be blank
     End
   End
 End
