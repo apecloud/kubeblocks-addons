@@ -52,7 +52,8 @@ Describe "Valkey Cluster chart contract"
       The stdout should include "shards: $1"
       The stdout should include "replicas: $2"
       The stdout should include "podAntiAffinity:"
-      The stdout should include 'app.kubernetes.io/component: "valkey-cluster-shard"'
+      The stdout should include 'apps.kubeblocks.io/sharding-name: "shard"'
+      The stdout should not include "valkey-cluster-shard"
       The stdout should not include "componentSpecs:"
       The stdout should not include "sentinel"
     End

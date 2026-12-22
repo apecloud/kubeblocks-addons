@@ -235,7 +235,7 @@ schedulingPolicy:
             labelSelector:
               matchLabels:
                 app.kubernetes.io/instance: {{ include "kblib.clusterName" . | quote }}
-                app.kubernetes.io/component: "valkey-cluster-shard"
+                apps.kubeblocks.io/sharding-name: "shard"
             topologyKey: kubernetes.io/hostname
           weight: 100
 {{- end }}
