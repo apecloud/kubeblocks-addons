@@ -61,6 +61,7 @@ spec:
     memberLeave:
       exec:
         container: mongodb
+        targetPodSelector: Any
         command:
           - /bin/sh
           - -c
