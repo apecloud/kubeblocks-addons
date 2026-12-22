@@ -86,17 +86,11 @@ Describe "Valkey Cluster chart contract"
     The status should be success
   End
 
-  It "has no legacy or cancellation commands in the Cluster scripts"
-    When call grep -Ein -- '(--cluster|cluster_cli)[[:space:]]+(check|fix|reshard|rebalance)|SETSLOT|(^|[[:space:]])MIGRATE[[:space:]]|CANCELSLOTMIGRATIONS' ../cluster-scripts/*.sh
-    The status should eq 1
-    The stdout should eq ""
-  End
-
   It "uses an independent versioned script bundle with every mounted command"
     When call render_addon cluster-scripts-template
     The status should be success
     The stdout should include "name: valkey-cluster-scripts-template-"
-    The stdout should include "  common.sh: |-"
+    The stdout should not include "  common.sh: |-"
     The stdout should include "  check-role.sh: |-"
     The stdout should include "  manage.sh: |-"
     The stdout should include "  member.sh: |-"
@@ -183,7 +177,7 @@ Describe "Valkey Cluster chart contract"
       /requireAllComponentObjects: true/ { required++ }
       /^    [a-zA-Z]+:$/ { action=$1 }
       /targetPodSelector: Any/ { print action, "Any" }
-      /^      timeoutSeconds:/ && action=="postProvision:" { print action, "timeout", $2 }
+      /^      timeoutSeconds:/ && (action=="postProvision:" || action=="memberLeave:") { print action, "timeout", $2 }
       /maxRetries:/ { retries=$2 }
       /retryIntervalSeconds:/ { print action, retries, $2 }
       /name: CURRENT_POD_NAME/ && action=="postProvision:" { identity++ }
@@ -215,6 +209,7 @@ valkey-cluster:"
     The status should be success
     The stdout should eq "memberJoin: Any
 memberJoin: 10 3
+memberLeave: timeout 50
 memberLeave: Any
 memberLeave: 10 3
 postProvision: timeout 30

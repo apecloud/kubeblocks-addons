@@ -45,14 +45,15 @@ Describe "Valkey Cluster member changes and switchover"
           esac
         fi
         primary=$(cat "$sandbox/primary")
-        for fqdn in a-0.h a-1.h a-2.h b-0.h; do
+        if [[ "$host" == "${other:-}" || "$host" == "${foreign:-}" ]]; then echo "foreign query" >> "$writes"; fi
+        for fqdn in ${pods:-a-0.h a-1.h a-2.h b-0.h}; do
           id="${fqdn%%.*}"
           flags=slave
           link=connected
           slots=""
           owner="${primary%%.*}"
           case "$fqdn" in
-            b-0.h) flags=master; slots=5-16383; owner=- ;;
+            b-0.h|"${other:-}") flags=master; slots=5-16383; owner=- ;;
             "$primary") flags=master; slots=0-4; owner=- ;;
             a-1.h)
               if [ -n "${absent:-}" ] && [ ! -f "$sandbox/met" ]; then continue; fi
@@ -249,6 +250,77 @@ reset a-1.h"
     The status should be failure
     The stderr should include "retry_safe=yes"
     The contents of file "$writes" should eq ""
+  End
+
+  Context "switchover after replica scale-out"
+    scale_out() {
+      domain=vk-shard-a1x-headless.demo.svc.cluster.local
+      old=vk-shard-a1x-0.$domain
+      added=vk-shard-a1x-1.$domain
+      third=vk-shard-a1x-2.$domain
+      other=vk-shard-b2y-0.$domain
+      foreign=vk-shard-a1x-3.vk-shard-a1x-headless.other.svc.cluster.local
+      KB_SWITCHOVER_CURRENT_FQDN=$old
+      CURRENT_SHARD_POD_FQDN_LIST=$old
+      ALL_SHARDS_POD_FQDN_MAP="a=$old;b=$other"
+      pods="$old $added $other $foreign"
+      echo "$old" > "$sandbox/primary"
+    }
+    Before 'scale_out'
+
+    Context "stale shard lists"
+      Parameters
+        automatic 1 2
+        targeted 2 3
+      End
+      It "promotes once and confirms a replay for $1 switchover after $2 to $3 Pods"
+        expected=$added
+        if [ "$1" = targeted ]; then
+          CURRENT_SHARD_POD_FQDN_LIST="$old,$added"
+          ALL_SHARDS_POD_FQDN_MAP="a=$old,$added;b=$other"
+          pods="$pods $third"
+          KB_SWITCHOVER_CANDIDATE_FQDN=$third
+          expected=$third
+        fi
+        replay() {
+          local original=$CURRENT_SHARD_POD_FQDN_LIST
+          switchover && switchover && [ "$original" = "$CURRENT_SHARD_POD_FQDN_LIST" ]
+        }
+        When call replay
+        The status should be success
+        The contents of file "$writes" should eq "promote $expected"
+      End
+    End
+    It "uses a new current and candidate even if the current view is unavailable"
+      pods="$pods $third"
+      gone=$added
+      echo "$added" > "$sandbox/primary"
+      KB_SWITCHOVER_CURRENT_FQDN=$added
+      KB_SWITCHOVER_CANDIDATE_FQDN=$third
+      When call switchover
+      The status should be success
+      The contents of file "$writes" should eq "promote $third"
+    End
+    Context "foreign hosts"
+      Parameters
+        other
+        foreign
+      End
+      It "rejects $1 as candidate"
+        KB_SWITCHOVER_CANDIDATE_FQDN=${!1}
+        When call switchover
+        The status should be failure
+        The stderr should include "phase=candidate retry_safe=no"
+        The contents of file "$writes" should eq ""
+      End
+      It "rejects $1 as current without querying it"
+        KB_SWITCHOVER_CURRENT_FQDN=${!1}
+        When call switchover
+        The status should be failure
+        The stderr should include "phase=env-contract retry_safe=no"
+        The contents of file "$writes" should eq ""
+      End
+    End
   End
 
   It "chooses the first sorted healthy replica"

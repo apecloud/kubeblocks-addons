@@ -188,6 +188,7 @@ spec:
         maxRetries: 10
         retryIntervalSeconds: 3
     memberLeave:
+      timeoutSeconds: 50
       exec:
         container: valkey-cluster
         targetPodSelector: Any

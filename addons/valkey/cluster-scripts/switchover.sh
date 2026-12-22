@@ -55,31 +55,48 @@ promote_replica() {
       classify failover-confirm yes "slot transfer to $candidate not yet confirmed"
       return 1
     fi
+    sleep 1
   done
+}
+
+# Extend only switchover's local list. A new ordinal must match both
+# the Pod name stem and the entire headless Service domain.
+add_switchover_host() {
+  local host=$1 first=${CURRENT_SHARD_POD_FQDN_LIST%%,*}
+  local pod=${host%%.*} known=${first%%.*}
+  [[ -n "$first" && -n "$host" && "$host" != *[[:space:],]* ]] || return 1
+  [[ ",$CURRENT_SHARD_POD_FQDN_LIST," != *",$host,"* ]] || return 0
+  [[ "$first" == *.?* && "$host" == *.?* && "${host#*.}" == "${first#*.}" &&
+     "$known" =~ ^.+-[0-9]+$ && "$pod" =~ ^.+-[0-9]+$ && "${pod%-*}" == "${known%-*}" ]] || return 1
+  CURRENT_SHARD_POD_FQDN_LIST+=",$host"
 }
 
 switchover() {
   # Used by classify in roster.sh.
   # shellcheck disable=SC2034
   local action=switchover candidate="${KB_SWITCHOVER_CANDIDATE_FQDN:-}"
-  local current="${KB_SWITCHOVER_CURRENT_FQDN:-}"
-  if [[ "${KB_SWITCHOVER_ROLE:-}" != primary || -z "$current" ||
-        ",${CURRENT_SHARD_POD_FQDN_LIST:-}," != *",$current,"* ]]; then
+  local current="${KB_SWITCHOVER_CURRENT_FQDN:-}" topology host master owner
+  local CURRENT_SHARD_POD_FQDN_LIST="${CURRENT_SHARD_POD_FQDN_LIST:-}"
+  if [[ "${KB_SWITCHOVER_ROLE:-}" != primary ]] || ! add_switchover_host "$current"; then
     classify env-contract no 'expected primary and current in-shard pod'
     return 1
   fi
+  if [[ -n "$candidate" ]] && { [[ "$current" == "$candidate" ]] || ! add_switchover_host "$candidate"; }; then
+    classify candidate no "invalid in-shard candidate $candidate"
+    return 1
+  fi
+  topology=$(read_view "$current") || topology=""
+  while read -r _ host _; do
+    add_switchover_host "$host" || continue
+  done <<< "$topology"
   if [ -z "$candidate" ]; then
     # A timed-out automatic switch can be replayed with the old current
     # pod. Confirm the observed promotion instead of choosing a new one.
-    local topology master owner
-    if topology=$(read_view "$current") && master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST"); then
+    if master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST"); then
       read -r _ owner _ <<< "$master"
       if [ "$owner" != "$current" ] && switchover_converged "$owner" "$current"; then return 0; fi
     fi
     candidate=$(pick_candidate "$current") || return 1
-  elif [[ "$current" == "$candidate" || ",$CURRENT_SHARD_POD_FQDN_LIST," != *",$candidate,"* ]]; then
-    classify candidate no "invalid in-shard candidate $candidate"
-    return 1
   fi
   promote_replica "$candidate" "$current"
 }

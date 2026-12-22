@@ -10,6 +10,9 @@ Valkey is an open source, in-memory data store compatible with the Redis protoco
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | standalone | Yes | Yes | Yes | Yes | Yes | Yes | Yes | N/A |
 | replication | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| cluster | Yes | Yes | Yes | Yes | Yes | No | No | Yes, with 2+ Pods per shard |
+
+Phase 1 of the cluster topology does not support `RebuildInstance`.
 
 ### Backup and Restore
 
@@ -78,7 +81,10 @@ only to standalone and replication deployments.
 
 The example creates three shards with two Pods each. Each shard has one
 primary and one replica. A single shared Secret supplies the default
-account on all Pods, including new shards and replicas.
+account on all Pods, including new shards and replicas. Pod anti-affinity
+is preferred, so a primary and its replica can share a node.
+After a full restart, each Pod automatically refreshes peer addresses
+for up to five minutes after the local engine answers `PING` with `PONG`.
 
 ```bash
 kubectl apply -f examples/valkey/cluster-sharding.yaml
@@ -91,6 +97,7 @@ With Helm, set `mode=cluster` and choose 3–32 shards and 1–5 Pods per shard
 automatic failover or planned switchover.
 
 ```bash
+helm dependency build addons-cluster/valkey
 helm template valkey-sharding addons-cluster/valkey -n demo \
   --set mode=cluster,version=9.0.9,cluster.shards=3,cluster.replicas=2
 ```
@@ -114,6 +121,17 @@ can change successfully even when data is missing.
   Scaling in drains the departing primary before removal. Provisioning and
   shard removal retry up to 20 times at five-second intervals, using current
   slot ownership. Allow memory for copy-on-write during snapshot creation.
+- Before scaling in, check that the remaining shards have enough free
+  memory for the incoming data. With `noeviction`, writes can fail at the
+  memory limit.
+- **Do not change the shard count back during scale-in.** If you do,
+  confirm that the drained shard owns zero slots, scale in again to the
+  original target, wait for that shard to be deleted, then scale out.
+  This recovery procedure has not been verified in CT.
+- If shard removal stalls at `remove-roster`, check `CLUSTER NODES`.
+  Only after confirming that the unknown node has failed, owns zero slots
+  and no longer belongs to the cluster, run `CLUSTER FORGET <id>` on
+  every remaining node.
 - During takeover a crash or partition can let the source resume writes
   before the target's ownership announcement arrives. Those writes can be
   lost. Check engine logs for `Write loss risk!`.
@@ -138,7 +156,8 @@ can change successfully even when data is missing.
 - Only in-cluster access and the initial default account are supported.
   Online password rotation, additional accounts, custom Secrets, TLS,
   NodePort, LoadBalancer, the metrics exporter and online reconfiguration
-  are outside Phase 1.
+  are outside Phase 1. Without TLS, use a NetworkPolicy to restrict port
+  6379 to trusted clients and cluster Pods, and port 16379 to cluster Pods.
 
 ### Create a TLS cluster
 
