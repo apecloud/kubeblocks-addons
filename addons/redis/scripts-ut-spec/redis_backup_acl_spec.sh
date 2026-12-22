@@ -104,47 +104,60 @@ EOF
   End
 
   Describe 'backup_for_rebuild.sh'
-    Context 'on Redis 5.0.12'
-      Parameters
-        'missing'
-        'placeholder'
-      End
-
-      It "rejects the backup before any upload with a $1 ACL file"
-        export SERVICE_VERSION=5.0.12
-        touch "$DATA_DIR/nodes.conf"
-        if [ "$1" = placeholder ]; then cp "$tmp_dir/placeholder" "$DATA_DIR/users.acl"; fi
-        When run bash ../dataprotection/backup_for_rebuild.sh
-        The status should eq 1
-        The output should include 'ERROR: rebuilding instance from backup is not supported for Redis 5'
-        The path "$DP_BACKUP_INFO_FILE.exit" should be file
-        The value "$(find "$DP_BACKUP_BASE_PATH" -type f)" should eq ''
-      End
-    End
-
-    It 'preserves the existing ACL file on Redis 7.2.4'
-      export SERVICE_VERSION=7.2.4
-      echo 'user example on +ping' > "$DATA_DIR/users.acl"
+    It 'uploads nodes.conf and exactly one newline when Redis 5.0.12 has no ACL file'
+      export SERVICE_VERSION=5.0.12
+      touch "$DATA_DIR/nodes.conf"
       When run bash ../dataprotection/backup_for_rebuild.sh
       The status should be success
       The output should include 'save data file successfully'
-      Assert cmp -s "$DATA_DIR/users.acl" "$remote_acl"
+      The path "$DP_BACKUP_BASE_PATH/nodes.conf" should be file
+      Assert cmp -s "$tmp_dir/placeholder" "$remote_acl"
+      The contents of file "$DP_BACKUP_INFO_FILE" should include '"totalSize":"42"'
+      The path "$DP_BACKUP_INFO_FILE.exit" should not be exist
     End
 
-    It 'fails without an ACL file on Redis 7.2.4'
-      export SERVICE_VERSION=7.2.4
-      When run bash ../dataprotection/backup_for_rebuild.sh
-      The status should be failure
-      The output should include 'failed with exit code'
+    Context 'with an existing ACL file'
+      Parameters
+        '5.0.12'
+        '7.2.4'
+      End
+
+      It "uploads the original bytes on Redis $1"
+        export SERVICE_VERSION="$1"
+        echo 'user example on +ping' > "$DATA_DIR/users.acl"
+        When run bash ../dataprotection/backup_for_rebuild.sh
+        The status should be success
+        The output should include 'save data file successfully'
+        Assert cmp -s "$DATA_DIR/users.acl" "$remote_acl"
+      End
+    End
+
+    Context 'without an ACL file'
+      Parameters
+        '6.2.17'
+        '7.2.4'
+        'unset'
+      End
+
+      It "fails when SERVICE_VERSION is $1"
+        if [ "$1" != unset ]; then export SERVICE_VERSION="$1"; fi
+        When run bash ../dataprotection/backup_for_rebuild.sh
+        The status should be failure
+        The output should include 'failed with exit code'
+        The path "$DP_BACKUP_INFO_FILE.exit" should be file
+        The path "$remote_acl" should not be exist
+      End
     End
   End
 
   Describe 'restore-cluster-users.sh'
-    It 'restores the placeholder ACL file'
+    It 'restores the placeholder ACL file and marks the instance for rebuild'
+      export REBUILD_CLUSTER_INSTANCE=true
       cp "$tmp_dir/placeholder" "$remote_acl"
       When run bash ../dataprotection/restore-cluster-users.sh
       The status should be success
       Assert cmp -s "$tmp_dir/placeholder" "$DATA_DIR/users.acl"
+      The path "$DATA_DIR/rebuild.flag" should be file
     End
 
     It 'fails if the backup lacks users.acl'
