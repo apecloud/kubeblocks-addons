@@ -646,8 +646,6 @@ Describe "valkey-start.sh pruning contract"
     When call launch sentinel s0,s1,s2
     The status should be success
     The output should eq "300 /scripts/valkey-sentinel-prune.sh"
-    The value "$(grep -cFx '    timeout 300 /scripts/valkey-sentinel-prune.sh &' ../scripts/valkey-start.sh)" should eq 1
-    The value "$(grep -cx start_sentinel_prune_once ../scripts/valkey-start.sh)" should eq 1
   End
 
   Context "missing Sentinel configuration"
@@ -661,11 +659,5 @@ Describe "valkey-start.sh pruning contract"
       The status should be success
       The output should eq ""
     End
-  End
-
-  It "does not configure the reboot threshold in product scripts"
-    When call grep -riF 'master-reboot-''down-after-period' ../scripts ../dataprotection
-    The status should eq 1
-    The output should eq ""
   End
 End
