@@ -64,3 +64,35 @@ Describe "NebulaGraph kbagent images"
     The status should be success
   End
 End
+
+Describe "NebulaGraph reconfigure arguments"
+  validate_reconfigure_args() {
+    helm template kb-addon-nebula .. | ruby -ryaml -ropen3 -rtmpdir -rshellwords -e '
+      definitions = YAML.load_stream($stdin.read).compact.select { |d| d["kind"] == "ComponentDefinition" }
+      Dir.mktmpdir do |dir|
+        recorder = File.join(dir, "record")
+        File.write(recorder, %q{#!/bin/sh
+printf "%s\0" "$@"
+})
+        File.chmod(0700, recorder)
+        %w[graphd metad storaged].each do |component|
+          definition = definitions.find { |d| d.dig("metadata", "name").start_with?("nebula-#{component}-") }
+          config = definition.fetch("spec").fetch("configs").find { |c| c["name"] == "nebula-#{component}-config" }
+          command = config.fetch("reconfigure").fetch("exec").fetch("command").map do |part|
+            part.sub("/scripts/update-parameter.sh") { Shellwords.escape(recorder) }
+          end
+          [["k"], ["k", ""], ["k", "a \"quoted value\""]].each do |args|
+            out, err, status = Open3.capture3(*command, *args)
+            abort "#{component}: #{err}" unless status.success?
+            abort "#{component}: argv changed for #{args.inspect}" unless out == args.join("\0") + "\0"
+          end
+        end
+      end
+    '
+  }
+
+  It "preserves argument count, empty strings and quoted values on all three components"
+    When call validate_reconfigure_args
+    The status should be success
+  End
+End
