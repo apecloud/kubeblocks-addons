@@ -298,6 +298,9 @@ Describe "Valkey Sentinel Member-Join Bash Script Tests"
       The status should be success
       The stdout should include "register master mycluster-valkey to local sentinel succeeded!"
       The contents of file "${CLI_LOG}" should include "SENTINEL MONITOR mycluster-valkey 10.0.0.7 31318 2"
+      The contents of file "${CLI_LOG}" should include "SENTINEL SET mycluster-valkey down-after-milliseconds 20000"
+      The contents of file "${CLI_LOG}" should include "SENTINEL SET mycluster-valkey failover-timeout 60000"
+      The contents of file "${CLI_LOG}" should include "SENTINEL SET mycluster-valkey parallel-syncs 4"
       unset VALKEY_ADVERTISED_PORT
     End
   End
