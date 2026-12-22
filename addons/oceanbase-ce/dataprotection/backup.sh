@@ -72,21 +72,25 @@ function waitArchiveCheckpoint() {
 
 # Print only a safe log suffix and return success for retryable timeouts.
 function classifyBackupDestError() {
-  local message=$1 timeout=false otherError=false code codes=""
-  local timeoutPattern='(^|[^[:alnum:]_])Timeout([^[:alnum:]_]|$)'
-  local codePattern='(^|[^[:alnum:]_])ERROR[[:space:]]+([0-9][[:alnum:]_]*)'
-  [[ $message =~ $timeoutPattern ]] && timeout=true
-  # Any other client error code takes precedence over timeout text.
-  while [[ $message =~ $codePattern ]]; do
-    code=${BASH_REMATCH[2]}
+  local message=$1 timeout=false otherError=false line code codes=""
+  local sqlState='[[:space:]]+\([0-9A-Za-z]{5}\)'
+  local atLine='([[:space:]]+at line [0-9]+)?'
+  local codePattern="^ERROR[[:space:]]+([0-9]+)(${sqlState}${atLine}(:|$)|${atLine}:)"
+  # Only trust client headers and standalone timeouts. SQL echoes may contain credentials.
+  while IFS= read -r line; do
+    if [[ $line =~ ^[[:space:]]*Timeout[[:space:]]*$ ]]; then
+      timeout=true
+      continue
+    fi
+    [[ $line =~ $codePattern ]] || continue
+    code=${BASH_REMATCH[1]}
     codes+="${codes:+, }ERROR $code"
     if [[ $code == 4012 ]]; then
       timeout=true
     else
       otherError=true
     fi
-    message=${message#*"${BASH_REMATCH[0]}"}
-  done
+  done <<< "$message"
   if [[ -n $codes ]]; then
     printf ' (%s)' "$codes"
   fi
@@ -127,9 +131,11 @@ function prepareTenantLogArchive() {
   destUrl=$(getDestURL archive ${tenant_name} ${tenant_id})
   echo "INFO: prepare log archive dest for tenant ${tenant_name}"
   setTenantBackupDest "${tenant_name}" LOG_ARCHIVE_DEST "LOCATION=${destUrl}" || return 1
-  # enable dest
-  if ! ${mysql_cmd} "ALTER SYSTEM SET LOG_ARCHIVE_DEST_STATE='ENABLE' TENANT=${tenant_name};" >/dev/null 2>&1; then
-    echo "ERROR: enable log_archive_dest for tenant ${tenant_name} failed"
+  # ENABLE runs once even if the client reports a timeout.
+  local error codeSuffix
+  if ! error=$(${mysql_cmd} "ALTER SYSTEM SET LOG_ARCHIVE_DEST_STATE='ENABLE' TENANT=${tenant_name};" 2>&1 >/dev/null); then
+    codeSuffix=$(classifyBackupDestError "$error") || true
+    echo "ERROR: enable log_archive_dest for tenant ${tenant_name} failed${codeSuffix}"
     return 1
   fi
   # add recovery window to auto-clean backup.

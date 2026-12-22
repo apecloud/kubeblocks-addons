@@ -82,6 +82,27 @@ Describe "OceanBase CE tenant backup preparation"
     End
   End
 
+  Context "Echoed codes alongside a real timeout"
+    Parameters
+      'SQL echo' $'ALTER SYSTEM SET LOG_ARCHIVE_DEST="access_key=ERROR 7309";\nERROR 4012 (HY000) at line 1: Timeout'
+      'unframed code' $'ERROR 7309\nERROR 4012 (HY000)'
+      'diagnostic body' 'ERROR 4012 (HY000): Timeout for access_key=ERROR 7309'
+    End
+    It "retries and reports only the client timeout despite a code in the $1"
+      expected=$(printf '%s\n' \
+        'INFO: prepare log archive dest for tenant app' \
+        'WARN: timed out setting LOG_ARCHIVE_DEST for tenant app (attempt 1/3), retrying in 5s (ERROR 4012)' \
+        'INFO: prepare data backup dest for tenant app' \
+        'INFO: defer app to archive logs')
+      When run prepare archive 1 "$2"
+      The status should be success
+      The contents of file "$calls" should equal "archive sleep5 archive enable data defer "
+      The path "$workdir/backup.info.exit" should not be exist
+      The stderr should be blank
+      The output should equal "$expected"
+    End
+  End
+
   Context "Persistent timeouts"
     It "reports only the timeout code on each retry and the final failure"
       expected=$(printf '%s\n' \
@@ -101,7 +122,6 @@ Describe "OceanBase CE tenant backup preparation"
     Parameters
       archive 'archive sleep5 archive sleep5 archive defer '
       data 'archive enable data sleep5 data sleep5 data defer '
-      enable 'archive enable defer '
     End
     It "stops after the allowed $1 attempts and marks the failed backup"
       When run prepare "$1" 4 'ERROR 4012 (HY000) at line 1: Timeout'
@@ -119,20 +139,45 @@ Describe "OceanBase CE tenant backup preparation"
 
   Context "Destination error reporting"
     Parameters
-      'ERROR 9129 (HY000): storage.example.test' ' (ERROR 9129)'
-      'ERROR 4012 ERROR 1045: Timeout' ' (ERROR 4012, ERROR 1045)'
-      'ERROR 1045 ERROR 4012: Timeout' ' (ERROR 1045, ERROR 4012)'
-      'permission denied at storage.example.test' ''
+      'storage error' 'ERROR 9129 (HY000): storage.example.test' ' (ERROR 9129)'
+      'connection error' 'ERROR 2002: connection refused' ' (ERROR 2002)'
+      'timeout first' $'ERROR 4012 (HY000): Timeout\nERROR 1045 (28000): Access denied' ' (ERROR 4012, ERROR 1045)'
+      'timeout last' $'ERROR 1045 (28000): Access denied\nERROR 4012 (HY000): Timeout' ' (ERROR 1045, ERROR 4012)'
+      'no code' 'permission denied at storage.example.test' ''
+      'credential echo' $'access_key=ERROR 7fakeKey\npermission denied' ''
+      'malformed code' 'ERROR 7fakeKey (HY000): permission denied' ''
+      'timeout echo' $'ALTER SYSTEM SET LOG_ARCHIVE_DEST="access_key=Timeout";\npermission denied' ''
     End
-    It "reports only matching codes for '$1' and fails immediately"
+    It "reports only client codes and fails immediately for $1"
       expected=$(printf '%s\n' \
         'INFO: prepare log archive dest for tenant app' \
-        "ERROR: failed to set LOG_ARCHIVE_DEST for tenant app (attempt 1/3)$2" \
+        "ERROR: failed to set LOG_ARCHIVE_DEST for tenant app (attempt 1/3)$3" \
         'INFO: defer app to archive logs' \
         'failed with exit code 1')
-      When run prepare archive 1 "$1"
+      When run prepare archive 1 "$2"
       The status should equal 1
       The contents of file "$calls" should equal "archive defer "
+      The path "$workdir/backup.info.exit" should be file
+      The stderr should be blank
+      The output should equal "$expected"
+    End
+  End
+
+  Context "ENABLE failures"
+    Parameters
+      'ERROR 4012 (HY000) at line 1: Timeout' ' (ERROR 4012)'
+      'ERROR 9129 (HY000): storage.example.test' ' (ERROR 9129)'
+      'permission denied' ''
+    End
+    It "reports only client codes without retrying ENABLE for '$1'"
+      expected=$(printf '%s\n' \
+        'INFO: prepare log archive dest for tenant app' \
+        "ERROR: enable log_archive_dest for tenant app failed$2" \
+        'INFO: defer app to archive logs' \
+        'failed with exit code 1')
+      When run prepare enable 4 "$1"
+      The status should equal 1
+      The contents of file "$calls" should equal "archive enable defer "
       The path "$workdir/backup.info.exit" should be file
       The stderr should be blank
       The output should equal "$expected"
