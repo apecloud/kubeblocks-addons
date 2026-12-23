@@ -2351,7 +2351,8 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
         break 2
       fi
       if [ "${_reconfigure_stored_slave}" != true ] && \
-          [ -n "$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)" ] && ! local_syncer_primary; then
+          SLAVE_STATUS_CHECK=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null) && \
+          [ -n "${SLAVE_STATUS_CHECK}" ] && ! local_syncer_primary; then
         break
       fi
       sleep 1
@@ -2371,14 +2372,26 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
     if [ "${_reconfigure_stored_slave}" = true ] && slave_status_is_healthy "$(query_slave_status_verbose || true)"; then
       _reconfigure_stored_slave=false
     fi
-    SLAVE_STATUS_CHECK=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)
+    # Only a successful empty result means no stored replication connection.
+    if ! SLAVE_STATUS_CHECK=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null); then
+      prestop_watchdog_log "wait-primary-rejoin-defer reason=no-local-slave-status"
+      sleep 3
+      continue
+    fi
     if [ -z "${SLAVE_STATUS_CHECK}" ] || [ "${_reconfigure_stored_slave}" = true ]; then
-      _reconfigure_stored_slave=false
-      LOCAL_GTID=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
+      if ! LOCAL_GTID=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null); then
+        prestop_watchdog_log "wait-primary-rejoin-defer reason=no-local-gtid-slave-pos"
+        sleep 3
+        continue
+      fi
       # Follow merges domains written as primary. A physical restore also
       # requires replication to stay stopped until syncer removes its marker.
       if [ "${HAS_EXISTING_DATA}" = true ] && { [ -z "${SYNCER_HA_READY_FILE:-}" ] || [ -f "${SYNCER_HA_READY_FILE}" ]; }; then
-        LOCAL_BINLOG_POS=$("${LOCAL[@]}" -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null || echo "")
+        if ! LOCAL_BINLOG_POS=$("${LOCAL[@]}" -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null); then
+          prestop_watchdog_log "wait-primary-rejoin-defer reason=no-local-gtid-binlog-pos"
+          sleep 3
+          continue
+        fi
         if [ -f "${DATA_DIR}/.xtrabackup_restore" ] || ! gtid_state_is_covered_by "${LOCAL_BINLOG_POS}" "${LOCAL_GTID}"; then
           prestop_watchdog_log "wait-primary-rejoin-defer reason=await-syncer-gtid-slave-pos"
           sleep 3
@@ -2418,7 +2431,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
           continue
         fi
       else
-        "${LOCAL[@]}" -e "
+        if ! "${LOCAL[@]}" -e "
           STOP SLAVE;
           CHANGE MASTER TO
             MASTER_HOST='${PRIMARY_HOST}',
@@ -2427,9 +2440,14 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
             MASTER_USE_GTID=slave_pos,
             MASTER_CONNECT_RETRY=10;
           START SLAVE;
-        " 2>/dev/null || true
+        " 2>/dev/null; then
+          echo "CHANGE MASTER TO or START SLAVE failed; retrying in 5s"
+          sleep 5
+          continue
+        fi
       fi
-      SLAVE_STATUS_CHECK=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)
+      _reconfigure_stored_slave=false
+      SLAVE_STATUS_CHECK=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null) || SLAVE_STATUS_CHECK=""
     else
       prestop_watchdog_log "wait-primary-skip-change-master reason=slave-already-configured"
     fi

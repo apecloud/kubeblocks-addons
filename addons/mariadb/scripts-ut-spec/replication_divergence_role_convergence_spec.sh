@@ -548,5 +548,107 @@ Describe "MariaDB replication startup role convergence"
       The contents of file "$trace" should not include "wait-primary-loop-entry"
       The contents of file "$trace" should include "expose syncer-promoted-primary"
     End
+
+    # A command substitution runs in a subshell. Use a file to fail the
+    # selected statement once, even across multiple polling iterations.
+    fail_sql_once() {
+      if [ ! -f "$DATA_DIR/failed" ] && [[ "$2" == *"$fail_statement"* ]] &&
+          { [ -z "$after_event" ] || grep -q "^$after_event" "$trace"; }; then
+        touch "$DATA_DIR/failed"
+        record sql-failed "retry=$_reconfigure_stored_slave"
+        echo "$partial_output"
+        return 1
+      fi
+      local_sql "$@"
+    }
+    inject_failure() {
+      LOCAL=(fail_sql_once)
+      fail_statement="$1" after_event="${2:-}" partial_output="${3:-}"
+    }
+
+    retry_position_read() {
+      binlog_pos=1-1-11,2-2-7 peer_gtid=1-1-11,2-2-7
+      inject_failure "SELECT @@global.$1;"
+      retries=0
+      tick() {
+        [ "$1" = 3 ] || return 0
+        grep -q '^sql-change-master' "$trace" && exit 94
+        if [ -n "$stored" ] && [ "$_reconfigure_stored_slave" != true ]; then exit 95; fi
+        retries=$((retries + 1))
+        # First the query recovers, then Follow merges the missing domain.
+        if [ "$retries" = 2 ]; then slave_pos="$binlog_pos"; fi
+      }
+      run_startup wait_loop
+    }
+
+    It "44 defers on binlog_pos read failure and waits for all domains before configuring"
+      When call retry_position_read gtid_binlog_pos
+      The status should be success
+      The contents of file "$trace" should include "reason=no-local-gtid-binlog-pos"
+      The contents of file "$trace" should include "sleep 3"
+      The contents of file "$trace" should include "reason=await-syncer-gtid-slave-pos"
+      The contents of file "$trace" should include "sql-change-master"
+      The contents of file "$trace" should include "published-replica"
+    End
+
+    It "45 preserves a pending reconfiguration across slave_pos failure and cursor alignment"
+      stored=configured healthy=no
+      When call retry_position_read gtid_slave_pos
+      The status should be success
+      The contents of file "$trace" should include "reason=no-local-gtid-slave-pos"
+      The contents of file "$trace" should include "sleep 3"
+      The contents of file "$trace" should include "reason=await-syncer-gtid-slave-pos"
+      The contents of file "$trace" should include "sql-change-master"
+      The contents of file "$trace" should include "published-replica"
+    End
+
+    It "46 reuses Follow's connection after a failed Step 2 status query"
+      stored=configured
+      inject_failure "SHOW SLAVE STATUS;" "sample 10"
+      When call run_startup wait_loop
+      The status should be success
+      The contents of file "$trace" should include "reason=no-local-slave-status"
+      The contents of file "$trace" should include "sleep 3"
+      The contents of file "$trace" should not include "stop-slave"
+      The contents of file "$trace" should not include "sql-change-master"
+      The contents of file "$trace" should include "reason=slave-already-configured"
+      The contents of file "$trace" should include "published-replica"
+    End
+
+    It "47 ignores partial status output from a failed election poll"
+      stored=configured
+      inject_failure "SHOW SLAVE STATUS;" "" partial
+      When call run_startup wait_loop
+      The status should be success
+      The contents of file "$trace" should include "sleep 1"
+      The contents of file "$trace" should not include "sql-change-master"
+      The contents of file "$trace" should include "published-replica"
+    End
+
+    It "48 keeps the retry flag until the replacement connection starts"
+      stored=configured healthy=no
+      inject_failure "CHANGE MASTER TO"
+      tick() {
+        if [ "$1" = 5 ] && [ -f "$DATA_DIR/failed" ]; then
+          [ "$_reconfigure_stored_slave" = true ] || exit 96
+          record retry-after-failure
+        fi
+      }
+      When call run_startup wait_loop
+      The status should be success
+      The contents of file "$trace" should include "sql-failed retry=true"
+      The contents of file "$trace" should include "retry-after-failure"
+      The contents of file "$trace" should include "sql-change-master"
+      The contents of file "$trace" should include "published-replica"
+    End
+
+    It "49 discards partial status after CHANGE MASTER and retries before publishing"
+      inject_failure "SHOW SLAVE STATUS;" "sql-change-master" partial
+      When call run_startup wait_loop
+      The status should be success
+      The contents of file "$trace" should include "sleep 5"
+      The contents of file "$trace" should include "reason=slave-already-configured"
+      The contents of file "$trace" should include "published-replica"
+    End
   End
 End
