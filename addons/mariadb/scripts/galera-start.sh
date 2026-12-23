@@ -15,37 +15,35 @@ build_cluster_address() {
   echo "gcomm://${addr}"
 }
 
-# Check whether any peer node has a functioning Galera Primary component.
-# Used to distinguish "full cluster restart" (no peers with Primary — pod-0
-# should bootstrap) from "single pod restart" (peers with Primary — must
-# join, not bootstrap, to avoid split-brain).
-#
-# A simple TCP probe on port 3306 is insufficient: MariaDB in join mode
-# opens port 3306 while stuck in non-Primary/Initialized state. If all
-# pods restart simultaneously (podManagementPolicy=Parallel), pod-1/pod-2
-# start in join mode with 3306 open, and a TCP-only check would make
-# pod-0 also join → all three deadlocked in non-Primary.
-#
-# Instead, query wsrep_cluster_status on every peer. Only an explicit
+# All three peer checks use the same normalized membership. Do not count
+# repeated entries or confuse pod-1 with pod-10.
+_remote_peers() {
+  printf '%s\n' "${PEER_FQDNS:-}" | awk -v self="$POD_NAME" '
+    BEGIN { RS = ","; self = tolower(self) }
+    {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+      peer = tolower($0)
+      split(peer, parts, ".")
+      if (peer != "" && parts[1] != self && !seen[peer]++) print peer
+    }'
+}
+
+_complete_membership() {
+  [[ ${COMPONENT_REPLICAS:-} =~ ^[0-9]+$ ]] &&
+    [ "$COMPONENT_REPLICAS" -ge 2 ] && [ "$1" -gt 0 ] &&
+    [ "$(($1 + 1))" -ge "$COMPONENT_REPLICAS" ]
+}
+
+# Query wsrep_cluster_status on every peer. Only an explicit
 # non-Primary answer from every remote peer proves that no Primary is visible.
 # A DNS/TCP failure is uncertainty, not evidence that the peer is absent: the
 # failed path may be a network partition hiding a still-writable Primary.
 _any_peer_alive() {
   local quiet="${1:-}"
-  local fqdns="${PEER_FQDNS:-}"
   GALERA_PEER_OBSERVATION="uncertain"
   export GALERA_PEER_OBSERVATION
-  if [ -z "$fqdns" ]; then
-    [ -z "${quiet}" ] && echo "Peer FQDN list is empty; peer reachability is uncertain, treating as possibly alive to avoid split-brain bootstrap."
-    return 0
-  fi
-  local peer remote_peer_count=0 non_primary_peer_count=0 uncertain_peer_count=0
-  for peer in $(echo "$fqdns" | tr ',' ' '); do
-    # Boundary self-match: "pod-1" must not match "pod-10". Compare the FQDN
-    # host segment (up to the first dot) exactly against POD_NAME.
-    case "${peer}" in
-      "${POD_NAME}."*|"${POD_NAME}") continue ;;
-    esac
+  local peer remote_peer_count=0 non_primary_peer_count=0
+  while IFS= read -r peer; do
     remote_peer_count=$((remote_peer_count + 1))
     if timeout 3 bash -c "echo > /dev/tcp/${peer}/3306" 2>/dev/null; then
       # Port 3306 is open — something is listening. Query wsrep_cluster_status
@@ -61,13 +59,13 @@ _any_peer_alive() {
       # as "no peer" would let this node bootstrap a SECOND Primary. So we
       # retry briefly, and if the status is still unknown while the port stays
       # open, we conservatively treat the peer as alive (block bootstrap).
-      local cluster_status="" attempt
-      for attempt in 1 2 3; do
+      local cluster_status="" _attempt
+      for _attempt in 1 2 3; do
         cluster_status=$(timeout 5 mariadb \
           -u"${MARIADB_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" \
           -h "${peer}" -P3306 --ssl=0 -N -s \
           -e "SHOW STATUS LIKE 'wsrep_cluster_status';" 2>/dev/null \
-          | awk '{print $2}')
+          | awk '{print $2}') || cluster_status=""
         [ -n "${cluster_status}" ] && break
         sleep 1
       done
@@ -83,7 +81,6 @@ _any_peer_alive() {
         # Primary component; if none does, the aggregate stays uncertain and
         # automatic bootstrap remains blocked.
         [ -z "${quiet}" ] && echo "Peer ${peer} port 3306 open but wsrep_cluster_status unreadable after retries; treating as possibly-alive to avoid split-brain bootstrap."
-        uncertain_peer_count=$((uncertain_peer_count + 1))
         continue
       fi
       # Non-empty, non-Primary (e.g. non-Primary / Disconnected): a definitive
@@ -92,22 +89,17 @@ _any_peer_alive() {
       [ -z "${quiet}" ] && echo "Peer ${peer} port 3306 open but wsrep_cluster_status=${cluster_status} (not Primary, skipping)."
     else
       [ -z "${quiet}" ] && echo "Peer ${peer} TCP reachability is uncertain; treating as possibly alive to avoid split-brain bootstrap."
-      uncertain_peer_count=$((uncertain_peer_count + 1))
     fi
-  done
-  if [ "${remote_peer_count}" -gt 0 ] \
-    && [ "${non_primary_peer_count}" -eq "${remote_peer_count}" ]; then
-    GALERA_PEER_OBSERVATION="non-primary"
-    export GALERA_PEER_OBSERVATION
-    return 1
-  fi
-  if [ "${uncertain_peer_count}" -gt 0 ]; then
-    GALERA_PEER_OBSERVATION="uncertain"
-    export GALERA_PEER_OBSERVATION
-    [ -z "${quiet}" ] && echo "No explicit Primary was observed and at least one remote peer is uncertain; refusing automatic bootstrap."
+  done < <(_remote_peers)
+  if ! _complete_membership "$remote_peer_count"; then
+    [ -z "$quiet" ] && echo "Peer membership uncertain: $remote_peer_count unique remote peers, replicas=${COMPONENT_REPLICAS:-unknown}."
     return 0
   fi
-  [ -z "${quiet}" ] && echo "No remote peer could be classified; peer reachability is uncertain, treating as possibly alive to avoid split-brain bootstrap."
+  if [ "$non_primary_peer_count" -eq "$remote_peer_count" ]; then
+    GALERA_PEER_OBSERVATION=non-primary
+    return 1
+  fi
+  [ -z "$quiet" ] && echo "No explicit Primary was observed and at least one remote peer is uncertain; refusing automatic bootstrap."
   return 0
 }
 
@@ -146,105 +138,286 @@ _wait_for_primary_peer() {
   return 1
 }
 
-# Run wsrep-recover to extract the last committed position from InnoDB.
-# This is local evidence only. It is not enough to decide the cluster-wide
-# latest node after a full crash, because this pod cannot read peer PVCs.
-_wsrep_recover_seqno() {
-  local recover_output
-  recover_output=$(mariadbd --wsrep-recover 2>&1) || true
-  local recovered_seqno
-  # `|| true`: a no-match grep returns 1 and, under set -eo pipefail, would
-  # abort the script if this function is ever called outside an if/&&/||
-  # context. The crash-recovery path is exactly where "Recovered position" may
-  # be absent (empty/corrupt datadir), so keep it robust regardless of caller.
-  recovered_seqno=$(echo "$recover_output" | grep 'Recovered position' | sed 's/.*://' | tail -1 || true)
-  echo "wsrep-recover: seqno=${recovered_seqno:-unknown}"
+_valid_uuid() {
+  [[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] &&
+    [ "$1" != 00000000-0000-0000-0000-000000000000 ]
 }
 
-_grastate_seqno() {
-  awk -F: '/^seqno:/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }' "${DATA_DIR}/grastate.dat"
+_lowercase() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# Read only regular files. A damaged or missing field cannot elect this PVC.
+_read_grastate() {
+  local file="$DATA_DIR/grastate.dat" line key value seen=" "
+  GRA_UUID="" GRA_SEQNO="" GRA_STB=""
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      uuid:*|seqno:*|safe_to_bootstrap:*)
+        [[ $line =~ ^([^:]+):[[:space:]]+([^[:space:]]+)[[:space:]]*$ ]] || return 1
+        key=${BASH_REMATCH[1]}
+        value=${BASH_REMATCH[2]}
+        [[ $seen != *" $key "* ]] || return 1
+        seen="$seen$key "
+        case "$key" in
+          uuid) GRA_UUID=$(_lowercase "$value") ;;
+          seqno) GRA_SEQNO=$value ;;
+          safe_to_bootstrap) GRA_STB=$value ;;
+        esac ;;
+    esac
+  done < "$file" || return 1
+  _valid_uuid "$GRA_UUID" && [[ $GRA_SEQNO =~ ^[0-9]+$ ]] && [ "$GRA_STB" = 1 ]
+}
+
+# MariaDB may append a comma and GTID. Only the final position counts.
+_recovered_position() {
+  awk '/Recovered position:/ {
+    sub(/^.*Recovered position:[[:space:]]*/, "")
+    sub(/,.*/, "")
+    sub(/[[:space:]]+$/, "")
+    position = $0
+  } END { print position }'
+}
+
+_wsrep_recover_seqno() {
+  local position
+  position=$(mariadbd --user=mysql --datadir="$DATA_DIR" --wsrep-recover 2>&1 | _recovered_position) || :
+  position=${position##*:}
+  echo "wsrep-recover: seqno=${position:-unknown}"
+}
+
+_verify_wsrep_recovered_position() {
+  local position
+  position=$(timeout -s KILL 60 mariadbd --user=mysql --datadir="$DATA_DIR" --wsrep-recover 2>&1 |
+    _recovered_position) || return 1
+  [ "$(_lowercase "${position%:*}")" = "$GRA_UUID" ] &&
+    [ "${position##*:}" = "$GRA_SEQNO" ]
 }
 
 _mariadbd_pids() {
   pidof mariadbd 2>/dev/null || pgrep -x mariadbd 2>/dev/null || true
 }
 
-# Capture the previous container generation's preStop marker by atomically
-# promoting it to a retry-pending marker. The marker alone is not bootstrap
-# authority: preStop creates it before
-# attempting SQL shutdown, so a failed/aborted shutdown can leave it behind.
-# Combined with Galera's exact safe_to_bootstrap=1 election, however, it proves
-# that this PVC completed the addon's graceful-shutdown path.  That lets the
-# elected last node bootstrap an orderly full-cluster restart even while every
-# stopped peer is (correctly) classified as unreachable/uncertain.  A crashed
-# or partitioned running node has safe_to_bootstrap=0 and therefore cannot use
-# this marker to bypass the fail-closed peer check. The distinct pending name
-# separates prior-generation election evidence from the current generation's
-# .galera-shutting-down self-heal guard. Keep the pending file until the watcher
-# positively observes this process Synced in a Primary component; an entrypoint
-# or MariaDB failure before then must leave the same evidence for the retry.
-_capture_prior_graceful_shutdown_evidence() {
-  GALERA_PRIOR_GRACEFUL_SHUTDOWN=0
-  local shutdown_marker="${DATA_DIR}/.galera-shutting-down"
-  local pending_marker="${DATA_DIR}/.galera-bootstrap-pending"
+_exists() { [ -e "$1" ] || [ -L "$1" ]; }
 
-  if [ -e "${pending_marker}" ] || [ -L "${pending_marker}" ]; then
-    # A previous launch attempt reached exec but never established Primary.
-    # Keep that authority. If its own preStop also left the ordinary shutdown
-    # guard, collapse the duplicate so the new generation starts with a clean
-    # current-generation guard while the retry authority remains durable.
-    if [ -e "${shutdown_marker}" ] || [ -L "${shutdown_marker}" ]; then
-      if ! rm -f "${shutdown_marker}"; then
-        echo "Galera startup failed: could not collapse duplicate graceful-shutdown marker ${shutdown_marker}" >&2
-        return 1
-      fi
-      if [ -e "${shutdown_marker}" ] || [ -L "${shutdown_marker}" ]; then
-        echo "Galera startup failed: duplicate graceful-shutdown marker still exists after collapse: ${shutdown_marker}" >&2
-        return 1
-      fi
-    fi
-    GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
-  elif [ -e "${shutdown_marker}" ] || [ -L "${shutdown_marker}" ]; then
-    if ! mv "${shutdown_marker}" "${pending_marker}"; then
-      echo "Galera startup failed: could not promote graceful-shutdown marker to retry-pending authority: ${shutdown_marker}" >&2
-      return 1
-    fi
-    if [ ! -e "${pending_marker}" ] && [ ! -L "${pending_marker}" ]; then
-      echo "Galera startup failed: retry-pending bootstrap authority missing after promotion: ${pending_marker}" >&2
-      return 1
-    fi
-    GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
-  fi
-  export GALERA_PRIOR_GRACEFUL_SHUTDOWN
+_empty_data_dir() {
+  ! _exists "$DATA_DIR/grastate.dat" && [ ! -d "$DATA_DIR/mysql" ] && [ ! -L "$DATA_DIR/mysql" ]
 }
 
-# Complete captured graceful-shutdown evidence only after the watcher has
-# positively observed this mariadbd Synced in a Primary component. Until that
-# post-launch business-state gate closes, every failure path preserves the
-# retry-pending marker. A cleanup failure is reported and retried on the next
-# watcher tick instead of claiming the generation is complete.
-_complete_prior_graceful_shutdown_evidence() {
-  if [ "${GALERA_PRIOR_GRACEFUL_SHUTDOWN:-0}" != "1" ]; then
-    GALERA_PRIOR_GRACEFUL_SHUTDOWN=0
-    export GALERA_PRIOR_GRACEFUL_SHUTDOWN
-    return 0
+# A pending record is data, never shell input. A legacy empty file (including
+# a crash during revocation) is intentionally invalid and cannot grant a retry.
+_read_pending() {
+  local file="$DATA_DIR/.galera-bootstrap-pending" key val seen=" "
+  PENDING_UUID="" PENDING_BASE="" PENDING_VERIFY="" PENDING_INIT="" PENDING_REVOKED=""
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  # read drops a trailing IFS delimiter, so reject extra separators first.
+  if grep -q '=.*=' "$file"; then return 1; fi
+  while IFS='=' read -r key val || [ -n "$key" ]; do
+    [[ $seen != *" $key "* ]] || return 1
+    seen="$seen$key "
+    case "$key" in
+      version) [ "$val" = 1 ] || return 1 ;;
+      init) [ "$val" = 1 ] || return 1; PENDING_INIT=1 ;;
+      uuid) _valid_uuid "$val" || return 1; PENDING_UUID=$val ;;
+      base) [[ $val =~ ^[0-9]+$ ]] || return 1; PENDING_BASE=$val ;;
+      verify) [[ $val =~ ^[01]$ ]] || return 1; PENDING_VERIFY=$val ;;
+      revoked) [[ $val =~ ^[01]$ ]] || return 1; PENDING_REVOKED=$val ;;
+      *) return 1 ;;
+    esac
+  done < "$file" || return 1
+  [[ $seen = *" version "* ]] && [ -n "$PENDING_REVOKED" ] || return 1
+  if [ "$PENDING_INIT" = 1 ]; then
+    [ -z "$PENDING_UUID$PENDING_BASE$PENDING_VERIFY" ]
+  else
+    [ -n "$PENDING_UUID" ] && [ -n "$PENDING_BASE" ] && [ -n "$PENDING_VERIFY" ]
   fi
+}
 
-  local marker="${DATA_DIR}/.galera-bootstrap-pending"
-  if [ ! -e "${marker}" ] && [ ! -L "${marker}" ]; then
-    echo "Galera startup failed: retry-pending bootstrap authority disappeared before Primary convergence: ${marker}" >&2
+_fsync_path() { sync "$@"; }
+
+_remove_marker() {
+  if ! rm -f "$1" || _exists "$1" || ! _fsync_path "$DATA_DIR"; then
+    echo "Galera startup failed: could not durably remove $1" >&2
     return 1
   fi
-  if ! rm -f "${marker}"; then
-    echo "Galera startup failed: could not complete retry-pending bootstrap authority ${marker}" >&2
+}
+
+_pending_contents() {
+  if [ "$PENDING_INIT" = 1 ]; then
+    printf 'version=1\ninit=1\nrevoked=%s\n' "$1"
+  else
+    printf 'version=1\nuuid=%s\nbase=%s\nverify=%s\nrevoked=%s\n' \
+      "$PENDING_UUID" "$PENDING_BASE" "$PENDING_VERIFY" "$1"
+  fi
+}
+
+# Keep the original record in memory while the on-disk copy is suspended.
+_write_pending() {
+  local marker="$DATA_DIR/.galera-bootstrap-pending" tmp="$DATA_DIR/.galera-bootstrap-pending.tmp.$$"
+  if [ -L "$tmp" ] || [ -d "$marker" ] ||
+    ! _pending_contents "$1" > "$tmp" || ! _fsync_path "$tmp" ||
+    ! mv -f "$tmp" "$marker" || ! _fsync_path "$DATA_DIR"; then
+    rm -f "$tmp" || :
+    echo "Galera startup failed: could not persist bootstrap authority" >&2
     return 1
   fi
-  if [ -e "${marker}" ] || [ -L "${marker}" ]; then
-    echo "Galera startup failed: retry-pending bootstrap authority still exists after completion: ${marker}" >&2
+}
+
+# Destroy the old grant in place before allocating a replacement. A failure
+# after this barrier leaves either an empty file or a durable revoked record.
+_revoke_pending() {
+  local marker="$DATA_DIR/.galera-bootstrap-pending"
+  if [ ! -f "$marker" ] || [ -L "$marker" ] ||
+    ! : > "$marker" || ! _fsync_path "$marker"; then
+    echo "Galera startup failed: could not suspend bootstrap authority" >&2
     return 1
   fi
-  GALERA_PRIOR_GRACEFUL_SHUTDOWN=0
-  export GALERA_PRIOR_GRACEFUL_SHUTDOWN
+  _write_pending 1
+}
+
+_new_pending() {
+  PENDING_INIT=
+  PENDING_UUID=$GRA_UUID
+  PENDING_BASE=$GRA_SEQNO
+  PENDING_VERIFY=$1
+  _write_pending 0
+}
+
+# preStop can run before SQL shutdown has even started. Only a clean disk
+# and a matching record with an unchanged base can reuse a first election.
+_capture_prior_graceful_shutdown_evidence() {
+  local shutdown="$DATA_DIR/.galera-shutting-down" marker="$DATA_DIR/.galera-bootstrap-pending"
+  local valid=0 match=0
+  export GALERA_BOOTSTRAP_CATEGORY=none GALERA_PRIOR_GRACEFUL_SHUTDOWN=0
+  if _empty_data_dir; then
+    if _exists "$marker"; then _remove_marker "$marker" || return 1; fi
+  else
+    if _read_pending; then valid=1; fi
+    if ! _read_grastate; then
+      # Preserve history even if this node rejoins as a follower and later
+      # becomes the last member to shut down before full convergence.
+      if [ "$valid" = 1 ] && [ "$PENDING_REVOKED" = 0 ]; then
+        _revoke_pending || return 1
+      fi
+    elif ! _exists "$marker"; then
+      if _exists "$shutdown"; then
+        _new_pending 0 || return 1
+        GALERA_BOOTSTRAP_CATEGORY=direct
+      fi
+    else
+      if [ "$valid" = 1 ] && [ "$(_lowercase "$PENDING_UUID")" = "$GRA_UUID" ] &&
+        [ "$GRA_SEQNO" -ge "$PENDING_BASE" ]; then
+        match=1
+      fi
+      if [ "$match" = 1 ] && [ "$PENDING_REVOKED" = 0 ] &&
+        [ "$PENDING_VERIFY" = 0 ] && [ "$GRA_SEQNO" -eq "$PENDING_BASE" ]; then
+        GALERA_BOOTSTRAP_CATEGORY=direct
+      elif _exists "$shutdown"; then
+        if [ "$match" = 1 ]; then
+          PENDING_VERIFY=1
+          _write_pending 0 || return 1
+        else
+          _new_pending 1 || return 1
+        fi
+        GALERA_BOOTSTRAP_CATEGORY=verify
+      elif [ "$valid" = 1 ] && [ "$PENDING_REVOKED" = 0 ] &&
+        { [ "$match" = 1 ] || [ "$PENDING_INIT" = 1 ]; }; then
+        GALERA_BOOTSTRAP_CATEGORY=verify
+      else
+        GALERA_BOOTSTRAP_CATEGORY=revoked
+      fi
+    fi
+  fi
+  # Consume the shutdown guard last so an interrupted capture is idempotent.
+  if _exists "$shutdown"; then _remove_marker "$shutdown" || return 1; fi
+  if [ "$GALERA_BOOTSTRAP_CATEGORY" = direct ]; then GALERA_PRIOR_GRACEFUL_SHUTDOWN=1; fi
+}
+
+# Read a set of status fields in one SQL statement. Do not combine values
+# from different calls or accept partial stdout from a failed client.
+_query_wsrep() {
+  local fields=$1 output key value
+  shift
+  WS_STATUS="" WS_UUID="" WS_COMMITTED="" WS_SIZE="" WS_STATE="" WS_CONF=""
+  output=$("$@" "-u$MARIADB_ROOT_USER" "-p$MARIADB_ROOT_PASSWORD" -N -s \
+    -e "SHOW STATUS WHERE Variable_name IN ($fields);" 2>/dev/null) || return 1
+  while read -r key value; do
+    case "$key" in
+      wsrep_cluster_status) WS_STATUS=$value ;;
+      wsrep_cluster_state_uuid) WS_UUID=$(_lowercase "$value") ;;
+      wsrep_last_committed) WS_COMMITTED=$value ;;
+      wsrep_cluster_size) WS_SIZE=$value ;;
+      wsrep_local_state) WS_STATE=$value ;;
+      wsrep_cluster_conf_id) WS_CONF=$value ;;
+    esac
+  done <<< "$output"
+}
+
+_verify_peers_non_primary_and_not_ahead() {
+  local local_uuid=$1 local_seqno=$2 peer peers=() uncertain=0
+  GALERA_PEER_OBSERVATION=uncertain
+  while IFS= read -r peer; do peers+=("$peer"); done < <(_remote_peers)
+  if ! _complete_membership "${#peers[@]}"; then
+    echo "Peer membership uncertain during position recheck."
+    return 1
+  fi
+  # Keep scanning after failures: a later Primary always wins, and evidence
+  # of newer or unrelated data permanently fences this attempt.
+  for peer in "${peers[@]}"; do
+    if ! _query_wsrep "'wsrep_cluster_status','wsrep_cluster_state_uuid','wsrep_last_committed'" \
+      timeout 5 mariadb -h "$peer" -P3306 --ssl=0; then
+      uncertain=1
+      continue
+    fi
+    if [ "$WS_STATUS" = Primary ]; then
+      GALERA_PEER_OBSERVATION=primary
+      return 1
+    fi
+    if { _valid_uuid "$WS_UUID" && [ "$WS_UUID" != "$local_uuid" ]; } ||
+      { [[ $WS_COMMITTED =~ ^[0-9]+$ ]] && [ "$WS_COMMITTED" -gt "$local_seqno" ]; }; then
+      GALERA_PEER_OBSERVATION=conflict
+    elif [ -z "$WS_STATUS" ] || [ "$WS_UUID" != "$local_uuid" ] ||
+      ! [[ $WS_COMMITTED =~ ^[0-9]+$ ]] || ! [ "$WS_COMMITTED" -le "$local_seqno" ]; then
+      uncertain=1
+    fi
+  done
+  [ "$GALERA_PEER_OBSERVATION" != conflict ] && [ "$uncertain" = 0 ] || return 1
+  GALERA_PEER_OBSERVATION=non-primary
+}
+
+_same_synced_view() {
+  [ "$WS_STATE" = 4 ] && [ "$WS_STATUS" = Primary ] &&
+    [ "$WS_UUID" = "$1" ] && [ "$WS_CONF" = "$2" ]
+}
+
+_advance_bootstrap_pending_in_watcher() {
+  local marker="$DATA_DIR/.galera-bootstrap-pending" peer peers=() local_uuid local_conf
+  local fields="'wsrep_local_state','wsrep_cluster_status','wsrep_cluster_state_uuid','wsrep_cluster_conf_id'"
+  _exists "$marker" && [ "$2" = Primary ] || return 0
+  _query_wsrep "'wsrep_cluster_size'" mariadb -S "$SOCK" || return 0
+  [[ $WS_SIZE =~ ^[0-9]+$ ]] && [ "$WS_SIZE" -ge 2 ] || return 0
+  # An SST donor (state 2) has already seen another member join.
+  if _read_pending && [ "$PENDING_REVOKED" = 0 ]; then
+    _revoke_pending || return 1
+  fi
+  [ "$1" = 4 ] && [[ ${COMPONENT_REPLICAS:-} =~ ^[0-9]+$ ]] &&
+    [ "$COMPONENT_REPLICAS" -ge 2 ] && [ "$WS_SIZE" -ge "$COMPONENT_REPLICAS" ] || return 0
+
+  _query_wsrep "'wsrep_cluster_state_uuid','wsrep_cluster_conf_id'" mariadb -S "$SOCK" || return 0
+  [ -n "$WS_UUID" ] && [[ $WS_CONF =~ ^[1-9][0-9]*$ ]] &&
+    [ "$WS_CONF" != 18446744073709551615 ] || return 0
+  local_uuid=$WS_UUID
+  local_conf=$WS_CONF
+  while IFS= read -r peer; do peers+=("$peer"); done < <(_remote_peers)
+  _complete_membership "${#peers[@]}" || return 0
+  for peer in "${peers[@]}"; do
+    _query_wsrep "$fields" timeout 3 mariadb -h "$peer" -P3306 --ssl=0 &&
+      _same_synced_view "$local_uuid" "$local_conf" || return 0
+  done
+  # A membership change during the scan invalidates the entire sample.
+  _query_wsrep "$fields,'wsrep_cluster_size'" mariadb -S "$SOCK" &&
+    _same_synced_view "$local_uuid" "$local_conf" &&
+    [[ $WS_SIZE =~ ^[0-9]+$ ]] && [ "$WS_SIZE" -ge "$COMPONENT_REPLICAS" ] || return 0
+  _remove_marker "$marker"
 }
 
 # Watcher start-up initialization: clear stale role/liveness markers left on the
@@ -379,95 +552,115 @@ _restart_mariadbd_for_self_heal() {
   kill -KILL ${pids} 2>/dev/null || echo "SELF-HEALING: SIGKILL failed for mariadbd pid(s): ${pids}."
 }
 
-# Determine whether this node should bootstrap.
-#
-# ONLY an already safe bootstrap state may bootstrap automatically. Galera may
-# mark any pod safe after a clean full shutdown, not necessarily pod-0. Full
-# crash recovery with safe_to_bootstrap=0 is intentionally fail-closed: this pod
-# only knows its own recovered seqno and cannot prove that it is the latest node.
-#
-# Bootstrap if ALL of: no peer is already running, AND one of:
-#   (a) Fresh cluster: no initialized data directory yet.
-#   (b) Restart after clean shutdown: local grastate.dat has safe_to_bootstrap=1.
-# Refuse automatic bootstrap for:
-#   (c) Full cluster crash recovery: pod-0 grastate.dat has safe_to_bootstrap=0.
-#       Runs wsrep-recover for local evidence, then defers instead of guessing
-#       pod-0 is the latest node.
+_refuse_bootstrap() {
+  export GALERA_BOOTSTRAP_DEFER_REASON="$1"
+  echo "Galera bootstrap refused: reason=$1 uuid=${GRA_UUID:-unknown} seqno=${GRA_SEQNO:-unknown} stb=${GRA_STB:-unknown}"
+  return 1
+}
+
+_join_primary() {
+  unset GALERA_BOOTSTRAP_DEFER_REASON
+  echo "Peers alive. $POD_NAME will join existing cluster."
+  return 1
+}
+
 should_bootstrap() {
-  local pod_index="${POD_NAME##*-}"
-
-  if [ -f "${DATA_DIR}/grastate.dat" ]; then
-    # If any peer is already running, join instead of bootstrapping.
-    # This handles single-pod restart and rolling restart correctly.
-    if _any_peer_alive; then
-      if [ "${GALERA_PEER_OBSERVATION:-primary}" = "uncertain" ] \
-        && grep -qE "^safe_to_bootstrap:[[:space:]]+1[[:space:]]*$" "${DATA_DIR}/grastate.dat"; then
-        if [ "${GALERA_PRIOR_GRACEFUL_SHUTDOWN:-0}" = "1" ]; then
-          # Galera elected this exact PVC as the last clean node, and the addon
-          # preStop marker binds that election to the immediately preceding
-          # graceful-shutdown lifecycle.  This is stronger evidence than the
-          # ambiguous TCP failure and is the only uncertainty override.
-          unset GALERA_BOOTSTRAP_DEFER_REASON
-          echo "grastate.dat: safe_to_bootstrap=1 and prior graceful-shutdown marker present; ${POD_NAME} will bootstrap despite unreachable stopped peers."
-        else
-          GALERA_BOOTSTRAP_DEFER_REASON="peer reachability uncertain; refuse automatic bootstrap"
-          export GALERA_BOOTSTRAP_DEFER_REASON
-          echo "Peer state is uncertain. Refusing automatic Galera bootstrap until every remote peer is explicitly non-Primary."
-          return 1
-        fi
-      else
-        echo "Peers alive. ${POD_NAME} will join existing cluster."
-        return 1
-      fi
-    fi
-
-    # No peers alive: this is a full cluster restart. seqno=-1 has TWO
-    # indistinguishable-by-seqno causes that must NOT be handled the same:
-    #   (1) Fresh Galera PVC: grastate.dat has seqno=-1 AND
-    #       safe_to_bootstrap=1 (Galera writes stb=1 on first datadir init).
-    #   (2) Hard crash (OOM-kill / node power loss / SIGKILL): a *running*
-    #       node's grastate.dat also carries seqno=-1, but with
-    #       safe_to_bootstrap=0 — the clean-shutdown election never ran.
-    #       This is exactly the full-cluster crash the header contract (c)
-    #       forbids auto-bootstrapping: pod-0 doing so would start a
-    #       possibly-stale Primary and SST away committed data on 1/2.
-    # So the seqno=-1 fast-path must ALSO require safe_to_bootstrap=1. A
-    # seqno=-1 + stb=0 pod falls through to the fail-closed crash-recovery
-    # branch below and defers instead of guessing it is the latest node.
-    local grastate_seqno
-    grastate_seqno=$(_grastate_seqno)
-    if [ "${grastate_seqno}" = "-1" ] \
-      && grep -qE "^safe_to_bootstrap:[[:space:]]+1[[:space:]]*$" "${DATA_DIR}/grastate.dat"; then
-      if [ "$pod_index" = "0" ]; then
-        echo "Fresh grastate.dat seqno=-1 safe_to_bootstrap=1, pod-0 will bootstrap."
-        return 0
-      fi
-      echo "Fresh grastate.dat seqno=-1 safe_to_bootstrap=1, ${POD_NAME} will wait for pod-0 bootstrap."
+  local pod_index="${POD_NAME##*-}" clean=0 reason=""
+  unset GALERA_BOOTSTRAP_DEFER_REASON
+  if ! _exists "$DATA_DIR/grastate.dat"; then
+    [ "$pod_index" = 0 ] && _empty_data_dir || return 1
+    PENDING_INIT=1
+    if ! _write_pending 0; then
+      _refuse_bootstrap "failed to persist initial bootstrap authority"
       return 1
     fi
-
-    if grep -qE "^safe_to_bootstrap:[[:space:]]+1[[:space:]]*$" "${DATA_DIR}/grastate.dat"; then
-      echo "grastate.dat: safe_to_bootstrap=1, ${POD_NAME} will bootstrap."
-    else
-      if [ "$pod_index" = "0" ]; then
-        echo "No peers alive and local grastate.dat is not safe_to_bootstrap."
-        _wsrep_recover_seqno
-        GALERA_BOOTSTRAP_DEFER_REASON="latest seqno unknown; refuse pod-0-only crash recovery bootstrap"
-        export GALERA_BOOTSTRAP_DEFER_REASON
-        echo "Refusing automatic Galera crash recovery bootstrap: latest node cannot be proven from this pod. Manual latest-seqno election is required."
-      fi
-      return 1
-    fi
-    return 0
-  fi
-
-  # (a) Fresh cluster: no data directory, must be pod-0
-  if [ "$pod_index" = "0" ] && [ ! -d "${DATA_DIR}/mysql" ]; then
     echo "Fresh cluster, pod-0 will bootstrap."
     return 0
   fi
 
-  return 1
+  if _read_grastate; then clean=1; fi
+  # Standalone callers may not have run main's capture yet. On-disk
+  # evidence takes precedence over the legacy flag.
+  if [ -z "${GALERA_BOOTSTRAP_CATEGORY:-}" ]; then
+    if _exists "$DATA_DIR/.galera-shutting-down" || _exists "$DATA_DIR/.galera-bootstrap-pending"; then
+      if ! _capture_prior_graceful_shutdown_evidence; then
+        _refuse_bootstrap "failed to capture bootstrap authority"
+        return 1
+      fi
+    elif [ "$clean" = 1 ] && [ "${GALERA_PRIOR_GRACEFUL_SHUTDOWN:-0}" = 1 ]; then
+      if ! _new_pending 0; then
+        _refuse_bootstrap "failed to persist first bootstrap authority"
+        return 1
+      fi
+      GALERA_BOOTSTRAP_CATEGORY=direct
+    else
+      GALERA_BOOTSTRAP_CATEGORY=none
+    fi
+  fi
+
+  # Fence before observing any peer. Even a crash immediately after seeing
+  # Primary must leave no reusable grant on disk.
+  case "$GALERA_BOOTSTRAP_CATEGORY" in
+    direct|verify)
+      if ! _read_pending || [ "$PENDING_REVOKED" != 0 ] || ! _revoke_pending; then
+        _refuse_bootstrap "failed to persist suspended bootstrap authority before peer probe"
+        return 1
+      fi ;;
+  esac
+  if _any_peer_alive; then
+    if [ "${GALERA_PEER_OBSERVATION:-primary}" = primary ]; then
+      _join_primary
+      return 1
+    fi
+  else
+    GALERA_PEER_OBSERVATION=non-primary
+  fi
+
+  if [ "$clean" != 1 ]; then
+    # A sole Primary can persist -1/1 while running, including after preStop
+    # created its marker. Neither file proves that shutdown finished.
+    if [ "$GRA_SEQNO" = -1 ] && [ "$GRA_STB" = 1 ]; then
+      _refuse_bootstrap "sole Primary crashed; durable position unproven"
+    elif [ "$pod_index" = 0 ] || [ "$GRA_STB" != 0 ]; then
+      _wsrep_recover_seqno
+      _refuse_bootstrap "latest seqno unknown; unsafe or invalid grastate"
+    fi
+    return 1
+  fi
+
+  case "$GALERA_BOOTSTRAP_CATEGORY" in
+    direct) ;; # First clean election, possibly with stopped peers.
+    verify|none)
+      if [ "$GALERA_PEER_OBSERVATION" != non-primary ]; then
+        reason="peer reachability uncertain"
+      elif ! _verify_wsrep_recovered_position; then
+        reason="local recovered position unproven or mismatched"
+      elif ! _verify_peers_non_primary_and_not_ahead "$GRA_UUID" "$GRA_SEQNO"; then
+        case "$GALERA_PEER_OBSERVATION" in
+          primary) _join_primary; return 1 ;;
+          conflict) _refuse_bootstrap "remote position ahead or UUID differs"; return 1 ;;
+          *) reason="remote position or membership uncertain" ;;
+        esac
+      fi ;;
+    *) _refuse_bootstrap "bootstrap authority revoked"; return 1 ;;
+  esac
+
+  # Only transient verification failures can retry. Restore the exact grant,
+  # including an initial record, before allowing another launch attempt.
+  if [ "$GALERA_BOOTSTRAP_CATEGORY" != none ]; then
+    if ! _write_pending 0; then
+      _refuse_bootstrap "failed to restore bootstrap authority"
+      return 1
+    fi
+  elif [ -z "$reason" ] && ! _new_pending 1; then
+    _refuse_bootstrap "failed to persist verified bootstrap authority"
+    return 1
+  fi
+  if [ -n "$reason" ]; then
+    _refuse_bootstrap "$reason"
+    return 1
+  fi
+  echo "grastate.dat: safe_to_bootstrap=1, $POD_NAME will bootstrap."
 }
 
 setup_data_dir() {
@@ -506,30 +699,7 @@ remove_stale_galera_sst_auth() {
   fi
 }
 
-main() {
-  setup_data_dir
-  _report_previous_prestop_outcome
-  _capture_prior_graceful_shutdown_evidence
-
-  local cluster_address
-  cluster_address=$(build_cluster_address)
-
-  # Do NOT persist wsrep_sst_auth. It is only consumed by the mariabackup/
-  # xtrabackup/mysqldump SST methods; this addon uses `wsrep_sst_method = rsync`
-  # (config/mariadb-galera.tpl), which does not authenticate via wsrep_sst_auth,
-  # so the credential was unused. Worse, it was written to DATA_DIR — a
-  # `needSnapshot: true` volume — so the plaintext root password rode into every
-  # volume snapshot / backup. Remove any stale file left by a previous chart
-  # version; do not recreate it.
-  remove_stale_galera_sst_auth || return 1
-
-  local wsrep_args=(
-    "--wsrep-cluster-address=${cluster_address}"
-    "--wsrep-cluster-name=${CLUSTER_NAME:-mariadb-galera}"
-    "--wsrep-node-name=${POD_NAME}"
-    "--wsrep-node-address=${POD_IP:-127.0.0.1}"
-  )
-
+_start_galera_watcher() {
   # Background watcher: persistently write current Galera role/state to files
   # under DATA_DIR. The kbagent sidecar (kubeblocks-tools image) has no mariadb
   # client binary, so it cannot query wsrep_local_state directly. The new KB
@@ -589,17 +759,16 @@ main() {
           | awk '{print $2}')
       fi
       if [ "${STATE}" = "4" ] && [ "${CLUSTER_STATUS}" = "Primary" ]; then
-        _complete_prior_graceful_shutdown_evidence \
-          || echo "Galera startup: retry-pending bootstrap authority completion deferred; watcher will retry."
+        # A failed marker refresh may still revoke, but cannot confirm cleanup.
         printf "primary" > "${DATA_DIR}/.galera-role.tmp" \
           && chown mysql:mysql "${DATA_DIR}/.galera-role.tmp" 2>/dev/null \
-          && mv "${DATA_DIR}/.galera-role.tmp" "${DATA_DIR}/.galera-role"
+          && mv "${DATA_DIR}/.galera-role.tmp" "${DATA_DIR}/.galera-role" || STATE=""
         # Re-touch .galera-synced every tick (not once): the roleprobe and
         # memberJoin freshness gates reject markers older than 30s to detect a
         # dead writer, so a live-and-synced node MUST keep refreshing the
         # marker's mtime or memberJoin would wrongly report it stale and never
         # close. SYNCED_ONCE only gates the one-time "first reached Synced" log.
-        touch "${DATA_DIR}/.galera-synced"
+        touch "${DATA_DIR}/.galera-synced" || STATE=""
         chown mysql:mysql "${DATA_DIR}/.galera-synced" 2>/dev/null || true
         if [ "${SYNCED_ONCE}" = "0" ]; then
           SYNCED_ONCE=1
@@ -641,9 +810,40 @@ main() {
           fi
         fi
       fi
+      if [ "$CLUSTER_STATUS" = "Primary" ]; then
+        _advance_bootstrap_pending_in_watcher "$STATE" "$CLUSTER_STATUS" \
+          || echo "Galera startup: pending record update deferred; watcher will retry." >&2
+      fi
       sleep 3
     done
   ) &
+}
+
+main() {
+  setup_data_dir
+  _report_previous_prestop_outcome
+  _capture_prior_graceful_shutdown_evidence || return 1
+
+  local cluster_address
+  cluster_address=$(build_cluster_address)
+
+  # Do NOT persist wsrep_sst_auth. It is only consumed by the mariabackup/
+  # xtrabackup/mysqldump SST methods; this addon uses `wsrep_sst_method = rsync`
+  # (config/mariadb-galera.tpl), which does not authenticate via wsrep_sst_auth,
+  # so the credential was unused. Worse, it was written to DATA_DIR — a
+  # `needSnapshot: true` volume — so the plaintext root password rode into every
+  # volume snapshot / backup. Remove any stale file left by a previous chart
+  # version; do not recreate it.
+  remove_stale_galera_sst_auth || return 1
+
+  local wsrep_args=(
+    "--wsrep-cluster-address=${cluster_address}"
+    "--wsrep-cluster-name=${CLUSTER_NAME:-mariadb-galera}"
+    "--wsrep-node-name=${POD_NAME}"
+    "--wsrep-node-address=${POD_IP:-127.0.0.1}"
+  )
+
+  _start_galera_watcher
 
   local bootstrap_mode=0
   if should_bootstrap; then
