@@ -274,6 +274,8 @@ EOF
         stub = File.join(dir, "update-parameter.sh")
         File.write(stub, %q{#!/bin/sh
 printf "%s\n" "$#" "$@"
+printf "%s\n" "$DIAGNOSTIC" >&2
+exit "$RESULT"
 })
         File.chmod(0700, stub)
         definitions.each do |doc|
@@ -292,16 +294,20 @@ printf "%s\n" "$#" "$@"
             command[2].include?(%q{/kb-scripts/update-parameter.sh "$@"})
           command[2] = command[2].sub(script) { Shellwords.escape(stub) }
           [["key"], ["key", ""], ["key", "a  b"]].each do |args|
-            output, status = Open3.capture2(*command, *args)
-            abort "#{name}: changed #{args.inspect}" unless status.success? &&
-              output == [args.length, *args].join("\n") + "\n"
+            [0, 112, 1].each do |code|
+              diagnostic = "key: stub result #{code}"
+              env = {"RESULT" => code.to_s, "DIAGNOSTIC" => diagnostic}
+              output, error, status = Open3.capture3(env, *command, *args)
+              abort "#{name}: changed #{args.inspect}" unless output == [args.length, *args].join("\n") + "\n"
+              abort "#{name}: changed result #{code}" unless status.exitstatus == code && error == diagnostic + "\n"
+            end
           end
         end
       end
     '
   }
 
-  It "preserves reconfigure arguments and exec targets for PostgreSQL 12 through 18"
+  It "preserves reconfigure arguments, results and exec targets for PostgreSQL 12 through 18"
     When call check_reconfigure_actions
     The status should eq 0
   End
