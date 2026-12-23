@@ -195,6 +195,14 @@ staticParameters:
   - version_compile_machine
   - version_compile_os
   - version_compile_zlib
+  - innodb_doublewrite_batch_size
+  - lc_messages_dir
+  - replicate-do-db
+  - replicate-do-table
+  - replicate-ignore-db
+  - replicate-ignore-table
+  - replicate-wild-do-table
+  - replicate-wild-ignore-table
 
 dynamicParameters:
   - activate_all_roles_on_login
@@ -290,7 +298,6 @@ dynamicParameters:
   - innodb_deadlock_detect
   - innodb_default_row_format
   - innodb_disable_sort_file_cache
-  - innodb_doublewrite_batch_size
   - innodb_fast_shutdown
   - innodb_file_per_table
   - innodb_fill_factor
@@ -337,6 +344,7 @@ dynamicParameters:
   - innodb_purge_rseg_truncate_frequency
   - innodb_random_read_ahead
   - innodb_read_ahead_threshold
+  - innodb_redo_log_capacity
   - innodb_redo_log_encrypt
   - innodb_replication_delay
   - innodb_rollback_segments
@@ -368,7 +376,6 @@ dynamicParameters:
   - key_cache_division_limit
   - keyring_operations
   - lc_messages
-  - lc_messages_dir
   - lc_time_names
   - local_infile
   - lock_wait_timeout
@@ -462,12 +469,6 @@ dynamicParameters:
   - regexp_time_limit
   - relay_log_purge
   - relay_log_recovery
-  - replicate-do-db
-  - replicate-do-table
-  - replicate-ignore-db
-  - replicate-ignore-table
-  - replicate-wild-do-table
-  - replicate-wild-ignore-table
   - require_secure_transport
   - resultset_metadata
   - rpl_read_size
