@@ -65,19 +65,35 @@ Describe "galera-prestop.sh"
     printf 'wsrep_local_state\t%s\nwsrep_cluster_size\t%s\n' "${sync:-4}" "$members"
     printf 'wsrep_local_index\t%s\nwsrep_cluster_status\t%s\n' "${position:-0}" "${component:-Primary}"
   }
-  mysqladmin() {
-    [[ $1 == "-u$MARIADB_ROOT_USER" && $2 == "-p$MARIADB_ROOT_PASSWORD" &&
-       $3 == -h127.0.0.1 && $4 == shutdown ]] || return 1
-    local elapsed_ms
+  time_hook() {
+    local rc=0 elapsed_ms
+    main || rc=$?
     elapsed_ms=$(( $(_now_ms) - 100000 ))
     echo "$elapsed_ms" > "$TEST_DIR/shutdown_ms"
     echo "shutdown $((elapsed_ms / 1000))"
-    return 1  # Even a failed shutdown must leave the hook successful.
+    return "$rc"
   }
+
+  strip_comments() {
+    sed -E '/^[[:space:]]*#/d; s/[[:space:]]+#.*$//' "$1"
+  }
+
+  find_admin_calls() {
+    local code
+    code=$(strip_comments "$1") || return 2
+    grep -E '(^|[^[:alnum:]_-])(mysqladmin|mariadb-admin)([^[:alnum:]_-]|$)' <<< "$code"
+  }
+
+  It "does not invoke mysqladmin or mariadb-admin"
+    When call find_admin_calls ../scripts/galera-prestop.sh
+    The status should equal 1
+    The output should be blank
+    The error should be blank
+  End
 
   It "shuts down the tail after one read without sleeping"
     views=("3 2")
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The contents of file "$TEST_DIR/reads" should equal 1
@@ -92,7 +108,7 @@ Describe "galera-prestop.sh"
     End
     It "keeps index $1 running until it observes the new tail at $2 seconds"
       views=("${@:3}")
-      When call main
+      When call time_hook
       The status should be success
       The output should equal "shutdown $2"
       The contents of file "$TEST_DIR/reads" should equal "$(($2 + 1))"
@@ -108,7 +124,7 @@ Describe "galera-prestop.sh"
     End
     It "checks $1 eligibility only on the first read and follows 3 -> 2 -> 1"
       views=("${@:2}")
-      When call main
+      When call time_hook
       The status should be success
       The output should equal "shutdown 2"
       The contents of file "$TEST_DIR/log" should include "outcome=last-member waited=2 size=1"
@@ -117,7 +133,7 @@ Describe "galera-prestop.sh"
 
   It "stops immediately outside Primary"
     views=("3 1 non-Primary")
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The contents of file "$TEST_DIR/log" should include "outcome=not-primary"
@@ -125,7 +141,7 @@ Describe "galera-prestop.sh"
 
   It "stops on loss of Primary even if only one member remains"
     views=(3 2 "1 0 non-Primary")
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 2"
     The contents of file "$TEST_DIR/log" should include "outcome=not-primary"
@@ -133,7 +149,7 @@ Describe "galera-prestop.sh"
 
   It "does not let a joiner wait"
     views=("3 0 Primary 1")
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The contents of file "$TEST_DIR/log" should include "outcome=not-synced"
@@ -148,7 +164,7 @@ Describe "galera-prestop.sh"
     End
     It "counts only consecutive failed or malformed reads ($1 at $2 seconds)"
       views=("${@:3}")
-      When call main
+      When call time_hook
       The status should be success
       The output should equal "shutdown $2"
       The contents of file "$TEST_DIR/log" should include "outcome=$1 waited=$2"
@@ -158,7 +174,7 @@ Describe "galera-prestop.sh"
   It "reports an unreadable view when the first probe uses the entire budget"
     export GALERA_PRESTOP_MAX_WAIT_SECONDS=2
     views=(slow)
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 2"
     The contents of file "$TEST_DIR/shutdown_ms" should equal 2000
@@ -168,7 +184,7 @@ Describe "galera-prestop.sh"
 
   It "keeps index 1 in a stable three-member view until the single deletion budget expires"
     views=("3 1")
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 15"
     The contents of file "$TEST_DIR/shutdown_ms" should equal 15000
@@ -180,7 +196,7 @@ Describe "galera-prestop.sh"
 
   It "times out at the original deadline when the view sticks at two members"
     views=(3 2)
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 15"
     The contents of file "$TEST_DIR/shutdown_ms" should equal 15000
@@ -190,7 +206,7 @@ Describe "galera-prestop.sh"
 
   It "keeps the single deletion budget when a peer is evicted and the view grows again"
     views=(3 3 2 3)
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 15"
     The contents of file "$TEST_DIR/shutdown_ms" should equal 15000
@@ -200,7 +216,7 @@ Describe "galera-prestop.sh"
   It "keeps room for a final probe when sleep repeatedly wakes 160 ms late"
     views=(3 2)
     wake_delay_ms=160
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 14"
     The contents of file "$TEST_DIR/shutdown_ms" should equal 14160
@@ -218,7 +234,7 @@ Describe "galera-prestop.sh"
       export GALERA_PRESTOP_POLL_SECONDS=14
       views=(3 "$1")
       probe_ms[1]=$3
-      When call main
+      When call time_hook
       The status should be success
       The output should equal "shutdown 15"
       The contents of file "$TEST_DIR/shutdown_ms" should equal "$((14000 + $3))"
@@ -232,7 +248,7 @@ Describe "galera-prestop.sh"
     export GALERA_PRESTOP_POLL_SECONDS=14
     views=(3 2 1)
     probe_ms[1]=999
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 14"
     The contents of file "$TEST_DIR/shutdown_ms" should equal 14999
@@ -250,7 +266,7 @@ Describe "galera-prestop.sh"
       export GALERA_PRESTOP_POLL_SECONDS=7
       views=(3 2)
       probe_ms[2]=$1
-      When call main
+      When call time_hook
       The status should be success
       The output should equal "shutdown 15"
       The contents of file "$TEST_DIR/shutdown_ms" should equal "$((14000 + $1))"
@@ -264,7 +280,7 @@ Describe "galera-prestop.sh"
     export GALERA_PRESTOP_POLL_SECONDS=14
     views=(3 2)
     probe_ms[0]=1
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 14"
     The contents of file "$TEST_DIR/shutdown_ms" should equal 14001
@@ -276,7 +292,7 @@ Describe "galera-prestop.sh"
     export GALERA_PRESTOP_POLL_SECONDS=13
     views=(3)
     probe_ms[1]=1001
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 14"
     The contents of file "$TEST_DIR/shutdown_ms" should equal 14001
@@ -288,7 +304,7 @@ Describe "galera-prestop.sh"
     export GALERA_PRESTOP_POLL_SECONDS=13
     views=(3)
     probe_ms[0]=250
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 15"
     The contents of file "$TEST_DIR/shutdown_ms" should equal 15000
@@ -303,7 +319,7 @@ Describe "galera-prestop.sh"
     End
     It "uses a first view of two as the baseline ($1)"
       views=("${@:3}")
-      When call main
+      When call time_hook
       The status should be success
       The output should equal "shutdown $2"
       The contents of file "$TEST_DIR/log" should include "outcome=$1 waited=$2"
@@ -312,7 +328,7 @@ Describe "galera-prestop.sh"
 
   It "stops the second survivor immediately"
     views=("2 1")
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The contents of file "$TEST_DIR/log" should include "outcome=tail"
@@ -325,7 +341,7 @@ Describe "galera-prestop.sh"
     End
     It "attempts the marker before SQL and handles a singleton immediately (marker $1)"
       if [[ $1 == missing ]]; then DATA_DIR="$TEST_DIR/absent"; fi
-      When call main
+      When call time_hook
       The status should be success
       The output should equal "shutdown 0"
       The contents of file "$TEST_DIR/marker" should equal "$1"
@@ -335,7 +351,7 @@ Describe "galera-prestop.sh"
   End
 
   It "persists one timestamped outcome without credentials and keeps replication settings intact"
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The contents of file "$DATA_DIR/.galera-prestop-outcome" should match pattern "galera-prestop at=????-??-??T??:??:??Z outcome=last-member waited=0 size=1 index=0 status=Primary state=4"
@@ -348,7 +364,7 @@ Describe "galera-prestop.sh"
   It "replaces an outcome symlink to a file without writing to its target"
     echo untouched > "$TEST_DIR/target"
     ln -s "$TEST_DIR/target" "$DATA_DIR/.galera-prestop-outcome"
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The contents of file "$TEST_DIR/target" should equal untouched
@@ -361,7 +377,7 @@ Describe "galera-prestop.sh"
     mkdir "$TEST_DIR/logs"
     echo untouched > "$TEST_DIR/logs/keep"
     ln -s "$TEST_DIR/logs" "$DATA_DIR/.galera-prestop-outcome"
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The value "$(ls -A "$TEST_DIR/logs")" should equal keep
@@ -374,7 +390,7 @@ Describe "galera-prestop.sh"
   It "leaves an existing outcome directory intact and removes temporary files"
     mkdir "$DATA_DIR/.galera-prestop-outcome"
     echo untouched > "$DATA_DIR/.galera-prestop-outcome/keep"
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The value "$(ls -A "$DATA_DIR/.galera-prestop-outcome")" should equal keep
@@ -388,7 +404,7 @@ Describe "galera-prestop.sh"
     mkdir -m 500 "$DATA_DIR"
     # A privileged test runner can bypass mode 0500.
     if [[ -w $DATA_DIR ]]; then mktemp() { return 1; }; fi
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The path "$DATA_DIR/.galera-prestop-outcome" should not be exist
@@ -398,7 +414,7 @@ Describe "galera-prestop.sh"
   It "cleans up a failed replacement and preserves the previous outcome"
     echo previous > "$DATA_DIR/.galera-prestop-outcome"
     mv() { echo "$2" > "$TEST_DIR/temp-path"; return 1; }
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The contents of file "$DATA_DIR/.galera-prestop-outcome" should equal previous
@@ -408,7 +424,7 @@ Describe "galera-prestop.sh"
 
   It "falls back to a single stderr line if the log sink cannot be opened"
     export GALERA_PRESTOP_LOG_PATH=$TEST_DIR
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The error should match pattern "galera-prestop at=????-??-??T??:??:??Z outcome=last-member waited=0 size=1 index=0 status=Primary state=4"
@@ -417,7 +433,7 @@ Describe "galera-prestop.sh"
 
   It "keeps a parseable result if the timestamp is unavailable"
     date() { return 1; }
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The contents of file "$DATA_DIR/.galera-prestop-outcome" should include "galera-prestop at=unknown outcome=last-member"
@@ -435,7 +451,7 @@ Describe "galera-prestop.sh"
       export GALERA_PRESTOP_READ_FAILURE_LIMIT=0
       export GALERA_PRESTOP_POLL_SECONDS=1.5
       views=("${@:3}")
-      When call main
+      When call time_hook
       The status should be success
       The output should equal "shutdown $2"
       The contents of file "$TEST_DIR/log" should include "outcome=$1 waited=$2"
@@ -452,7 +468,7 @@ Describe "galera-prestop.sh"
     It "caps a single deletion at $3 seconds with first=$1 and max_wait=$2"
       export GALERA_PRESTOP_FIRST_SHRINK_SECONDS=$1 GALERA_PRESTOP_MAX_WAIT_SECONDS=$2
       views=(3)
-      When call main
+      When call time_hook
       The status should be success
       The output should equal "shutdown $3"
       The contents of file "$TEST_DIR/shutdown_ms" should equal "$(($3 * 1000))"
@@ -462,7 +478,7 @@ Describe "galera-prestop.sh"
 
   It "charges two 3-second timeouts before the first successful read to the 15-second budget"
     views=(slow slow 3)
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 15"
     The contents of file "$TEST_DIR/probes" should include "0:3"
@@ -475,7 +491,7 @@ Describe "galera-prestop.sh"
     export GALERA_PRESTOP_POLL_SECONDS=5
     export GALERA_PRESTOP_SOCKET="$TEST_DIR/test.sock"
     views=(3)
-    When call main
+    When call time_hook
     The status should be success
     The output should equal "shutdown 2"
     The contents of file "$TEST_DIR/sleeps" should equal 2
@@ -507,8 +523,9 @@ Describe "parallel Galera preStop hooks"
     done
     return 1
   }
-  mysqladmin() {
-    local view
+  stop_member() {
+    local member=$1 view
+    DATA_DIR="$MODEL_DIR/$member" GALERA_PRESTOP_LOG_PATH="$MODEL_DIR/$member/log" main || return 1
     read -ra view < "$MODEL_DIR/view"
     # Record every call against the live view before simulating the leave delay.
     echo "$member:${view[*]}" >> "$MODEL_DIR/calls"
@@ -526,7 +543,7 @@ Describe "parallel Galera preStop hooks"
     start=$(_now_ms)
     for member in 0 1 2; do
       mkdir "$MODEL_DIR/$member"
-      DATA_DIR="$MODEL_DIR/$member" GALERA_PRESTOP_LOG_PATH="$MODEL_DIR/$member/log" main &
+      stop_member "$member" &
       pids+=("$!")
     done
     for pid in "${pids[@]}"; do wait "$pid" || return 1; done

@@ -109,7 +109,6 @@ main() {
   } 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
   { printf '%s\n' "$line" >> "${GALERA_PRESTOP_LOG_PATH:-/proc/1/fd/1}"; } 2>/dev/null ||
     printf '%s\n' "$line" >&2 2>/dev/null || true
-  mysqladmin -u"$MARIADB_ROOT_USER" -p"$MARIADB_ROOT_PASSWORD" -h127.0.0.1 shutdown 2>/dev/null || true
   return 0
 }
 
