@@ -5,7 +5,7 @@ Describe 'OceanBase CE data protection safety'
   sed -n '/^function saveEndTime()/,/^}/p;/^function closeNoArchivedTenants()/,/^}/p;/^function handle_exit()/,/^}/p' \
     ../dataprotection/backup.sh > "$SHELLSPEC_TMPBASE/ob-backup-functions.sh"
   Include "$SHELLSPEC_TMPBASE/ob-backup-functions.sh"
-  sed -n '/^function restoreTenant()/,/^}/p' ../dataprotection/restore.sh > "$SHELLSPEC_TMPBASE/ob-restore-functions.sh"
+  sed -n '/^function restoreTenant()/,/^}/p;/^function getRestoreFragment()/,/^}/p' ../dataprotection/restore.sh > "$SHELLSPEC_TMPBASE/ob-restore-functions.sh"
   Include "$SHELLSPEC_TMPBASE/ob-restore-functions.sh"
   # The backup prologue runs up to client detection; the EXIT trap must already be registered there.
   sed -n '1,/^detect_mysql_bin$/p' ../dataprotection/backup.sh > "$SHELLSPEC_TMPBASE/ob-backup-prologue.sh"
@@ -166,6 +166,55 @@ Describe 'OceanBase CE data protection safety'
       When run getDestURL data tenant_a
       The status should equal 1
       The output should include 'can not get the endpoint for "AWS"'
+    End
+  End
+
+  Describe 'postReady tenant restore'
+    sed -n '/^length=$(json_array_len/,/^done$/p' ../dataprotection/restore.sh > "$SHELLSPEC_TMPBASE/ob-restore-loop.sh"
+    role_query="SELECT tenant_role FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='tenant_a' AND tenant_type='USER';"
+
+    run_restore_loop() {
+      local role=$1 TENANT_NAME='' DP_RESTORE_TIME='' tenant_restored_signal=restore.done
+      local extras='[{"name":"tenant_a","tenantId":"1002","minRestoreSCN":"300","poolList":"pool_a","archivePath":"/archive"}]'
+      getDestURL() { echo "file:///$1"; }
+      mysql_cmd=restore_mysql
+      restore_mysql() {
+        mock_mysql "$1"
+        if [[ "$1" == "$role_query" ]]; then
+          echo "$role"
+        fi
+      }
+      . "$SHELLSPEC_TMPBASE/ob-restore-loop.sh"
+    }
+
+    Describe 'existing tenant'
+      Parameters
+        PRIMARY
+        STANDBY
+        RESTORE
+      End
+
+      It "skips duplicate RESTORE for $1"
+        When run run_restore_loop "$1"
+        The status should be success
+        The output should include 'skipping RESTORE'
+        The contents of file "$sql_log" should equal "$role_query"
+      End
+    End
+
+    It 'fails without restoring an unexpected role'
+      When run run_restore_loop UNKNOWN
+      The status should equal 1
+      The output should include "unexpected role 'UNKNOWN'"
+      The contents of file "$sql_log" should equal "$role_query"
+    End
+
+    It 'restores a missing tenant after checking its role'
+      When run run_restore_loop ''
+      The status should be success
+      The output should include 'execute restore SQL for tenant tenant_a'
+      The contents of file "$sql_log" should start with "$role_query"
+      The contents of file "$sql_log" should include 'ALTER SYSTEM RESTORE tenant_a FROM'
     End
   End
 
