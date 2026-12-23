@@ -459,7 +459,8 @@ accept_syncer_primary_promotion_from_replica_path() {
 gtid_state_is_covered_by() {
   local local_state="$1"
   local primary_state="$2"
-  local token ptoken domain server seq pdom pserver pseq found
+  local token ptoken domain server seq pdom pserver pseq max_primary_seq
+  local -a local_tokens primary_tokens
   [ -z "${local_state}" ] && return 0
   IFS=',' read -r -a local_tokens <<< "${local_state}"
   IFS=',' read -r -a primary_tokens <<< "${primary_state}"
@@ -467,21 +468,21 @@ gtid_state_is_covered_by() {
     token="${token//[[:space:]]/}"
     [ -n "${token}" ] || continue
     IFS='-' read -r domain server seq <<< "${token}"
-    [ -n "${domain}" ] && [ -n "${server}" ] && [ -n "${seq}" ] || return 1
-    found=false
+    [ -n "${domain}" ] && [ -n "${server}" ] && [[ "${seq}" =~ ^[0-9]+$ ]] || return 1
+    # A promotion can change the server ID within a domain. Check all
+    # entries from binlog_state and slave_pos, including the heartbeat domain.
+    max_primary_seq=-1
     for ptoken in "${primary_tokens[@]}"; do
       ptoken="${ptoken//[[:space:]]/}"
       [ -n "${ptoken}" ] || continue
       IFS='-' read -r pdom pserver pseq <<< "${ptoken}"
-      if [ "${pdom}" = "${domain}" ] && [ "${pserver}" = "${server}" ]; then
-        if [ "${pseq}" -ge "${seq}" ] 2>/dev/null; then
-          found=true
-          break
-        fi
-        return 1
+      [ "${pdom}" = "${domain}" ] || continue
+      [[ "${pseq}" =~ ^[0-9]+$ ]] || return 1
+      if [ "${pseq}" -gt "${max_primary_seq}" ]; then
+        max_primary_seq="${pseq}"
       fi
     done
-    [ "${found}" = "true" ] || return 1
+    [ "${max_primary_seq}" -ge "${seq}" ] || return 1
   done
   return 0
 }
@@ -545,16 +546,49 @@ block_existing_datadir_self_election_without_primary() {
   echo "Existing datadir with stale slave config but no primary found. Keeping read_only and replication pending instead of self-electing."
   return 0
 }
+# 0: fenced, 1: covered or incomparable, 2: defer to role reconciliation.
+# Existing slave configurations keep their immediate divergence check.
 fail_closed_for_gtid_divergence() {
-  local primary_state local_state slave_status
+  local primary_state local_state slave_status sample primary_sid primary_pod
+  local marker="${DATA_DIR}/.replication-divergence-pending"
+  local confirm=false sample_timeout=0
+  [ "${1:-}" != "confirm-peer" ] || { confirm=true; sample_timeout=10; }
   [ "${HAS_EXISTING_DATA}" = "true" ] || return 1
-  local_state=$("${LOCAL[@]}" -e "SELECT @@global.gtid_binlog_state;" 2>/dev/null)
+  if ! local_state=$("${LOCAL[@]}" -e "SELECT CONCAT_WS(',', NULLIF(@@global.gtid_binlog_state, ''), NULLIF(@@global.gtid_slave_pos, ''));" 2>/dev/null); then
+    [ "${confirm}" = true ] || return 1
+    DIVERGENCE_PEER=""
+    prestop_watchdog_log "gtid-divergence-defer reason=no-local-sample"
+    return 2
+  fi
   [ -n "${local_state}" ] || return 1
-  primary_state=$(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
-    -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_state;" 2>/dev/null || echo "")
+
+  # Pin identity and GTID state to the same Service connection.
+  sample=$(timeout "${sample_timeout}" mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
+    -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id, @@hostname, CONCAT_WS(',', NULLIF(@@global.gtid_binlog_state, ''), NULLIF(@@global.gtid_slave_pos, ''));" 2>/dev/null) || sample=""
+  IFS=$'\t' read -r primary_sid primary_pod primary_state <<< "${sample}"
+  if [ "${confirm}" = true ] && { [ -z "${primary_sid}" ] || [ "${primary_sid}" = "${SERVICE_ID}" ]; }; then
+    DIVERGENCE_PEER=""
+    prestop_watchdog_log "gtid-divergence-defer reason=no-peer-sample"
+    return 2
+  fi
   [ -n "${primary_state}" ] || return 1
   if gtid_state_is_covered_by "${local_state}" "${primary_state}"; then
+    if [ "$(cat "${marker}" 2>/dev/null)" = "decision=divergence-deferred" ]; then
+      rm -f "${marker}"
+    fi
     return 1
+  fi
+  if local_syncer_primary; then
+    DIVERGENCE_PEER=""
+    prestop_watchdog_log "gtid-divergence-skip reason=local-dcs-primary"
+    return 2
+  fi
+  if [ "${confirm}" = true ] && ! divergence_peer_confirmed "${primary_pod}"; then
+    mark_replication_pending
+    # A concurrent member join may already have written a formal fence.
+    (set -C; echo "decision=divergence-deferred" > "${marker}") 2>/dev/null || true
+    prestop_watchdog_log "gtid-divergence-defer reason=peer-not-confirmed"
+    return 2
   fi
   slave_status=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null || true)
   "${LOCAL[@]}" -e "STOP SLAVE;" 2>/dev/null || true
@@ -1740,6 +1774,26 @@ query_local_syncer_role() {
   [ -x /tools/syncerctl ] || return 1
   timeout 3 /tools/syncerctl --host 127.0.0.1 --port 3601 getrole 2>/dev/null | tr -d '\r\n'
 }
+local_syncer_primary() {
+  [ "$(query_local_syncer_role || true)" = primary ]
+}
+divergence_peer_confirmed() {
+  local pod="$1" ns="${CLUSTER_NAMESPACE:-${POD_NAMESPACE:-${KB_NAMESPACE:-}}}" role="" now
+  if [ -n "${pod}" ] && [ -n "${CLUSTER_NAME:-}" ] && [ -n "${COMPONENT_NAME:-}" ] && [ -n "${ns}" ]; then
+    role=$(timeout 3 "${SYNCERCTL_BIN:-/tools/syncerctl}" --port 3601 \
+      --host "${pod}.${CLUSTER_NAME}-${COMPONENT_NAME}-headless.${ns}.svc.${CLUSTER_DOMAIN:-cluster.local}" getrole 2>/dev/null) || role=""
+  fi
+  if [ "${role//$'\r'/}" != primary ]; then
+    DIVERGENCE_PEER=""
+    return 1
+  fi
+  now=$(date +%s)
+  if [ "${DIVERGENCE_PEER:-}" != "${pod}" ]; then
+    DIVERGENCE_PEER="${pod}"
+    DIVERGENCE_PEER_SINCE="${now}"
+  fi
+  [ $((now - DIVERGENCE_PEER_SINCE)) -ge $((2 * ${KB_TTL:-30})) ]
+}
 query_primary_service_server_id() {
   timeout 3 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
     -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>/dev/null || true
@@ -1752,17 +1806,39 @@ local_primary_role_published() {
 }
 syncer_dcs_leader_configmap_absent() {
   local out rc=0
-  out=$(timeout 3 "${SYNCERCTL_BIN:-/tools/syncerctl}" dcs-leader-status 2>&1) || rc=$?
+  local cm="${SYNCER_DCS_LEADER_CONFIGMAP_NAME:-${KB_CLUSTER_COMP_NAME:-${CLUSTER_COMPONENT_NAME:-}}}"
+  local cl="${KB_CLUSTER_NAME:-${CLUSTER_NAME:-}}" comp="${KB_COMP_NAME:-${COMPONENT_NAME:-}}"
+  local ns="${KB_NAMESPACE:-${POD_NAMESPACE:-${CLUSTER_NAMESPACE:-}}}"
+  local -a args=(dcs-leader-status)
+  if [ -z "${cm}" ] && [ -n "${cl}" ] && [ -n "${comp}" ]; then
+    cm="${cl}-${comp}"
+  fi
+  if [ -n "${cm}" ]; then
+    if [ -z "${SYNCER_DCS_LEADER_CONFIGMAP_NAME:-}" ] && [[ "${cm}" != *-leader ]]; then
+      cm="${cm}-leader"
+    fi
+    args+=(--configmap "${cm}")
+  fi
+  [ -z "${ns}" ] || args+=(-n "${ns}")
+  out=$(timeout 3 "${SYNCERCTL_BIN:-/tools/syncerctl}" "${args[@]}" 2>&1) || rc=$?
   # An existing ConfigMap with an empty leader also returns 1.
   [ "${rc}" -eq 1 ] && case "${out}" in
     *" is not found."*) return 0 ;;
   esac
   return 1
 }
+pod0_can_bootstrap_without_dcs_lease() {
+  [ "${POD_INDEX}" = 0 ] || return 1
+  [ ! -f "${DATA_DIR}/master.info" ] || return 1
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+  # A same-name restore may initially see the previous cluster's ConfigMap.
+  syncer_dcs_leader_configmap_absent
+}
 publish_default_pod0_primary() {
   if expose_sql_listener_for_primary_role "default-pod0-primary"; then
     mark_replication_ready
     POD0_DCS_BOOTSTRAP_GRACE_UNTIL=$(( $(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS ))
+    SYNCER_PRIMARY_BOOTSTRAP_GRACE_UNTIL="${POD0_DCS_BOOTSTRAP_GRACE_UNTIL}"
     echo "Starting as primary by default (index=0)"
   else
     mark_replication_pending
@@ -1806,6 +1882,7 @@ reconcile_sql_listener_for_syncer_primary_once() {
   if [ -f "${DATA_DIR}/.sql-listener-ready" ]; then
     role="$(query_local_syncer_role || true)"
     [ "${role}" = "primary" ] || return 0
+    DIVERGENCE_PEER=""
     if [ -f "${DATA_DIR}/.primary-read-write-ready" ] && [ ! -f "${DATA_DIR}/.remote-root-fence-role" ] && [ ! -f "${DATA_DIR}/master.info" ] && mariadbd_listen_on_all_interfaces; then
       return 0
     fi
@@ -1819,7 +1896,7 @@ reconcile_sql_listener_for_syncer_primary_once() {
     prestop_watchdog_log "runtime-primary-listener-reconcile-repair-complete role=${role}"
     return 0
   fi
-  if [ "${POD_INDEX}" -gt 0 ] && [ ! -f "${DATA_DIR}/master.info" ]; then
+  if [ "${HAS_EXISTING_DATA}" != "true" ] && [ "${POD_INDEX}" -gt 0 ] && [ ! -f "${DATA_DIR}/master.info" ]; then
     now="$(date +%s)"
     if [ "${now}" -lt "${SYNCER_PRIMARY_BOOTSTRAP_GRACE_UNTIL}" ]; then
       prestop_watchdog_log "runtime-primary-listener-reconcile-defer reason=fresh-bootstrap-grace pod_index=${POD_INDEX}"
@@ -1828,6 +1905,7 @@ reconcile_sql_listener_for_syncer_primary_once() {
   fi
   role="$(query_local_syncer_role || true)"
   [ "${role}" = "primary" ] || return 0
+  DIVERGENCE_PEER=""
   primary_sid="$(query_primary_service_server_id || true)"
   if [ -n "${primary_sid}" ] && [ "${primary_sid}" != "${SERVICE_ID}" ]; then
     prestop_watchdog_log "runtime-primary-listener-reconcile-override reason=dcs-primary-overrides-service-routing primary_sid=${primary_sid} service_id=${SERVICE_ID} syncer_role=${role}"
@@ -1843,7 +1921,7 @@ configure_replication_from_primary_service_once() {
   # is not safe; we MUST return 1 so caller does not interpret
   # this iteration as a successful follow attempt.
   local label="${1:-runtime-secondary-follow}"
-  local primary_sid master_gtid local_gtid slave_status replica_rejoin_rc
+  local primary_sid master_gtid local_gtid slave_status replica_rejoin_rc divergence_rc=0
   mark_replication_pending
   set_replica_read_only "${label}-enter"
   replica_rejoin_rc=$?
@@ -1860,9 +1938,12 @@ configure_replication_from_primary_service_once() {
     prestop_watchdog_log "runtime-secondary-follow-configure-defer label=${label} reason=primary-service-not-peer primary_sid=${primary_sid:-<empty>} service_id=${SERVICE_ID}"
     return 1
   fi
-  if local_has_user_tables && fail_closed_for_gtid_divergence; then
-    prestop_watchdog_log "runtime-secondary-follow-configure-blocked label=${label} reason=gtid-divergence"
-    return 1
+  if local_has_user_tables; then
+    fail_closed_for_gtid_divergence || divergence_rc=$?
+    if [ "${divergence_rc}" -ne 1 ]; then
+      prestop_watchdog_log "runtime-secondary-follow-configure-blocked label=${label} reason=gtid-divergence rc=${divergence_rc}"
+      return 1
+    fi
   fi
   master_gtid=$(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
     -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null || echo "")
@@ -2219,45 +2300,22 @@ elif [ -n "${SLAVE_STATUS}" ]; then
       sleep 5
     done
   fi
-elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
-  # No slave config; we need to configure replication from the primary.
-  # Loop indefinitely until replication is successfully configured:
-  #   1. Find the primary (a server_id different from ours) — retry every 3s
-  #   2. Run CHANGE MASTER TO; START SLAVE
-  #   3. Verify SHOW SLAVE STATUS is non-empty (config stored); on failure,
-  #      sleep 5s and retry from step 1.
-  # .replication-pending stays set throughout so roleProbe does not publish a
-  # role, preventing a spurious "primary" report and the resulting split-brain race.
-  #
-  # Chart-side self-election paths (Path A 60s any-pod / Path B 30s non-pod-0)
-  # were removed 2026-05-05 to fix cycle 4 semisync n01 double-primary race
-  # (pod-0 default-primary by index + pod-1 self-elect after 30s both firing).
-  # Primary election now belongs entirely to syncer/DCS:
-  #   - Fresh bootstrap entry point: pod-0 default-primary by index (else branch below)
-  #   - Failover: syncer IsHealthiestMember fence (apecloud/syncer PR #142) +
-  #     AttemptAcquireLease + Promote()
-  # The loop never gives up on its own — chart waits for primary to appear,
-  # never self-elects. If pod-0 never comes (broken image), this pod stays in
-  # the loop and the cluster waits for kbagent restart / operator intervention.
-  # That is the intended trade-off of "primary election belongs to syncer/DCS".
-  #
-  # Set fail-closed read_only BEFORE entering the wait loop. mariadbd starts
-  # read-only from the command line, and this explicit set plus the local
-  # root write fence keeps the pod unwritable while role is unresolved.
-  # Cycle 6 (alpha.18) caught the previous default-writable behavior as a SQL
-  # invariant failure: pod-0 default-primary read_only=0 plus pod-1 waiting in
-  # the loop with default read_only=0 = two writable instances.
-  # tier=startup-defensive: pre-role-decision waiting loop entry;
-  # subsequent publish_replica_after_rejoin_ready (Tier B required)
-  # is the actual ready/role publish point.
-  set_fail_closed_read_only "wait-primary-loop-entry" || true # tier=startup-defensive
-  lock_local_root_writes "wait-primary-loop-entry" || true # tier=startup-defensive
+elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap_without_dcs_lease; then
+  # Wait for DCS promotion or a healthy replica. Only pod-0 may bootstrap
+  # while the leader ConfigMap is absent. Recheck after transient API errors.
+  # Do not re-lock a primary promoted during startup.
+  if ! local_syncer_primary; then
+    set_fail_closed_read_only "wait-primary-loop-entry" || true # tier=startup-defensive
+    lock_local_root_writes "wait-primary-loop-entry" || true # tier=startup-defensive
+  fi
+  _reconfigure_stored_slave=false
   _no_primary_iters=0
   while true; do
     # Step 1: find primary (timeout 10 prevents hang if primary unresponsive)
     PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>/dev/null || echo "")
     if [ -z "${PRIMARY_SID}" ] || [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; then
+      DIVERGENCE_PEER=""
       # alpha.12 (r35 T15): .sql-listener-ready can be stale after
       # preStop kills the exposed mariadbd and kbagent restarts a
       # bootstrap-local-only 127.0.0.1 process. Always let the
@@ -2266,6 +2324,12 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
       if local_primary_role_published; then
         echo "Starting as primary after syncer promoted this pod"
         break
+      fi
+      if pod0_can_bootstrap_without_dcs_lease; then
+        publish_default_pod0_primary
+        if local_primary_role_published; then
+          break
+        fi
       fi
       _no_primary_iters=$((_no_primary_iters + 1))
       # Observability: log every 30s so external watchers see we are still waiting
@@ -2276,66 +2340,103 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
       sleep 3
       continue
     fi
-    # Step 2: configure replication
-    if fail_closed_for_gtid_divergence; then
-      wait ${MARIADB_PID}
-      exit 1
+    # The Service can still route to the old primary during election.
+    # Follow may also have repaired a stored connection during our backoff.
+    if [ "${_reconfigure_stored_slave}" = true ] && slave_status_is_healthy "$(query_slave_status_verbose || true)"; then
+      _reconfigure_stored_slave=false
     fi
-    MASTER_GTID=$(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
-      -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null)
-    LOCAL_GTID=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
-    if [ -z "${LOCAL_GTID}" ]; then
-      if ! "${LOCAL[@]}" -e "
-        STOP SLAVE;
-        CHANGE MASTER TO
-          MASTER_HOST='${PRIMARY_HOST}',
-          MASTER_USER='${MARIADB_REPL_USER:-kb_replicator}',
-          MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
-          MASTER_USE_GTID=slave_pos,
-          MASTER_CONNECT_RETRY=10;
-        START SLAVE IO_THREAD;
-      " 2>/dev/null; then
-        echo "CHANGE MASTER TO or START SLAVE IO_THREAD failed; retrying in 5s"
-        sleep 5
-        continue
+    for ((_dcs_primary_wait=0; _dcs_primary_wait<10; _dcs_primary_wait++)); do
+      reconcile_sql_listener_for_syncer_primary_once || true
+      if local_primary_role_published; then
+        break 2
       fi
-      # alpha.99: removed prepare_fresh_replica_for_sql_thread_start
-      # (see comment block in runtime-secondary-follow-configure
-      # above). The function used to DELETE kubeblocks
-      # .kb_health_check on local secondary which directly
-      # triggered the 1032 cascade documented in cluster
-      # mdb-repro-1032 evidence (2026-05-25 08:03Z).
-      if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
-        # tier=error-recovery: SQL thread start has already failed.
-        # mark_replication_pending + best-effort defensive locks +
-        # continue retry loop (does NOT publish ready/role).
-        mark_replication_pending
-        set_fail_closed_read_only "fresh-sql-thread-start-failed" || true # tier=error-recovery
-        lock_local_root_writes "fresh-sql-thread-start-failed" || true # tier=error-recovery
-        echo "START SLAVE SQL_THREAD failed; keeping roleProbe pending."
-        sleep 5
-        continue
+      if [ "${_reconfigure_stored_slave}" != true ] && \
+          [ -n "$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)" ] && ! local_syncer_primary; then
+        break
       fi
-    else
-      "${LOCAL[@]}" -e "
-        STOP SLAVE;
-        CHANGE MASTER TO
-          MASTER_HOST='${PRIMARY_HOST}',
-          MASTER_USER='${MARIADB_REPL_USER:-kb_replicator}',
-          MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
-          MASTER_USE_GTID=slave_pos,
-          MASTER_CONNECT_RETRY=10;
-        START SLAVE;
-      " 2>/dev/null || true
+      sleep 1
+    done
+
+    # Step 2: confirm divergence before configuring replication.
+    divergence_rc=0
+    fail_closed_for_gtid_divergence confirm-peer || divergence_rc=$?
+    case "${divergence_rc}" in
+      0) wait ${MARIADB_PID}; exit 1 ;;
+      2) sleep 3; continue ;;
+    esac
+    if local_syncer_primary; then
+      prestop_watchdog_log "startup-wait-primary-dcs-primary action=skip-change-master"
+      continue
     fi
-    # Step 3: verify CHANGE MASTER TO actually stored config.
-    # If it failed (e.g. auth error, primary briefly unreachable), retry from step 1
-    # after a short backoff. Only remove .replication-pending once slave config is
-    # confirmed. Do NOT self-elect on failure.
+    if [ "${_reconfigure_stored_slave}" = true ] && slave_status_is_healthy "$(query_slave_status_verbose || true)"; then
+      _reconfigure_stored_slave=false
+    fi
     SLAVE_STATUS_CHECK=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)
+    if [ -z "${SLAVE_STATUS_CHECK}" ] || [ "${_reconfigure_stored_slave}" = true ]; then
+      _reconfigure_stored_slave=false
+      LOCAL_GTID=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
+      # Follow merges domains written as primary. A physical restore also
+      # requires replication to stay stopped until syncer removes its marker.
+      if [ "${HAS_EXISTING_DATA}" = true ] && { [ -z "${SYNCER_HA_READY_FILE:-}" ] || [ -f "${SYNCER_HA_READY_FILE}" ]; }; then
+        LOCAL_BINLOG_POS=$("${LOCAL[@]}" -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null || echo "")
+        if [ -f "${DATA_DIR}/.xtrabackup_restore" ] || ! gtid_state_is_covered_by "${LOCAL_BINLOG_POS}" "${LOCAL_GTID}"; then
+          prestop_watchdog_log "wait-primary-rejoin-defer reason=await-syncer-gtid-slave-pos"
+          sleep 3
+          continue
+        fi
+      fi
+      if [ -z "${LOCAL_GTID}" ]; then
+        if ! "${LOCAL[@]}" -e "
+          STOP SLAVE;
+          CHANGE MASTER TO
+            MASTER_HOST='${PRIMARY_HOST}',
+            MASTER_USER='${MARIADB_REPL_USER:-kb_replicator}',
+            MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
+            MASTER_USE_GTID=slave_pos,
+            MASTER_CONNECT_RETRY=10;
+          START SLAVE IO_THREAD;
+        " 2>/dev/null; then
+          echo "CHANGE MASTER TO or START SLAVE IO_THREAD failed; retrying in 5s"
+          sleep 5
+          continue
+        fi
+        # alpha.99: removed prepare_fresh_replica_for_sql_thread_start
+        # (see comment block in runtime-secondary-follow-configure
+        # above). The function used to DELETE kubeblocks
+        # .kb_health_check on local secondary which directly
+        # triggered the 1032 cascade documented in cluster
+        # mdb-repro-1032 evidence (2026-05-25 08:03Z).
+        if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
+          # tier=error-recovery: SQL thread start has already failed.
+          # mark_replication_pending + best-effort defensive locks +
+          # continue retry loop (does NOT publish ready/role).
+          mark_replication_pending
+          set_fail_closed_read_only "fresh-sql-thread-start-failed" || true # tier=error-recovery
+          lock_local_root_writes "fresh-sql-thread-start-failed" || true # tier=error-recovery
+          echo "START SLAVE SQL_THREAD failed; keeping roleProbe pending."
+          sleep 5
+          continue
+        fi
+      else
+        "${LOCAL[@]}" -e "
+          STOP SLAVE;
+          CHANGE MASTER TO
+            MASTER_HOST='${PRIMARY_HOST}',
+            MASTER_USER='${MARIADB_REPL_USER:-kb_replicator}',
+            MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
+            MASTER_USE_GTID=slave_pos,
+            MASTER_CONNECT_RETRY=10;
+          START SLAVE;
+        " 2>/dev/null || true
+      fi
+      SLAVE_STATUS_CHECK=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)
+    else
+      prestop_watchdog_log "wait-primary-skip-change-master reason=slave-already-configured"
+    fi
+    # Step 3: publish only after the stored configuration is healthy.
     if [ -n "${SLAVE_STATUS_CHECK}" ]; then
       if publish_replica_after_rejoin_ready "new-slave-config"; then
-        echo "Replication configured from primary ${PRIMARY_HOST} at GTID ${MASTER_GTID}"
+        echo "Replication configured from primary ${PRIMARY_HOST}"
         break
       fi
       if fail_closed_for_gtid_divergence; then
@@ -2343,6 +2444,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
         exit 1
       fi
       echo "Replication stored but not healthy yet; retrying in 5s"
+      _reconfigure_stored_slave=true
       sleep 5
       continue
     fi
@@ -2350,7 +2452,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
     sleep 5
   done
 else
-  # Pod-0, primary unreachable, no slave config: start as primary by default.
+  # Pod-0 with no slave config and no leader ConfigMap can create the first lease.
   # If the primary write gate fails, do not block forever inside the
   # bootstrap branch. Keep the pod fail-closed and let the runtime
   # reconcile loop observe the syncer/DCS decision: if another pod is
