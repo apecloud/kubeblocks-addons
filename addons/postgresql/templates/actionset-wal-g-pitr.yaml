@@ -37,7 +37,6 @@ spec:
       - -c
       - |
         #!/bin/bash
-        set -e
         set -o pipefail
         {{- .Files.Get "dataprotection/common-scripts.sh" | nindent 8 }}
         {{- .Files.Get "dataprotection/wal-g-archive.sh" | nindent 8 }}
