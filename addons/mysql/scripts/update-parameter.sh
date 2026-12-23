@@ -1,25 +1,60 @@
 #!/bin/bash
 
-function mysql_exec() {
-    local query="$1"
-    mysql --user="${MYSQL_ADMIN_USER}" --password="${MYSQL_ADMIN_PASSWORD}" --host=127.0.0.1 -P 3306 -NBe "${query}"
+# KBAgent publishes stderr. Only explicit, sanitized diagnostics may reach it.
+exec 3>&2 2>/dev/null
+set -eu
+export LC_ALL=C
+
+fail() {
+    trap - EXIT
+    printf '%s\n' "$2" >&3
+    exit "$1"
 }
 
-paramName="${1:?missing param name}"
-paramValue="${2?missing value}"
+# Unexpected failures cannot confirm a rejection, even if their status is 112.
+prefix=""
+trap 'fail 1 "${prefix}mysql client failure"' EXIT
 
-paramName=${paramName//-/_}
+mysql_exec() {
+    local query="$1"
+    mysql --user="${MYSQL_ADMIN_USER}" --password="${MYSQL_ADMIN_PASSWORD}" --host=127.0.0.1 -P 3306 -NBe "${query}" 3>&-
+}
+
+if (( $# < 1 || $# > 2 )); then
+    fail 1 "Invalid argument count"
+fi
+
+paramName=${1//-/_}
 is_loose=false
-if [[ ${paramName} == loose_* ]]; then
+if [[ $paramName == loose_* ]]; then
     is_loose=true
     paramName=${paramName#loose_}
 fi
-if [[ ! ${paramName} =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
-    printf '%s\n' "Invalid parameter name: $1" >&2
-    exit 1
+if (( ${#paramName} > 64 )) || [[ $paramName == *$'\n'* || $paramName == *$'\r'* || ! $paramName =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    fail 112 "Invalid parameter name"
 fi
+prefix="$paramName: "
 
-if [[ ${paramValue} =~ ^-?([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]]; then
+# A missing second argument removes the override. Empty and DEFAULT are strings.
+paramValue=${2-}
+if (( $# == 1 )); then
+    # DEFAULT cannot reproduce sizes calculated at startup. Older servers
+    # return no row. Keep client warnings out of the two-column batch output.
+    shopt -s nocasematch
+    case "$paramName" in
+        innodb_buffer_pool_size|innodb_redo_log_capacity)
+            if ! sizing=$(mysql_exec "SHOW GLOBAL VARIABLES WHERE Variable_name = 'innodb_dedicated_server';"); then
+                fail 1 "${prefix}mysql client failure"
+            fi
+            sizing_pattern=$'(^|\n)innodb_dedicated_server\t([^\r\n]*)'
+            if [[ $sizing =~ $sizing_pattern && -n ${BASH_REMATCH[2]} && ${BASH_REMATCH[2]} != OFF ]]; then
+                fail 112 "${prefix}cannot restore automatic InnoDB sizing online"
+            fi
+            ;;
+    esac
+    shopt -u nocasematch
+    sql_value=DEFAULT
+elif [[ ${paramValue} =~ ^-?([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]]; then
     sql_value=${paramValue}
 elif [[ ${paramValue} =~ ^([0-9]+)(K|KB|k|kb)$ ]]; then
     sql_value=$((10#${BASH_REMATCH[1]} * 1024))
@@ -33,23 +68,35 @@ else
     sql_value="'${escaped_value}'"
 fi
 
-if ret=$(mysql_exec "SET GLOBAL ${paramName} = ${sql_value};" 2>&1); then
-    printf '%s\n' "Set parameter ${paramName} to value ${paramValue}, result: ${ret}"
+# Capture only the client's stderr. Never replay its output or the SQL.
+if result=$(mysql_exec "SET GLOBAL ${paramName} = ${sql_value};" 2>&1 >/dev/null); then
+    printf 'Set parameter %s\n' "$paramName"
+    trap - EXIT
     exit 0
 fi
 
-# The mysql client may print a password warning before the actual error.
-error_line=$(grep -m 1 '^ERROR ' <<< "${ret}" || true)
-if [[ ${error_line} == 'ERROR 1045 '* ]]; then
-    printf '%s\n' "Failed to set parameter ${paramName} to value ${paramValue}, result: ${ret}" >&2
-    exit 1
+# A password warning can precede the error. Only the first error line counts.
+error_pattern=$'(^|\n)ERROR ([0-9]+)([^\n]*)'
+if [[ ! $result =~ $error_pattern ]]; then
+    fail 1 "${prefix}mysql client failure"
 fi
-if [[ ${is_loose} == true && ${error_line} == 'ERROR 1193 '* ]]; then
-    printf '%s\n' "Optional parameter ${paramName} is unknown on this instance; skipped."
+code=${BASH_REMATCH[2]}
+detail=${BASH_REMATCH[3]%$'\r'}
+if [[ ${#code} != 4 || $detail != " "* ]]; then
+    fail 1 "${prefix}mysql client failure"
+fi
+
+unknown_pattern="^ [(]HY000[)]( at line [0-9]+)?: Unknown system variable '$paramName'$"
+if [[ $code == 1193 && ( $# == 1 || $is_loose == true ) && $detail =~ $unknown_pattern ]]; then
+    printf 'Unknown parameter %s skipped\n' "$paramName"
+    trap - EXIT
     exit 0
 fi
 
-# Until KubeBlocks #10578 is resolved, keep the action successful and log
-# the failure on stdout, the stream kbagent captures on exit 0.
-printf '%s\n' "WARNING: failed to set parameter ${paramName} to value ${paramValue} online, result: ${ret}"
-exit 0
+# Only confirmed SET rejections allow the controller to attempt rollback.
+case "$code" in
+    1193|1228|1230|1231|1232|1234|1238|1292|1366)
+        fail 112 "${prefix}rejected (ERROR $code)" ;;
+    *)
+        fail 1 "${prefix}mysql client failure (ERROR $code)" ;;
+esac
