@@ -70,14 +70,14 @@ SH
 
   Describe "untrusted parameter names"
     Parameters
-      'secret key'
-      'secret@key'
-      $'secret-key\n'
-      $'secret\rkey'
-      '12345678901234567890123456789012345678901234567890123456789012345'
+      with_space 'secret key'
+      with_at_sign 'secret@key'
+      with_linefeed $'secret-key\n'
+      with_cr $'secret\rkey'
+      over_64_chars '12345678901234567890123456789012345678901234567890123456789012345'
     End
     It "rejects malformed names without echoing them"
-      When run bash ../scripts/reload-parameter.sh "$1" secret-value
+      When run bash ../scripts/reload-parameter.sh "$2" secret-value
       The status should equal 112
       The stdout should be blank
       The stderr should equal "invalid parameter name format"
@@ -166,18 +166,18 @@ SH
 
   Describe "explicit values"
     Parameters
-      '' ''
-      '""' ''
-      '"900 1 300 10"' '900 1 300 10'
-      '"quoted' '"quoted'
-      '"' '"'
+      raw_empty '' ''
+      quoted_empty '""' ''
+      quoted_pair '"900 1 300 10"' '900 1 300 10'
+      unclosed_quote '"quoted' '"quoted'
+      single_quote_char '"' '"'
     End
     It "passes a single value after removing a complete pair of quotes"
-      export READBACK="$2"
-      When run bash ../scripts/reload-parameter.sh save "$1"
+      export READBACK="$3"
+      When run bash ../scripts/reload-parameter.sh save "$2"
       The status should equal 0
       The stderr should be blank
-      The contents of file "$CALLS" should equal "15 $base CONFIG SET save $2
+      The contents of file "$CALLS" should equal "15 $base CONFIG SET save $3
 10 $base --raw CONFIG GET save"
     End
   End
@@ -239,15 +239,15 @@ SH
 
   Describe "GET failures"
     Parameters
-      '' 0
-      $'save\n' 0
-      $'save\n\nextra\n' 0
-      $'other\n\n' 0
-      $'save\n\n' 124
-      $'save\n\n' 1
+      empty_frame '' 0
+      single_line_frame $'save\n' 0
+      extra_line_frame $'save\n\nextra\n' 0
+      mismatched_key_frame $'other\n\n' 0
+      timeout_exit_124 $'save\n\n' 124
+      error_exit_1 $'save\n\n' 1
     End
     It "rejects bad frames and client failures even with matching empty values"
-      export GET_FRAME="$1" GET_STATUS="$2"
+      export GET_FRAME="$2" GET_STATUS="$3"
       When run bash ../scripts/reload-parameter.sh save ""
       The status should equal 1
       The stdout should be blank
