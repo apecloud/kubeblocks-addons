@@ -1,19 +1,6 @@
 # shellcheck shell=sh
 
-# alpha.89 v1 commit 13 v2 (Helen 2026-05-20, Jack
-# post-commit-13-v1 install-time write-site requirement msg
-# `696e7b16`) — behavioral lock on
-# scripts/seed-replication-mode-overrides.sh, the install-time
-# seeder that translates `MARIADB_REPLICATION_MODE` (Helm value
-# `mariadb.replication.mode` → CmpD container env) into the four
-# per-parameter override `.cnf` files BEFORE the first mariadbd
-# process starts.
-#
-# Strategy: source the script with __SOURCED__=1 and invoke
-# seed_replication_mode_overrides against a tmp overrides dir.
-# Assert exit code, file contents, and mtime behavior.
-
-Describe "alpha.89 commit 13 v2 seed-replication-mode-overrides.sh"
+Describe "seed-replication-mode-overrides.sh"
 
   repo_root() {
     printf "%s" "${SHELLSPEC_CWD:?}"
@@ -29,13 +16,14 @@ Describe "alpha.89 commit 13 v2 seed-replication-mode-overrides.sh"
 
   setup() {
     tmpdir=$(mktemp -d -t mariadb-seed-XXXXXX)
-    overrides_dir="${tmpdir}/overrides"
-    mkdir -p "${overrides_dir}"
-    MARIADB_RUNTIME_OVERRIDES_DIR="${overrides_dir}"
-    export MARIADB_RUNTIME_OVERRIDES_DIR
+    export MARIADB_DATADIR="$tmpdir/data"
+    overrides_dir="$MARIADB_DATADIR/mode-overrides.d"
+    unset MARIADB_RUNTIME_OVERRIDES_DIR MARIADB_MODE_OVERRIDES_DIR MARIADB_REPLICATION_MODE
+    mkdir -p "$overrides_dir" "$MARIADB_DATADIR/runtime-overrides.d"
   }
 
   cleanup() {
+    chmod 0700 "$tmpdir/data/mode-overrides.d"
     rm -rf "${tmpdir}"
   }
 
@@ -69,7 +57,45 @@ Describe "alpha.89 commit 13 v2 seed-replication-mode-overrides.sh"
     End
   End
 
-  Describe "semisync seeds the four engine variables"
+  Describe "retained data volume"
+    It "clears semisync files when the mode is unset"
+      export MARIADB_REPLICATION_MODE=semisync
+      run_seeder
+      unset MARIADB_REPLICATION_MODE
+      When call run_seeder
+      The status should equal 0
+      The path "$overrides_dir/rpl_semi_sync_master_enabled.cnf" should not be exist
+      The path "$overrides_dir/rpl_semi_sync_slave_enabled.cnf" should not be exist
+      The path "$overrides_dir/rpl_semi_sync_master_timeout.cnf" should not be exist
+    End
+
+    It "prefers the mode directory over the legacy override variable"
+      export MARIADB_MODE_OVERRIDES_DIR="$overrides_dir"
+      export MARIADB_RUNTIME_OVERRIDES_DIR="$MARIADB_DATADIR/runtime-overrides.d"
+      export MARIADB_REPLICATION_MODE=async
+      When call run_seeder
+      The status should equal 0
+      The path "$overrides_dir/rpl_semi_sync_master_enabled.cnf" should be exist
+      The path "$MARIADB_RUNTIME_OVERRIDES_DIR/rpl_semi_sync_master_enabled.cnf" should not be exist
+    End
+
+    Describe "mode directory permissions"
+      Parameters
+        0000
+        0555
+      End
+
+      It "reports IO failure while clearing a $1 directory"
+        touch "$overrides_dir/rpl_semi_sync_master_enabled.cnf"
+        chmod "$1" "$overrides_dir"
+        When call run_seeder
+        The status should equal 5
+        The stderr should be present
+      End
+    End
+  End
+
+  Describe "semisync seeds the three supported engine variables"
     It "writes rpl_semi_sync_master_enabled=ON"
       MARIADB_REPLICATION_MODE=semisync
       export MARIADB_REPLICATION_MODE
@@ -153,7 +179,7 @@ Describe "alpha.89 commit 13 v2 seed-replication-mode-overrides.sh"
       When call run_seeder
       The status should equal 2
       The stderr should include "invalid"
-      The stderr should include "bogus"
+      The stderr should not include "bogus"
     End
 
     It "does NOT create override files on invalid mode"
@@ -192,12 +218,7 @@ Describe "alpha.89 commit 13 v2 seed-replication-mode-overrides.sh"
     End
   End
 
-  Describe "convergence with reconfigureAction.persisted"
-    # The seeder writes byte-identical content to what
-    # reconfigureAction.persisted writes for the same env, so a later
-    # reconfigure with the same mode does not rewrite the file (the
-    # mapper + main loop's cmp -s short-circuit kicks in). Lock the
-    # output shape so this convergence holds.
+  Describe "override file format"
     It "writes only [mysqld] + name = value (no timestamp, no extra metadata)"
       MARIADB_REPLICATION_MODE=semisync
       export MARIADB_REPLICATION_MODE
@@ -225,35 +246,58 @@ Describe "alpha.89 commit 13 v2 seed-replication-mode-overrides.sh"
       The output should equal "2"
     End
 
-    It "cmpd-replication.yaml invokes the seeder before mariadbd start"
-      # The seeder must be sourced/invoked in the container command
-      # body. Lock that it appears exactly once as a code line (the
-      # explanatory comment textually references the script name).
-      When call grep -cE '^[[:space:]]+sh /scripts/seed-replication-mode-overrides\.sh' "$(cmpd_merged_path)"
-      The status should be success
-      The output should equal "1"
+    run_startup_seed() {
+      export DATA_DIR="$MARIADB_DATADIR"
+      sed -n '/^if \[ -r \/scripts\/seed-replication-mode-overrides.sh \]/,/^# Signal to roleProbe/p' \
+        "$(cmpd_merged_path)" | sed "s|/scripts/|$tmpdir/|g" > "$tmpdir/seed-gate.sh"
+      [ -s "$tmpdir/seed-gate.sh" ] || return 99
+      bash "$tmpdir/seed-gate.sh"
+    }
+
+    Describe "cleanup on restart"
+      Parameters
+        readable
+        missing
+      End
+
+      It "clears only mode files when switching to empty with a $1 seeder"
+        export MARIADB_REPLICATION_MODE=semisync
+        run_seeder
+        [ "$1" = missing ] || cp "$(script_path)" "$tmpdir/"
+        export MARIADB_RUNTIME_OVERRIDES_DIR="$MARIADB_DATADIR/runtime-overrides.d"
+        touch "$MARIADB_RUNTIME_OVERRIDES_DIR/rpl_semi_sync_master_timeout.cnf"
+        export MARIADB_REPLICATION_MODE=""
+        When call run_startup_seed
+        The status should equal 0
+        The path "$overrides_dir/rpl_semi_sync_master_enabled.cnf" should not be exist
+        The path "$overrides_dir/rpl_semi_sync_slave_enabled.cnf" should not be exist
+        The path "$overrides_dir/rpl_semi_sync_master_timeout.cnf" should not be exist
+        The path "$MARIADB_RUNTIME_OVERRIDES_DIR/rpl_semi_sync_master_timeout.cnf" should be exist
+      End
     End
 
-    It "cmpd-replication.yaml fails the container on seeder non-zero rc"
-      When call grep -c 'refusing to start mariadbd' "$(cmpd_merged_path)"
-      The status should be success
-      The output should equal "2"
-    End
+    Describe "startup gate"
+      Parameters
+        missing semisync
+        failed async
+        failed ""
+        inaccessible ""
+        residue ""
+        unexpected ""
+      End
 
-    # alpha.89 v1 commit 13 v3 (Helen 2026-05-20, Jack B3 fix msg
-    # `6e6eab69`) — when MARIADB_REPLICATION_MODE is non-empty the
-    # seeder script MUST be readable; missing script with non-empty
-    # mode must fail-closed (no silent fallback to async).
-    It "cmpd-replication.yaml fail-closes on missing seeder script when mode is non-empty (Jack B3 fix)"
-      When call grep -c 'set but seeder script /scripts/seed-replication-mode-overrides.sh is missing or unreadable' "$(cmpd_merged_path)"
-      The status should be success
-      The output should equal "1"
-    End
-
-    It "cmpd-replication.yaml gates the missing-script check on non-empty MARIADB_REPLICATION_MODE"
-      When call grep -cE 'if \[ -n "\$\{MARIADB_REPLICATION_MODE:-\}" \]' "$(cmpd_merged_path)"
-      The status should be success
-      The output should equal "1"
+      It "blocks bootstrap for a $1 seeder or unsafe mode directory"
+        export MARIADB_REPLICATION_MODE="$2"
+        case "$1" in
+          failed) printf 'exit 5\n' > "$tmpdir/seed-replication-mode-overrides.sh" ;;
+          inaccessible) chmod 0000 "$overrides_dir" ;;
+          residue) mkdir "$overrides_dir/stale.cnf" ;;
+          unexpected) cp "$(script_path)" "$tmpdir/"; touch "$overrides_dir/stale.cnf" ;;
+        esac
+        When call run_startup_seed
+        The status should equal 1
+        The stderr should be present
+      End
     End
   End
 

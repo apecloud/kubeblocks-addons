@@ -18,7 +18,7 @@ but the diagnosis loop is longer and the bad value is already
 written into the rendered CmpD env).
 
 Accepted values:
-  ""        — default; mapper / seeder no-op; existing behavior.
+  ""        — default; remove any previously seeded mode overrides.
   "async"   — install-time mode = async.
   "semisync" — install-time mode = semisync.
 
@@ -205,368 +205,17 @@ accountProvision:
         mariadb -u"${MARIADB_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 -e "${statement}"
 {{- end -}}
 
-{{/*
-ComponentDefinition reconfigure action for MariaDB
-*/}}
+{{/* Each Exec invocation handles one key. Only replication owns a PVC layer. */}}
 {{- define "mariadb.config.reconfigureAction" -}}
-{{- $pd := .Files.Get "config/mariadb-config-effect-scope.yaml" | fromYaml }}
-reconfigure:
-  exec:
-    container: mariadb
-    command:
-      - /bin/sh
-      - -c
-      - |
-        set -eu
-
-        resolve_mariadb_cli() {
-          if command -v mariadb >/dev/null 2>&1; then
-            command -v mariadb
-            return 0
-          fi
-          if [ -x /tools/mysql-client/bin/mariadb ]; then
-            echo /tools/mysql-client/bin/mariadb
-            return 0
-          fi
-          return 1
-        }
-
-        MARIADB_CLI="$(resolve_mariadb_cli || true)"
-        if [ -z "${MARIADB_CLI}" ]; then
-          echo "MariaDB client is unavailable in current reconfigure runtime" >&2
-          exit 1
-        fi
-
-        # alpha.83 v1 (Helen): reconfigure action must use internal admin
-        # account to call `SET GLOBAL`. User-facing root has SUPER stripped by
-        # chart security hardening (alpha.64 "drop SUPER (admin bypass)"); the
-        # internal admin account `kb_internal_root` carries ALL PRIVILEGES.
-        # Without this, `SET GLOBAL slow_query_log=ON` and similar dynamic
-        # variable writes fail with `ERROR 1227 (42000) ... SUPER privilege(s)`.
-        # The MARIADB_ROOT_PASSWORD env shared with the internal admin (chart
-        # provisions identical passwords); we keep the same env to avoid a new
-        # secret indirection. Default fallback to kb_internal_root mirrors the
-        # preStop hook convention in cmpd-replication.yaml.
-        mariadb_exec() {
-          query="$1"
-          INTERNAL_ROOT_USER="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}"
-          "${MARIADB_CLI}" --user="${INTERNAL_ROOT_USER}" --password="${MARIADB_ROOT_PASSWORD}" --host=127.0.0.1 -P 3306 -NBe "${query}"
-        }
-
-        to_numeric_value() {
-          value="$1"
-          case "${value}" in
-            ''|*[!0-9KkMmGgBb.]*|*.*.*)
-              return 1
-              ;;
-            *[Kk][Bb])
-              base="${value%[Kk][Bb]}"
-              multiplier=1024
-              ;;
-            *[Kk])
-              base="${value%[Kk]}"
-              multiplier=1024
-              ;;
-            *[Mm][Bb])
-              base="${value%[Mm][Bb]}"
-              multiplier=1048576
-              ;;
-            *[Mm])
-              base="${value%[Mm]}"
-              multiplier=1048576
-              ;;
-            *[Gg][Bb])
-              base="${value%[Gg][Bb]}"
-              multiplier=1073741824
-              ;;
-            *[Gg])
-              base="${value%[Gg]}"
-              multiplier=1073741824
-              ;;
-            *)
-              base="${value}"
-              multiplier=1
-              ;;
-          esac
-
-          case "${base}" in
-            ''|*[!0-9.]*|*.*.*)
-              return 1
-              ;;
-          esac
-
-          if [ "${multiplier}" = "1" ]; then
-            printf "%s\n" "${base}"
-            return 0
-          fi
-
-          case "${base}" in
-            *.*)
-              return 1
-              ;;
-          esac
-
-          expr "${base}" \* "${multiplier}"
-        }
-
-        emit_action_parameters() {
-          if [ "$#" -gt 0 ]; then
-            if [ "$#" -ne 2 ]; then
-              echo "Reconfigure action expects key/value arguments, got $#: $*" >&2
-              exit 1
-            fi
-            param_name="$1"
-            param_value="$2"
-            case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-            {{ . }})
-              printf "%s=%s\n" "${param_name}" "${param_value}"
-              ;;
-{{- end }}
-            *)
-              echo "Ignoring non-dynamic reconfigure parameter ${param_name}" >&2
-              ;;
-            esac
-            return 0
-          fi
-
-          env | while IFS='=' read -r param_name param_value; do
-            case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-            {{ . }})
-              printf "%s=%s\n" "${param_name}" "${param_value}"
-              ;;
-{{- end }}
-            esac
-          done | sort -u
-        }
-
-        emit_config_parameters() {
-          for config_file in /etc/mysql/conf.d/my.cnf /etc/mysql/my.cnf /etc/mysql/mariadb.cnf; do
-            [ -r "${config_file}" ] || continue
-            while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
-              case "${raw_line}" in
-              ''|'#'*|';'*|'['*)
-                continue
-                ;;
-              *=*)
-                ;;
-              *)
-                continue
-                ;;
-              esac
-
-              param_name="${raw_line%%=*}"
-              param_value="${raw_line#*=}"
-              param_name="$(printf "%s" "${param_name}" | tr '-' '_' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-              param_value="$(printf "%s" "${param_value}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-              case "${param_value}" in
-              \"*\")
-                param_value="${param_value#\"}"
-                param_value="${param_value%\"}"
-                ;;
-              \'*\')
-                param_value="${param_value#\'}"
-                param_value="${param_value%\'}"
-                ;;
-              esac
-
-              case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-              {{ . }})
-                if ! config_value_is_current "${param_name}" "${param_value}"; then
-                  printf "%s=%s\n" "${param_name}" "${param_value}"
-                fi
-                ;;
-{{- end }}
-              esac
-            done < "${config_file}"
-          done | sort -u
-        }
-
-        sql_value_literal() {
-          value="$1"
-          upper_value="$(printf "%s" "${value}" | tr '[:lower:]' '[:upper:]')"
-          case "${upper_value}" in
-          ON|TRUE)
-            printf "1\n"
-            return 0
-            ;;
-          OFF|FALSE)
-            printf "0\n"
-            return 0
-            ;;
-          esac
-
-          if numeric_value="$(to_numeric_value "${value}" 2>/dev/null)"; then
-            printf "%s\n" "${numeric_value}"
-          else
-            escaped_value="$(printf "%s" "${value}" | sed -e 's/\\/\\\\/g' -e "s/'/''/g")"
-            printf "'%s'\n" "${escaped_value}"
-          fi
-        }
-
-        config_value_is_current() {
-          param_name="$1"
-          param_value="$2"
-          sql_value="$(sql_value_literal "${param_value}")"
-          result="$(mariadb_exec "SELECT IF(@@GLOBAL.\`${param_name}\` <=> ${sql_value}, 1, 0);" 2>/dev/null || true)"
-          [ "${result}" = "1" ]
-        }
-
-        reconfigure_diagnose_not_ready() {
-          phase="$1"
-          ctx="$2"
-          retry_safe="$3"
-          {
-            echo "reconfigure diagnosis:"
-            echo "  action: reconfigure"
-            echo "  phase: ${phase}"
-            echo "${ctx}"
-            echo "  next-retry-safe: ${retry_safe}"
-          } >&2
-        }
-
-        fill_config_parameters_or_defer() {
-          target_file="$1"
-          emit_config_parameters > "${target_file}"
-          if [ -s "${target_file}" ]; then
-            return 0
-          fi
-          ctx="$(printf '  config-files: /etc/mysql/conf.d/my.cnf /etc/mysql/my.cnf /etc/mysql/mariadb.cnf\n  observed: no dynamic config delta between mounted config and current MariaDB runtime')"
-          reconfigure_diagnose_not_ready \
-            "projected-config-not-ready" \
-            "${ctx}" \
-            "yes"
-          return 1
-        }
-
-        parameter_file="$(mktemp)"
-        trap 'rm -f "${parameter_file}"' EXIT
-        emit_action_parameters "$@" > "${parameter_file}"
-        if [ ! -s "${parameter_file}" ]; then
-          fill_config_parameters_or_defer "${parameter_file}" || exit 1
-        fi
-        if [ ! -s "${parameter_file}" ]; then
-          exit 0
-        fi
-
-        applied_count=0
-        skipped_count=0
-        while IFS= read -r assignment; do
-          [ -n "${assignment}" ] || continue
-          case "${assignment}" in
-          *=*)
-            ;;
-          *)
-            continue
-            ;;
-          esac
-
-          param_name="${assignment%%=*}"
-          param_value="${assignment#*=}"
-          param_name="$(printf "%s" "${param_name}" | tr '-' '_')"
-
-          if numeric_value="$(to_numeric_value "${param_value}" 2>/dev/null)"; then
-            query="SET GLOBAL \`${param_name}\` = ${numeric_value};"
-          else
-            escaped_value="$(printf "%s" "${param_value}" | sed -e 's/\\/\\\\/g' -e "s/'/''/g")"
-            query="SET GLOBAL \`${param_name}\` = '${escaped_value}';"
-          fi
-
-          if output="$(mariadb_exec "${query}" 2>&1)"; then
-            echo "Set parameter ${param_name} to value ${param_value}"
-            applied_count=$((applied_count + 1))
-          else
-            # Classify MariaDB SQL errors that are caused by bad user input.
-            # These should not be retried indefinitely by the controller.
-            error_code=$(printf '%s' "${output}" | grep -oE 'ERROR [0-9]+' | head -1 | awk '{print $2}')
-            case "${error_code}" in
-              1231|1232|1193|1064)
-                echo "[REJECT] parameter ${param_name}=${param_value} rejected by engine (error ${error_code}): ${output}"
-                echo "[REJECT] parameter ${param_name}=${param_value} rejected by engine (error ${error_code}): ${output}" >&2
-                skipped_count=$((skipped_count + 1))
-                ;;
-              *)
-                echo "Failed to set parameter ${param_name}=${param_value}: ${output}" >&2
-                exit 1
-                ;;
-            esac
-          fi
-        done < "${parameter_file}"
-
-        if [ "${skipped_count}" -gt 0 ]; then
-          echo "${skipped_count} parameter(s) were rejected by engine and skipped"
-          echo "${skipped_count} parameter(s) were rejected by engine and skipped" >&2
-        fi
-        # Fail whenever NOTHING was applied. applied=0 with skipped>0 means
-        # every declared parameter was rejected by the engine (unknown var /
-        # bad value / type / syntax), so no declared value reached the engine
-        # and the reconfigure did not converge — reporting success here would
-        # leave ComponentParameter desired permanently divergent from runtime.
-        if [ "${applied_count}" -eq 0 ]; then
-          if [ "${skipped_count}" -gt 0 ]; then
-            echo "All ${skipped_count} parameter(s) were rejected by the engine; no declared value was applied — reconfigure did not converge" >&2
-          else
-            echo "No parameters were applied during reconfigure action" >&2
-          fi
-          exit 1
-        fi
-      - reconfigure
+{{- include "mariadb.config.reconfigureExec" (dict "root" . "persist" false) -}}
 {{- end -}}
 
-{{/*
-ComponentDefinition reconfigure action for MariaDB — SEMISYNC variant with
-persistent runtime-override files.
-
-alpha.86 v1 (Helen 2026-05-19) — semisync topology adds a defense-in-depth
-persistence layer on top of the base reconfigureAction body. The base helper
-runs `SET GLOBAL` against the running mysqld; the assignment is runtime-only
-and ANY mariadbd restart erases it. This variant additionally writes one
-`/var/lib/mysql/runtime-overrides.d/<param_name>.cnf` file per parameter,
-which mariadbd reads at startup via `--defaults-extra-file=
-/var/lib/mysql/runtime-overrides.cnf` (the loader file is created by
-init-syncer with the single line `!includedir /var/lib/mysql/
-runtime-overrides.d/`).
-
-Why a separate variant and not a flag in the base helper: standalone /
-replication / galera cmpds neither have init-syncer create the loader
-file nor pass `--defaults-extra-file` to mariadbd; adding persistence
-writes there would produce dead files mariadbd never loads (the
-non-empty-unenforced class). cmpd-replication.yaml is the single caller of
-the persisted variant.
-
-Jack 5-guard enforcement (peer review msg `a13b8850`); Guard 5
-parse smoke REMOVED in alpha.88 after dry-run blocker (Jack msg
-`e6afaa1a`):
-  1. kbagent write permission to runtime-overrides.d: enforced by
-     init-syncer chgrp 1000 + chmod 0770 on the dir (g+rwx) and
-     chmod 0660 on loader file.
-  2. --defaults-extra-file must be first mariadbd option: enforced in
-     start_mariadbd_process function (position-checked by ShellSpec).
-  3. param name/value injection defense: this helper rejects param
-     names not matching `^[A-Za-z0-9_.-]+$` (mariadb option name spec)
-     and rejects values containing newline / NUL / control chars or
-     section header markers like `[mysqld]`.
-  4. fail-closed on persistence failure: mkdir / write / mv any
-     failure exits 1 after cleaning up the partial tmp file. Edge:
-     when persist fails after SET GLOBAL succeeded, runtime is mutated
-     but the action exits 1 (KB marks Ops Failed). Operator retries;
-     retry is idempotent (SET GLOBAL is a no-op if value equal,
-     persist overwrites). This is safer than false-success.
-  5. ~~mariadbd parse smoke after each persist~~ REMOVED in alpha.88.
-     The kbagent action runtime context does NOT include `mariadbd`
-     on PATH (rc=127); combined with `set -e` + `var=$(...)` shell
-     trap, the smoke command-substitution caused the action to exit
-     immediately, bypassing both stderr-print and bad-file cleanup
-     (alpha.86 + alpha.87 dry-runs left orphan `.cnf` files). Guards
-     1-4 remain sufficient: injection defense covers the only inputs
-     that could produce malformed `.cnf` content, and mariadbd's own
-     error log on next restart is the authoritative validation
-     surface for engine-side option-file parsing.
-*/}}
 {{- define "mariadb.config.reconfigureAction.persisted" -}}
-{{- $pd := .Files.Get "config/mariadb-config-effect-scope.yaml" | fromYaml }}
+{{- include "mariadb.config.reconfigureExec" (dict "root" . "persist" true) -}}
+{{- end -}}
+
+{{- define "mariadb.config.reconfigureExec" -}}
+{{- $pd := .root.Files.Get "config/mariadb-config-effect-scope.yaml" | fromYaml }}
 reconfigure:
   exec:
     container: mariadb
@@ -574,467 +223,309 @@ reconfigure:
       - /bin/sh
       - -c
       - |
-        set -eu
-
-        resolve_mariadb_cli() {
-          if command -v mariadb >/dev/null 2>&1; then
-            command -v mariadb
-            return 0
-          fi
-          if [ -x /tools/mysql-client/bin/mariadb ]; then
-            echo /tools/mysql-client/bin/mariadb
-            return 0
-          fi
-          return 1
-        }
-
-        MARIADB_CLI="$(resolve_mariadb_cli || true)"
-        if [ -z "${MARIADB_CLI}" ]; then
-          echo "MariaDB client is unavailable in current reconfigure runtime" >&2
-          exit 1
-        fi
-
-        # alpha.83 v1: reconfigure action must use internal admin
-        # account to call `SET GLOBAL`. User-facing root has SUPER
-        # stripped by chart security hardening (alpha.64 "drop SUPER
-        # admin bypass"); the internal admin account kb_internal_root
-        # carries ALL PRIVILEGES.
-        mariadb_exec() {
-          query="$1"
-          INTERNAL_ROOT_USER="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}"
-          "${MARIADB_CLI}" --user="${INTERNAL_ROOT_USER}" --password="${MARIADB_ROOT_PASSWORD}" --host=127.0.0.1 -P 3306 -NBe "${query}"
-        }
-
-        to_numeric_value() {
-          value="$1"
-          case "${value}" in
-            ''|*[!0-9KkMmGgBb.]*|*.*.*)
-              return 1
-              ;;
-            *[Kk][Bb])
-              base="${value%[Kk][Bb]}"
-              multiplier=1024
-              ;;
-            *[Kk])
-              base="${value%[Kk]}"
-              multiplier=1024
-              ;;
-            *[Mm][Bb])
-              base="${value%[Mm][Bb]}"
-              multiplier=1048576
-              ;;
-            *[Mm])
-              base="${value%[Mm]}"
-              multiplier=1048576
-              ;;
-            *[Gg][Bb])
-              base="${value%[Gg][Bb]}"
-              multiplier=1073741824
-              ;;
-            *[Gg])
-              base="${value%[Gg]}"
-              multiplier=1073741824
-              ;;
-            *)
-              base="${value}"
-              multiplier=1
-              ;;
-          esac
-
-          case "${base}" in
-            ''|*[!0-9.]*|*.*.*)
-              return 1
-              ;;
-          esac
-
-          if [ "${multiplier}" = "1" ]; then
-            printf "%s\n" "${base}"
-            return 0
-          fi
-
-          case "${base}" in
-            *.*)
-              return 1
-              ;;
-          esac
-
-          expr "${base}" \* "${multiplier}"
-        }
-
-        emit_action_parameters() {
-          if [ "$#" -gt 0 ]; then
-            if [ "$#" -ne 2 ]; then
-              echo "Reconfigure action expects key/value arguments, got $#: $*" >&2
-              exit 1
-            fi
-            param_name="$1"
-            param_value="$2"
-            case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-            {{ . }})
-              printf "%s=%s\n" "${param_name}" "${param_value}"
-              ;;
+        exec 3>&2 2>/dev/null
+        ACTION_DONE=0
+        DIAG_EMITTED=0
+        EXIT_CODE=""
+        DIAG_KEY=""
+{{- if .persist }}
+        parameter_file=""
+        override_tmp=""
 {{- end }}
-            *)
-              echo "Ignoring non-dynamic reconfigure parameter ${param_name}" >&2
-              ;;
-            esac
-            return 0
-          fi
 
-          env | while IFS='=' read -r param_name param_value; do
-            case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-            {{ . }})
-              printf "%s=%s\n" "${param_name}" "${param_value}"
-              ;;
-{{- end }}
-            esac
-          done | sort -u
-        }
-
-        emit_config_parameters() {
-          for config_file in /etc/mysql/conf.d/my.cnf /etc/mysql/my.cnf /etc/mysql/mariadb.cnf; do
-            [ -r "${config_file}" ] || continue
-            while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
-              case "${raw_line}" in
-              ''|'#'*|';'*|'['*)
-                continue
-                ;;
-              *=*)
-                ;;
-              *)
-                continue
-                ;;
-              esac
-
-              param_name="${raw_line%%=*}"
-              param_value="${raw_line#*=}"
-              param_name="$(printf "%s" "${param_name}" | tr '-' '_' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-              param_value="$(printf "%s" "${param_value}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-              case "${param_value}" in
-              \"*\")
-                param_value="${param_value#\"}"
-                param_value="${param_value%\"}"
-                ;;
-              \'*\')
-                param_value="${param_value#\'}"
-                param_value="${param_value%\'}"
-                ;;
-              esac
-
-              case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-              {{ . }})
-                if ! config_value_is_current "${param_name}" "${param_value}"; then
-                  printf "%s=%s\n" "${param_name}" "${param_value}"
-                fi
-                ;;
-{{- end }}
-              esac
-            done < "${config_file}"
-          done | sort -u
-        }
-
-        sql_value_literal() {
-          value="$1"
-          upper_value="$(printf "%s" "${value}" | tr '[:lower:]' '[:upper:]')"
-          case "${upper_value}" in
-          ON|TRUE)
-            printf "1\n"
-            return 0
-            ;;
-          OFF|FALSE)
-            printf "0\n"
-            return 0
-            ;;
-          esac
-
-          if numeric_value="$(to_numeric_value "${value}" 2>/dev/null)"; then
-            printf "%s\n" "${numeric_value}"
+        # Only these builtins can send a diagnostic to KBAgent.
+        emit_diag() {
+          if [ -n "$DIAG_KEY" ]; then
+            printf '%s: %s\n' "$DIAG_KEY" "$1" >&3
           else
-            escaped_value="$(printf "%s" "${value}" | sed -e 's/\\/\\\\/g' -e "s/'/''/g")"
-            printf "'%s'\n" "${escaped_value}"
+            printf '%s\n' "$1" >&3
           fi
+          DIAG_EMITTED=1
         }
-
-        config_value_is_current() {
-          param_name="$1"
-          param_value="$2"
-          sql_value="$(sql_value_literal "${param_value}")"
-          result="$(mariadb_exec "SELECT IF(@@GLOBAL.\`${param_name}\` <=> ${sql_value}, 1, 0);" 2>/dev/null || true)"
-          [ "${result}" = "1" ]
+        die_rejected() {
+          EXIT_CODE=112
+          emit_diag "$1"
+          exit 112
         }
-
-        reconfigure_diagnose_not_ready() {
-          phase="$1"
-          ctx="$2"
-          retry_safe="$3"
-          {
-            echo "reconfigure diagnosis:"
-            echo "  action: reconfigure"
-            echo "  phase: ${phase}"
-            echo "${ctx}"
-            echo "  next-retry-safe: ${retry_safe}"
-          } >&2
-        }
-
-        fill_config_parameters_or_defer() {
-          target_file="$1"
-          emit_config_parameters > "${target_file}"
-          if [ -s "${target_file}" ]; then
-            return 0
-          fi
-          ctx="$(printf '  config-files: /etc/mysql/conf.d/my.cnf /etc/mysql/my.cnf /etc/mysql/mariadb.cnf\n  observed: no dynamic config delta between mounted config and current MariaDB runtime')"
-          reconfigure_diagnose_not_ready \
-            "projected-config-not-ready" \
-            "${ctx}" \
-            "yes"
-          return 1
-        }
-
-        # alpha.86 v1 — persistence paths and loader. init-syncer
-        # creates the dir + loader file with correct group/mode; we
-        # idempotently re-check existence in case the volume was
-        # mounted after init-syncer (defense-in-depth).
-        OVERRIDES_DIR="/var/lib/mysql/runtime-overrides.d"
-        LOADER_FILE="/var/lib/mysql/runtime-overrides.cnf"
-        if ! mkdir -p "${OVERRIDES_DIR}"; then
-          echo "Failed to mkdir ${OVERRIDES_DIR}; reconfigure cannot persist runtime overrides" >&2
+        die_unknown() {
+          EXIT_CODE=1
+          emit_diag "$1"
           exit 1
-        fi
-        if [ ! -f "${LOADER_FILE}" ]; then
-          # init-syncer should have created this; recover idempotently.
-          printf '!includedir %s/\n' "${OVERRIDES_DIR}" > "${LOADER_FILE}" 2>/dev/null || true
-        fi
+        }
+        finish_ok() {
+          ACTION_DONE=1
+          exit 0
+        }
 
-        parameter_file="$(mktemp)"
-        trap 'rm -f "${parameter_file}"' EXIT
-        emit_action_parameters "$@" > "${parameter_file}"
-        if [ ! -s "${parameter_file}" ]; then
-          fill_config_parameters_or_defer "${parameter_file}" || exit 1
-        fi
+        # Some shells report $?=0 after a nounset abort. Only finish_ok
+        # can attest that both SQL and any required file change completed.
+        cleanup_on_exit() {
+          trap - EXIT
+{{- if .persist }}
+          [ -n "$parameter_file" ] && rm -f "$parameter_file" || true
+          [ -n "$override_tmp" ] && rm -f "$override_tmp" || true
+{{- end }}
+          [ "$ACTION_DONE" -eq 1 ] && exit 0
+          if [ "$DIAG_EMITTED" -eq 1 ] && [ -n "$EXIT_CODE" ]; then
+            exit "$EXIT_CODE"
+          fi
+          emit_diag "unexpected internal failure during reconfigure execution"
+          exit 1
+        }
+        trap cleanup_on_exit EXIT
+        set -eu
+        export LC_ALL=C
 
-        # alpha.89 v1 commit 12 (Helen 2026-05-20, C3 design mapper) —
-        # translate the synthetic `replicationMode` ComponentSpec
-        # parameter into the four real engine variables BEFORE the
-        # main loop sees the parameter list. The mapper is the unique
-        # consumer / writer of `replicationMode`; it strips any
-        # synthetic `replicationmode` / `replicationMode` line, fails
-        # closed on invalid mode or conflict with user-supplied real
-        # vars, and is idempotent on both-consistent input. Contract
-        # is locked in `scripts/replication-mode-mapper.sh`.
-        #
-        # The mapper is sourced (not executed) so it runs in the same
-        # shell, preserves `set -eu`, and shares the trap'd parameter
-        # file. The /scripts mount comes from the replication scripts
-        # ConfigMap (configmap-scripts-replication.yaml commit 12).
-        if [ -r /scripts/replication-mode-mapper.sh ]; then
+        if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+          die_rejected "expected 1 or 2 arguments"
+        fi
+        param_name="$1"
+        [ "${#param_name}" -le 64 ] || die_rejected "unsupported or invalid dynamic parameter"
+        case "$param_name" in
+          ''|*[!A-Za-z0-9_.-]*) die_rejected "unsupported or invalid dynamic parameter" ;;
+        esac
+        while :; do
+          case "$param_name" in
+            *-*) param_name="${param_name%%-*}_${param_name#*-}" ;;
+            *) break ;;
+          esac
+        done
+
+        # Never echo an unrecognized argv token, even when it looks like a key.
+        case "$param_name" in
+{{- range (get $pd "dynamicParameters") }}
+          {{ . }}) DIAG_KEY="{{ . }}" ;;
+{{- end }}
+{{- range (concat (get $pd "staticParameters") (get $pd "immutableParameters")) }}
+          {{ . }}) DIAG_KEY="{{ . }}"; die_rejected "unsupported dynamic parameter" ;;
+{{- end }}
+          *) die_rejected "unsupported or invalid dynamic parameter" ;;
+        esac
+
+{{- if .persist }}
+        DATA_DIR="${MARIADB_DATADIR:-{{ .root.Values.dataMountPath }}}"
+        USER_OVERRIDES_DIR="$DATA_DIR/runtime-overrides.d"
+        override_dir_accessible() {
+          [ -d "$1" ] && [ -r "$1" ] && [ -w "$1" ] && [ -x "$1" ]
+        }
+        remove_override_file() {
+          override_dir_accessible "$1" || return 1
+          rm -f "$1/$2"
+        }
+        remove_user_override() {
+          remove_override_file "$USER_OVERRIDES_DIR" "$param_name.cnf" ||
+            die_unknown "failed to remove runtime override"
+          finish_ok
+        }
+
+        # Syncer owns read_only. A historical override can be removed
+        # without setting DEFAULT, which would open writes on a replica.
+        if [ "$param_name" = read_only ] && [ "$#" -eq 2 ]; then
+          die_rejected "managed by replication role fencing"
+        fi
+        mode="${MARIADB_REPLICATION_MODE:-}"
+        case "$mode" in
+          ""|async|semisync) ;;
+          *) die_unknown "invalid configured replication mode" ;;
+        esac
+        if [ "$param_name" = read_only ]; then
+          remove_user_override
+        fi
+{{- end }}
+
+        is_safe_param_value() {
+          case "$1" in
+            *[[:cntrl:]]*|*'['*']'*) return 1 ;;
+          esac
+        }
+        if [ "$#" -eq 2 ]; then
+          param_value="$2"
+          is_safe_param_value "$param_value" ||
+            die_rejected "parameter value contains unsafe control or section characters"
+{{- if .persist }}
+          # Validate before writing the single name=value line. An empty file
+          # means full mode derivation to the mapper, never a parameter reset.
+          [ -r /scripts/replication-mode-mapper.sh ] || die_unknown "replication mode mapping failed"
           # shellcheck disable=SC1091
           __SOURCED__=1 . /scripts/replication-mode-mapper.sh
-          # alpha.89 v1 commit 12 v2 (Helen 2026-05-20, Jack B1 fix
-          # msg `008885e2`) — capture the mapper's original rc. The
-          # earlier `if ! apply_replication_mode_mapping ...; then
-          # mapper_rc=$?` form lost the rc because `!` inverts the
-          # exit code, so `$?` inside the then-block was always 0.
-          # The `|| mapper_rc=$?` form preserves the mapper's actual
-          # return code (2/3/4/5) into the diagnostic sentinel, which
-          # downstream first-blocker classification reads to decide
-          # which contract layer (invalid mode vs conflict vs IO vs
-          # bad arg) the failure came from.
-          #
-          # The `|| <cmd>` chain disables `set -e` for the mapper
-          # invocation, so the action stays alive long enough to
-          # print the rc-aware sentinel before exiting 1.
+          parameter_file=$(mktemp) || die_unknown "replication mode mapping failed"
+          printf '%s=%s\n' "$param_name" "$param_value" > "$parameter_file" ||
+            die_unknown "replication mode mapping failed"
           mapper_rc=0
           apply_replication_mode_mapping "${parameter_file}" || mapper_rc=$?
-          if [ "${mapper_rc}" -ne 0 ]; then
-            echo "replicationMode mapper failed (rc=${mapper_rc}); reconfigure aborts before any SET GLOBAL or runtime-overrides.d write" >&2
-            exit 1
-          fi
+          case "$mapper_rc" in
+            0) ;;
+            3) die_rejected "conflicts with configured replication mode" ;;
+            *) die_unknown "replication mode mapping failed" ;;
+          esac
+{{- end }}
         fi
 
-        if [ ! -s "${parameter_file}" ]; then
-          exit 0
+        if command -v mariadb >/dev/null 2>&1; then
+          MARIADB_CLI=mariadb
+        elif [ -x /tools/mysql-client/bin/mariadb ]; then
+          MARIADB_CLI=/tools/mysql-client/bin/mariadb
+        else
+          die_unknown "mariadb client unavailable"
         fi
-
-        # alpha.86 v1 — injection defense per Jack guard 3.
-        # Param name must match `^[A-Za-z0-9_.-]+$` (mariadb option
-        # name spec). Param value rejects newline (\n, \r), NUL, and
-        # other control chars (\x00-\x1f and \x7f); also rejects
-        # bracketed strings like `[mysqld]` that would inject a new
-        # section header into the option file.
-        is_safe_param_name() {
-          name="$1"
-          case "${name}" in
-            ''|*[!A-Za-z0-9_.-]*)
-              return 1
-              ;;
-          esac
-          return 0
-        }
-        is_safe_param_value() {
-          val="$1"
-          # Reject bracketed section headers anywhere in the value
-          # (would inject a new section into the option file).
-          case "${val}" in
-            *'['*']'*)
-              return 1
-              ;;
-          esac
-          # Reject any control char (\x00-\x1f or \x7f) via tr -d.
-          # \x0a (\n) / \x0d (\r) / \x00 (NUL) are all in this range,
-          # so this single check covers newline / CR / NUL injection
-          # as well as any other control byte. Earlier draft used a
-          # case-pattern with `$(printf '\n')` for newline detection
-          # but command substitution strips trailing newlines per POSIX,
-          # so that pattern collapsed to `**` and rejected every value
-          # including "ON" / "3" (Jack 07:02 peer review blocker B1).
-          stripped=$(printf '%s' "${val}" | tr -d '\000-\037\177')
-          [ "${stripped}" = "${val}" ]
+        # Check credentials in the parent shell so nounset reaches the EXIT trap.
+        : "${MARIADB_ROOT_PASSWORD}"
+        mariadb_exec() {
+          "$MARIADB_CLI" --user="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}" \
+            --password="$MARIADB_ROOT_PASSWORD" --host=127.0.0.1 -P 3306 "${2:--NBe}" "$1"
         }
 
-        applied_count=0
-        skipped_count=0
-        while IFS= read -r assignment; do
-          [ -n "${assignment}" ] || continue
-          case "${assignment}" in
-          *=*)
-            ;;
-          *)
-            continue
-            ;;
+{{- if .persist }}
+        apply_semisync_role() {
+          [ -f "$DATA_DIR/.replication-ready" ] || return 1
+          role=$("${SYNCERCTL_BIN:-/tools/syncerctl}" --host 127.0.0.1 --port "${SYNCERCTL_PORT:-3601}" getrole) || return 1
+          read_only=$(mariadb_exec 'SELECT UPPER(CAST(@@global.read_only AS CHAR));') || return 1
+          case "$role" in
+            primary)
+              [ -f "$DATA_DIR/.primary-read-write-ready" ] && [ ! -f "$DATA_DIR/master.info" ] || return 1
+              case "$read_only" in 0|OFF) ;; *) return 1 ;; esac
+              master=1
+              slave=0 ;;
+            secondary)
+              [ ! -f "$DATA_DIR/.primary-read-write-ready" ] && [ -f "$DATA_DIR/master.info" ] || return 1
+              case "$read_only" in 1|ON|NO_LOCK|NO_LOCK_NO_ADMIN) ;; *) return 1 ;; esac
+              status=$(mariadb_exec 'SHOW SLAVE STATUS' -Ee) || return 1
+              printf '%s\n' "$status" | awk '
+                $1 == "Slave_IO_Running:"  { io = ($2 == "Yes") }
+                $1 == "Slave_SQL_Running:" { sql = ($2 == "Yes") }
+                $1 == "Last_IO_Errno:"     { io_ok = ($2 ~ /^0$/) }
+                $1 == "Last_SQL_Errno:"    { sql_ok = ($2 ~ /^0$/) }
+                END { exit !(io && sql && io_ok && sql_ok) }
+              ' || return 1
+              master=0
+              slave=1 ;;
+            *) return 1 ;;
           esac
+          mariadb_exec "SET GLOBAL rpl_semi_sync_master_enabled = $master; SET GLOBAL rpl_semi_sync_slave_enabled = $slave;" >/dev/null || return 1
+          master_value=$(mariadb_exec 'SELECT UPPER(CAST(@@global.rpl_semi_sync_master_enabled AS CHAR));') || return 1
+          slave_value=$(mariadb_exec 'SELECT UPPER(CAST(@@global.rpl_semi_sync_slave_enabled AS CHAR));') || return 1
+          case "$master:$master_value" in 1:1|1:ON|0:0|0:OFF) ;; *) return 1 ;; esac
+          case "$slave:$slave_value" in 1:1|1:ON|0:0|0:OFF) ;; *) return 1 ;; esac
+        }
 
-          param_name="${assignment%%=*}"
-          param_value="${assignment#*=}"
-          param_name="$(printf "%s" "${param_name}" | tr '-' '_')"
+        managed_switch=0
+        case "$mode:$param_name" in
+          semisync:rpl_semi_sync_master_enabled|semisync:rpl_semi_sync_slave_enabled)
+            apply_semisync_role || die_unknown "replication role not converged for semisync switch update"
+            remove_user_override ;;
+          async:rpl_semi_sync_master_enabled|async:rpl_semi_sync_slave_enabled)
+            managed_switch=1 ;;
+        esac
+{{- end }}
 
-          if ! is_safe_param_name "${param_name}"; then
-            echo "Refusing to apply parameter with unsafe name: ${param_name}" >&2
-            exit 1
+        # Preserve size conversion and SQL literal escaping for assignments.
+        to_numeric_value() {
+          case "$1" in
+            *[Kk]|*[Kk][Bb]) multiplier=1024 ;;
+            *[Mm]|*[Mm][Bb]) multiplier=1048576 ;;
+            *[Gg]|*[Gg][Bb]) multiplier=1073741824 ;;
+            *) multiplier=1 ;;
+          esac
+          base="$1"
+          if [ "$multiplier" -ne 1 ]; then
+            base="${base%[Bb]}"
+            base="${base%?}"
+            case "$base" in *.*) return 1 ;; esac
           fi
-          if ! is_safe_param_value "${param_value}"; then
-            echo "Refusing to apply parameter ${param_name} with unsafe value (control char / newline / section marker)" >&2
-            exit 1
-          fi
-
-          if numeric_value="$(to_numeric_value "${param_value}" 2>/dev/null)"; then
-            query="SET GLOBAL \`${param_name}\` = ${numeric_value};"
-            persist_quoted="${numeric_value}"
+          case "$base" in ''|.|*[!0-9.]*|*.*.*) return 1 ;; esac
+          if [ "$multiplier" -eq 1 ]; then
+            sql_value="$base"
           else
-            escaped_value="$(printf "%s" "${param_value}" | sed -e 's/\\/\\\\/g' -e "s/'/''/g")"
-            query="SET GLOBAL \`${param_name}\` = '${escaped_value}';"
-            # my.cnf quoting: quote when value contains whitespace or
-            # ini metacharacters; otherwise leave bare.
-            case "${param_value}" in
-              *[[:space:]\#\;]*)
-                persist_escaped="$(printf "%s" "${param_value}" | sed 's/\\/\\\\/g; s/\"/\\\"/g')"
-                persist_quoted="\"${persist_escaped}\""
-                ;;
-              *)
-                persist_quoted="${param_value}"
-                ;;
-            esac
+            sql_value=$(expr "$base" \* "$multiplier") || [ "$sql_value" = 0 ] ||
+              die_unknown "failed to convert parameter value"
           fi
+        }
 
-          if output="$(mariadb_exec "${query}" 2>&1)"; then
-            echo "Set parameter ${param_name} to value ${param_value}"
-            applied_count=$((applied_count + 1))
-          else
-            # Classify MariaDB SQL errors that are caused by bad user input.
-            error_code=$(printf '%s' "${output}" | grep -oE 'ERROR [0-9]+' | head -1 | awk '{print $2}')
-            case "${error_code}" in
-              1231|1232|1193|1064)
-                echo "[REJECT] parameter ${param_name}=${param_value} rejected by engine (error ${error_code}): ${output}"
-                echo "[REJECT] parameter ${param_name}=${param_value} rejected by engine (error ${error_code}): ${output}" >&2
-                skipped_count=$((skipped_count + 1))
-                continue
-                ;;
-              *)
-                echo "Failed to set parameter ${param_name}=${param_value}: ${output}" >&2
-                exit 1
-                ;;
-            esac
-          fi
-
-          # alpha.86 v1 — persist the override AFTER SET GLOBAL succeeds.
-          # Atomic rename protects against interrupted writes; parse
-          # smoke catches mariadb-syntax-invalid input that would
-          # crash mariadbd on next restart.
-          override_file="${OVERRIDES_DIR}/${param_name}.cnf"
-          override_tmp="${override_file}.tmp.$$"
-          if ! {
-            echo "[mysqld]"
-            echo "${param_name} = ${persist_quoted}"
-          } > "${override_tmp}"; then
-            rm -f "${override_tmp}" 2>/dev/null || true
-            echo "Failed to write tmp override file ${override_tmp}; reconfigure cannot guarantee persistence" >&2
-            exit 1
-          fi
-          # alpha.89 v1 commit 12 (Helen 2026-05-20, Jack contract msg
-          # `2e93eb72`) — byte-equal short-circuit. If the existing
-          # override file already has identical content to the new
-          # tmp file, skip the atomic mv so the on-disk file's mtime
-          # is preserved across no-op reconfigures (idempotency
-          # guarantee for both-consistent and repeated mode-only
-          # reconfigure cases). The skip branch runs strictly after
-          # safety validation (is_safe_param_name + is_safe_param_value
-          # gated above) and after the mapper-driven conflict check
-          # (apply_replication_mode_mapping runs before any reach into
-          # this loop). Conflict cases never get here — the mapper
-          # exits the action non-zero before any tmp file is written.
-          # The alpha.86 timestamp comment was removed (commit 12)
-          # because it forced every write to differ even when the
-          # parameter value was unchanged.
-          if [ -f "${override_file}" ] && cmp -s "${override_tmp}" "${override_file}"; then
-            rm -f "${override_tmp}" 2>/dev/null || true
-            echo "Override for ${param_name} already at target value; skipping rewrite to preserve mtime"
-          elif ! mv "${override_tmp}" "${override_file}"; then
-            rm -f "${override_tmp}" 2>/dev/null || true
-            echo "Failed to rename tmp override into place at ${override_file}; reconfigure cannot guarantee persistence" >&2
-            exit 1
-          fi
-          # alpha.88 v1 — parse smoke (formerly Jack guard 5) REMOVED
-          # after alpha.86 + alpha.87 dry-runs (Jack msg `e6afaa1a`).
-          # Root cause: kbagent action runtime context does not include
-          # `mariadbd` on PATH (returns 127), and `set -e` combined with
-          # the `var=$(...)` assignment pattern caused the shell to exit
-          # immediately on the failing command-substitution — bypassing
-          # the stderr-print + bad-file cleanup logic that should have
-          # surfaced the diagnosis. The remaining defense layers are
-          # sufficient:
-          #   - is_safe_param_name regex `^[A-Za-z0-9_.-]+$` rejects
-          #     option names that mariadbd's option-file parser would
-          #     refuse.
-          #   - is_safe_param_value rejects control chars / NUL /
-          #     bracketed section markers, the only inputs that could
-          #     escape the rendered `[mysqld]\nname = value` shape.
-          #   - atomic temp + mv guarantees no half-written file.
-          #   - mariadb option names that pass the regex but are not
-          #     recognized by the engine produce a WARN on next restart
-          #     (not a fatal error); the engine's own error log is the
-          #     authoritative validation surface, and is more relevant
-          #     than catching the same issue at write time.
-        done < "${parameter_file}"
-
-        if [ "${skipped_count}" -gt 0 ]; then
-          echo "${skipped_count} parameter(s) were rejected by engine and skipped"
-          echo "${skipped_count} parameter(s) were rejected by engine and skipped" >&2
+        operation=assignment
+        if [ "$#" -eq 1 ]; then
+          operation=reset
+          sql_value=DEFAULT
+        elif to_numeric_value "$param_value"; then
+{{- if .persist }}
+          persist_quoted="$sql_value"
+{{- else }}
+          :
+{{- end }}
+        else
+          escaped_value=$(printf '%s' "$param_value" | sed -e 's/\\/\\\\/g' -e "s/'/''/g")
+          sql_value="'$escaped_value'"
+{{- if .persist }}
+          case "$param_value" in
+            *[[:space:]\#\;]*|*\\*|*\"*|*\'*)
+              persist_escaped=$(printf '%s' "$param_value" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+              persist_quoted="\"$persist_escaped\"" ;;
+            *) persist_quoted="$param_value" ;;
+          esac
+{{- end }}
         fi
-        # Fail whenever NOTHING was applied. applied=0 with skipped>0 means
-        # every declared parameter was rejected by the engine (unknown var /
-        # bad value / type / syntax), so no declared value reached the engine
-        # and the reconfigure did not converge — reporting success here would
-        # leave ComponentParameter desired permanently divergent from runtime.
-        if [ "${applied_count}" -eq 0 ]; then
-          if [ "${skipped_count}" -gt 0 ]; then
-            echo "All ${skipped_count} parameter(s) were rejected by the engine; no declared value was applied — reconfigure did not converge" >&2
-          else
-            echo "No parameters were applied during reconfigure action" >&2
-          fi
-          exit 1
+{{- if .persist }}
+        if [ "$managed_switch" -eq 1 ]; then
+          sql_value=0
+        elif [ -n "$mode" ] && [ "$param_name" = rpl_semi_sync_master_timeout ] && [ "$#" -eq 1 ]; then
+          sql_value=10000
         fi
+{{- end }}
+
+        client_rc=0
+        output=$(mariadb_exec "SET GLOBAL \`$param_name\` = $sql_value;" 2>&1) || client_rc=$?
+        if [ "$client_rc" -ne 0 ]; then
+          # A timeout, failure to exec or signal can leave partial output.
+          [ "$client_rc" -lt 124 ] || die_unknown "mariadb client execution failed"
+          # Match the first client error, never an echoed SQL fragment.
+          error_line=$(printf '%s\n' "$output" | sed -n '/^ERROR /{
+            s/ at line [0-9][0-9]*:/:/
+            p
+            q
+          }')
+          error_code="${error_line#ERROR }"
+          error_code="${error_code%% *}"
+          case "$error_code" in
+            ''|*[!0-9]*|??????*) die_unknown "mariadb client execution failed" ;;
+          esac
+          case "$operation:$error_line" in
+            "reset:ERROR 1193 ("*"): Unknown system variable '$param_name'") : ;;
+            *)
+              case "$error_code" in
+                1193|1231|1232|1064|1238|1228)
+                  die_rejected "engine rejected $operation (ERROR $error_code)" ;;
+                *) die_unknown "engine execution failed (ERROR $error_code)" ;;
+              esac ;;
+          esac
+        fi
+
+{{- if .persist }}
+        if [ "$#" -eq 1 ] || [ "$managed_switch" -eq 1 ]; then
+          remove_user_override
+        fi
+
+        # Publish only after SQL succeeds. Failures here leave the runtime
+        # changed, so they cannot safely trigger an automatic rollback.
+        persist_override() {
+          mkdir -p "$USER_OVERRIDES_DIR" && override_dir_accessible "$USER_OVERRIDES_DIR" || return 1
+          override_file="$USER_OVERRIDES_DIR/$param_name.cnf"
+          [ ! -e "$override_file" ] || [ -f "$override_file" ] || return 1
+          override_tmp="$override_file.tmp.$$"
+          printf '[mysqld]\n%s = %s\n' "$param_name" "$persist_quoted" > "$override_tmp" || return 1
+          compare_rc=1
+          if [ -f "$override_file" ]; then
+            compare_rc=0
+            cmp -s "${override_tmp}" "${override_file}" || compare_rc=$?
+          fi
+          case "$compare_rc" in
+            0) rm -f "$override_tmp" || return 1 ;;
+            1) mv "$override_tmp" "$override_file" || return 1 ;;
+            *) return 1 ;;
+          esac
+          override_tmp=""
+        }
+        persist_override || die_unknown "failed to persist runtime override"
+{{- end }}
+        finish_ok
       - reconfigure
 {{- end -}}
 
