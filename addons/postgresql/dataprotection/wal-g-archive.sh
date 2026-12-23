@@ -151,9 +151,24 @@ function uploadMissingLogs() {
     incomplete=1
   fi
 
+  [[ -n ${ready_files} ]] || return "${incomplete}"
+
+  # Split in memory: Bash can spill a large here-string to a temporary file.
+  local saved_ifs="${IFS-}" ifs_set="${IFS+x}" saved_flags=$-
+  local -a ready_paths
+  set -f
+  IFS=$'\n'
+  # shellcheck disable=SC2206
+  ready_paths=(${ready_files})
+  if [[ ${ifs_set} ]]; then
+    IFS=${saved_ifs}
+  else
+    unset IFS
+  fi
+  [[ ${saved_flags} == *f* ]] || set +f
+
   # Rescue later segments even if one fails, but never publish past a known gap.
-  while IFS= read -r ready_file; do
-    [[ -n ${ready_file} ]] || continue
+  for ready_file in "${ready_paths[@]}"; do
     tracked=1
     wal_name=${ready_file##*/}
     wal_name=${wal_name%.ready}
@@ -192,11 +207,7 @@ function uploadMissingLogs() {
       incomplete=1
       (( tracked )) && touch "${tracking_file}"
     fi
-    : # Keep the last command's status separate from redirection failure.
-  done <<< "${ready_files}" || {
-    DP_error_log "Cannot redirect ready WAL file list"
-    return 1
-  }
+  done
   return "${incomplete}"
 }
 
