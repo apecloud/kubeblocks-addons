@@ -95,9 +95,7 @@ reconcile_runtime_overrides() {
         echo "Mode overrides dir inaccessible" >&2
         return 1
     fi
-    # Without a projection, there is no deletion request to reconcile.
-    [ -e "$configmap" ] || return 0
-    if [ ! -f "$configmap" ] || [ ! -r "$configmap" ] || ! config_snapshot=$(cat "$configmap"); then
+    if [ ! -f "$configmap" ] || [ ! -r "$configmap" ] || ! config_snapshot=$(cat "$configmap" 2>/dev/null); then
         echo "Cannot read MariaDB configuration" >&2
         return 1
     fi

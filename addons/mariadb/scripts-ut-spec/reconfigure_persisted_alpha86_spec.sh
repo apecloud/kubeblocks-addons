@@ -8,22 +8,39 @@ Describe "MariaDB Reconfigure"
   CHART="${ADDON_ROOT}/Chart.yaml"
 
   rendered="${SHELLSPEC_TMPBASE:?}/mariadb-actions"
+  # Read the mode from the same reconfigure.exec block KBAgent uses.
+  extract_action() {
+    : > "$rendered/$2.env"
+    awk -v source="mariadb/templates/$1.yaml" -v env_file="$rendered/$2.env" '
+      /^# Source:/ { selected = ($3 == source) }
+      selected && /^      reconfigure:$/ { action = 1 }
+      action && /^        exec:$/ { in_exec = 1 }
+      in_exec && /^          env:$/ { in_env = 1; next }
+      in_env && /^          [^ ]/ { in_env = 0 }
+      in_env && /^            - name: MARIADB_REPLICATION_MODE$/ { key = $3; next }
+      in_env && key && /^              value: / {
+        gsub(/"/, "", $2)
+        print key "=" $2 > env_file
+        key = ""
+      }
+      in_exec && /^            - \|$/ { body = 1; next }
+      body && /^            - reconfigure$/ { found = 1; exit }
+      body { print substr($0, 15) }
+      END { if (!found) exit 1 }
+    ' "$rendered/manifest" > "$rendered/$2" || return 1
+    # Rebase only the script volume so the action sources the real mapper.
+    sed 's|/scripts/|$ACTION_DIR/scripts/|g' "$rendered/$2" > "$rendered/$2.sh"
+  }
+
   render_actions() {
     mkdir -p "$rendered"
-    helm template mariadb "$ADDON_ROOT" --set-string dataMountPath="$rendered/custom" \
-      --set replication.mode=semisync > "$rendered/manifest" || return 1
-    # Extract the actual /bin/sh -c bodies. Rebase only the script volume
-    # so the action can source the same mapper as the MariaDB container.
-    for topology in cmpd cmpd-galera cmpd-replication; do
-      awk -v source="mariadb/templates/$topology.yaml" '
-        /^# Source:/ { selected = ($3 == source) }
-        selected && /^      reconfigure:$/ { action = 1 }
-        action && /^            - \|$/ { body = 1; next }
-        body && /^            - reconfigure$/ { found = 1; exit }
-        body { print substr($0, 15) }
-        END { if (!found) exit 1 }
-      ' "$rendered/manifest" > "$rendered/$topology" || return 1
-      sed 's|/scripts/|$ACTION_DIR/scripts/|g' "$rendered/$topology" > "$rendered/$topology.sh"
+    for mode in "" async semisync; do
+      helm template mariadb "$ADDON_ROOT" --set-string dataMountPath="$rendered/custom" \
+        --set-string "replication.mode=$mode" > "$rendered/manifest" || return 1
+      extract_action cmpd-replication "cmpd-replication${mode:+-$mode}" || return 1
+    done
+    for topology in cmpd cmpd-galera; do
+      extract_action "$topology" "$topology" || return 1
     done
   }
   BeforeAll render_actions
@@ -211,7 +228,8 @@ mariadb-replication-merged-${version}"
     setup_action() {
       ACTION_DIR=$(mktemp -d "$rendered/case.XXXXXX")
       export ACTION_DIR
-      export MARIADB_DATADIR="$ACTION_DIR/mysql" MARIADB_REPLICATION_MODE=""
+      export MARIADB_DATADIR="$ACTION_DIR/mysql"
+      unset MARIADB_REPLICATION_MODE exec_env
       export SYNCERCTL_BIN="$ACTION_DIR/bin/syncerctl"
       export MARIADB_ROOT_PASSWORD=MockCredential SQL_LOG="$ACTION_DIR/sql"
       export TMPDIR="$ACTION_DIR"
@@ -255,6 +273,9 @@ CLIENT
     run_action() {
       rc=0
       body=$(cat "$rendered/$action.sh")
+      while IFS= read -r assignment; do
+        export "$assignment"
+      done < "${exec_env:-$rendered/$action.env}"
       PATH="$action_path" "$action_shell" -c "$body" reconfigure "$@" 2>"$ACTION_DIR/diag" || rc=$?
       if [ "$rc" -eq 0 ]; then
         [ ! -s "$ACTION_DIR/diag" ] || return 98
@@ -267,6 +288,17 @@ CLIENT
     }
     BeforeEach setup_action
     AfterEach cleanup_action
+
+    It "declares the configured mode only in the replication reconfigure exec environment"
+      When call run_action "$switch"
+      The status should equal 0
+      The contents of file "$SQL_LOG" should equal 'SET GLOBAL `rpl_semi_sync_master_enabled` = DEFAULT;'
+      The contents of file "$rendered/cmpd-replication.env" should equal "MARIADB_REPLICATION_MODE="
+      The contents of file "$rendered/cmpd-replication-async.env" should equal "MARIADB_REPLICATION_MODE=async"
+      The contents of file "$rendered/cmpd-replication-semisync.env" should equal "MARIADB_REPLICATION_MODE=semisync"
+      The contents of file "$rendered/cmpd.env" should equal ""
+      The contents of file "$rendered/cmpd-galera.env" should equal ""
+    End
 
     Describe "argv and safe diagnostics"
       Parameters
@@ -547,7 +579,7 @@ ERROR 1231 (42000): secondary failure"
     End
 
     It "does not touch legacy read_only or semisync files when updating another key"
-      export MARIADB_REPLICATION_MODE=semisync
+      action=cmpd-replication-semisync
       touch "$user_dir/read_only.cnf"
       When call run_action long_query_time 2
       The status should equal 0
@@ -579,7 +611,8 @@ ERROR 1231 (42000): secondary failure"
     End
 
     It "validates the mode even on a reset with no mapper input"
-      export MARIADB_REPLICATION_MODE=SecretToken2026
+      exec_env="$ACTION_DIR/invalid.env"
+      printf 'MARIADB_REPLICATION_MODE=SecretToken2026\n' > "$exec_env"
       When call run_action "$switch"
       The status should equal 1
       The stderr should equal "$switch: invalid configured replication mode"
@@ -592,21 +625,21 @@ ERROR 1231 (42000): secondary failure"
         semisync off
       End
       It "rejects a conflicting $1 switch before SQL"
-        export MARIADB_REPLICATION_MODE="$1"
+        action="cmpd-replication-$1"
         When call run_action "$switch" "$2"
         The status should equal 112
         The stderr should equal "$switch: conflicts with configured replication mode"
         The contents of file "$SQL_LOG" should equal ""
       End
       It "tunes only the requested timeout in $1"
-        export MARIADB_REPLICATION_MODE="$1"
+        action="cmpd-replication-$1"
         When call run_action rpl_semi_sync_master_timeout 25000
         The status should equal 0
         The contents of file "$SQL_LOG" should equal 'SET GLOBAL `rpl_semi_sync_master_timeout` = 25000;'
         The contents of file "$user_dir/rpl_semi_sync_master_timeout.cnf" should include 'rpl_semi_sync_master_timeout = 25000'
       End
       It "resets timeout to the $1 baseline without invoking the mapper"
-        export MARIADB_REPLICATION_MODE="$1"
+        action="cmpd-replication-$1"
         printf 'exit 3\n' > "$ACTION_DIR/scripts/replication-mode-mapper.sh"
         touch "$user_dir/rpl_semi_sync_master_timeout.cnf"
         When call run_action rpl_semi_sync_master_timeout
@@ -617,7 +650,7 @@ ERROR 1231 (42000): secondary failure"
     End
 
     It "keeps the requested async switch disabled and clears its user override"
-      export MARIADB_REPLICATION_MODE=async
+      action=cmpd-replication-async
       touch "$user_dir/$switch.cnf"
       When call run_action "$switch" false
       The status should equal 0
@@ -626,7 +659,7 @@ ERROR 1231 (42000): secondary failure"
     End
 
     It "restores the disabled async switch on deletion"
-      export MARIADB_REPLICATION_MODE=async
+      action=cmpd-replication-async
       touch "$user_dir/$switch.cnf"
       When call run_action "$switch"
       The status should equal 0
@@ -634,8 +667,19 @@ ERROR 1231 (42000): secondary failure"
       The path "$user_dir/$switch.cnf" should not be exist
     End
 
+    It "rejects a semisync switch reset before any SQL when replication is not ready"
+      action=cmpd-replication-semisync
+      touch "$user_dir/$switch.cnf"
+      When call run_action "$switch"
+      The status should equal 1
+      The stderr should equal "$switch: replication role not converged for semisync switch update"
+      The contents of file "$SQL_LOG" should equal ""
+      The path "$user_dir/$switch.cnf" should be exist
+    End
+
     setup_role() {
-      export MARIADB_REPLICATION_MODE=semisync MOCK_ROLE="$1"
+      action=cmpd-replication-semisync
+      export MOCK_ROLE="$1"
       touch "$MARIADB_DATADIR/.replication-ready" "$user_dir/$switch.cnf"
       case "$1" in
         primary)

@@ -219,6 +219,11 @@ accountProvision:
 reconfigure:
   exec:
     container: mariadb
+{{- if .persist }}
+    env:
+      - name: MARIADB_REPLICATION_MODE
+        value: {{ include "mariadb.replication.mode.validate" .root | quote }}
+{{- end }}
     command:
       - /bin/sh
       - -c

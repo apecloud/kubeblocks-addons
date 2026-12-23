@@ -24,7 +24,7 @@ Describe "reconcile-runtime-overrides.sh"
   }
 
   cleanup() {
-    chmod 0700 "$overrides_dir" "$mode_dir" 2>/dev/null || true
+    chmod 0700 "$overrides_dir" "$mode_dir" "$configmap_dir" 2>/dev/null || true
     rm -rf "${tmpdir}"
   }
 
@@ -73,13 +73,22 @@ EOF
     End
   End
 
-  Describe "no ConfigMap file (no-op)"
-    It "returns 0 when ConfigMap path does not exist"
-      rm -f "${MARIADB_CONFIGMAP_PATH}"
-      write_override "long_query_time" "3"
+  Describe "required ConfigMap projection"
+    Parameters
+      missing
+      inaccessible
+    End
+
+    It "blocks startup and preserves overrides when the projection is $1"
+      write_override long_query_time 3
+      if [ "$1" = inaccessible ]; then
+        printf '[mysqld]\nread_only = OFF\n' > "$MARIADB_CONFIGMAP_PATH"
+        chmod 0000 "$configmap_dir"
+      fi
       When call run_reconcile
-      The status should eq 0
-      The output should not include "reconcile-runtime-overrides"
+      The status should eq 1
+      The stderr should equal "Cannot read MariaDB configuration"
+      The contents of file "$overrides_dir/long_query_time.cnf" should equal "$(printf '[mysqld]\nlong_query_time = 3')"
     End
   End
 
