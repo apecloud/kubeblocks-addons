@@ -233,21 +233,54 @@ EOF
       The result of function wal_g_call_count should eq 0
     End
 
-    It "fails when Bash cannot redirect the ready file list into the loop"
-      # Exceed 64 KiB so Bash needs a temporary file for the here-string.
-      find() {
-        awk 'BEGIN { for (i=1; i<=1500; i++) printf "pg_wal/archive_status/%024d.ready\n", i }'
-      }
-      run_with_file_limit() {
+    Describe "with a large backlog and no writable temporary storage"
+      upload_backlog() {
         local out rc=0
-        # Keep logs in a pipe until the file size limit is out of scope.
-        out=$( ( trap '' XFSZ; ulimit -f 0; uploadMissingLogs ) 2>/dev/null ) || rc=$?
+        # ShellSpec captures output in a file, so use a pipe inside the limit.
+        out=$(limited_upload "$@" 2>&1) || rc=$?
         printf '%s\n' "${out}"
         return "${rc}"
       }
-      When call run_with_file_limit
-      The status should eq 1
-      The output should include "Cannot redirect ready WAL file list"
+
+      limited_upload() (
+        # 900 paths of over 80 bytes each. Include spaces and a literal glob.
+        LOG_DIR="${tmpdir}/pg wal [archive] with a long directory name"
+        find() {
+          local i
+          for ((i=1; i<=900; i++)); do
+            printf '%s/archive_status/%024d.ready\n' "${LOG_DIR}" "$i"
+          done
+        }
+        # Keep tracking, uploads and logs in memory under the file size limit.
+        touch() { :; }
+        rm() { :; }
+        DP_log() { :; }
+        local count=0 expected
+        envdir() {
+          printf -v expected '%s/%024d' "${LOG_DIR}" "$((++count))"
+          [[ $3 == wal-push && $4 == "${expected}" ]]
+        }
+
+        export TMPDIR="${tmpdir}/readonly"
+        mkdir "${TMPDIR}" && chmod 500 "${TMPDIR}" || return 1
+        # Bash may fall back to /tmp, and root can bypass directory permissions.
+        trap '' XFSZ
+        ulimit -f 0 || return 1
+        uploadMissingLogs "$@" || return 1
+        printf '%d\n' "${count}"
+      )
+
+      It "uploads every pending WAL during polling"
+        When call upload_backlog
+        The status should eq 0
+        The output should eq 900
+      End
+
+      It "uploads every pending WAL during final flush"
+        When call upload_backlog final-flush
+        The status should eq 0
+        The output should eq 900
+      End
     End
 
     It "withholds status if the manual ready-to-done rename fails"
