@@ -197,4 +197,181 @@ Describe "Redis Cluster6 Manage Script Tests"
       End
     End
   End
+
+  Describe "sync_acl_for_redis_cluster_shard() (Redis 6)"
+    # Contract mirrors redis_cluster_manage_spec.sh: only a pod reporting
+    # cluster_state "ok" with a successful ACL LIST may be trusted; otherwise
+    # fail closed instead of silently skipping ACL sync (which would leave a
+    # scaled-out Redis 6 shard without the cluster's custom ACL users).
+    get_pod_service_port_by_network_mode() {
+      echo "6379"
+    }
+
+    setup_sync_acl() {
+      export KB_CLUSTER_POD_FQDN_LIST="src-0,src-1"
+      export CURRENT_SHARD_POD_FQDN_LIST="dst-0"
+      export SERVICE_PORT="6379"
+      export REDIS_DEFAULT_PASSWORD=""
+    }
+    Before "setup_sync_acl"
+
+    un_setup_sync_acl() {
+      unset KB_CLUSTER_POD_FQDN_LIST CURRENT_SHARD_POD_FQDN_LIST SERVICE_PORT REDIS_DEFAULT_PASSWORD
+    }
+    After "un_setup_sync_acl"
+
+    Context "when reachable pods never report cluster_state ok"
+      get_cluster_info_with_retry() {
+        echo ""
+        return 0
+      }
+
+      It "fails closed instead of silently skipping ACL sync"
+        When run sync_acl_for_redis_cluster_shard
+        The status should be failure
+        The stdout should include "Sync ACL rules for redis cluster shard..."
+        The stderr should include "Failed to get ACL LIST from other shard pods"
+      End
+    End
+
+    Context "when the source pod is ok but ACL LIST fails"
+      get_cluster_info_with_retry() {
+        printf 'cluster_state:ok\n'
+        return 0
+      }
+      redis-cli() {
+        case "$*" in
+          *"ACL LIST"*) return 1 ;;
+          *) echo "OK" ;;
+        esac
+      }
+
+      It "does not treat a failed ACL LIST as 'no rules'; fails closed"
+        When run sync_acl_for_redis_cluster_shard
+        The status should be failure
+        The stdout should include "Sync ACL rules for redis cluster shard..."
+        The stderr should include "Failed to get ACL LIST from other shard pods"
+      End
+    End
+
+    Context "when only the target shard can answer"
+      get_cluster_info_with_retry() { printf 'cluster_state:ok\n'; }
+      redis-cli() { printf 'user default on nopass ~* +@all\n'; }
+      test_only_target() {
+        KB_CLUSTER_POD_FQDN_LIST="dst-0"
+        sync_acl_for_redis_cluster_shard
+      }
+      It "does not select itself as an ACL source"
+        When run test_only_target
+        The status should be failure
+        The stdout should include "Sync ACL rules"
+        The stderr should include "Failed to get ACL LIST"
+      End
+    End
+
+    Context "when no target pod is available"
+      get_cluster_info_with_retry() { printf 'cluster_state:ok\n'; }
+      redis-cli() { printf 'user default on nopass ~* +@all\n'; }
+      test_no_target() {
+        CURRENT_SHARD_POD_FQDN_LIST=""
+        sync_acl_for_redis_cluster_shard
+      }
+      It "does not report success without targets"
+        When run test_no_target
+        The status should be failure
+        The stdout should include "Sync ACL rules"
+        The stderr should include "Missing ACL target"
+      End
+    End
+
+    Context "when the CLI reports a Redis error but exits zero"
+      get_cluster_info_with_retry() { printf 'cluster_state:ok\n'; }
+      redis-cli() { printf 'NOPERM this user has no permissions to run the command\n'; }
+
+      It "does not treat the error as an empty user list"
+        When run sync_acl_for_redis_cluster_shard
+        The status should be failure
+        The stdout should include "Sync ACL rules"
+        The stderr should include "Failed to get ACL LIST"
+      End
+    End
+
+    Context "when the list is empty despite a successful exit"
+      get_cluster_info_with_retry() { printf 'cluster_state:ok\n'; }
+      redis-cli() { return 0; }
+
+      It "requires the default user before accepting a source"
+        When run sync_acl_for_redis_cluster_shard
+        The status should be failure
+        The stdout should include "Sync ACL rules"
+        The stderr should include "Failed to get ACL LIST"
+      End
+    End
+
+    Context "when a target rejects the ACL write"
+      get_cluster_info_with_retry() { printf 'cluster_state:ok\n'; }
+      redis-cli() {
+        case "$*" in
+          *"ACL LIST"*) printf 'user default on nopass ~* +@all\nuser app on nopass ~* +get\n' ;;
+          *"ACL SETUSER"*) echo "ERR rejected" ;;
+          *) echo "OK" ;;
+        esac
+      }
+      It "does not proceed after a failed SETUSER"
+        When run sync_acl_for_redis_cluster_shard
+        The status should be failure
+        The stdout should include "Sync ACL rules"
+        The stderr should include "Failed to apply ACL"
+      End
+    End
+
+    Context "when a target cannot persist updated ACLs"
+      get_cluster_info_with_retry() { printf 'cluster_state:ok\n'; }
+      redis-cli() {
+        case "$*" in
+          *"ACL LIST"*) printf 'user default on nopass ~* +@all\nuser app on nopass ~* +get\n' ;;
+          *"ACL SAVE"*) return 1 ;;
+          *) echo "OK" ;;
+        esac
+      }
+      It "requires a successful ACL SAVE"
+        When run sync_acl_for_redis_cluster_shard
+        The status should be failure
+        The stdout should include "Sync ACL rules"
+        The stderr should include "Failed to save ACL"
+      End
+    End
+
+    Context "when a Redis 5 shard has no ACL support"
+      redis-cli() { echo "unexpected command" >&2; return 1; }
+      get_cluster_info_with_retry() { return 1; }
+      It "skips ACL synchronization on Redis 5 only"
+        export SERVICE_VERSION=5.0.12
+        When run sync_acl_for_redis_cluster_shard
+        The status should be success
+        The stdout should include "Redis 5"
+        The stderr should be blank
+      End
+    End
+
+    Context "when a source pod returns ACL rules (happy path)"
+      get_cluster_info_with_retry() {
+        printf 'cluster_state:ok\n'
+        return 0
+      }
+      redis-cli() {
+        case "$*" in
+          *"ACL LIST"*) printf 'user default on nopass ~* +@all\nuser appuser on >secret ~* +@all\n' ;;
+          *) echo "OK" ;;
+        esac
+      }
+
+      It "syncs non-default ACL users without failing"
+        When run sync_acl_for_redis_cluster_shard
+        The status should be success
+        The stdout should include "Sync ACL rules for redis cluster shard..."
+        The stderr should not include "Failed to get ACL LIST from other shard pods"
+      End
+    End
+  End
 End
