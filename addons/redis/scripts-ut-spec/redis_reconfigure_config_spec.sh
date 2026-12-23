@@ -40,6 +40,40 @@ Describe "Redis Reconfigure Config (argv-based)"
     unset REDIS_DEFAULT_PASSWORD REDISCLI_AUTH REDIS_CLI_TLS_CMD
   }
 
+  short_diagnostic() {
+    local LC_ALL=C
+    [[ -n "$short_diagnostic" && "$short_diagnostic" != *$'\n'* && ${#short_diagnostic} -lt 140 ]]
+  }
+
+  Describe "format_key_label()"
+    Parameters
+      simple maxclients maxclients
+      dash -n -n
+      normal "client-output-buffer-limit normal" "client-output-buffer-limit normal"
+      replica "client-output-buffer-limit replica" "client-output-buffer-limit replica"
+      slave "client-output-buffer-limit slave" "client-output-buffer-limit slave"
+      pubsub "client-output-buffer-limit pubsub" "client-output-buffer-limit pubsub"
+      extra "client-output-buffer-limit normal secret" client-output-buffer-limit
+      save "save 900" "save 900"
+      limit "save 1234567890" "save 1234567890"
+      overflow "save 12345678901" save
+      mixed "save 1x" save
+      master "masterauth 998877" masterauth
+      password "requirepass s3cret" requirepass
+      special 'bad$key s3cret' "<invalid-key>"
+      newline $'bad\nkey' "<invalid-key>"
+      empty "" "<invalid-key>"
+      leading " secret" "<invalid-key>"
+      long "01234567890123456789012345678901234567890123456789012345678901234" "<invalid-key>"
+    End
+
+    It "prints only the safe label ($1)"
+      When call format_key_label "$2"
+      The stdout should eq "$3"
+      The stderr should be blank
+    End
+  End
+
   Describe "to_bytes()"
     It "passes plain numbers through"
       When call to_bytes "67108864"
@@ -194,15 +228,15 @@ Describe "Redis Reconfigure Config (argv-based)"
       It "applies maxclients and verifies readback"
         When call apply_parameter "maxclients" "10003"
         The status should be success
-        The stdout should include "OK"
-        The stderr should include "applied and verified"
+        The stdout should eq "OK"
+        The stderr should be blank
       End
 
       It "applies hz and verifies readback"
         When call apply_parameter "hz" "25"
         The status should be success
-        The stdout should include "OK"
-        The stderr should include "applied and verified"
+        The stdout should eq "OK"
+        The stderr should be blank
       End
     End
 
@@ -221,39 +255,117 @@ Describe "Redis Reconfigure Config (argv-based)"
       It "matches 1gb value against byte readback"
         When call apply_parameter "maxmemory" "1gb"
         The status should be success
-        The stdout should include "OK"
-        The stderr should include "applied and verified"
+        The stdout should eq "OK"
+        The stderr should be blank
       End
     End
 
-    Context "rejected SET replies"
+    Context "unsuccessful SET replies"
       redis-cli() {
+        if [ "$1" = "--version" ]; then
+          echo "redis-cli $version"
+          return 0
+        fi
         printf '%s\n' "$(_redis_cli_operation "$@")" >> "$calls"
         printf '%s\n' "$reply"
+        printf '%s\n' "$diagnostic" >&2
         return "$cli_status"
       }
 
-      Parameters
-        ERR "ERR private-request" 0 ERR
-        NOAUTH "NOAUTH private-request" 0 NOAUTH
-        WRONGPASS "WRONGPASS private-request" 0 WRONGPASS
-        NOPERM "NOPERM private-request" 0 NOPERM
-        empty "" 0 "unexpected reply"
-        lowercase "error private-request" 0 "unexpected reply"
-        unknown "ERR1 private-request" 0 "unexpected reply"
-        extra "OK extra" 0 OK
-        nonzero "OK" 1 OK
+      Context "server errors"
+        Parameters
+          formatted "(error) ERR private" 0 ERR
+          noauth "(error) NOAUTH private" 0 NOAUTH
+          wrongpass "(error) WRONGPASS private" 1 WRONGPASS
+          noperm "(error) NOPERM private" 0 NOPERM
+          denied "(error) DENIED private" 0 DENIED
+          invalid "(error) private-request" 0 "server error"
+          long "(error) ABCDEFGHIJKLMNOPQRSTUVWXY private" 0 "server error"
+          ERR "ERR private-request" 0 ERR
+          NOAUTH "NOAUTH private-request" 0 NOAUTH
+          WRONGPASS "WRONGPASS private-request" 0 WRONGPASS
+          NOPERM "NOPERM private-request" 0 NOPERM
+          client-error "NOAUTH private-request" 1 NOAUTH
+        End
+
+        It "rejects server errors without calling GET ($1)"
+          reply="$2" cli_status="$3" diagnostic="private-warning"
+          export REDIS_DEFAULT_PASSWORD="private-password"
+          init_reconfigure_env
+          When call apply_parameter "masterauth" "private-request"
+          The status should eq 112
+          The stdout should be blank
+          The stderr should eq "ERROR: CONFIG SET masterauth rejected ($4)"
+          The stderr should satisfy short_diagnostic
+          The contents of file "$calls" should eq SET
+        End
       End
 
-      It "returns failure without exposing the reply or calling GET ($1)"
-        reply="$2"
-        cli_status="$3"
-        export REDIS_DEFAULT_PASSWORD="private-password"
-        init_reconfigure_env
+      Context "ambiguous replies"
+        Parameters
+          empty "" 0 "" "unexpected reply"
+          lowercase "error private-request" 0 "" "unexpected reply"
+          unknown "ERR1 private-request" 0 "" "unexpected reply"
+          unlisted "PRIVATE private-request" 0 "" "unexpected reply"
+          extra "OK extra" 0 "" "unexpected reply"
+          quoted '"OK"' 0 "" "unexpected reply"
+          nonzero "OK" 1 "" "client exit 1"
+          connection "" 1 "Connection refused: private" "client exit 1"
+          tls "" 1 "TLS error: private" "client exit 1"
+        End
+
+        It "reports an unknown outcome without calling GET ($1)"
+          reply="$2" cli_status="$3" diagnostic="$4"
+          When call apply_parameter "masterauth 998877" "private-request"
+          The status should eq 1
+          The stdout should be blank
+          The stderr should eq "ERROR: CONFIG SET masterauth outcome unknown ($5)"
+          The stderr should satisfy short_diagnostic
+          The contents of file "$calls" should eq SET
+        End
+      End
+
+      Context "authentication failures"
+        Parameters
+          6.2.18 "WRONGPASS private" 112 "rejected (WRONGPASS)"
+          6.2 "private" 112 "rejected (AUTH)"
+          6.2.18 $'WRONGPASS private\nError: Server closed' 1 "outcome unknown (client exit 1)"
+          7.4.11 "WRONGPASS private" 1 "outcome unknown (client exit 1)"
+          7.4.11 $'WRONGPASS private\nError: Server closed' 1 "outcome unknown (client exit 1)"
+          8.6.3 "WRONGPASS private" 1 "outcome unknown (client exit 1)"
+          8.6.3 $'WRONGPASS private\nError: Server closed' 1 "outcome unknown (client exit 1)"
+        End
+
+        It "only treats isolated AUTH errors on redis-cli 6.2 as rejected ($1)"
+          version="$1" reply="" cli_status=1 diagnostic="AUTH failed: $2"
+          When call apply_parameter "masterauth" "private-request"
+          The status should eq "$3"
+          The stdout should be blank
+          The stderr should eq "ERROR: CONFIG SET masterauth $4"
+          The stderr should satisfy short_diagnostic
+          The contents of file "$calls" should eq SET
+        End
+      End
+
+      It "fits a 64-byte key and 24-byte rejection code in one diagnostic"
+        key=0123456789012345678901234567890123456789012345678901234567890123
+        reply="(error) ABCDEFGHIJKLMNOPQRSTUVWX private" cli_status=0 diagnostic="private"
+        When call apply_parameter "$key" "private"
+        The status should eq 112
+        The stdout should be blank
+        The stderr should eq "ERROR: CONFIG SET $key rejected (ABCDEFGHIJKLMNOPQRSTUVWX)"
+        The stderr should satisfy short_diagnostic
+        The contents of file "$calls" should eq SET
+      End
+
+      It "fails safely if stderr capture is unavailable"
+        version=6.2.18 reply="" cli_status=1 diagnostic="AUTH failed: WRONGPASS private"
+        TMPDIR="$trace_dir/missing"
         When call apply_parameter "masterauth" "private-request"
         The status should eq 1
         The stdout should be blank
-        The stderr should eq "ERROR: CONFIG SET masterauth failed ($4)"
+        The stderr should eq "ERROR: CONFIG SET masterauth outcome unknown (client exit 1)"
+        The stderr should satisfy short_diagnostic
         The contents of file "$calls" should eq SET
       End
     End
@@ -281,7 +393,8 @@ Describe "Redis Reconfigure Config (argv-based)"
           When call apply_parameter "maxclients" "$2"
           The status should eq 1
           The stdout should eq "OK"
-          The stderr should eq "ERROR: CONFIG GET maxclients returned nothing after SET"
+          The stderr should eq "ERROR: CONFIG GET maxclients returned empty or unexpected key after SET"
+          The stderr should satisfy short_diagnostic
         End
       End
 
@@ -300,14 +413,14 @@ Describe "Redis Reconfigure Config (argv-based)"
           When call apply_parameter "$1" "$2"
           The status should be success
           The stdout should eq "OK"
-          The stderr should include "applied and verified"
+          The stderr should be blank
         End
       End
 
       Context "unequal values"
         Parameters
           notify-keyspace-events "" $'notify-keyspace-events\nxE'
-          notify-keyspace-events Ex "notify-keyspace-events"
+          notify-keyspace-events Ex "notify-keyspace-events" "GET"
           repl-backlog-size 1 $'repl-backlog-size\n16384'
           "client-output-buffer-limit normal" "2m 1m 6" $'client-output-buffer-limit\nnormal 2000000 1000000 60'
           "client-output-buffer-limit replica" "2m 1m 6" $'client-output-buffer-limit\nslave 2000000 1000000 60'
@@ -315,11 +428,15 @@ Describe "Redis Reconfigure Config (argv-based)"
 
         It "rejects different values or incomplete words"
           reply="$3"
+          expected="ERROR: CONFIG SET $1 readback mismatch"
+          if [ "${4:-}" = GET ]; then
+            expected="ERROR: CONFIG GET $1 returned empty or unexpected key after SET"
+          fi
           When call apply_parameter "$1" "$2"
           The status should eq 1
           The stdout should eq "OK"
-          The stderr should include "ERROR"
-          The stderr should not include "2m 1m 6"
+          The stderr should eq "$expected"
+          The stderr should satisfy short_diagnostic
         End
       End
 
@@ -331,6 +448,7 @@ Describe "Redis Reconfigure Config (argv-based)"
         The status should eq 1
         The stdout should eq "OK"
         The stderr should eq "ERROR: CONFIG SET masterauth readback mismatch"
+        The stderr should satisfy short_diagnostic
       End
     End
 
@@ -346,8 +464,7 @@ Describe "Redis Reconfigure Config (argv-based)"
         When call apply_parameter maxclients 10003
         The status should be success
         The stdout should eq "OK"
-        The stderr should include "SET warning"
-        The stderr should include "GET warning"
+        The stderr should be blank
       End
     End
 
@@ -363,10 +480,10 @@ Describe "Redis Reconfigure Config (argv-based)"
 
       It "returns failure when CONFIG SET returns error"
         When call apply_parameter "maxclients" "10003"
-        The status should be failure
+        The status should eq 112
         The stdout should be blank
-        The stderr should not include "unknown command"
-        The stderr should include "CONFIG SET maxclients failed"
+        The stderr should eq "ERROR: CONFIG SET maxclients rejected (ERR)"
+        The stderr should satisfy short_diagnostic
       End
     End
 
@@ -384,9 +501,10 @@ Describe "Redis Reconfigure Config (argv-based)"
 
       It "returns failure when readback does not match"
         When call apply_parameter "maxclients" "10003"
-        The status should be failure
-        The stdout should include "OK"
-        The stderr should include "readback mismatch"
+        The status should eq 1
+        The stdout should eq "OK"
+        The stderr should eq "ERROR: CONFIG SET maxclients readback mismatch"
+        The stderr should satisfy short_diagnostic
         The stderr should not include "10001"
         The stderr should not include "10003"
       End
@@ -404,9 +522,10 @@ Describe "Redis Reconfigure Config (argv-based)"
 
       It "returns failure when CONFIG GET returns no value"
         When call apply_parameter "maxclients" "10003"
-        The status should be failure
-        The stdout should include "OK"
-        The stderr should include "returned nothing after SET"
+        The status should eq 1
+        The stdout should eq "OK"
+        The stderr should eq "ERROR: CONFIG GET maxclients returned empty or unexpected key after SET"
+        The stderr should satisfy short_diagnostic
       End
     End
 
@@ -433,8 +552,8 @@ Describe "Redis Reconfigure Config (argv-based)"
         When call apply_parameter "maxclients" "10003"
         The status should be success
         The stdout should eq "OK"
-        The stderr should eq "INFO: CONFIG SET maxclients applied and verified"
-        The contents of file "$calls" should eq $'-p 6379 CONFIG SET maxclients 10003\n-p 6379 CONFIG GET maxclients'
+        The stderr should be blank
+        The contents of file "$calls" should eq $'--no-raw -p 6379 CONFIG SET maxclients 10003\n-p 6379 CONFIG GET maxclients'
       End
 
       Context "without a password"
@@ -452,8 +571,8 @@ Describe "Redis Reconfigure Config (argv-based)"
           When call apply_parameter "maxclients" "10003"
           The status should be success
           The stdout should eq "OK"
-          The stderr should include "applied and verified"
-          The contents of file "$calls" should eq $'-p 6379 CONFIG SET maxclients 10003\n-p 6379 CONFIG GET maxclients'
+          The stderr should be blank
+          The contents of file "$calls" should eq $'--no-raw -p 6379 CONFIG SET maxclients 10003\n-p 6379 CONFIG GET maxclients'
         End
       End
 
@@ -462,8 +581,8 @@ Describe "Redis Reconfigure Config (argv-based)"
         When call apply_parameter "maxclients" "10003"
         The status should be success
         The stdout should eq "OK"
-        The stderr should include "applied and verified"
-        The contents of file "$calls" should include "$REDIS_CLI_TLS_CMD -p 6379 CONFIG SET"
+        The stderr should be blank
+        The contents of file "$calls" should include "--no-raw $REDIS_CLI_TLS_CMD -p 6379 CONFIG SET"
         The contents of file "$calls" should include "$REDIS_CLI_TLS_CMD -p 6379 CONFIG GET"
       End
 
@@ -472,8 +591,8 @@ Describe "Redis Reconfigure Config (argv-based)"
         When call apply_parameter "maxclients" "10003"
         The status should be success
         The stdout should eq "OK"
-        The stderr should include "applied and verified"
-        The contents of file "$calls" should eq $'-p 6380 CONFIG SET maxclients 10003\n-p 6380 CONFIG GET maxclients'
+        The stderr should be blank
+        The contents of file "$calls" should eq $'--no-raw -p 6380 CONFIG SET maxclients 10003\n-p 6380 CONFIG GET maxclients'
       End
     End
 
@@ -492,7 +611,7 @@ Describe "Redis Reconfigure Config (argv-based)"
         When call apply_parameter "client-output-buffer-limit normal" "0 0 0"
         The status should be success
         The stdout should eq "OK"
-        The stderr should include "applied and verified"
+        The stderr should be blank
         The contents of file "$calls" should eq "client-output-buffer-limit|normal 0 0 0"
       End
 
@@ -500,7 +619,7 @@ Describe "Redis Reconfigure Config (argv-based)"
         When call apply_parameter "client-output-buffer-limit replica" "256mb 64mb 60"
         The status should be success
         The stdout should eq "OK"
-        The stderr should include "applied and verified"
+        The stderr should be blank
         The contents of file "$calls" should eq "client-output-buffer-limit|replica 256mb 64mb 60"
       End
     End
@@ -521,8 +640,8 @@ Describe "Redis Reconfigure Config (argv-based)"
       It "matches replica memory-unit value against replica bytes readback"
         When call apply_parameter "client-output-buffer-limit replica" "256mb 64mb 60"
         The status should be success
-        The stdout should include "OK"
-        The stderr should include "applied and verified"
+        The stdout should eq "OK"
+        The stderr should be blank
       End
     End
 
@@ -542,8 +661,8 @@ Describe "Redis Reconfigure Config (argv-based)"
       It "matches pubsub memory-unit value against bytes readback"
         When call apply_parameter "client-output-buffer-limit pubsub" "32mb 8mb 60"
         The status should be success
-        The stdout should include "OK"
-        The stderr should include "applied and verified"
+        The stdout should eq "OK"
+        The stderr should be blank
       End
     End
 
@@ -562,9 +681,10 @@ Describe "Redis Reconfigure Config (argv-based)"
 
       It "fails when subkey value not found in readback"
         When call apply_parameter "client-output-buffer-limit normal" "999 999 999"
-        The status should be failure
-        The stdout should include "OK"
-        The stderr should include "readback does not contain"
+        The status should eq 1
+        The stdout should eq "OK"
+        The stderr should eq "ERROR: CONFIG SET client-output-buffer-limit normal readback mismatch"
+        The stderr should satisfy short_diagnostic
       End
     End
 
@@ -581,15 +701,15 @@ Describe "Redis Reconfigure Config (argv-based)"
       It "handles empty value CONFIG SET and readback"
         When call apply_parameter "notify-keyspace-events" ""
         The status should be success
-        The stdout should include "OK"
-        The stderr should include "applied and verified"
+        The stdout should eq "OK"
+        The stderr should be blank
       End
 
       It "normalizes literal double-quote pair to empty string"
         When call apply_parameter "notify-keyspace-events" '""'
         The status should be success
-        The stdout should include "OK"
-        The stderr should include "applied and verified"
+        The stdout should eq "OK"
+        The stderr should be blank
       End
     End
 
@@ -599,15 +719,16 @@ Describe "Redis Reconfigure Config (argv-based)"
         op=$(_redis_cli_operation "$@")
         case "$op" in
           SET) echo "OK"; return 0 ;;
-          GET) echo "NOAUTH Authentication required."; return 1 ;;
+          GET) echo "private GET warning" >&2; echo "NOAUTH Authentication required."; return 1 ;;
         esac
       }
 
       It "returns failure when CONFIG GET returns error"
         When call apply_parameter "notify-keyspace-events" ""
-        The status should be failure
-        The stdout should include "OK"
-        The stderr should include "CONFIG GET notify-keyspace-events failed"
+        The status should eq 1
+        The stdout should eq "OK"
+        The stderr should eq "ERROR: CONFIG GET notify-keyspace-events failed after SET (client exit 1)"
+        The stderr should satisfy short_diagnostic
       End
     End
   End
@@ -623,9 +744,12 @@ Describe "Redis Reconfigure Config (argv-based)"
       echo 'echo TLS >> "$calls"' > "$trace_dir/redis-cli-tls.sh"
       cat > "$trace_dir/redis-cli" <<'EOF'
 #!/bin/sh
+if [ "$1" = --no-raw ]; then shift; fi
+if [ "$1" = --tls ]; then echo TLS-flag >> "$calls"; shift; fi
 echo "$4" >> "$calls"
 case "$4" in
-  SET) [ "$#" -eq 6 ] && [ -z "$6" ] && echo OK ;;
+  SET)
+    if [ "$#" -eq 6 ] && [ -z "$6" ]; then echo OK; else echo "(error) ERR private"; fi ;;
   GET) printf '%s\n\n' "$5" ;;
 esac
 EOF
@@ -636,18 +760,85 @@ EOF
 
     Context "invalid arguments"
       Parameters
-        0
-        1 maxclients
-        3 maxclients 10003 extra
-        2 "" 10003
+        "reconfigure requires a non-empty key and one value (got 0 args)"
+        "online removal of maxclients is not supported" maxclients
+        "online removal of masterauth is not supported" "masterauth 998877"
+        "online removal of <invalid-key> is not supported" 'bad$key private'
+        "reconfigure for maxclients requires 2 args (got 3)" maxclients 10003 extra
+        "reconfigure requires a non-empty key and one value (got 2 args)" "" 10003
       End
 
       It "fails before loading TLS or calling redis-cli"
+        expected="$1"
         shift
         When run /bin/sh "$script" "$@"
-        The status should eq 1
-        The stderr should include "ERROR"
+        The status should eq 112
+        The stdout should be blank
+        The stderr should eq "ERROR: $expected"
+        The stderr should satisfy short_diagnostic
         The contents of file "$calls" should eq ""
+      End
+    End
+
+    Context "TLS configuration"
+      Context "unavailable TLS helper"
+        Parameters
+          missing
+          failed
+        End
+
+        It "stops before redis-cli when TLS loading fails ($1)"
+          if [ "$1" = missing ]; then
+            rm "$trace_dir/redis-cli-tls.sh"
+          else
+            echo 'private_missing_command' > "$trace_dir/redis-cli-tls.sh"
+          fi
+          When run /bin/sh "$script" "masterauth 998877" "private"
+          The status should eq 1
+          The stdout should be blank
+          The stderr should eq "ERROR: failed to load TLS configuration for masterauth"
+          The stderr should satisfy short_diagnostic
+          The contents of file "$calls" should eq ""
+        End
+      End
+
+      unknown_exit() {
+        (( unknown_exit < 112 || unknown_exit > 119 ))
+      }
+
+      It "suppresses fatal shell syntax errors without reporting a rejection"
+        echo 'if private; then' > "$trace_dir/redis-cli-tls.sh"
+        posix_sh=$(command -v dash || echo /bin/sh)
+        When run "$posix_sh" "$script" masterauth private
+        The status should be failure
+        The status should satisfy unknown_exit
+        The stdout should be blank
+        The stderr should be blank
+        The contents of file "$calls" should eq ""
+      End
+
+      Context "noisy TLS helper"
+        noisy_tls() {
+          echo 'echo private; echo private >&2; export REDIS_CLI_TLS_CMD=--tls' > "$trace_dir/redis-cli-tls.sh"
+        }
+        Before "noisy_tls"
+
+        It "keeps TLS options and hides both streams on success"
+          When run /bin/sh "$script" notify-keyspace-events ""
+          The status should eq 0
+          The stdout should eq OK
+          The stderr should be blank
+          The contents of file "$calls" should eq $'TLS-flag\nSET\nTLS-flag\nGET'
+        End
+
+        It "keeps TLS options and hides both streams on rejection"
+          When run /bin/sh "$script" "save 900" private
+          The status should eq 112
+          The stdout should be blank
+          The stderr should eq "ERROR: CONFIG SET save 900 rejected (ERR)"
+          The stderr should satisfy short_diagnostic
+          The contents of file "$calls" should eq $'TLS-flag\nSET'
+        End
       End
     End
 
@@ -655,7 +846,7 @@ EOF
       When run /bin/sh "$script" notify-keyspace-events ""
       The status should be success
       The stdout should eq "OK"
-      The stderr should include "applied and verified"
+      The stderr should be blank
       The contents of file "$calls" should eq $'TLS\nSET\nGET'
     End
   End
