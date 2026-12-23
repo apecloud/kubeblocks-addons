@@ -140,6 +140,22 @@ spec:
   volumes:
     - name: data
       needSnapshot: true
+  roles:
+    - name: primary
+      updatePriority: 1
+      participatesInQuorum: false
+      isExclusive: false
+  available:
+    withRole: primary
   {{- include "mariadb.standalone.spec.systemAccounts" . | nindent 2 }}
   lifecycleActions:
     {{- include "mariadb.lifecycleActions.accountProvision" . | nindent 4 }}
+    roleProbe:
+      periodSeconds: {{ .Values.roleProbe.periodSeconds }}
+      timeoutSeconds: {{ .Values.roleProbe.timeoutSeconds }}
+      exec:
+        command:
+          - /bin/sh
+          - -c
+          - |
+            {{- .Files.Get "scripts/standalone-roleprobe.sh" | nindent 12 }}
