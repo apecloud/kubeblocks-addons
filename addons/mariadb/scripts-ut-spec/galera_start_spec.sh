@@ -1265,6 +1265,68 @@ CHILD
     End
   End
 
+  Describe "directory sync after publishing a grant"
+    Parameters:value direct uncertain recovery recheck verify none rollback-failure
+    It "fences $1 across a restart if the renamed grant cannot be synced"
+      write_grastate 9 1
+      scenario=$1
+      case "$scenario" in
+        direct) record 9 0 0 > "$pending" ;;
+        none) ;;
+        *) record 9 1 0 > "$pending" ;;
+      esac
+      case "$scenario" in
+        uncertain) first_status=uncertain ;;
+        recovery) recover_rc=124 ;;
+        recheck) last_status=uncertain ;;
+      esac
+      sync_failed=0
+      _fsync_path() {
+        if [ "$1" = "$DATA_DIR" ] && grep -qx revoked=0 "$pending"; then
+          sync_failed=1
+          return 1
+        fi
+        if [ "$scenario" = rollback-failure ] && [ "$sync_failed" = 1 ] && [ "$1" = "$pending.tmp.$$" ]; then
+          return 1
+        fi
+        return 0
+      }
+      failed_grant() {
+        restart && return 1
+        [ "$sync_failed" = 1 ] && [ -n "$GALERA_BOOTSTRAP_DEFER_REASON" ] || return 1
+        if [ "$scenario" = rollback-failure ]; then
+          [ -f "$pending" ] && [ ! -s "$pending" ] || return 1
+        else
+          grep -qx revoked=1 "$pending" || return 1
+        fi
+        # The next container has working storage and all peers are non-Primary.
+        _fsync_path() { :; }
+        unset first_status last_status recover_rc
+        restart && return 1
+        [ "$GALERA_BOOTSTRAP_CATEGORY" = revoked ] && [ -n "$GALERA_BOOTSTRAP_DEFER_REASON" ]
+      }
+      When call failed_grant
+      The status should be success
+      The output should include "Galera bootstrap refused:"
+      The stderr should include "failed"
+    End
+  End
+
+  It "replays a first election when capture fails before consuming the shutdown marker"
+    write_grastate 9 1
+    touch "$shutdown"
+    replay_capture() {
+      ( _fsync_path() { [ "$1" != "$DATA_DIR" ]; }; _capture_prior_graceful_shutdown_evidence ) && return 1
+      [ -f "$shutdown" ] && _capture_prior_graceful_shutdown_evidence
+    }
+    When call replay_capture
+    The status should be success
+    The stderr should include "failed"
+    The variable GALERA_BOOTSTRAP_CATEGORY should equal direct
+    The contents of file "$pending" should equal "$(record 9 0 0)"
+    The path "$shutdown" should not be exist
+  End
+
   Describe "verification required by prior bootstrap"
     Parameters:matrix
       pod-0 pod-1
@@ -1560,6 +1622,41 @@ CHILD
         The status should be success
         The path "$pending" should not be exist
         The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer\npeer\nlocal\nsynced')"
+      End
+    End
+
+    Context "directory sync after unlink"
+      Parameters:value regular initial legacy rollback-failure
+      It "restores a fence for $1 and repeats the full view check before deleting again"
+        scenario=$1
+        case "$scenario" in
+          initial) initial 0 > "$pending"; expected=$(initial 1) ;;
+          legacy) : > "$pending"; expected="" ;;
+          rollback-failure) expected="" ;;
+          regular) record 8 1 0 > "$pending"; expected=$(record 8 1 1) ;;
+        esac
+        deletions=0
+        _fsync_path() {
+          if [ "$1" = "$DATA_DIR" ] && [ ! -e "$pending" ]; then
+            deletions=$((deletions + 1))
+            echo "delete-$deletions" >> "$TEST_DIR/calls"
+            [ "$deletions" -gt 1 ] || return 1
+          elif [ "$scenario" = rollback-failure ] && [ "$deletions" = 1 ] && [ "$1" = "$pending.tmp.$$" ]; then
+            return 1
+          fi
+          return 0
+        }
+        two_ticks() {
+          tick && return 1
+          [ "$deletions" = 1 ] && [ -f "$pending" ] && [ "$(cat "$pending")" = "$expected" ] || return 1
+          tick
+        }
+        scan=$(printf 'local\nlocal\npeer\npeer\nlocal')
+        When call two_ticks
+        The status should be success
+        The stderr should include "failed"
+        The path "$pending" should not be exist
+        The contents of file "$TEST_DIR/calls" should equal "$(printf '%s\ndelete-1\n%s\ndelete-2' "$scan" "$scan")"
       End
     End
 
