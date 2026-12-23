@@ -484,6 +484,16 @@ OceanBase unchanged. The script rejects key-only requests, including rollback
 of a failed addition with no previous explicit value. To undo a change, set
 the previous value explicitly.
 
+The script exits with code `112` for an invalid name, an unsupported key-only
+deletion, or an explicit rejection by OceanBase. Controllers that support
+rollback automatically attempt to restore the previous value in these cases.
+If the outcome is uncertain, for example after an OceanBase `4012` timeout
+or a lost connection, the script exits with code `1` and the controller skips
+automatic rollback. Older KBAgent versions treat both codes as failures.
+
+Diagnostics include the parameter name only after validation and give a short
+reason without exposing values, credentials, or raw client output.
+
 For example, update `system_memory` with this OpsRequest.
 
 ```yaml

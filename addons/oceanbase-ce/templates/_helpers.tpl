@@ -94,6 +94,7 @@ reconfigure:
       - -c
       - |
         set -eu
+        [ -x /scripts/{{ .script }} ] || exit 1
 
         /scripts/{{ .script }} "$@"
       - --
