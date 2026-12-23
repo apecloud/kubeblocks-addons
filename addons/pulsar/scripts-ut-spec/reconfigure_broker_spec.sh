@@ -111,7 +111,8 @@ MOCK
 
   It 'never echoes an unsafe name'
     check_names() {
-      for name in 'bad name' "$(printf 'a\nb')" "$(printf 'a\001b')" -x .x 0x x=y 中文 "$(printf '%0129d' 0 | tr 0 x)"; do
+      for name in 'bad name' "$(printf 'a\nb')" "$(printf 'a\001b')" "$(printf 'a\377b')" \
+        -x .x 0x x=y 中文 "$(printf '%0129d' 0 | tr 0 x)"; do
         expect_local_failure 112 'invalid parameter name' "$name" secret-value || return 1
       done
     }

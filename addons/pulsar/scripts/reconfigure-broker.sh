@@ -132,7 +132,7 @@ reconfigure_broker() (
   trap on_exit EXIT
 
   [ -n "${1:-}" ] || fail 112 'missing parameter name'
-  LC_ALL=C is_safe_param_name "$1" || fail 112 'invalid parameter name'
+  is_safe_param_name "$1" || fail 112 'invalid parameter name'
   safe_param=$1
   [ "$#" -le 2 ] || fail 112 'expected a parameter name and an optional value'
   case "${PULSAR_BROKER_MAJOR:-}" in
