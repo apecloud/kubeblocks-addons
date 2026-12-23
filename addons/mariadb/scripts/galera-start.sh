@@ -255,9 +255,18 @@ _write_pending() {
   local marker="$DATA_DIR/.galera-bootstrap-pending" tmp="$DATA_DIR/.galera-bootstrap-pending.tmp.$$"
   if [ -L "$tmp" ] || [ -d "$marker" ] ||
     ! _pending_contents "$1" > "$tmp" || ! _fsync_path "$tmp" ||
-    ! mv -f "$tmp" "$marker" || ! _fsync_path "$DATA_DIR"; then
+    ! mv -f "$tmp" "$marker"; then
     rm -f "$tmp" || :
     echo "Galera startup failed: could not persist bootstrap authority" >&2
+    return 1
+  fi
+  if ! _fsync_path "$DATA_DIR"; then
+    # The rename is already visible to the next container. Fence the grant
+    # unless capture still owns the shutdown marker and must replay it.
+    if [ "$1" = 0 ] && [ "${2:-}" != capture ]; then
+      _revoke_pending || :
+    fi
+    echo "Galera startup failed: could not sync bootstrap authority directory" >&2
     return 1
   fi
 }
@@ -279,7 +288,7 @@ _new_pending() {
   PENDING_UUID=$GRA_UUID
   PENDING_BASE=$GRA_SEQNO
   PENDING_VERIFY=$1
-  _write_pending 0
+  _write_pending 0 "${2:-}"
 }
 
 # preStop can run before SQL shutdown has even started. Only a clean disk
@@ -300,7 +309,7 @@ _capture_prior_graceful_shutdown_evidence() {
       fi
     elif ! _exists "$marker"; then
       if _exists "$shutdown"; then
-        _new_pending 0 || return 1
+        _new_pending 0 capture || return 1
         GALERA_BOOTSTRAP_CATEGORY=direct
       fi
     else
@@ -314,9 +323,9 @@ _capture_prior_graceful_shutdown_evidence() {
       elif _exists "$shutdown"; then
         if [ "$match" = 1 ]; then
           PENDING_VERIFY=1
-          _write_pending 0 || return 1
+          _write_pending 0 capture || return 1
         else
-          _new_pending 1 || return 1
+          _new_pending 1 capture || return 1
         fi
         GALERA_BOOTSTRAP_CATEGORY=verify
       elif [ "$valid" = 1 ] && [ "$PENDING_REVOKED" = 0 ] &&
@@ -391,13 +400,15 @@ _same_synced_view() {
 
 _advance_bootstrap_pending_in_watcher() {
   local marker="$DATA_DIR/.galera-bootstrap-pending" peer peers=() local_uuid local_conf
+  local valid_record=0
   local fields="'wsrep_local_state','wsrep_cluster_status','wsrep_cluster_state_uuid','wsrep_cluster_conf_id'"
   _exists "$marker" && [ "$2" = Primary ] || return 0
   _query_wsrep "'wsrep_cluster_size'" mariadb -S "$SOCK" || return 0
   [[ $WS_SIZE =~ ^[0-9]+$ ]] && [ "$WS_SIZE" -ge 2 ] || return 0
   # An SST donor (state 2) has already seen another member join.
-  if _read_pending && [ "$PENDING_REVOKED" = 0 ]; then
-    _revoke_pending || return 1
+  if _read_pending; then
+    valid_record=1
+    if [ "$PENDING_REVOKED" = 0 ]; then _revoke_pending || return 1; fi
   fi
   [ "$1" = 4 ] && [[ ${COMPONENT_REPLICAS:-} =~ ^[0-9]+$ ]] &&
     [ "$COMPONENT_REPLICAS" -ge 2 ] && [ "$WS_SIZE" -ge "$COMPONENT_REPLICAS" ] || return 0
@@ -417,7 +428,16 @@ _advance_bootstrap_pending_in_watcher() {
   _query_wsrep "$fields,'wsrep_cluster_size'" mariadb -S "$SOCK" &&
     _same_synced_view "$local_uuid" "$local_conf" &&
     [[ $WS_SIZE =~ ^[0-9]+$ ]] && [ "$WS_SIZE" -ge "$COMPONENT_REPLICAS" ] || return 0
-  _remove_marker "$marker"
+  if ! _remove_marker "$marker"; then
+    # If unlink succeeded but the directory sync failed, put the fence back
+    # so the next tick rechecks the whole view and retries cleanup.
+    if ! _exists "$marker"; then
+      if [ "$valid_record" != 1 ] || ! _write_pending 1; then
+        : > "$marker" || return 1
+      fi
+    fi
+    return 1
+  fi
 }
 
 # Watcher start-up initialization: clear stale role/liveness markers left on the
