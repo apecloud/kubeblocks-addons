@@ -108,10 +108,27 @@ Define vanillap ostgresql scripts configMap template name
 vanilla-postgresql-reload-tools-script
 {{- end -}}
 
+{{- define "vanilla-postgresql12.pgImage" -}}
+{{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:12.15
+{{- end -}}
+
+{{- define "vanilla-postgresql14.pgImage" -}}
+{{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:14.7
+{{- end -}}
+
+{{- define "vanilla-postgresql15.pgImage" -}}
+{{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:15.7
+{{- end -}}
+
+{{- define "supabase15.pgImage" -}}
+{{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.supabase.repository }}:15.6.1.138
+{{- end -}}
+
 {{- define "vanilla-postgresql.config.reconfigureAction" -}}
 reconfigure:
   exec:
     container: postgresql
+    image: {{ .execImage }}
     targetPodSelector: All
     command:
       - /bin/sh
@@ -119,7 +136,7 @@ reconfigure:
       - |
         set -eu
 
-        /scripts/update-parameter.sh "$1" "$2"
+        /kb-scripts/update-parameter.sh "$@"
       - --
 {{- end -}}
 
