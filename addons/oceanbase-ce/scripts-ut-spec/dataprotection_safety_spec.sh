@@ -131,17 +131,47 @@ Describe 'OceanBase CE data protection safety'
     End
   End
 
-  Describe 'AWS S3 destination URL'
-    setup_aws() {
+  Describe 'destination URL'
+    setup_destination() {
       provider=AWS
       bucket=test-bucket
       DP_BACKUP_BASE_PATH=/backup/data
       access_key_id=AKIAFAKEACCESSID0001
       secret_access_key=fakeSecretKey0001
     }
-    BeforeEach setup_aws
+    BeforeEach setup_destination
 
-    Describe 'with a resolvable host'
+    Describe 'non-AWS storage'
+      Parameters
+        Minio http://minio.example.com idc '' s3 '&s3_region=idc'
+        Minio http://minio.example.com '' fallback s3 '&s3_region=fallback'
+        Minio http://minio.example.com idc fallback s3 '&s3_region=idc'
+        Minio http://minio.example.com '' '' s3 ''
+        Alibaba '' cn-hangzhou '' oss ''
+        TencentCOS '' ap-shanghai '' cos ''
+      End
+
+      It "builds a $5 URL for $1 with region='$3' and DP_STORAGE_REGION='$4'"
+        provider=$1
+        endpoint=$2
+        region=$3
+        DP_STORAGE_REGION=$4
+        When call getDestURL data tenant_a
+        The output should start with "$5://test-bucket/backup/data/tenant_a/?host="
+        The output should end with "&access_key=${secret_access_key}$6"
+      End
+    End
+
+    It 'requires a region for AWS even with an explicit endpoint'
+      endpoint=https://s3.custom.example.com
+      region=''
+      DP_STORAGE_REGION=''
+      When run getDestURL data tenant_a
+      The status should equal 1
+      The output should equal 'ERROR: s3_region is required for AWS S3 storage'
+    End
+
+    Describe 'AWS with a resolvable host'
       Parameters
         'region only' us-west-2 '' '' s3.us-west-2.amazonaws.com us-west-2
         'DP_STORAGE_REGION only' '' ap-southeast-1 '' s3.ap-southeast-1.amazonaws.com ap-southeast-1
