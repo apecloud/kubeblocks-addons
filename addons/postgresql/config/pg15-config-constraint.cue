@@ -584,9 +584,6 @@
 	// (8kB) Sets the minimum amount of index data for a parallel scan.
 	min_parallel_index_scan_size?: int & >=0 & <=715827882 @storeResource(8KB)
 
-	// Sets the minimum size of relations to be considered for parallel scan. Sets the minimum size of relations to be considered for parallel scan.
-	min_parallel_relation_size?: int & >=0 & <=715827882 @storeResource(8KB)
-
 	// (8kB) Sets the minimum amount of table data for a parallel scan.
 	min_parallel_table_scan_size?: int & >=0 & <=715827882 @storeResource(8KB)
 
@@ -949,9 +946,6 @@
 
 	// (ms) Sets the maximum allowed duration of any statement.
 	statement_timeout?: int & >=0 & <=2147483647 @timeDurationResource()
-
-	// Writes temporary statistics files to the specified directory.
-	stats_temp_directory?: string
 
 	// Sets the number of connection slots reserved for superusers.
 	superuser_reserved_connections: int & >=0 & <=262143 | *3
