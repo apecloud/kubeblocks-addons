@@ -34,6 +34,18 @@ affected.
 {{- $mode -}}
 {{- end -}}
 
+{{- define "mariadb.galera.sst.method.validate" -}}
+{{- $sst := (.Values.galera | default dict).sst | default dict -}}
+{{- $method := "mariabackup" -}}
+{{- if hasKey $sst "method" -}}
+  {{- $method = $sst.method -}}
+{{- end -}}
+{{- if not (has $method (list "mariabackup" "rsync")) -}}
+  {{- fail "invalid galera.sst.method, expected mariabackup or rsync" -}}
+{{- end -}}
+{{- $method -}}
+{{- end -}}
+
 {{/*
 Selector labels
 */}}
@@ -1084,7 +1096,7 @@ systemAccounts:
 {{- end -}}
 
 {{/*
-System accounts for galera (root only; numSymbols=0 to avoid comment-char bug in wsrep_sst_auth option file)
+Galera root and local SST accounts. Keep comment characters out of wsrep_sst_auth.
 */}}
 {{- define "mariadb.galera.spec.systemAccounts" -}}
 systemAccounts:
@@ -1093,6 +1105,13 @@ systemAccounts:
     passwordConfig:
       length: 10
       numDigits: 3
+      numSymbols: 0
+      letterCase: MixedCases
+  - name: kb_sst
+    initAccount: true
+    passwordConfig:
+      length: 32
+      numDigits: 8
       numSymbols: 0
       letterCase: MixedCases
 {{- end -}}

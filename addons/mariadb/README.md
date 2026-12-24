@@ -221,3 +221,42 @@ kubectl patch cluster -n demo mariadb-cluster -p '{"spec":{"terminationPolicy":"
 
 kubectl delete cluster -n demo mariadb-cluster
 ```
+
+## Galera SST (mariabackup)
+
+New Galera clusters use `galera.sst.method=mariabackup` so the donor can
+continue serving writes during a state snapshot transfer (SST). Keep **at
+least 50% of the PVC free**. The joiner stages a full backup in `.sst` while
+the old data is still present. Use [VolumeExpansion](#expand-volume) before
+rebuilding or scaling if needed.
+
+| Helm value | Default | When to change it |
+| --- | --- | --- |
+| `galera.sst.method` | `mariabackup` | Select `rsync` for rollback or a cross-major upgrade. The donor blocks writes during rsync SST. |
+| `galera.sst.useMemory` | Empty | Set a positive size such as `256M` to override the prepare budget. The default is 15% of the container limit, rounded down to 8M and bounded to 64M–512M (72M for 512Mi, 128M without a limit). |
+| `galera.sst.backupThreads` | Empty | Set a positive integer such as `2` if the donor has spare CPU. Empty keeps the upstream single thread. |
+
+### Migrate an existing rsync cluster
+
+1. Verify all three members are Synced in the Primary component, run the
+   same major version and have enough `gcache.size` for incremental transfers
+   throughout the rolling restart.
+2. Upgrade the chart and adopt the new ComponentDefinition. Existing `my.cnf`
+   retains `rsync`. Wait for the `kb_sst` Secret and verify that
+   `'kb_sst'@'localhost'` has `RELOAD`, `PROCESS`, `LOCK TABLES` and
+   `BINLOG MONITOR` on `*.*`. The watcher provisions the account while on rsync.
+3. Use a Reconfigure OpsRequest to set `wsrep_sst_method=mariabackup`.
+   Let the serial restart finish without scaling or forcing a pod down.
+   Verify the method and Synced/Primary state on every member before a rebuild.
+
+### Upgrade or roll back
+
+Keep mariabackup within one major version. In a low-traffic window **before
+each major version change** (11.4 → 11.8 → 12.0), use Reconfigure to set
+`wsrep_sst_method=rsync` and wait for all nodes to converge. Redo formats
+can differ across these versions. Roll the upgrade, complete `mariadb-upgrade`
+on all nodes, then switch back to `mariabackup` in a low-traffic window.
+
+For emergency rollback, use the same Reconfigure switch to `rsync`. Each
+restarted member removes `/run/mariadb-sst/sst.cnf` and starts without the
+extra file. To change the default for new clusters, set `galera.sst.method=rsync`.

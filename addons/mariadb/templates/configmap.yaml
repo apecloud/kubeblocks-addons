@@ -39,4 +39,4 @@ metadata:
     {{- include "mariadb.labels" . | nindent 4 }}
 data:
   my.cnf: |-
-    {{- .Files.Get "config/mariadb-galera.tpl" | nindent 4 }}
+    {{- tpl (.Files.Get "config/mariadb-galera.tpl") . | nindent 4 }}
