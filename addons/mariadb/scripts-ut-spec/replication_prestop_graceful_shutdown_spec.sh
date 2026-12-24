@@ -1,0 +1,186 @@
+# shellcheck shell=bash
+
+Describe "MariaDB replication shutdown"
+  setup() {
+    dir=$(mktemp -d)
+    touch "$dir/.replication-ready"
+  }
+  cleanup() { rm -rf "${dir:?}"; }
+  BeforeEach setup
+  AfterEach cleanup
+
+  # Run the entire hook under sh. Intercept signals, SQL and the clock.
+  prestop() {
+    MARIADB_DATADIR="$dir" MARIADB_PRESTOP_TERM_WAIT_SECONDS="$2" \
+      sh -s -- "$1" <<'SH'
+scenario=$1
+elapsed=0
+exec 3>"$MARIADB_DATADIR/actions"
+timeout() {
+  [ "$2" = mariadb ] || return 0
+  case "$5" in -S) transport=socket ;; *) transport=tcp ;; esac
+  case "$8" in
+    *"REVOKE ALL"*) [ "$scenario" != lock-failure ]; return ;;
+    "SET GLOBAL read_only = NO_LOCK_NO_ADMIN;") echo "fence $transport" >&3; return ;;
+    "STOP SLAVE;") action=stop ;;
+    "SET SESSION sql_log_bin=0; FLUSH ENGINE LOGS; SET SESSION sql_log_bin=1;") action=flush ;;
+    *) return 0 ;;
+  esac
+  echo "$action $transport $1" >&3
+  [ "$scenario" != fallback ] || [ "$transport" = tcp ]
+}
+pidof() {
+  echo lookup >&3
+  [ "$scenario" = absent ] || echo "41 42"
+}
+sleep() { elapsed=$((elapsed + $1)); }
+kill() {
+  case "$1" in
+    -0)
+      [ "$2" = 42 ] || return 1
+      [ "$scenario" = stuck ] || { [ "$scenario" = slow ] && [ -z "$killed" ]; }
+      ;;
+    *) echo "$elapsed $*" >&3
+       if [ "$1" = -KILL ]; then killed=yes; fi ;;
+  esac
+}
+. ../scripts/replication-prestop.sh
+SH
+  }
+
+  It "drains both threads, flushes redo and then signals the original PIDs"
+    When call prestop normal ""
+    The status should be success
+    The output should include "end status=complete"
+    The contents of file "$dir/actions" should equal "fence socket
+fence tcp
+stop socket 10
+flush socket 5
+lookup
+0 -TERM 41 42"
+    The file "$dir/.prestop-fence-complete" should be exist
+  End
+
+  It "uses TCP only if the socket operation failed"
+    When call prestop fallback ""
+    The status should be success
+    The output should include "end status=complete"
+    The contents of file "$dir/actions" should include "stop socket 10
+stop tcp 10
+flush socket 5
+flush tcp 5"
+  End
+
+  It "keeps the pod fenced and reports failure of both required root locks"
+    When call prestop lock-failure ""
+    The status should be success
+    The output should include "prestop_lock_failed_both fail_closed=true tier=required"
+    The contents of file "$dir/actions" should include "-TERM 41 42"
+    The file "$dir/.prestop-fence-started" should be exist
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+  End
+
+  Context "TERM timeout"
+    Parameters
+      90 ""
+      90 "invalid"
+      90 "-1"
+      90 "0"
+      2 "2"
+    End
+    It "waits $1 seconds with override '$2' and kills only survivors"
+      When call prestop slow "$2"
+      The status should be success
+      The output should include "end status=complete"
+      The contents of file "$dir/actions" should include "lookup
+0 -TERM 41 42
+$1 -KILL 42"
+    End
+  End
+
+  It "marks failure after the additional five seconds"
+    When call prestop stuck 1
+    The status should be success
+    The output should include "still running after 5s"
+    The file "$dir/.prestop-fence-failed" should be exist
+    The path "$dir/.prestop-fence-complete" should not be exist
+  End
+
+  It "skips signals and waiting when no PID was captured"
+    When call prestop absent ""
+    The status should be success
+    The output should include "pid not found"
+    The output should not include "exited after"
+    The contents of file "$dir/actions" should not include "-TERM"
+    The contents of file "$dir/actions" should not include "-KILL"
+  End
+
+  entrypoint_shutdown() (
+    DATA_DIR=$dir
+    MARIADB_PID=42
+    eval "$(sed -n '
+      /^stop_mariadbd_process() {$/,/^}$/p
+      /^prestop_fence_watchdog() {$/,/^}$/p
+    ' ../scripts/replication-entrypoint.sh)"
+    prestop_watchdog_log() { :; }
+    mark_replication_pending() { echo pending; }
+    pause_syncer_for_prestop() { echo pause; }
+    fence_read_only_for_prestop() { echo fence; }
+    kill() { echo "kill $*"; [ "$1" != -0 ] || [ ! -f "$dir/.prestop-fence-started" ]; }
+    wait() { echo "wait $*"; }
+    sleep() { exit 99; }
+    "$@"
+  )
+
+  It "only fences in the watchdog and stops polling when the child exits"
+    touch "$dir/.prestop-fence-started"
+    When call entrypoint_shutdown prestop_fence_watchdog
+    The status should be success
+    The output should equal "pending
+pause
+fence
+kill -0 42"
+  End
+
+  It "waits for the managed child on listener rebind without escalating"
+    When call entrypoint_shutdown stop_mariadbd_process rebind
+    The status should be success
+    The output should equal "kill -0 42
+kill -TERM 42
+wait 42"
+  End
+
+  rebind_during_prestop() (
+    DATA_DIR=$dir
+    MARIADB_PID=42
+    eval "$(sed -n '
+      /^mark_replication_pending() {$/,/^}$/p
+      /^stop_mariadbd_process() {$/,/^}$/p
+      /^expose_sql_listener_for_safe_role() {$/,/^}$/p
+      /^expose_sql_listener_for_primary_role() {$/,/^}$/p
+    ' ../scripts/replication-entrypoint.sh)"
+    prestop_watchdog_log() { echo "$*"; }
+    kill() { :; }
+    # The hook fences the pod while stop_mariadbd_process waits for the old PID.
+    wait() { echo "wait $1"; touch "$DATA_DIR/.prestop-fence-started"; }
+    start_mariadbd_process() { echo "unexpected start $*"; exit 99; }
+    "$1" rebind
+  )
+
+  Parameters
+    "expose_sql_listener_for_safe_role"
+    "expose_sql_listener_for_primary_role"
+  End
+  It "$1 stays pending when preStop begins during shutdown"
+    When call rebind_during_prestop "$1"
+    The status should equal 1
+    The output should include "stop-mariadbd label="
+    The output should include "wait 42"
+    The output should include "reason=prestop-fence-started"
+    The output should not include "unexpected start"
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+    The path "$dir/.sql-listener-ready" should not be exist
+  End
+End

@@ -9,20 +9,24 @@ prestop_log() {
   echo "${line}"
   printf '%s\n' "${line}" >> "${LOG_FILE}" 2>/dev/null || true
 }
-run_sql() {
-  label="$1"
-  mode="$2"
-  sql="$3"
-  if [ "${mode}" = "socket" ]; then
-    timeout 3 mariadb -u"${INTERNAL_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" \
-      -S /run/mysqld/mysqld.sock -e "${sql}" >> "${LOG_FILE}" 2>&1
+run_sql_with_timeout() {
+  _sql_timeout="$1"
+  _sql_label="$2"
+  _sql_mode="$3"
+  _sql_statement="$4"
+  if [ "${_sql_mode}" = "socket" ]; then
+    timeout "${_sql_timeout}" mariadb -u"${INTERNAL_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" \
+      -S /run/mysqld/mysqld.sock -e "${_sql_statement}" >> "${LOG_FILE}" 2>&1
   else
-    timeout 3 mariadb -u"${INTERNAL_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" \
-      -h127.0.0.1 -P3306 -e "${sql}" >> "${LOG_FILE}" 2>&1
+    timeout "${_sql_timeout}" mariadb -u"${INTERNAL_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" \
+      -h127.0.0.1 -P3306 -e "${_sql_statement}" >> "${LOG_FILE}" 2>&1
   fi
-  rc=$?
-  prestop_log "${label} rc=${rc}"
-  return "${rc}"
+  _sql_rc=$?
+  prestop_log "${_sql_label} rc=${_sql_rc}"
+  return "${_sql_rc}"
+}
+run_sql() {
+  run_sql_with_timeout 3 "$@"
 }
 fence_read_only() {
   label="$1"
@@ -77,19 +81,28 @@ mariadbd_pids() {
   fi
   ps 2>/dev/null | awk '$NF ~ /mariadbd$/ {print $1}'
 }
+running_mariadbd_pids() {
+  for _check_pid in "$@"; do
+    if kill -0 "${_check_pid}" 2>/dev/null; then
+      printf '%s ' "${_check_pid}"
+    fi
+  done
+}
 wait_mariadbd_exit() {
-  limit="$1"
-  i=0
-  while [ "${i}" -lt "${limit}" ]; do
-    pids="$(mariadbd_pids | tr '\n' ' ')"
-    if [ -z "${pids}" ]; then
-      prestop_log "mariadbd exited after ${i}s"
+  _wait_limit="$1"
+  shift
+  _wait_i=0
+  while :; do
+    _wait_alive="$(running_mariadbd_pids "$@")"
+    if [ -z "${_wait_alive}" ]; then
+      prestop_log "mariadbd exited after ${_wait_i}s"
       return 0
     fi
+    [ "${_wait_i}" -lt "${_wait_limit}" ] || break
     sleep 1
-    i=$((i + 1))
+    _wait_i=$((_wait_i + 1))
   done
-  prestop_log "mariadbd still running after ${limit}s pids=${pids}"
+  prestop_log "mariadbd still running after ${_wait_limit}s pids=${_wait_alive}"
   return 1
 }
 
@@ -121,30 +134,47 @@ fi
 run_sql "socket-state-before" "socket" "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" || true
 fence_read_only "socket-read-only" "socket"
 fence_read_only "tcp-read-only" "tcp"
-# This closes secondary IO with FIN instead of RST and avoids the
-# semi-sync ACK receiver deadlock on the primary. It is harmless on a primary.
-run_sql "socket-stop-slave-io" "socket" "STOP SLAVE IO_THREAD;" || true
-run_sql "tcp-stop-slave-io" "tcp" "STOP SLAVE IO_THREAD;" || true
+# Close replica IO with FIN and drain SQL before flushing commit redo.
+# On TERM, MariaDB can mark the binlog closed before InnoDB shuts down.
+run_sql_with_timeout 10 "socket-stop-slave" "socket" "STOP SLAVE;" \
+  || run_sql_with_timeout 10 "tcp-stop-slave" "tcp" "STOP SLAVE;" \
+  || true
+flush_sql="SET SESSION sql_log_bin=0; FLUSH ENGINE LOGS; SET SESSION sql_log_bin=1;"
+run_sql_with_timeout 5 "socket-flush-engine-logs" "socket" "${flush_sql}" \
+  || run_sql_with_timeout 5 "tcp-flush-engine-logs" "tcp" "${flush_sql}" \
+  || true
 run_sql "socket-state-after-fence" "socket" "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" || true
 
-pids="$(mariadbd_pids | tr '\n' ' ')"
-if [ -n "${pids}" ]; then
-  prestop_log "term mariadbd pids=${pids}"
-  kill -TERM ${pids} 2>/dev/null || true
-else
+pids="$(mariadbd_pids)"
+if [ -z "${pids}" ]; then
   prestop_log "mariadbd pid not found before term"
-fi
+else
+  prestop_log "term mariadbd pids=${pids}"
+  # shellcheck disable=SC2086
+  kill -TERM ${pids} 2>/dev/null || true
 
-if ! wait_mariadbd_exit 15; then
-  pids="$(mariadbd_pids | tr '\n' ' ')"
-  if [ -n "${pids}" ]; then
-    prestop_log "kill mariadbd pids=${pids}"
-    kill -KILL ${pids} 2>/dev/null || true
+  term_wait_seconds="${MARIADB_PRESTOP_TERM_WAIT_SECONDS:-90}"
+  case "${term_wait_seconds}" in
+    *[!0-9]*) term_wait_seconds=90 ;;
+  esac
+  if ! [ "${term_wait_seconds}" -gt 0 ] 2>/dev/null; then
+    term_wait_seconds=90
   fi
-  if ! wait_mariadbd_exit 5; then
-    touch "${DATA_DIR}/.prestop-fence-failed" 2>/dev/null || true
-    prestop_log "end status=failed"
-    exit 0
+  # shellcheck disable=SC2086
+  if ! wait_mariadbd_exit "${term_wait_seconds}" ${pids}; then
+    # shellcheck disable=SC2086
+    survivors="$(running_mariadbd_pids ${pids})"
+    if [ -n "${survivors}" ]; then
+      prestop_log "kill mariadbd pids=${survivors}"
+      # shellcheck disable=SC2086
+      kill -KILL ${survivors} 2>/dev/null || true
+      # shellcheck disable=SC2086
+      if ! wait_mariadbd_exit 5 ${survivors}; then
+        touch "${DATA_DIR}/.prestop-fence-failed" 2>/dev/null || true
+        prestop_log "end status=failed"
+        exit 0
+      fi
+    fi
   fi
 fi
 
