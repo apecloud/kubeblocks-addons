@@ -21,6 +21,9 @@ retryTimes=0
 global_last_purge_time=$(date +%s)
 wal_g_pid=0
 old_size=0
+global_last_status_time=0
+# "datasafed stat" lists the whole repository, while the oplog is archived every few minutes
+global_status_interval=30
 
 do_oplog_push(){
   DP_log "start to archive oplog..."
@@ -57,6 +60,11 @@ check_oplog_push_process(){
 
 # write the startTime and stopTime to backup.info file
 dump_start_and_stop_time() {
+   local currentUnix=$(date +%s)
+   if [[ $((currentUnix-global_last_status_time)) -lt ${global_status_interval} ]]; then
+      return
+   fi
+   global_last_status_time=${currentUnix}
    local TOTAL_SIZE=$(datasafed stat /oplog_005 | grep TotalSize | awk '{print $2}')
    # if no size changes, return
    if [[ -z ${TOTAL_SIZE} || ${TOTAL_SIZE} -eq 0 || ${TOTAL_SIZE} == ${old_size} ]];then
@@ -82,6 +90,12 @@ purge_expired_files() {
     DP_log "cleanup expired oplog files: ${info}"
     local TOTAL_SIZE=$(datasafed stat / | grep TotalSize | awk '{print $2}')
     DP_save_backup_status_info "${TOTAL_SIZE}"
+    # restore the time range in the backup info right away
+    global_last_status_time=0
+  fi
+  # without expired files, wait for the next interval as well
+  if [[ $((currentUnix-global_last_purge_time)) -ge 60 ]]; then
+    global_last_purge_time=${currentUnix}
   fi
 }
 
