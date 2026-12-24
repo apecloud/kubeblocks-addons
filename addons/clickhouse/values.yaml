@@ -64,7 +64,7 @@ backupImage:
   registry: ""
   repository: apecloud/clickhouse-backup-full
   pullPolicy: IfNotPresent
-  tag: 2.7.4
+  tag: 2.8.5
 
 restore:
   schemaReadyTimeoutSeconds: 1800
