@@ -23,9 +23,10 @@ Describe "dataprotection/postgresql-pitr-backup.sh"
     DP_TARGET_POD_NAME="pod-0"
     TARGET_POD_ROLE="primary"
     mkdir -p "${LOG_DIR}/archive_status"
-    export PATH CALL_LOG LOG_DIR KB_BACKUP_WORKDIR DP_BACKUP_INFO_FILE \
+    DP_TTL_SECONDS=604800
+    export DP_TTL_SECONDS PATH CALL_LOG LOG_DIR KB_BACKUP_WORKDIR DP_BACKUP_INFO_FILE \
       DP_TARGET_POD_NAME TARGET_POD_ROLE
-    unset DATASAFED_PUSH_EXIT PSQL_EXIT 2>/dev/null || true
+    unset DATASAFED_PUSH_EXIT DATASAFED_STAT_OUT DATASAFED_EXPIRED_FILES PSQL_EXIT 2>/dev/null || true
 
     write_stubs
     build_shim
@@ -35,6 +36,8 @@ Describe "dataprotection/postgresql-pitr-backup.sh"
     global_backup_in_secondary="f"
     global_old_size=0
     global_stop_time=
+    global_repo_changed=true
+    global_last_purge_time=$(date +%s)
   }
 
   cleanup() {
@@ -53,7 +56,10 @@ case "$1" in
     exit "${DATASAFED_PUSH_EXIT:-0}"
     ;;
   stat)
-    echo "TotalSize 0"
+    echo "${DATASAFED_STAT_OUT-TotalSize 0}"
+    ;;
+  list)
+    case "$*" in *--older-than*) printf '%s' "${DATASAFED_EXPIRED_FILES}" ;; esac
     ;;
 esac
 EOF
@@ -112,6 +118,70 @@ EOF
       The status should be failure
       The output should include "failed to cd to ${LOG_DIR}"
       The error should include "No such file or directory"
+    End
+  End
+
+  Describe "repository listing"
+    stat_calls() {
+      grep -c "^datasafed stat" "${CALL_LOG}" || true
+    }
+
+    purge_calls() {
+      grep -c "^datasafed list.*--older-than" "${CALL_LOG}" || true
+    }
+
+    # each argument is the time elapsed since the last purge check
+    archive_rounds() {
+      for elapsed in "$@"; do
+        global_last_purge_time=$(($(date +%s) - elapsed))
+        upload_wal_log
+        save_backup_status
+        purge_expired_files
+      done
+    }
+
+    It "gets the repository size once while nothing changes"
+      When call archive_rounds 0 0 0
+      The status should eq 0
+      The result of function stat_calls should eq 1
+    End
+
+    It "gets the repository size again after a WAL is uploaded"
+      upload_between_rounds() {
+        archive_rounds 0 0
+        touch "${LOG_DIR}/000000010000000000000001"
+        touch "${LOG_DIR}/archive_status/000000010000000000000001.ready"
+        archive_rounds 0 0
+      }
+      When call upload_between_rounds
+      The output should include "upload 000000010000000000000001"
+      The result of function stat_calls should eq 2
+    End
+
+    It "retries on the next round when the repository size is unavailable"
+      export DATASAFED_STAT_OUT=""
+      When call archive_rounds 0 0
+      The status should eq 0
+      The result of function stat_calls should eq 2
+    End
+
+    It "checks for expired files once per interval when nothing expired"
+      purge_twice() {
+        global_last_purge_time=$(($(date +%s) - 600))
+        purge_expired_files
+        purge_expired_files
+      }
+      When call purge_twice
+      The status should eq 0
+      The result of function purge_calls should eq 1
+    End
+
+    It "saves the backup status again after a purge"
+      export DATASAFED_EXPIRED_FILES="/20260101/000000010000000000000001.zst"
+      When call archive_rounds 600 0
+      The output should include "cleanup expired wal-log files"
+      # before the purge, by the purge itself, and on the round after it
+      The result of function stat_calls should eq 3
     End
   End
 
