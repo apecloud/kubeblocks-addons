@@ -47,10 +47,6 @@ pending_file() {
   printf "%s/.replication-pending" "$(data_dir)"
 }
 
-remote_root_fence_file() {
-  printf "%s/.remote-root-fence-role" "$(data_dir)"
-}
-
 # alpha.80 v1 (Helen): the alpha.76 `switchover_fence_active_file` +
 # `switchover_fence_active_is_fresh` + `SWITCHOVER_FENCE_MARKER_MAX_AGE_SECONDS`
 # helpers are removed. alpha.79 v1 minimalist refactor in switchover.sh
@@ -169,100 +165,88 @@ local_sql() {
   local_sql_as "${MARIADB_ROOT_USER:-root}" "$@" || local_sql_as "${MARIADB_INTERNAL_ROOT_USER}" "$@"
 }
 
-local_sql_best_effort() {
-  local_sql "$@" >/dev/null 2>&1 || true
-}
-
 sql_quote() {
   # Escape backslashes first, then single quotes (default sql_mode has no
   # NO_BACKSLASH_ESCAPES). Matches _helpers.tpl sql_value_literal.
   printf "%s" "$1" | sed -e 's/\\/\\\\/g' -e "s/'/''/g"
 }
 
-apply_remote_root_fence() {
-  local role="$1"
-  local user host password marker current sql
-  host="${MARIADB_ROOT_HOST:-%}"
-  case "${host}" in
-    localhost|127.0.0.1|::1)
-      return 0
-      ;;
-  esac
+grants_have_no_read_only_bypass() {
+  local grants="$1" allow_binlog_admin="${2:-0}"
+  printf '%s\n' "${grants}" | awk -v allow_binlog_admin="${allow_binlog_admin}" '
+    {
+      line = toupper($0)
+      gsub(/[[:space:]]+/, " ", line)
+      if (!sub(/^GRANT /, "", line)) next
+      pos = index(line, " ON *.* TO ")
+      if (!pos) next
+      found = 1
+      n = split(substr(line, 1, pos - 1), privs, / *, */)
+      for (i = 1; i <= n; i++) {
+        p = privs[i]
+        if (p == "ALL PRIVILEGES" || p == "SUPER" ||
+            p == "READ_ONLY ADMIN" || p == "READ ONLY ADMIN" ||
+            p == "SET USER" || p == "REPLICATION SLAVE ADMIN" ||
+            p == "CONNECTION ADMIN" ||
+            (!allow_binlog_admin && p == "BINLOG ADMIN")) {
+          bad = 1
+        }
+      }
+    }
+    END { exit(found && !bad ? 0 : 1) }
+  '
+}
 
-  # alpha.80 v1 (Helen): the alpha.76 `switchover_fence_active_is_fresh`
-  # check has been removed. alpha.79 v1 minimalist deleted the marker
-  # writer in switchover.sh, so this check could never observe a fresh
-  # marker and always fell through. Pure dead-code cleanup, no runtime
-  # behavior change.
-
-  marker="$(remote_root_fence_file)"
-  current="$(cat "${marker}" 2>/dev/null || true)"
-  if [ "${current}" = "${role}" ]; then
+root_accounts_have_no_bypass_privileges() {
+  local user rows line raw quoted grants allow_binlog_admin
+  if [ "${MARIADB_ROLEPROBE_SKIP_DB_READY:-}" = "true" ]; then
     return 0
   fi
-
   user="$(sql_quote "${MARIADB_ROOT_USER:-root}")"
-  host="$(sql_quote "${host}")"
-  password="$(sql_quote "${MARIADB_ROOT_PASSWORD:-}")"
-  if [ "${role}" = "secondary" ]; then
-    # alpha.61 (Jack 01:40 review): user-facing root on secondary must NOT
-    # carry SUPER / READ_ONLY ADMIN / BINLOG ADMIN / CONNECTION ADMIN, since
-    # those bypass `@@global.read_only` and would re-introduce the alpha.59
-    # false-PASS race when this pod is later promoted again. The legitimate
-    # need for read_only-bypass on secondary (kb_health_check 1062 repair) is
-    # served by `kb_internal_root` in `secondary_kb_health_check_repair_attempt`,
-    # which keeps READ_ONLY ADMIN. SUPER is removed from this grant; the
-    # best-effort `READ_ONLY ADMIN` and `CONNECTION ADMIN` for user-facing
-    # root below are also removed (CONNECTION ADMIN is dropped by minimum-priv
-    # principle without dependence on read_only-bypass behavior).
-    # `REPLICATION MASTER ADMIN` is kept so the secondary can run
-    # `CHANGE MASTER` / `START SLAVE` etc. for follow-time maintenance.
-    sql="
-      SET SESSION sql_log_bin=0;
-      CREATE USER IF NOT EXISTS '${user}'@'${host}' IDENTIFIED BY '${password}';
-      ALTER USER '${user}'@'${host}' IDENTIFIED BY '${password}';
-      ALTER USER '${user}'@'${host}' ACCOUNT UNLOCK;
-      REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${user}'@'${host}';
-      GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO '${user}'@'${host}';
-      FLUSH PRIVILEGES;
-      SET SESSION sql_log_bin=1;
-    "
-  else
-    # alpha.60: do NOT GRANT ALL PRIVILEGES because in MariaDB 10.11+ that
-    # bundles READ_ONLY ADMIN / SUPER / BINLOG ADMIN, which let user-facing
-    # root bypass @@global.read_only=ON. The post-DCS local-root fence in
-    # switchover relies on read_only being effective for user-facing root,
-    # so the primary-state grant must NOT include those bypass privileges.
-    # GRANT OPTION is supplied via the trailing `WITH GRANT OPTION` clause,
-    # not as a comma-separated privilege (which is a syntax error in some
-    # MariaDB versions).
-    sql="
-      SET SESSION sql_log_bin=0;
-      CREATE USER IF NOT EXISTS '${user}'@'${host}' IDENTIFIED BY '${password}';
-      ALTER USER '${user}'@'${host}' IDENTIFIED BY '${password}';
-      ALTER USER '${user}'@'${host}' ACCOUNT UNLOCK;
-      REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${user}'@'${host}';
-      GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, PROCESS, REFERENCES, INDEX, ALTER, SHOW DATABASES, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER, CREATE USER ON *.* TO '${user}'@'${host}' WITH GRANT OPTION;
-      FLUSH PRIVILEGES;
-      SET SESSION sql_log_bin=1;
-    "
-  fi
-
-  if local_sql -e "${sql}" >/dev/null; then
-    if [ "${role}" = "secondary" ]; then
-      # alpha.61: only grant monitoring privileges that DO NOT bypass read_only.
-      # READ_ONLY ADMIN and CONNECTION ADMIN are intentionally removed; the
-      # 1062 repair path uses kb_internal_root (which retains READ_ONLY ADMIN
-      # via its own grant chain) instead of relying on user-facing root having
-      # bypass.
-      local_sql_best_effort -e "SET SESSION sql_log_bin=0; GRANT BINLOG MONITOR ON *.* TO '${user}'@'${host}'; SET SESSION sql_log_bin=1;"
-      local_sql_best_effort -e "SET SESSION sql_log_bin=0; GRANT SLAVE MONITOR ON *.* TO '${user}'@'${host}'; SET SESSION sql_log_bin=1;"
-    fi
-    printf "%s" "${role}" > "${marker}" 2>/dev/null || true
-    return 0
-  fi
-  rm -f "${marker}" 2>/dev/null || true
-  return 1
+  rows=$(local_sql_as "${MARIADB_INTERNAL_ROOT_USER}" --raw -e "
+    WITH RECURSIVE granted_roles(role_name) AS (
+      SELECT DISTINCT rm.Role
+      FROM mysql.roles_mapping rm
+      JOIN mysql.user u ON u.User = rm.User AND u.Host = rm.Host
+      WHERE rm.User = '${user}' AND u.is_role = 'N'
+      UNION
+      SELECT rm.Role FROM mysql.roles_mapping rm
+      JOIN granted_roles gr ON rm.User = gr.role_name AND rm.Host = ''
+    )
+    SELECT CONCAT(CASE WHEN Host IN ('localhost', '127.0.0.1', '::1') THEN 'L:' ELSE 'H:' END, Host)
+    FROM mysql.user
+    WHERE User = '${user}' AND is_role = 'N'
+    UNION ALL
+    SELECT CONCAT('R:', role_name) FROM granted_roles;
+  ") || return 1
+  [ -n "${rows}" ] || return 0
+  printf '%s\n' "${rows}" | while IFS= read -r line; do
+    [ -n "${line}" ] || continue
+    case "${line}" in
+      L:*)
+        raw="${line#L:}"
+        quoted="$(sql_quote "${raw}")"
+        grants=$(local_sql_as "${MARIADB_INTERNAL_ROOT_USER}" --raw -e "SHOW GRANTS FOR '${user}'@'${quoted}';") || exit 1
+        allow_binlog_admin=1
+        ;;
+      H:*)
+        raw="${line#H:}"
+        quoted="$(sql_quote "${raw}")"
+        grants=$(local_sql_as "${MARIADB_INTERNAL_ROOT_USER}" --raw -e "SHOW GRANTS FOR '${user}'@'${quoted}';") || exit 1
+        allow_binlog_admin=0
+        ;;
+      R:*)
+        raw="${line#R:}"
+        quoted="$(sql_quote "${raw}")"
+        grants=$(local_sql_as "${MARIADB_INTERNAL_ROOT_USER}" --raw -e "SHOW GRANTS FOR '${quoted}';") || exit 1
+        allow_binlog_admin=0
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    grants_have_no_read_only_bypass "${grants}" "${allow_binlog_admin}" || exit 1
+  done
 }
 
 query_slave_status() {
@@ -307,8 +291,8 @@ slave_status_has_kb_health_check_repairable_error() {
 # is to prove `double_writable=0` across the post-OpsRequest convergence
 # window; flipping read_only OFF/ON for repair would create a small but real
 # write window that contradicts the invariant we are testing for. We rely
-# on `kb_internal_root` holding `READ_ONLY ADMIN` (granted by the addon's
-# remote-root-fence path) so the maintenance DELETE works while
+# on the entrypoint granting READ_ONLY ADMIN to kb_internal_root
+# so the maintenance DELETE works while
 # `read_only=1` stays in place. If `kb_internal_root` cannot write for any
 # reason, log rc and return; the next roleProbe tick re-evaluates.
 #
@@ -449,6 +433,7 @@ pending_secondary_fail_closed_ready() {
   # until local SQL proves the replica IO/SQL threads are healthy.
   secondary_replication_ready || return 1
   semisync_secondary_shape_ready || return 1
+  root_accounts_have_no_bypass_privileges || return 1
   return 0
 }
 
@@ -538,6 +523,7 @@ attempt_marker_self_heal() {
   #   6. secondary_replication_ready (Slave_IO_Running=Yes,
   #      Slave_SQL_Running=Yes, Last_IO_Errno=0, Last_SQL_Errno=0)
   #   7. mariadbd_listen_on_all_interfaces (added in alpha.107 — see below)
+  #   8. root accounts and their roles have no read_only bypass privileges
   # Any condition not met -> return 1 without touching markers. The
   # reaper never writes a binlog event and never calls admin SQL as
   # user-facing root: secondary_replication_ready already runs via the
@@ -608,6 +594,11 @@ attempt_marker_self_heal() {
     return 1
   fi
   reaper_audit_log "cond=7 mariadbd_bind=wildcard rc=continue"
+  if ! root_accounts_have_no_bypass_privileges; then
+    reaper_audit_log "cond=8 root_no_bypass=false rc=bail"
+    return 1
+  fi
+  reaper_audit_log "cond=8 root_no_bypass=true rc=continue"
   if ! touch "$(ready_file)"; then
     reaper_audit_log "fire step=touch_ready rc=fail"
     return 1
@@ -631,8 +622,8 @@ attempt_marker_self_heal() {
 check_role() {
   # alpha.106 v1 (Jack 2026-05-29): try to self-heal stuck-pending markers
   # before falling through to the existing pending/ready gate. The reaper
-  # returns success only when the strict five-condition pre-check passes
-  # (see attempt_marker_self_heal); otherwise it is a no-op and the
+  # returns success only when all marker, replication and privilege
+  # checks pass. Otherwise it is a no-op and the
   # original logic stands. We swallow any unexpected runtime error so the
   # reaper never propagates a failure into the role-decision path.
   attempt_marker_self_heal 2>/dev/null || true
@@ -650,12 +641,10 @@ check_role() {
     # is fail-closed read-only; replication may still be pending, but the pod
     # must not remain in the primary Service.
     if pending_primary_fail_closed_ready; then
-      apply_remote_root_fence "primary" || { not_ready; return $?; }
       printf '%s' "primary"
       return 0
     fi
     if pending_secondary_fail_closed_ready; then
-      apply_remote_root_fence "secondary" || { not_ready; return $?; }
       printf '%s' "secondary"
       return 0
     fi
@@ -680,12 +669,10 @@ check_role() {
       secondary_kb_health_check_repair_attempt
       secondary_replication_ready || { not_ready; return $?; }
     fi
-    apply_remote_root_fence "secondary" || { not_ready; return $?; }
     printf '%s' "secondary"
   else
     primary_listener_ready || { not_ready; return $?; }
     primary_read_write_ready || { not_ready; return $?; }
-    apply_remote_root_fence "primary" || { not_ready; return $?; }
     printf '%s' "primary"
   fi
 }

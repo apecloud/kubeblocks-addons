@@ -1,5 +1,5 @@
-# shellcheck shell=sh
-# Static checks for semisync rejoin fences in the rendered runtime template.
+# shellcheck shell=bash
+# Static contracts and isolated behavior checks for replication startup and rejoin.
 
 Describe "cmpd-replication.yaml rejoin fence template"
   template_file() {
@@ -203,14 +203,9 @@ Describe "cmpd-replication.yaml rejoin fence template"
     The output should include "unlock_local_root_writes"
   End
 
-  It "alpha.64 v1: locks local root without granting table writes AND without admin-bypass SUPER (use CMPD_SECONDARY_FENCE_GRANT_BODY constant)"
-    # alpha.64 v1 (Jack 09:35 RED root cause): SUPER is admin bypass; dropped
-    # from secondary fence grant body. Grant body now sourced from
-    # CMPD_SECONDARY_FENCE_GRANT_BODY constant (SELECT, PROCESS, RELOAD,
-    # REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN).
-    When call template_contains "GRANT \${CMPD_SECONDARY_FENCE_GRANT_BODY} ON *.* TO '\${user}'@'\${host}';"
+  It "locks local root using the local secondary grant body"
+    When call function_contains "set_local_root_account_state" "GRANT \${CMPD_SECONDARY_FENCE_GRANT_BODY_LOCAL} ON *.* TO '\${user}'@'\${host}';"
     The status should be success
-    The output should include "GRANT \${CMPD_SECONDARY_FENCE_GRANT_BODY}"
   End
 
   It "alpha.64 v1: secondary fence grant body constant explicitly excludes SUPER (alpha.81 v1: insert SLAVE MONITOR between REPLICATION CLIENT and REPLICATION MASTER ADMIN for MariaDB 11.4 SHOW SLAVE STATUS support)"
@@ -262,8 +257,8 @@ Describe "cmpd-replication.yaml rejoin fence template"
     The status should be success
   End
 
-  It "requires remote root unlock before publishing a primary as writable"
-    When call function_contains "set_primary_read_write" "fail_primary_read_write_gate \"\${label}\" \"remote-root-unlock\""
+  It "rejects a primary when remote root reconciliation fails"
+    When call function_contains "set_primary_read_write" 'fail_primary_read_write_gate "${label}" "remote-root-ensure"'
     The status should be success
   End
 
@@ -272,8 +267,8 @@ Describe "cmpd-replication.yaml rejoin fence template"
     The status should be success
   End
 
-  It "re-fences remote root when a primary write gate fails"
-    When call function_contains "fail_primary_read_write_gate" "lock_remote_root_writes"
+  It "requires the remote root check before opening primary writes"
+    When call function_contains "set_primary_read_write" 'if ! ensure_remote_root_account "${label}"; then'
     The status should be success
   End
 
@@ -287,9 +282,11 @@ Describe "cmpd-replication.yaml rejoin fence template"
     The status should be success
   End
 
-  It "clears stale remote-root fence markers before publishing a primary as writable"
-    When call function_contains "set_primary_read_write" ".remote-root-fence-role"
+  It "only references the obsolete fence marker for startup cleanup"
+    When call grep -F '.remote-root-fence-role' "$(template_file)"
     The status should be success
+    The lines of output should equal 1
+    The output should include '${DATA_DIR}/.remote-root-fence-role'
   End
 
   It "clears primary read-write readiness when replication becomes pending"
@@ -297,9 +294,10 @@ Describe "cmpd-replication.yaml rejoin fence template"
     The status should be success
   End
 
-  It "clears stale remote-root fence markers when replication becomes pending"
-    When call function_contains "mark_replication_pending" ".remote-root-fence-role"
-    The status should be success
+  It "does not dynamically lock or unlock remote root"
+    When call grep -E 'lock_remote_root_writes|set_remote_root_account_state|\.mariadb-root-host' "$(template_file)"
+    The status should equal 1
+    The output should equal ""
   End
 
   It "keeps unresolved startup locally fenced"
@@ -524,5 +522,453 @@ Describe "cmpd-replication.yaml rejoin fence template"
     When call grep -F "mariadb -u\"\${INTERNAL_ROOT_USER}\" -p\"\${MARIADB_ROOT_PASSWORD}\"" "$(prestop_file)"
     The status should be success
     The output should include "INTERNAL_ROOT_USER"
+  End
+
+  Describe "replication entrypoint gates"
+    # Load named functions only. Sourcing the entrypoint would bootstrap a server.
+    load_entrypoint() {
+      eval "$(awk -v names=" $* " '
+        /^(CMPD_EXPLICIT_PRIMARY_GRANT_BODY|EXTRA_ROOT_BYPASS_PRIVILEGES)=/ { print }
+        /^[a-z0-9_]+\(\) \{$/ {
+          name = $1
+          sub(/\(\)$/, "", name)
+          active = index(names, " " name " ")
+        }
+        active { print }
+        /^}/ { active = 0 }
+      ' "$(template_file)")"
+    }
+    setup_gate() {
+      DATA_DIR=$(mktemp -d)
+      mkdir -p "$DATA_DIR/log" "$DATA_DIR/tmp"
+      MARIADB_ROOT_USER=root
+      MARIADB_INTERNAL_ROOT_USER=kb_internal_root
+      MARIADB_ROOT_PASSWORD=""
+      MARIADB_ROOT_HOST="10.244.%"
+      SERVICE_ID=1
+      PRIMARY_HOST=primary
+    }
+    cleanup_gate() { rm -rf "${DATA_DIR:?}"; }
+    BeforeEach "setup_gate"
+    AfterEach "cleanup_gate"
+    prestop_watchdog_log() { :; }
+
+    Context "external root reconciliation"
+      setup_grants() {
+        load_entrypoint sql_quote bypass_revoke_list_from_grants extra_root_bypass_revoke_list \
+          query_root_role_pairs clear_unreachable_root_default_roles revoke_all_root_bypass_roles \
+          revoke_extra_remote_root_bypass_privileges ensure_remote_root_account
+        INTERNAL_LOCAL=(grant_sql)
+        calls="$DATA_DIR/sql"
+      }
+      BeforeEach "setup_grants"
+      read_only_value() { echo NO_LOCK_NO_ADMIN; }
+      grant_optional_remote_root_privileges() { echo monitor >> "$calls"; }
+      grant_sql() {
+        printf '%s\n' "$*" >> "$calls"
+        case "$*" in
+          *"WITH RECURSIVE remaining_roles"*"JOIN mysql.user"*"is_role = 'N'"*"rr.role_name IS NULL"*)
+            if [ "${orphan:-no}" = yes ]; then echo '@%'; fi ;;
+          *"WITH RECURSIVE granted_roles"*"JOIN mysql.user"*"is_role = 'N'"*"JOIN granted_roles"*)
+            [ "${role_error:-}" != query ] || return 1
+            if [ "${roles:-no}" = yes ]; then
+              printf '@10.244.%%\t@safe_reader\t@safe_reader\n'
+              if ! grep -q 'DELETE FROM mysql.roles_mapping' "$calls" || [ "${role_error:-}" = residual ]; then
+                printf '@%%\t@outer_dba\t@%s\n' outer_dba risky_a risky_b
+              fi
+            fi ;;
+          *"SELECT CONCAT('@', Host)"*"is_role = 'N'"*"NOT IN"*)
+            if [ "${legacy:-no}" != no ]; then echo '@%'; fi ;;
+          *"SHOW GRANTS FOR 'root'@'%'"*)
+            if grep -q 'REVOKE SUPER' "$calls" && [ "${legacy:-}" != residual ]; then
+              echo "GRANT USAGE ON *.* TO 'root'@'%'"
+            else
+              echo "GRANT ALL PRIVILEGES ON *.* TO 'root'@'%'"
+            fi ;;
+          *"SHOW GRANTS FOR 'root'@'10.244.%'"*)
+            echo "GRANT ${configured:-SELECT} ON *.* TO 'root'@'10.244.%'"
+            echo "GRANT ALL PRIVILEGES ON app_db.* TO 'root'@'10.244.%'" ;;
+          *"SHOW GRANTS FOR 'risky_"*) echo "GRANT READ ONLY ADMIN ON *.* TO 'risky'" ;;
+          *"SHOW GRANTS FOR '"*) echo "GRANT USAGE ON *.* TO 'role'" ;;
+          *"DELETE FROM mysql.roles_mapping"*) [ "${role_error:-}" != delete ] ;;
+          *"SET DEFAULT ROLE NONE"*) [ "${role_error:-}" != default ] ;;
+          *"SET GLOBAL read_only"*|*"SET SESSION sql_log_bin=0"*) return 0 ;;
+          *) return 1 ;;
+        esac
+      }
+
+      It "resets only global privileges and restores strict read_only"
+        When call ensure_remote_root_account startup
+        The status should be success
+        The contents of file "$calls" should include "GRANT SELECT ON *.* TO 'root'@'10.244.%';"
+        The contents of file "$calls" should include "REVOKE ALL PRIVILEGES ON *.* FROM 'root'@'10.244.%';"
+        The contents of file "$calls" should include "ON *.* TO 'root'@'10.244.%' WITH GRANT OPTION"
+        The contents of file "$calls" should not include "REVOKE ALL PRIVILEGES, GRANT OPTION"
+        The contents of file "$calls" should not include "CREATE USER IF NOT EXISTS 'root'@'%'"
+        The contents of file "$calls" should include "SET GLOBAL read_only = NO_LOCK_NO_ADMIN"
+      End
+
+      It "skips local host creation but still checks the other accounts and roles"
+        MARIADB_ROOT_HOST=localhost
+        When call ensure_remote_root_account
+        The status should be success
+        The contents of file "$calls" should not include "CREATE USER"
+        The contents of file "$calls" should include "WITH RECURSIVE remaining_roles"
+        The contents of file "$calls" should include "NOT IN ('localhost', '127.0.0.1', '::1', 'localhost')"
+      End
+
+      It "restores strict read_only even when the configured account still has SUPER"
+        configured=SUPER
+        When call ensure_remote_root_account
+        The status should equal 1
+        The contents of file "$calls" should include "SET GLOBAL read_only = ON"
+        The contents of file "$calls" should include "SET GLOBAL read_only = NO_LOCK_NO_ADMIN"
+      End
+
+      It "removes only the six global bypass privileges from a legacy wildcard account"
+        legacy=yes
+        When call revoke_extra_remote_root_bypass_privileges
+        The status should be success
+        The contents of file "$calls" should include "REVOKE SUPER, READ_ONLY ADMIN, SET USER, BINLOG ADMIN, REPLICATION SLAVE ADMIN, CONNECTION ADMIN ON *.* FROM 'root'@'%'"
+        The contents of file "$calls" should not include "DROP USER"
+      End
+
+      It "blocks publication when a wildcard account retains bypass privileges"
+        legacy=residual
+        When call ensure_remote_root_account
+        The status should equal 1
+      End
+
+      It "normalizes direct privilege names and ignores database-level grants"
+        When call bypass_revoke_list_from_grants "GRANT SELECT, READ ONLY ADMIN, SET USER ON *.* TO root
+GRANT ALL PRIVILEGES ON app_db.* TO root"
+        The status should be success
+        The output should equal "READ_ONLY ADMIN, SET USER"
+      End
+
+      It "rejects unreadable global privileges"
+        When call bypass_revoke_list_from_grants "GRANT ALL PRIVILEGES ON app_db.* TO root"
+        The status should equal 1
+      End
+
+      detach_and_count() {
+        revoke_all_root_bypass_roles || return 1
+        grep -c 'DELETE FROM mysql.roles_mapping' "$calls"
+      }
+      It "detaches a shared DBA role once across nested branches and retains the safe default"
+        roles=yes
+        When call detach_and_count
+        The status should be success
+        The output should equal 1
+        The contents of file "$calls" should include "WHERE User = 'root' AND Host = '%' AND Role = 'outer_dba'"
+        The contents of file "$calls" should not include "Role = 'safe_reader'"
+        The contents of file "$calls" should not include "SET DEFAULT ROLE NONE"
+      End
+
+      Context "unreachable default roles"
+        Parameters
+          "no"
+          "yes"
+        End
+        It "clears an unreachable default including after an interrupted detach (roles=$1)"
+          roles="$1" orphan=yes
+          When call revoke_all_root_bypass_roles
+          The status should be success
+          The contents of file "$calls" should include "SET DEFAULT ROLE NONE FOR 'root'@'%'"
+        End
+      End
+
+      Context "failed role reconciliation"
+        Parameters
+          "query"
+          "delete"
+          "default"
+          "residual"
+        End
+        It "fails closed on a role $1 error"
+          roles=yes orphan=yes role_error="$1"
+          When call ensure_remote_root_account
+          The status should equal 1
+          The contents of file "$calls" should include "SET GLOBAL read_only = NO_LOCK_NO_ADMIN"
+        End
+      End
+    End
+
+    Context "GTID catch-up, replica publication and promotion"
+      setup_rejoin() {
+        load_entrypoint query_primary_gtid_binlog_pos gtid_state_is_covered_by wait_for_gtid_caught_up_with_primary \
+          mark_replication_ready mark_replication_pending publish_replica_after_rejoin_ready \
+          accept_syncer_primary_promotion_from_replica_path expose_sql_listener_for_primary_role \
+          set_primary_read_write fail_primary_read_write_gate reconcile_sql_listener_for_syncer_secondary_once \
+          set_replica_read_only replica_lock_abort_if_syncer_primary slave_status_is_healthy
+        LOCAL=(local_command)
+        trace=""
+        ticks=0
+        role_now=secondary
+        position=0-2-10
+      }
+      BeforeEach "setup_rejoin"
+      date() { echo "$ticks"; }
+      sleep() {
+        ticks=$((ticks+$1))
+        trace="$trace wait"
+        position=0-2-10
+        if [ "${promote:-}" = yes ]; then role_now=primary; fi
+      }
+      timeout() {
+        echo "$3" >> "$DATA_DIR/probes"
+        case "$3" in
+          -uroot) [ "${root_failure:-}" != yes ] || return 1; echo "${route:-2}|0-2-10" ;;
+          -ukb_internal_root) echo "${internal_route:-2}|0-2-10" ;;
+          *) return 1 ;;
+        esac
+      }
+      local_command() {
+        case "$2" in
+          *gtid_current_pos*) echo "$position" ;;
+          *gtid_binlog_state*) echo "${binlog_state:-}" ;;
+          "STOP SLAVE; RESET SLAVE ALL;") trace="$trace stop-replication" ;;
+          "SET GLOBAL read_only = 0;") trace="$trace open-writes" ;;
+        esac
+      }
+      query_local_syncer_role() { echo "$role_now"; }
+      query_slave_status_verbose() { echo "Slave_IO_Running: Yes Slave_SQL_Running: Yes Last_IO_Errno: 0 Last_SQL_Errno: 0"; }
+      keep_replica_pending_until_healthy() { mark_replication_pending; }
+      wait_for_replication_healthy() { :; }
+      recover_semisync_slave_health_after_rejoin() { trace="$trace semisync"; }
+      ensure_remote_root_account() {
+        trace="$trace ensure-$1"
+        [ "$1" != "${fail_at:-}" ]
+      }
+      mariadbd_listen_on_all_interfaces() { [ -f "$DATA_DIR/.sql-listener-ready" ]; }
+      expose_sql_listener_for_safe_role() {
+        if ! mariadbd_listen_on_all_interfaces; then trace="$trace expose"; fi
+        touch "$DATA_DIR/.sql-listener-ready"
+      }
+      pod0_dcs_bootstrap_grace_active() { return 1; }
+      read_only_is_fail_closed() { return 0; }
+      set_fail_closed_read_only() { echo "$1" >> "$DATA_DIR/readonly"; }
+      lock_local_root_writes() { echo "$1" >> "$DATA_DIR/locks"; }
+      unlock_local_root_writes() { :; }
+      ensure_semisync_replica_role() { :; }
+      ensure_semisync_primary_role() { :; }
+      reset_semisync_master_ack_receiver_if_enabled() { :; }
+      primary_internal_root_write_ready() { :; }
+      stop_mariadbd_process() { :; }
+      start_mariadbd_process() { trace="$trace bind-$1"; }
+      wait_for_mariadb_local() { :; }
+
+      It "falls back to internal root when the remote root connection fails"
+        root_failure=yes
+        When call query_primary_gtid_binlog_pos
+        The status should be success
+        The output should equal "0-2-10"
+        The contents of file "$DATA_DIR/probes" should include "-ukb_internal_root"
+      End
+
+      It "times out rather than accepting its own server_id as the target"
+        route=1 internal_route=1
+        When call wait_for_gtid_caught_up_with_primary self 0 1
+        The status should equal 1
+      End
+
+      It "accepts a watermark covered by binlog state"
+        position=0-3-5 binlog_state=0-2-11
+        When call wait_for_gtid_caught_up_with_primary rejoin 0 1
+        The status should be success
+      End
+
+      publish_and_count_targets() {
+        publish_replica_after_rejoin_ready replica || return 1
+        grep -c '^-uroot$' "$DATA_DIR/probes"
+      }
+      It "waits despite healthy threads, captures one target per gate and hardens before each publication"
+        position=0-2-9
+        When call publish_and_count_targets
+        The status should be success
+        The output should equal 2
+        The variable trace should equal " wait ensure-replica-before-expose expose semisync ensure-replica-post-catch-up"
+        The file "$DATA_DIR/.replication-ready" should be exist
+        The path "$DATA_DIR/.replication-pending" should not be exist
+      End
+
+      It "keeps the listener closed if the first check fails"
+        fail_at=replica-before-expose
+        When call publish_replica_after_rejoin_ready replica
+        The status should equal 1
+        The file "$DATA_DIR/.replication-pending" should be exist
+        The path "$DATA_DIR/.sql-listener-ready" should not be exist
+      End
+
+      It "only runs the second gate on an open listener and fences again if it fails"
+        touch "$DATA_DIR/.sql-listener-ready" "$DATA_DIR/.replication-ready"
+        fail_at=replica-post-catch-up
+        When call publish_replica_after_rejoin_ready replica
+        The status should equal 1
+        The variable trace should equal " semisync ensure-replica-post-catch-up"
+        The file "$DATA_DIR/.replication-pending" should be exist
+        The path "$DATA_DIR/.replication-ready" should not be exist
+        The contents of file "$DATA_DIR/locks" should include "replica-post-catch-up-failed"
+        The contents of file "$DATA_DIR/readonly" should include "replica-post-catch-up-failed"
+      End
+
+      It "signals promotion to the replica caller with rc 2"
+        role_now=primary
+        When call wait_for_gtid_caught_up_with_primary rejoin 0 1
+        The status should equal 2
+        The path "$DATA_DIR/probes" should not be exist
+      End
+
+      It "stops replay and checks grants before exposing a replica promoted during catch-up"
+        position=0-2-9 promote=yes
+        When call publish_replica_after_rejoin_ready replica
+        The status should be success
+        The variable trace should include " wait stop-replication ensure-sql-listener-primary-syncer-primary-during-replica-rejoin-before-expose-catch-up-replica bind-0.0.0.0"
+        The file "$DATA_DIR/.primary-read-write-ready" should be exist
+        The file "$DATA_DIR/.replication-ready" should be exist
+      End
+
+      It "does not bind publicly when promotion hardening fails"
+        fail_at=sql-listener-primary-promote
+        When call expose_sql_listener_for_primary_role promote
+        The status should equal 1
+        The variable trace should equal " stop-replication ensure-sql-listener-primary-promote"
+        The file "$DATA_DIR/.replication-pending" should be exist
+      End
+
+      It "blocks writes when hardening fails on an existing listener"
+        touch "$DATA_DIR/.sql-listener-ready"
+        fail_at=promote
+        When call expose_sql_listener_for_primary_role promote
+        The status should equal 1
+        The variable trace should equal " stop-replication ensure-promote"
+        The contents of file "$DATA_DIR/locks" should include "promote-remote-root-ensure"
+        The path "$DATA_DIR/.primary-read-write-ready" should not be exist
+      End
+
+      It "does no lock or grant work on a healthy secondary"
+        touch "$DATA_DIR/master.info"
+        mark_replication_ready
+        When call reconcile_sql_listener_for_syncer_secondary_once
+        The status should be success
+        The variable trace should equal ""
+        The path "$DATA_DIR/locks" should not be exist
+      End
+
+      demote_then_promote() {
+        reconcile_sql_listener_for_syncer_secondary_once || return 1
+        [ ! -f "$DATA_DIR/.primary-read-write-ready" ] || return 1
+        reconcile_sql_listener_for_syncer_secondary_once || return 1
+        role_now=primary
+        expose_sql_listener_for_primary_role promote
+      }
+      It "reconciles a demoted primary once and rechecks on its next promotion"
+        touch "$DATA_DIR/master.info" "$DATA_DIR/.primary-read-write-ready"
+        mark_replication_ready
+        When call demote_then_promote
+        The status should be success
+        The variable trace should equal " semisync ensure-runtime-secondary-reconcile-post-catch-up stop-replication ensure-promote open-writes"
+        The file "$DATA_DIR/.primary-read-write-ready" should be exist
+      End
+    End
+
+    Context "restricted pod-0 startup"
+      setup_pod0() {
+        load_entrypoint query_syncer_dcs_leader_configmap_state probe_restricted_pod0_primary_service resolve_restricted_pod0_startup
+        MARIADB_PID=$$
+        PRIMARY_SID=""
+        root_err="$DATA_DIR/tmp/.pod0-root-probe.err"
+        touch "$root_err"
+        dcs_rc=1
+        dcs_message="Leader configmap is not found."
+      }
+      BeforeEach "setup_pod0"
+      timeout() {
+        case "$3" in
+          dcs-leader-status) echo "$dcs_message" >&2; return "$dcs_rc" ;;
+          -ukb_internal_root) echo "${internal_sid:-}" ;;
+          -uroot) echo "${retry_sid:-}" ;;
+          *) return 1 ;;
+        esac
+      }
+      sleep() {
+        [ "$1" = 3 ] || return 1
+        dcs_rc=1
+        retry_sid="${new_peer:-}"
+      }
+
+      Context "DCS response handling"
+        Parameters
+          0 "Leader is pod-1" "present"
+          1 "Leader configmap exists but leader is empty." "present"
+          1 "Leader configmap is not found." "absent"
+          1 "API unavailable" "unknown"
+          2 "Leader configmap is not found." "unknown"
+          124 "" "unknown"
+        End
+        It "classifies dcs-leader-status rc=$1 '$2' as $3"
+          dcs_rc="$1" dcs_message="$2"
+          When call query_syncer_dcs_leader_configmap_state
+          The status should be success
+          The output should equal "$3"
+        End
+      End
+
+      It "discovers a peer via internal root and removes both temporary errors"
+        internal_sid=2
+        When call resolve_restricted_pod0_startup "$root_err"
+        The status should be success
+        The variable PRIMARY_SID should equal 2
+        The output should include "via internal admin"
+        The path "$root_err" should not be exist
+        The path "$DATA_DIR/tmp/.pod0-internal-probe.err" should not be exist
+      End
+
+      Context "service authentication errors"
+        Parameters
+          1044
+          1045
+          1130
+          1227
+          4151
+        End
+        It "keeps pod-0 read-only on ERROR $1 even with no leader ConfigMap"
+          echo "ERROR $1 (HY000)" > "$root_err"
+          When call resolve_restricted_pod0_startup "$root_err"
+          The status should be success
+          The variable PRIMARY_SID should equal "peer-auth-denied"
+          The output should include "authentication error"
+        End
+      End
+
+      It "excludes self-routing and waits for syncer when the ConfigMap exists"
+        internal_sid="$SERVICE_ID" dcs_rc=0
+        When call resolve_restricted_pod0_startup "$root_err"
+        The status should be success
+        The variable PRIMARY_SID should equal "await-syncer-or-peer"
+        The output should include "awaiting syncer decision"
+      End
+
+      Context "transient DCS errors"
+        Parameters
+          "no peer" ""
+          "peer" "2"
+        End
+        It "reprobes the service and DCS after a timeout with $1"
+          dcs_rc=124 new_peer="$2"
+          When call resolve_restricted_pod0_startup "$root_err"
+          The status should be success
+          The output should include "retrying in 3s"
+          The variable PRIMARY_SID should equal "$2"
+        End
+      End
+
+      It "aborts unresolved bootstrap on preStop"
+        dcs_rc=124
+        touch "$DATA_DIR/.prestop-fence-started"
+        When call resolve_restricted_pod0_startup "$root_err"
+        The status should equal 1
+      End
+    End
   End
 End

@@ -25,6 +25,7 @@ Describe "replication-roleprobe.sh"
     unset MOCK_MARIADB_BIND_ADDRESS MOCK_MARIADB_BIND_ADDRESS_RC
     unset MOCK_MARIADB_READ_ONLY MOCK_MARIADB_READ_ONLY_RC MOCK_MARIADB_SEMISYNC_MASTER MOCK_MARIADB_SEMISYNC_MASTER_RC MOCK_MARIADB_SEMISYNC_SLAVE MOCK_MARIADB_SEMISYNC_SLAVE_RC
     unset MOCK_MARIADB_SQL_RC MOCK_MARIADB_CAPTURE_FILE MOCK_MARIADB_ROOT_SHOW_SLAVE_STATUS_RC MOCK_MARIADB_ROOT_SELECT1_RC
+    unset MOCK_ROOT_GRANT_FAILURE MOCK_BYPASS_ACCOUNT
   }
   AfterEach "cleanup"
 
@@ -83,6 +84,33 @@ case "$*" in
   *"SELECT UPPER(CAST(@@global.rpl_semi_sync_slave_enabled AS CHAR));"*)
     printf "%s\n" "${MOCK_MARIADB_SEMISYNC_SLAVE:-1}"
     exit "${MOCK_MARIADB_SEMISYNC_SLAVE_RC:-0}"
+    ;;
+  *"WITH RECURSIVE granted_roles"*"mysql.roles_mapping"*"JOIN mysql.user"*"is_role = 'N'"*)
+    [ "$1" = "-ukb_internal_root" ] || exit 1
+    echo accounts >> "$DATA_DIR/grant-queries"
+    [ "${MOCK_ROOT_GRANT_FAILURE:-}" != accounts ] || exit 1
+    printf '%s\n' 'L:localhost' 'H:10.244.%' 'R:safe_reader' 'R:nested_role'
+    exit 0
+    ;;
+  *"SHOW GRANTS FOR "*)
+    [ "$1" = "-ukb_internal_root" ] || exit 1
+    [ "${MOCK_ROOT_GRANT_FAILURE:-}" != grants ] || exit 1
+    case "$*" in
+      *"FOR 'root'@'localhost'"*) account=local privilege="SELECT, BINLOG ADMIN" ;;
+      *"FOR 'root'@'10.244.%'"*) account=remote privilege=SELECT ;;
+      *"FOR 'safe_reader'"*) account=safe privilege=USAGE ;;
+      *"FOR 'nested_role'"*) account=nested privilege=SELECT ;;
+      *) exit 1 ;;
+    esac
+    echo "$account" >> "$DATA_DIR/grant-queries"
+    case "${MOCK_BYPASS_ACCOUNT:-}:$account" in
+      local:local) privilege=SUPER ;;
+      remote:remote) privilege="BINLOG ADMIN" ;;
+      nested:nested) privilege="READ_ONLY ADMIN" ;;
+    esac
+    printf 'GRANT %s ON *.* TO %s\n' "$privilege" "$account"
+    printf 'GRANT ALL PRIVILEGES ON `app_db`.* TO %s\n' "$account"
+    exit 0
     ;;
 esac
 if [ -n "${MOCK_MARIADB_CAPTURE_FILE:-}" ]; then
@@ -668,101 +696,107 @@ Last_SQL_Errno: 0"
       End
     End
 
-    Context "when publishing a primary with remote root access enabled"
-      setup_primary_remote_root() {
-        export MARIADB_ROOT_HOST="%"
-        export MOCK_MARIADB_CAPTURE_FILE="${TEST_DIR}/mariadb-sql.log"
-        touch "${TEST_DIR}/.replication-ready"
-        make_mariadb_cli
-      }
-      Before "setup_primary_remote_root"
-
-      It "alpha.60: restores remote root grants WITHOUT admin bypass privileges and records primary fence marker"
-        # alpha.60 (Jack 23:28 review): primary grant must NOT include
-        # SUPER / READ_ONLY ADMIN / BINLOG ADMIN, because those let user-facing
-        # root bypass @@global.read_only=ON during a future switchover and
-        # break post-DCS local-root fence. GRANT OPTION is only via the
-        # trailing WITH GRANT OPTION clause, never inside the privilege list
-        # (the latter is a syntax error in some MariaDB versions).
-        When call check_role
-        The status should be success
-        The output should eq "primary"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should include "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'root'@'%'"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should include "ON *.* TO 'root'@'%' WITH GRANT OPTION"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should not include "GRANT ALL PRIVILEGES ON *.*"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should not include "SUPER"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should not include "READ_ONLY ADMIN"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should not include "BINLOG ADMIN"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should not include ", GRANT OPTION,"
-        The contents of file "${TEST_DIR}/.remote-root-fence-role" should eq "primary"
-      End
-    End
-
-    Context "when publishing a secondary with remote root access enabled"
-      setup_secondary_remote_root() {
-        unset MARIADB_ROLEPROBE_SKIP_DB_READY
-        export MARIADB_ROOT_HOST="%"
-        export MOCK_MARIADB_SELECT1_RC=0
-        export MOCK_MARIADB_SELECT1_STDOUT="1"
-        export MOCK_MARIADB_SHOW_SLAVE_STATUS_RC=0
+    Context "without rootHost in the kbagent environment"
+      setup_grant_probe() {
+        unset MARIADB_ROOT_HOST MARIADB_ROLEPROBE_SKIP_DB_READY
+        export MOCK_MARIADB_CAPTURE_FILE="$TEST_DIR/other-sql"
+        export MOCK_SYNCERCTL_ROLE=secondary MOCK_MARIADB_READ_ONLY=ON
         export MOCK_MARIADB_SHOW_SLAVE_STATUS_STDOUT="Slave_IO_Running: Yes
 Slave_SQL_Running: Yes
 Last_IO_Errno: 0
 Last_SQL_Errno: 0"
-        export MOCK_MARIADB_CAPTURE_FILE="${TEST_DIR}/mariadb-sql.log"
-        touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
         make_mariadb_cli
+        make_syncerctl
       }
-      Before "setup_secondary_remote_root"
+      Before "setup_grant_probe"
 
-      It "alpha.61: restricts remote root grants on secondary WITHOUT admin bypass privileges"
-        # alpha.61 (Jack 01:40 review): user-facing root on secondary must
-        # NOT carry SUPER, READ_ONLY ADMIN, BINLOG ADMIN, or CONNECTION ADMIN.
-        # The legitimate bypass need (kb_health_check 1062 repair) uses
-        # kb_internal_root in roleProbe's secondary_kb_health_check_repair_attempt.
-        # REPLICATION MASTER ADMIN stays so the secondary can run CHANGE MASTER /
-        # START SLAVE for follow-time maintenance. BINLOG MONITOR / SLAVE
-        # MONITOR are read-only monitoring privileges and stay.
-        When call check_role
-        The status should be success
-        The output should eq "secondary"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should include "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'root'@'%'"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should include "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'%'"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should include "GRANT BINLOG MONITOR ON *.* TO 'root'@'%'"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should include "GRANT SLAVE MONITOR ON *.* TO 'root'@'%'"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should not include "SUPER"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should not include "READ_ONLY ADMIN"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should not include "BINLOG ADMIN"
-        The contents of file "${TEST_DIR}/mariadb-sql.log" should not include "CONNECTION ADMIN"
-        The contents of file "${TEST_DIR}/.remote-root-fence-role" should eq "secondary"
+      It "has no account mutation SQL, host fallback or remote fence code"
+        When call grep -Ei 'MARIADB_ROOT_HOST|apply_remote_root_fence|remote-root-fence-role|(CREATE|ALTER|DROP)[[:space:]]+USER|^[[:space:]]*(GRANT|REVOKE)[[:space:]]' ../scripts/replication-roleprobe.sh
+        The status should equal 1
+        The output should equal ""
       End
-    End
 
-    Context "when remote root fencing fails"
-      setup_secondary_fence_failure() {
-        unset MARIADB_ROLEPROBE_SKIP_DB_READY
-        export MARIADB_ROOT_HOST="%"
-        export MOCK_MARIADB_SELECT1_RC=0
-        export MOCK_MARIADB_SELECT1_STDOUT="1"
-        export MOCK_MARIADB_SHOW_SLAVE_STATUS_RC=0
-        export MOCK_MARIADB_SHOW_SLAVE_STATUS_STDOUT="Slave_IO_Running: Yes
-Slave_SQL_Running: Yes
-Last_IO_Errno: 0
-Last_SQL_Errno: 0"
-        export MOCK_MARIADB_SQL_RC=1
-        touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
-        printf "primary" > "${TEST_DIR}/.remote-root-fence-role"
-        make_mariadb_cli
-      }
-      Before "setup_secondary_fence_failure"
+      Context "ready roles"
+        Parameters
+          "primary"
+          "secondary"
+        End
+        It "publishes a ready $1 without querying or changing grants"
+          touch "$TEST_DIR/.replication-ready"
+          if [ "$1" = secondary ]; then touch "$TEST_DIR/master.info"; fi
+          When call check_role
+          The status should be success
+          The output should equal "$1"
+          The path "$TEST_DIR/grant-queries" should not be exist
+          The path "$TEST_DIR/other-sql" should not be exist
+          The path "$TEST_DIR/.remote-root-fence-role" should not be exist
+        End
+      End
 
-      It "fails closed and clears the stale fence marker"
-        When call check_role
+      It "accepts database grants, safe roles and local BINLOG ADMIN"
+        When call root_accounts_have_no_bypass_privileges
+        The status should be success
+        The contents of file "$TEST_DIR/grant-queries" should include "nested"
+      End
+
+      Context "global bypass privileges"
+        Parameters
+          "ALL PRIVILEGES"
+          "READ ONLY ADMIN"
+          "SET USER"
+          "REPLICATION SLAVE ADMIN"
+          "CONNECTION ADMIN"
+        End
+        It "rejects global $1 even on a local account"
+          When call grants_have_no_read_only_bypass "GRANT $1 ON *.* TO 'root'@'localhost'" 1
+          The status should be failure
+        End
+      End
+
+      It "rejects an unparseable grant list"
+        When call grants_have_no_read_only_bypass "GRANT role TO root"
         The status should be failure
-        The output should eq "initializing"
-        The path "${TEST_DIR}/.remote-root-fence-role" should not be exist
+      End
+
+      probe_pending_repeatedly() {
+        local result n
+        for n in 1 2 3; do
+          result=$(check_role) && return 1
+          [ "$result" = initializing ] && [ -f "$TEST_DIR/.replication-pending" ] || return 1
+        done
+      }
+
+      Context "pending replicas"
+        Parameters
+          "account" "local"
+          "account" "remote"
+          "account" "nested"
+          "query" "accounts"
+          "query" "grants"
+        End
+        It "keeps pending and refuses secondary after repeated $1 $2 failures"
+          if [ "$1" = account ]; then
+            export MOCK_BYPASS_ACCOUNT="$2"
+          else
+            export MOCK_ROOT_GRANT_FAILURE="$2"
+          fi
+          touch "$TEST_DIR/master.info" "$TEST_DIR/.replication-pending"
+          mariadbd_listen_on_all_interfaces() { return 0; }
+          When call probe_pending_repeatedly
+          The status should be success
+          The path "$TEST_DIR/.replication-ready" should not be exist
+          The path "$TEST_DIR/.sql-listener-ready" should not be exist
+          The contents of file "$TEST_DIR/log/reaper-audit.log" should include "cond=8 root_no_bypass=false rc=bail"
+          The path "$TEST_DIR/other-sql" should not be exist
+        End
+      End
+
+      It "rechecks grants when secondary publication is independent of marker repair"
+        export MOCK_BYPASS_ACCOUNT=nested
+        touch "$TEST_DIR/master.info" "$TEST_DIR/.replication-pending"
+        When call pending_secondary_fail_closed_ready
+        The status should be failure
+        The contents of file "$TEST_DIR/grant-queries" should include "nested"
       End
     End
 
