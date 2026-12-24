@@ -449,10 +449,14 @@ _advance_bootstrap_pending_in_watcher() {
     _query_wsrep "$fields" timeout 3 mariadb -h "$peer" -P3306 --ssl=0 &&
       _same_synced_view "$local_uuid" "$local_conf" || return 0
   done
-  # A membership change during the scan invalidates the entire sample.
-  _query_wsrep "$fields,'wsrep_cluster_size'" mariadb -S "$SOCK" &&
-    _same_synced_view "$local_uuid" "$local_conf" &&
-    _view_size_matches_replicas || return 0
+  _query_wsrep "$fields,'wsrep_cluster_size'" mariadb -S "$SOCK" || return 0
+  # A peer may have joined since the first size check. Revoke even if the
+  # local view changed or this node became a donor during the scan.
+  if [ "$WS_STATUS" = Primary ] && [[ $WS_SIZE =~ ^[0-9]+$ ]] && [ "$WS_SIZE" -ge 2 ] &&
+    _read_pending && [ "$PENDING_REVOKED" = 0 ]; then
+    _revoke_pending || return 1
+  fi
+  _same_synced_view "$local_uuid" "$local_conf" && _view_size_matches_replicas || return 0
   # After convergence, a failed directory sync does not justify recreating
   # an already unlinked record. If unlink failed the next tick will retry.
   _remove_marker "$marker"
