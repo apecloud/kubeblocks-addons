@@ -72,8 +72,13 @@ if [[ $reply == *$'\n' ]]; then
   reply=${reply%$'\n'}
   reply=${reply%$'\r'}
 fi
+
+# redis-cli can report failed AUTH before the server rejects CONFIG SET.
+auth_rejection=$'^AUTH failed: WRONGPASS [^\r\n]+\r?\nNOAUTH Authentication required[.]$'
 if (( rc == 0 )) && [[ $reply == OK ]]; then
   status=0
-elif [[ $reply != *$'\n'* && $reply =~ ^(ERR|NOPERM|READONLY|WRONGPASS|NOAUTH)([[:space:]]|$) ]]; then
+elif (( rc == 1 )) && [[ $reply =~ $auth_rejection ]]; then
+  reject 'CONFIG SET rejected (NOAUTH)'
+elif [[ $reply != *$'\n'* && $reply =~ ^(ERR|NOPERM|READONLY|WRONGPASS|NOAUTH|BUSY)([[:space:]]|$) ]]; then
   reject "CONFIG SET rejected (${BASH_REMATCH[1]})"
 fi
