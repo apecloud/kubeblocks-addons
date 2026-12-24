@@ -239,7 +239,7 @@ function fail_api_access {
 }
 
 function detect_leader_api {
-  local headers rc=0 head_cap=0 i check api
+  local headers rc=0 head_cap=0 i start=0 check api
   local -a apis
   read -r -a apis <<< "$orchestrator_api"
 
@@ -262,8 +262,13 @@ function detect_leader_api {
     return
   fi
 
+  # Leave the remaining budget for peers if the first endpoint was unreachable.
+  if (( rc != 0 )); then
+    start=1
+  fi
   for check in leader-check routed-leader-check; do
-    for api in "${apis[@]}"; do
+    for (( i = start; i < ${#apis[@]}; i++ )); do
+      api=${apis[i]}
       if check_leader "$api/$check"; then
         leader_api=$api
         return
@@ -570,6 +575,10 @@ function set_cluster_alias {
     exit 75
   fi
   assert_nonempty "cluster name" "$cluster_name"
+  if [[ -n $ORC_CLIENT_EXPECTED_CLUSTER && $cluster_name != "$ORC_CLIENT_EXPECTED_CLUSTER" ]]; then
+    [[ -z $request_deadline ]] || exit 76
+    fail "Cluster identity mismatch: expected ${ORC_CLIENT_EXPECTED_CLUSTER}, got ${cluster_name}"
+  fi
   encoded_name=$(urlencode "$cluster_name") || extraction_failed "$?"
   encoded_alias=$(urlencode "$alias") || extraction_failed "$?"
   api "set-cluster-alias/$encoded_name?alias=$encoded_alias"

@@ -5,6 +5,7 @@ start=$SECONDS
 deadline=$((start + BUDGET))
 current=$KB_SWITCHOVER_CURRENT_NAME
 candidate=$KB_SWITCHOVER_CANDIDATE_NAME
+verified_cluster=
 
 mysql_error() {
   echo "$*" >&2
@@ -51,33 +52,61 @@ precheck() {
 # takeover can leave the successor read-only or replicating from the old primary.
 # shellcheck disable=SC2329 # Invoked by retry_until.
 confirm_switched() {
-  local snapshot
-  snapshot=$(orc "$attempt_timeout" -c api -path "cluster/instance/$current/3306") || return 1
+  local limit=${1:-$attempt_timeout} snapshot cluster
+  snapshot=$(orc "$limit" -c api -path "cluster/instance/$current/3306") || return 1
   [[ -n $snapshot ]] || return 1
-  jq -e --arg current "$current" --arg candidate "$candidate" '
+  cluster=$(jq -er --arg current "$current" --arg candidate "$candidate" \
+    --arg known_pods "${MYSQL_POD_FQDN_LIST:-}" '
     def fresh: .IsLastCheckValid == true and .IsRecentlyChecked == true;
     def instance($host): map(select(.Key.Hostname == $host)) | first;
+    def same_host($a; $b):
+      ($a | type) == "string" and ($b | type) == "string" and
+      (($a | sub("\\.+$"; "")) as $x |
+       ($b | sub("\\.+$"; "")) as $y |
+       $x != "" and $y != "" and
+       ($x == $y or ($x | startswith($y + ".")) or ($y | startswith($x + "."))));
+    select(type == "array") |
+    ($known_pods | split(",") |
+     map(sub("^[ \t\r\n]+"; "") | sub("[ \t\r\n]+$"; "")) | map(select(. != ""))) as $pods |
     instance($current) as $old |
     $old.MasterKey.Hostname as $host |
     instance($host) as $new |
     $new.MasterKey.Hostname as $upstream |
-    type == "array" and
-    ($host | type) == "string" and $host != "" and $host != $current and
-    ($candidate == "" or $host == $candidate) and
-    $old.ReadOnly == true and
-    $old.ReplicationIOThreadRuning == true and $old.ReplicationSQLThreadRuning == true and
-    $new.ReadOnly == false and $new.IsCoMaster == false and
-    ($upstream | type) == "string" and
-    ($upstream == "" or $upstream == "_" or ($upstream | startswith("//")) or
-     all(.[]; .Key.Hostname != $upstream)) and
-    ($old | fresh) and ($new | fresh)
-  ' <<< "$snapshot" >/dev/null
+    (if $new.Key.Port == null then 3306 else $new.Key.Port end) as $port |
+    select(($port | type) == "number" and ($port | floor) == $port and $port > 0) |
+    "\($host):\($port)" as $cluster |
+    select(
+      ($host | type) == "string" and $host != "" and $host != $current and
+      ($candidate == "" or $host == $candidate) and
+      ($old.ClusterName == null or $old.ClusterName == "" or $old.ClusterName == $cluster) and
+      ($new.ClusterName == null or $new.ClusterName == "" or $new.ClusterName == $cluster) and
+      $old.ReadOnly == true and
+      $old.ReplicationIOThreadRuning == true and $old.ReplicationSQLThreadRuning == true and
+      $new.ReadOnly == false and $new.IsCoMaster == false and
+      ($upstream | type) == "string" and
+      ($upstream == "" or $upstream == "_" or ($upstream | startswith("//")) or
+       (all(.[]; same_host(.Key.Hostname; $upstream) | not) and
+        all($pods[]; same_host(.; $upstream) | not))) and
+      ($old | fresh) and ($new | fresh)
+    ) | $cluster
+  ' <<< "$snapshot") || return 1
+  verified_cluster=$cluster
 }
 
 # shellcheck disable=SC2329 # Invoked by retry_until.
 persist_cluster_alias() {
-  # v3.2.6 leaves cluster_alias_override attached to the old primary.
-  orc "$attempt_timeout" -c set-cluster-alias -i "$current" -alias "$CLUSTER_NAME"
+  local rc=0
+  if [[ -z $verified_cluster ]]; then
+    confirm_switched 3 || return 1
+  fi
+  ORC_CLIENT_EXPECTED_CLUSTER=$verified_cluster \
+    orc "$attempt_timeout" -c set-cluster-alias -i "$current" -alias "$CLUSTER_NAME" && return 0
+  rc=$?
+  # If cluster-info disagrees with the snapshot, verify again on the next attempt.
+  if (( rc == 76 )); then
+    verified_cluster=
+  fi
+  return 1
 }
 
 if [[ $KB_SWITCHOVER_ROLE != primary ]]; then

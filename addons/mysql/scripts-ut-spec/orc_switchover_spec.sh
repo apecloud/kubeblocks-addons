@@ -8,6 +8,7 @@ Describe "MySQL ORC switchover"
     export KB_SWITCHOVER_ROLE=primary KB_SWITCHOVER_CURRENT_NAME=mysql-0
     export KB_SWITCHOVER_CANDIDATE_NAME=mysql-1 CLUSTER_NAME=business
     unset ORC_CLIENT_REQUEST_TIMEOUT ORC_SWITCHOVER_BUDGET_SECONDS
+    unset ORC_CLIENT_EXPECTED_CLUSTER MYSQL_POD_FQDN_LIST
     unset ORCHESTRATOR_AUTH_USER ORCHESTRATOR_AUTH_PASSWORD ORCHESTRATOR_AUTH_USER_HEADER
     ln -s "$(command -v sed)" "$fixture/gsed"
     echo 0 > "$fixture/clock"
@@ -116,7 +117,7 @@ case "$path" in
     esac ;;
   leader-check|routed-leader-check)
     case "$response:$url" in
-      unreachable:http://a/api/leader-check) echo 200; exit 28 ;;
+      leader_timeout:http://a/api/leader-check) echo 200; exit 28 ;;
       leader_expired:*) exit 75 ;;
       routed:http://b/api/routed-leader-check) echo 200 ;;
       routed:*|fallback:*) echo 503 ;;
@@ -126,7 +127,12 @@ case "$path" in
     if [[ $response == bad_master ]]; then echo '[]'; else echo '{"ClusterName":"mysql-0:3306"}'; fi ;;
   cluster/mysql-0)
     if [[ $response == bad_instances ]]; then echo null; else echo "$topology"; fi ;;
-  cluster/instance/mysql-0/3306) echo "$topology" ;;
+  cluster/instance/mysql-0/3306)
+    if [[ $response == new_primary && -f $fixture/lookup ]]; then
+      echo "${topology//mysql-1/mysql-2}"
+    else
+      echo "$topology"
+    fi ;;
   graceful-master-takeover-auto/mysql-0*)
     case "$response" in
       timeout) exit 28 ;;
@@ -143,8 +149,17 @@ case "$path" in
       *) echo '{"Code":"OK","Details":{"SuccessorKey":{"Hostname":"mysql-1","Port":3306}}}' ;;
     esac ;;
   cluster-info/mysql-0)
-    if [[ $response == bad_lookup ]]; then echo '[]'; else echo '{"ClusterName":"mysql-1:3306"}'; fi ;;
-  'set-cluster-alias/mysql-1%3A3306?alias=business')
+    case "$response" in
+      bad_lookup) echo '[]' ;;
+      stale_lookup) echo '{"ClusterName":"mysql-0:3306"}' ;;
+      stale_once)
+        if [[ -f $fixture/lookup ]]; then echo '{"ClusterName":"mysql-1:3306"}'
+        else echo '{"ClusterName":"mysql-0:3306"}'; fi ;;
+      new_primary) echo '{"ClusterName":"mysql-2:3306"}' ;;
+      *) echo '{"ClusterName":"mysql-1:3306"}' ;;
+    esac
+    : > "$fixture/lookup" ;;
+  'set-cluster-alias/mysql-'[012]'%3A3306?alias=business')
     case "$response" in
       bad_alias) echo '[]' ;;
       alias_error) echo '{"Code":"ERROR","Message":"alias refused"}' ;;
@@ -203,6 +218,11 @@ SH
 
   Describe "unsafe or stale topology"
     Parameters
+      0  '.[0].ClusterName="mysql-0:3306"'
+      0  '.[1].ClusterName="mysql-0:3306"'
+      0  '.[1].Key.Port=false'
+      0  '.[1].Key.Port=0'
+      0  '.[1].Key.Port=3306.5'
       0  '.[0].ReadOnly=false'
       0  '.[1].ReadOnly=true'
       75 '.[1].ReadOnly=true'
@@ -236,6 +256,39 @@ SH
 8 1"
       The contents of file "$fixture/clock" should equal 8
       The contents of file "$fixture/calls" should not include set-cluster-alias
+    End
+  End
+
+  Describe "upstream missing from the snapshot"
+    Parameters
+      short mysql-2 1
+      short mysql-2.mysql-headless.default.svc.cluster.local 1
+      fqdn mysql-2 1
+      fqdn mysql-2.mysql-headless 1
+      spaced mysql-2.mysql-headless. 1
+      short outside 0
+      short mysql-20 0
+      short //mysql-2 0
+      fqdn mysql-2.other-headless.ns2.svc.cluster.local 0
+    End
+    It "checks '$2' against the $1 pod list"
+      export ORC_SWITCHOVER_BUDGET_SECONDS=13
+      case "$1" in
+        short) export MYSQL_POD_FQDN_LIST=mysql-0,mysql-1,mysql-2 ;;
+        fqdn) export MYSQL_POD_FQDN_LIST=mysql-0.mysql-headless.default.svc.cluster.local,mysql-1.mysql-headless.default.svc.cluster.local,mysql-2.mysql-headless.default.svc.cluster.local ;;
+        spaced) export MYSQL_POD_FQDN_LIST='mysql-0, mysql-1, mysql-2. , ' ;;
+      esac
+      topology=$(jq -c --arg name "$2" '.[1].MasterKey.Hostname=$name' <<< "$topology")
+      When call switchover
+      The status should equal "$3"
+      if [[ $3 == 1 ]]; then
+        The stderr should include "ERROR[unconfirmed]"
+        The contents of file "$fixture/calls" should include "8 1 -c api -path cluster/instance/mysql-0/3306"
+        The contents of file "$fixture/calls" should not include set-cluster-alias
+      else
+        The stderr should include "rc=0"
+        The stdout should include REPAIRED
+      fi
     End
   End
 
@@ -354,7 +407,6 @@ SH
     The stderr should include "seem to have replicas"
     The value "$(grep -c graceful-master "$fixture/http")" should equal 1
     The contents of file "$fixture/calls" should not include which-cluster-instances
-    The contents of file "$fixture/orc-switchover" should not include MYSQL_POD_FQDN_LIST
     The contents of file "$fixture/calls" should not include "api -path"
     The contents of file "$fixture/calls" should not include set-cluster-alias
   End
@@ -413,6 +465,63 @@ SH
 12 3
 14 1"
     The contents of file "$fixture/clock" should equal 14
+    The value "$(grep -c 'cluster/instance/' "$fixture/calls")" should equal 1
+  End
+
+  It "rechecks topology without writing an alias while cluster-info remains stale"
+    export use_curl=yes response=stale_lookup ORC_SWITCHOVER_BUDGET_SECONDS=13
+    When call switchover
+    The status should equal 1
+    The stderr should include "ERROR[alias]"
+    The contents of file "$fixture/http" should not include "set-cluster-alias/"
+    The value "$(grep -c 'cluster/instance/mysql-0/3306' "$fixture/http")" should equal 7
+    The value "$(grep -c 'cluster-info/mysql-0' "$fixture/http")" should equal 7
+  End
+
+  Describe "alias identity after a mismatch"
+    Parameters
+      stale_once mysql-1
+      new_primary mysql-2
+    End
+    It "rechecks topology before writing only to $2 for $1"
+      export use_curl=yes response="$1" ORC_SWITCHOVER_BUDGET_SECONDS=13
+      [[ $1 != new_primary ]] || KB_SWITCHOVER_CANDIDATE_NAME=""
+      When call switchover
+      The status should equal 0
+      The stderr should include "rc=0"
+      The stdout should include '"OK"'
+      The value "$(grep -E 'cluster/instance/|cluster-info/|set-cluster-alias/' "$fixture/http")" should equal "0 3 cluster/instance/mysql-0/3306
+0 4 cluster-info/mysql-0
+2 3 cluster/instance/mysql-0/3306
+2 4 cluster-info/mysql-0
+2 4 set-cluster-alias/$2%3A3306?alias=business"
+    End
+  End
+
+  Describe "client alias identity"
+    Parameters
+      76 4
+      1 ''
+    End
+    It "refuses a stale lookup with status $1 for timeout '$2'"
+      export response=stale_lookup ORC_CLIENT_EXPECTED_CLUSTER=mysql-1:3306 ORC_CLIENT_REQUEST_TIMEOUT="$2"
+      When run "$BASH" "$fixture/orchestrator-client" -c set-cluster-alias -i mysql-0 -alias business
+      The status should equal "$1"
+      The contents of file "$fixture/http" should not include "set-cluster-alias/"
+      if [[ $1 == 76 ]]; then
+        The stderr should be blank
+      else
+        The stderr should include "Cluster identity mismatch: expected mysql-1:3306, got mysql-0:3306"
+      fi
+    End
+  End
+
+  It "uses the lookup directly when no expected cluster is set"
+    export response=stale_lookup
+    When run "$BASH" "$fixture/orchestrator-client" -c set-cluster-alias -i mysql-0 -alias business
+    The status should equal 0
+    The stdout should include '"OK"'
+    The contents of file "$fixture/http" should include "set-cluster-alias/mysql-0%3A3306?alias=business"
   End
 
   It "preserves the legacy curl arguments, retries and backoff without a timeout"
@@ -593,29 +702,42 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     End
   End
 
-  It "reaches b after a consumes the full HEAD cap and fails its leader check"
+  It "uses b throughout switchover when every HEAD on a times out"
+    export ORCHESTRATOR_API="http://a/api http://b/api" use_curl=yes latency=head_timeout
+    When call switchover
+    The status should equal 0
+    The stderr should include "rc=0"
+    The stdout should include '"OK"'
+    The contents of file "$fixture/args" should not include "http://a/api/leader-check"
+    The contents of file "$fixture/args" should include "-m 1 -s http://b/api/master/mysql-0"
+    The contents of file "$fixture/args" should include "http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+    The contents of file "$fixture/args" should include "-m 1 -s http://b/api/cluster/instance/mysql-0/3306"
+    The contents of file "$fixture/args" should include "http://b/api/cluster-info/mysql-0"
+    The contents of file "$fixture/args" should include "http://b/api/set-cluster-alias/mysql-1%3A3306?alias=business"
+  End
+
+  It "reaches b directly after a consumes the full HEAD cap"
     export ORCHESTRATOR_API="http://a/api http://b/api" ORC_CLIENT_REQUEST_TIMEOUT=7
     export latency=head_timeout
     When call takeover
     The status should equal 0
     The stdout should equal "mysql-1:3306"
     The contents of file "$fixture/args" should equal "-m 2 -s --head http://a/api
--m 1 -s -o /dev/null -w %{http_code} http://a/api/leader-check
 -m 1 -s -o /dev/null -w %{http_code} http://b/api/leader-check
--m 4 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
-    The contents of file "$fixture/clock" should equal 3
+-m 5 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+    The contents of file "$fixture/clock" should equal 2
   End
 
   It "sends takeover exactly once to b after a times out during the takeover HEAD"
     export ORCHESTRATOR_API="http://a/api http://b/api" use_curl=yes latency=takeover_head_timeout
     When call switchover
     The status should equal 0
-    The stderr should include "elapsed=3s rc=0"
+    The stderr should include "elapsed=2s rc=0"
     The stdout should include '"OK"'
     The value "$(grep -c graceful-master "$fixture/http")" should equal 1
-    The contents of file "$fixture/args" should include "-m 43 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
-    The contents of file "$fixture/calls" should include "3 3 -c api -path cluster/instance/mysql-0/3306"
-    The contents of file "$fixture/calls" should include "3 4 -c set-cluster-alias -i mysql-0 -alias business"
+    The contents of file "$fixture/args" should include "-m 44 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+    The contents of file "$fixture/calls" should include "2 3 -c api -path cluster/instance/mysql-0/3306"
+    The contents of file "$fixture/calls" should include "2 4 -c set-cluster-alias -i mysql-0 -alias business"
   End
 
   It "shortens HEAD when less than two seconds remain"
@@ -625,9 +747,20 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     The contents of file "$fixture/http" should equal "0 1 HEAD"
   End
 
-  It "discovers b after both HEAD and leader-check fail on a"
+  It "skips a after a refused HEAD connection"
     export ORCHESTRATOR_API="http://a/api http://b/api" ORC_CLIENT_REQUEST_TIMEOUT=5
     export response=unreachable latency=discovery
+    When call takeover
+    The status should equal 0
+    The stdout should equal "mysql-1:3306"
+    The contents of file "$fixture/args" should equal "-m 2 -s --head http://a/api
+-m 1 -s -o /dev/null -w %{http_code} http://b/api/leader-check
+-m 3 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+  End
+
+  It "discovers b when HEAD succeeds but the leader check on a times out"
+    export ORCHESTRATOR_API="http://a/api http://b/api" ORC_CLIENT_REQUEST_TIMEOUT=5
+    export response=leader_timeout latency=discovery
     When call takeover
     The status should equal 0
     The stdout should equal "mysql-1:3306"
@@ -637,13 +770,15 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
 -m 2 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
   End
 
-  It "stops discovery when the first endpoint consumes the shared budget"
+  It "stops before takeover when checking b consumes the remaining budget"
     export ORCHESTRATOR_API="http://a/api http://b/api" ORC_CLIENT_REQUEST_TIMEOUT=2
     export response=unreachable latency=discovery
     When call takeover
     The status should equal 75
     The contents of file "$fixture/http" should equal "0 2 HEAD
 1 1 leader-check"
+    The contents of file "$fixture/args" should include "http://b/api/leader-check"
+    The contents of file "$fixture/args" should not include "http://a/api/leader-check"
     The contents of file "$fixture/clock" should equal 2
   End
 
