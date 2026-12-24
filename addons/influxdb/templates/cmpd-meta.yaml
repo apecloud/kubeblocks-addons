@@ -18,6 +18,13 @@ spec:
             port: 8091
             targetPort: http
   vars:
+    - name: TLS_ENABLED
+      valueFrom:
+        tlsVarRef:
+          enabled: Optional
+          optional: true
+    - name: TLS_MOUNT_PATH
+      value: {{ .Values.tlsMountPath | default "/etc/pki/tls" }}
     - name: POD_FQDN_LIST
       valueFrom:
         componentVarRef:
@@ -27,6 +34,13 @@ spec:
       valueFrom:
         clusterVarRef:
           clusterName: Required
+  tls:
+    volumeName: tls
+    mountPath: {{ .Values.tlsMountPath | default "/etc/pki/tls" }}
+    caFile: ca.crt
+    certFile: tls.crt
+    keyFile: tls.key
+    defaultMode: 0644
   configs:
     - name: config-meta
       template: {{ include "influxdb.meta.configurationTemplate" . }}
@@ -75,10 +89,18 @@ spec:
           initialDelaySeconds: 10
           periodSeconds: 10
           timeoutSeconds: 10
-          httpGet:
-            port: 8091
-            path: "/ping"
+          exec:
+            command:
+              - bash
+              - -ec
+              - source /scripts/internal_tls.sh && meta_request ping
         volumeMounts:
+          - name: internal-tls
+            mountPath: /etc/pki/internal-tls
+            readOnly: true
+          - name: peer-ca
+            mountPath: /etc/pki/peer-ca
+            readOnly: true
           - name: data
             mountPath: /var/lib/influxdb
           - name: scripts
