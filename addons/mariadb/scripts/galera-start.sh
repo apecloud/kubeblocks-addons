@@ -24,14 +24,31 @@ _remote_peers() {
       gsub(/^[[:space:]]+|[[:space:]]+$/, "")
       peer = tolower($0)
       split(peer, parts, ".")
-      if (peer != "" && parts[1] != self && !seen[peer]++) print peer
+      if (parts[1] != "" && parts[1] != self && !seen[parts[1]]++) print peer
     }'
 }
 
+_peer_list_has_self() {
+  [ -n "${POD_NAME:-}" ] || return 1
+  printf '%s\n' "${PEER_FQDNS:-}" | awk -v self="$POD_NAME" '
+    BEGIN { RS = ","; self = tolower(self) }
+    {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+      split(tolower($0), parts, ".")
+      if (parts[1] == self) found = 1
+    }
+    END { exit !found }'
+}
+
 _complete_membership() {
-  [[ ${COMPONENT_REPLICAS:-} =~ ^[0-9]+$ ]] &&
+  [[ ${COMPONENT_REPLICAS:-} =~ ^[0-9]+$ ]] || return 1
+  if [ "$COMPONENT_REPLICAS" -eq 1 ]; then
+    # Distinguish an explicit self-only list from missing or stale membership.
+    [ "$1" -eq 0 ] && _peer_list_has_self
+  else
     [ "$COMPONENT_REPLICAS" -ge 2 ] && [ "$1" -gt 0 ] &&
-    [ "$(($1 + 1))" -ge "$COMPONENT_REPLICAS" ]
+      [ "$(($1 + 1))" -ge "$COMPONENT_REPLICAS" ]
+  fi
 }
 
 # Query wsrep_cluster_status on every peer. Only an explicit
@@ -180,7 +197,8 @@ _recovered_position() {
 
 _wsrep_recover_seqno() {
   local position
-  position=$(mariadbd --user=mysql --datadir="$DATA_DIR" --wsrep-recover 2>&1 | _recovered_position) || :
+  position=$(timeout -s KILL 60 mariadbd --user=mysql --datadir="$DATA_DIR" --wsrep-recover 2>&1 |
+    _recovered_position) || position=""
   position=${position##*:}
   echo "wsrep-recover: seqno=${position:-unknown}"
 }
@@ -398,23 +416,30 @@ _same_synced_view() {
     [ "$WS_UUID" = "$1" ] && [ "$WS_CONF" = "$2" ]
 }
 
+# A pod can still have the old replica count during online scale-out.
+_view_size_matches_replicas() {
+  [[ ${COMPONENT_REPLICAS:-} =~ ^[0-9]+$ ]] && [[ $WS_SIZE =~ ^[0-9]+$ ]] || return 1
+  if [ "$COMPONENT_REPLICAS" -eq 1 ]; then
+    [ "$WS_SIZE" -eq 1 ]
+  else
+    [ "$COMPONENT_REPLICAS" -ge 2 ] && [ "$WS_SIZE" -ge "$COMPONENT_REPLICAS" ]
+  fi
+}
+
 _advance_bootstrap_pending_in_watcher() {
   local marker="$DATA_DIR/.galera-bootstrap-pending" peer peers=() local_uuid local_conf
-  local valid_record=0
   local fields="'wsrep_local_state','wsrep_cluster_status','wsrep_cluster_state_uuid','wsrep_cluster_conf_id'"
   _exists "$marker" && [ "$2" = Primary ] || return 0
   _query_wsrep "'wsrep_cluster_size'" mariadb -S "$SOCK" || return 0
-  [[ $WS_SIZE =~ ^[0-9]+$ ]] && [ "$WS_SIZE" -ge 2 ] || return 0
-  # An SST donor (state 2) has already seen another member join.
-  if _read_pending; then
-    valid_record=1
-    if [ "$PENDING_REVOKED" = 0 ]; then _revoke_pending || return 1; fi
+  [[ $WS_SIZE =~ ^[0-9]+$ ]] || return 0
+  # A second member revokes the grant even on a donor or during scale-out.
+  if [ "$WS_SIZE" -ge 2 ] && _read_pending && [ "$PENDING_REVOKED" = 0 ]; then
+    _revoke_pending || return 1
   fi
-  [ "$1" = 4 ] && [[ ${COMPONENT_REPLICAS:-} =~ ^[0-9]+$ ]] &&
-    [ "$COMPONENT_REPLICAS" -ge 2 ] && [ "$WS_SIZE" -ge "$COMPONENT_REPLICAS" ] || return 0
+  [ "$1" = 4 ] && _view_size_matches_replicas || return 0
 
   _query_wsrep "'wsrep_cluster_state_uuid','wsrep_cluster_conf_id'" mariadb -S "$SOCK" || return 0
-  [ -n "$WS_UUID" ] && [[ $WS_CONF =~ ^[1-9][0-9]*$ ]] &&
+  _valid_uuid "$WS_UUID" && [[ $WS_CONF =~ ^[1-9][0-9]*$ ]] &&
     [ "$WS_CONF" != 18446744073709551615 ] || return 0
   local_uuid=$WS_UUID
   local_conf=$WS_CONF
@@ -427,27 +452,14 @@ _advance_bootstrap_pending_in_watcher() {
   # A membership change during the scan invalidates the entire sample.
   _query_wsrep "$fields,'wsrep_cluster_size'" mariadb -S "$SOCK" &&
     _same_synced_view "$local_uuid" "$local_conf" &&
-    [[ $WS_SIZE =~ ^[0-9]+$ ]] && [ "$WS_SIZE" -ge "$COMPONENT_REPLICAS" ] || return 0
-  if ! _remove_marker "$marker"; then
-    # If unlink succeeded but the directory sync failed, put the fence back
-    # so the next tick rechecks the whole view and retries cleanup.
-    if ! _exists "$marker"; then
-      if [ "$valid_record" != 1 ] || ! _write_pending 1; then
-        : > "$marker" || return 1
-      fi
-    fi
-    return 1
-  fi
+    _view_size_matches_replicas || return 0
+  # After convergence, a failed directory sync does not justify recreating
+  # an already unlinked record. If unlink failed the next tick will retry.
+  _remove_marker "$marker"
 }
 
-# Watcher start-up initialization: clear stale role/liveness markers left on the
-# PV by a previous container generation. Both shutdown/election markers are
-# deliberately excluded: capture owns promotion to retry-pending authority and
-# the Primary watcher owns completion. A stale .galera-role/.galera-synced
-# would let the probe publish a role
-# before the watcher has re-observed Galera state. Extracted as a helper (not
-# inline in the watcher subshell) so the reset is directly callable and
-# unit-testable, and so any future start-up call site stays covered.
+# Clear probe markers before election so even a refused restart cannot
+# advertise a stale role. Capture and the watcher own the election files.
 _clear_stale_markers_on_start() {
   rm -f "${DATA_DIR}/.galera-synced" \
         "${DATA_DIR}/.galera-role"
@@ -751,9 +763,6 @@ _start_galera_watcher() {
   # stable Primary cluster.
   (
     set +e
-    # Clear stale role/liveness markers on start. Bootstrap election evidence
-    # remains retry-pending until this watcher observes Primary convergence.
-    _clear_stale_markers_on_start
     SOCK=/run/mysqld/mysqld.sock
     SYNCED_ONCE=0
     NON_PRIMARY_COUNT=0
@@ -832,7 +841,7 @@ _start_galera_watcher() {
       fi
       if [ "$CLUSTER_STATUS" = "Primary" ]; then
         _advance_bootstrap_pending_in_watcher "$STATE" "$CLUSTER_STATUS" \
-          || echo "Galera startup: pending record update deferred; watcher will retry." >&2
+          || echo "Galera startup: could not update the pending bootstrap record." >&2
       fi
       sleep 3
     done
@@ -855,6 +864,7 @@ main() {
   # volume snapshot / backup. Remove any stale file left by a previous chart
   # version; do not recreate it.
   remove_stale_galera_sst_auth || return 1
+  _clear_stale_markers_on_start || return 1
 
   local wsrep_args=(
     "--wsrep-cluster-address=${cluster_address}"
@@ -863,8 +873,6 @@ main() {
     "--wsrep-node-address=${POD_IP:-127.0.0.1}"
   )
 
-  _start_galera_watcher
-
   local bootstrap_mode=0
   if should_bootstrap; then
     bootstrap_mode=1
@@ -872,6 +880,7 @@ main() {
 
   if [ "${bootstrap_mode}" = "1" ]; then
     echo "Starting Galera cluster bootstrap (--wsrep-new-cluster)..."
+    _start_galera_watcher
     _run_mariadbd "${wsrep_args[@]}" --wsrep-new-cluster
   else
     if [ -n "${GALERA_BOOTSTRAP_DEFER_REASON:-}" ]; then
@@ -880,9 +889,10 @@ main() {
     fi
     local pod_index="${POD_NAME##*-}"
     if [ "$pod_index" != "0" ]; then
-      _wait_for_primary_peer
+      _wait_for_primary_peer || return 1
     fi
     echo "Joining Galera cluster at ${cluster_address}..."
+    _start_galera_watcher
     _run_mariadbd "${wsrep_args[@]}"
   fi
 }
