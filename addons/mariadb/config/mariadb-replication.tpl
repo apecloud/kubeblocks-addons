@@ -5,6 +5,7 @@ binlog_format = ROW
 log_slave_updates = ON
 gtid_strict_mode = ON
 skip_slave_start = 1
+sync_binlog = 1
 
 # Semi-sync plugins (loaded at startup; enabled/disabled dynamically by syncer)
 plugin_load_add = semisync_master.so
