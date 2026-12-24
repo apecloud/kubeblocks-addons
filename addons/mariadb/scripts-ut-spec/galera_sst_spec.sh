@@ -245,6 +245,27 @@ Describe "Galera state snapshot transfer"
       The status should be success
     End
 
+    It "reports the initdb error without echoing the failed account SQL or password"
+      prepare_sst_initdb_sql
+      export PATH="$TEST_DIR:$PATH"
+      # MariaDB batch mode prints the failed statement unless explicitly disabled.
+      printf '%s\n' '#!/bin/bash' \
+        'sql=$(grep "^CREATE USER ") || exit 2' \
+        'case " $* " in' \
+        '  *" --skip-print-query-on-error "*) ;;' \
+        '  *) echo "$sql" >&2 ;;' \
+        'esac' \
+        'echo "ERROR 1396 (HY000) CREATE USER failed" >&2' \
+        'exit 17' > "$TEST_DIR/mariadb"
+      chmod +x "$TEST_DIR/mariadb"
+      When run bash ../scripts/galera-init-sst-user.sh
+      The status should equal 17
+      The output should not include "$MARIADB_SST_PASSWORD"
+      The stderr should not include "$MARIADB_SST_PASSWORD"
+      The stderr should equal "ERROR 1396 (HY000) CREATE USER failed"
+      The path "$SST_INIT_SQL" should not be exist
+    End
+
     Parameters
       "0"
       "1"
@@ -261,6 +282,7 @@ Describe "Galera state snapshot transfer"
       When run bash ../scripts/galera-init-sst-user.sh
       The status should equal "$1"
       The output should equal "--protocol=socket
+--skip-print-query-on-error
 -S
 $SST_INIT_SOCKET
 -uroot
