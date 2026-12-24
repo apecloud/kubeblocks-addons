@@ -165,7 +165,7 @@ reconfigure:
       - |
         set -eu
 
-        /scripts/reload-parameter.sh "$1" "$2"
+        exec /scripts/reload-parameter.sh "$@"
       - --
 {{- end -}}
 
