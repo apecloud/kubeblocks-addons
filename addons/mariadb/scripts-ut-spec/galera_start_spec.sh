@@ -1684,7 +1684,7 @@ CHILD
 
     mariadb() {
       echo local >> "$TEST_DIR/calls"
-      local conf=5 current=$size view_uuid=$uuid omit=""
+      local conf=5 current=$size view_uuid=$uuid omit="" local_state=4 local_status=Primary
       case "$scenario" in
         zero-uuid) view_uuid=$zero ;;
         missing-local-conf) omit=wsrep_cluster_conf_id ;;
@@ -1694,11 +1694,16 @@ CHILD
         sql-error) return 1 ;;
       esac
       if [[ ${!#} = *wsrep_local_state* ]]; then
-        [ "$scenario" != changed-view ] || conf=6
-        [ "$scenario" != shrunk ] && [ "$scenario" != grew ] || current=2
+        case "$scenario" in
+          changed-view) conf=6 ;;
+          shrunk|grew) current=2 ;;
+          grew-new-view) current=2; conf=6 ;;
+          grew-donor) current=2; conf=6; local_state=2 ;;
+          grew-non-primary) current=2; local_status=non-Primary ;;
+        esac
       fi
-      printf 'wsrep_cluster_size\t%s\nwsrep_cluster_conf_id\t%s\nwsrep_cluster_state_uuid\t%s\nwsrep_local_state\t4\nwsrep_cluster_status\tPrimary\n' \
-        "$current" "$conf" "$view_uuid" | filter_status "${!#}" "$omit"
+      printf 'wsrep_cluster_size\t%s\nwsrep_cluster_conf_id\t%s\nwsrep_cluster_state_uuid\t%s\nwsrep_local_state\t%s\nwsrep_cluster_status\t%s\n' \
+        "$current" "$conf" "$view_uuid" "$local_state" "$local_status" | filter_status "${!#}" "$omit"
     }
     timeout() {
       if [ "$1" != 3 ] || [ "$2" != mariadb ]; then fake_timeout "$@"; return; fi
@@ -1811,7 +1816,7 @@ CHILD
       End
 
       Context "incomplete local view"
-        Parameters:value donor refresh-failed zero-uuid invalid-view unset-view changed-view growing grew
+        Parameters:value donor refresh-failed zero-uuid invalid-view unset-view changed-view growing grew-non-primary
         It "keeps the pending record on $1"
           scenario=$1
           case "$scenario" in
@@ -1828,6 +1833,37 @@ CHILD
           fi
           The contents of file "$TEST_DIR/calls" should not include peer
         End
+      End
+
+      Context "scale-out during the final local check"
+        Parameters:value grew grew-new-view grew-donor
+        It "revokes immediately on $1 and refuses the next clean restart without preStop"
+          scenario=$1
+          check_restart() {
+            tick || return 2
+            after_tick=$(cat "$pending") || return 2
+            write_grastate 10 1
+            recovery="WSREP: Recovered position: $uuid:10"
+            restart
+          }
+          When call check_restart
+          The variable after_tick should equal "$(record 9 0 1)"
+          The status should eq 1
+          The output should include "Galera bootstrap refused:"
+          The variable GALERA_BOOTSTRAP_CATEGORY should equal revoked
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should not be blank
+          The contents of file "$pending" should equal "$(record 9 0 1)"
+          The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\nlocal')"
+        End
+      End
+
+      It "reports a failed revocation barrier during the final local check"
+        scenario=grew
+        _fsync_path() { [ "$1" != "$pending" ]; }
+        When call tick
+        The status should eq 1
+        The stderr should include "could not suspend bootstrap authority"
+        The contents of file "$pending" should equal ""
       End
     End
 
