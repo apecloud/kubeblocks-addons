@@ -3,7 +3,6 @@
 Describe "MariaDB primary write publication during preStop"
   setup() {
     DATA_DIR=$(mktemp -d)
-    touch "$DATA_DIR/.remote-root-fence-role"
     LOCAL=(open_writes)
     # Load only the promotion path, without starting MariaDB.
     eval "$(sed -n '
@@ -17,7 +16,7 @@ Describe "MariaDB primary write publication during preStop"
 
   prestop_watchdog_log() { :; }
   unlock_local_root_writes() { :; }
-  unlock_remote_root_writes() { :; }
+  ensure_remote_root_account() { :; }
   open_writes() {
     [ "$2" = "SET GLOBAL read_only = $unlock_value;" ] || return 1
     read_only=OFF
@@ -26,7 +25,6 @@ Describe "MariaDB primary write publication during preStop"
     # Inject preStop after the unlock, while the write probe is succeeding.
     touch "$DATA_DIR/.prestop-fence-started"
   }
-  lock_remote_root_writes() { remote_lock="$1"; }
   set_fail_closed_read_only() { read_only=ON; }
   lock_local_root_writes() { local_lock="$1"; }
 
@@ -40,9 +38,7 @@ Describe "MariaDB primary write publication during preStop"
     The status should equal 1
     The file "$DATA_DIR/.prestop-fence-started" should be exist
     The path "$DATA_DIR/.primary-read-write-ready" should not be exist
-    The file "$DATA_DIR/.remote-root-fence-role" should be exist
     The variable read_only should equal ON
-    The variable remote_lock should equal "promote-prestop-fence-started"
     The variable local_lock should equal "promote-prestop-fence-started"
   End
 End

@@ -226,12 +226,6 @@ EOF
         prepare_current_primary_for_switchover() {
           return 0
         }
-        remote_root_has_full_access() {
-          return 0
-        }
-        remote_root_write_ready() {
-          return 0
-        }
         verify_post_dcs_local_root_write_fenced() {
           return 0
         }
@@ -239,15 +233,6 @@ EOF
           return 0
         }
         wait_candidate_promoted_via_syncerctl() {
-          return 0
-        }
-        fence_local_remote_root_for_secondary() {
-          return 0
-        }
-        local_remote_root_is_fenced_for_secondary() {
-          return 0
-        }
-        candidate_remote_root_has_explicit_primary_grant() {
           return 0
         }
         query_value() {
@@ -281,12 +266,6 @@ EOF
         prepare_current_primary_for_switchover() {
           return 0
         }
-        remote_root_has_full_access() {
-          return 0
-        }
-        remote_root_write_ready() {
-          return 0
-        }
         verify_post_dcs_local_root_write_fenced() {
           return 0
         }
@@ -294,15 +273,6 @@ EOF
           return 0
         }
         wait_candidate_promoted_via_syncerctl() {
-          return 0
-        }
-        fence_local_remote_root_for_secondary() {
-          return 0
-        }
-        local_remote_root_is_fenced_for_secondary() {
-          return 0
-        }
-        candidate_remote_root_has_explicit_primary_grant() {
           return 0
         }
         query_value() {
@@ -352,12 +322,6 @@ EOF
         prepare_current_primary_for_switchover() {
           return 0
         }
-        remote_root_has_full_access() {
-          return 0
-        }
-        remote_root_write_ready() {
-          return 0
-        }
         verify_post_dcs_local_root_write_fenced() {
           return 0
         }
@@ -365,15 +329,6 @@ EOF
           return 0
         }
         wait_candidate_promoted_via_syncerctl() {
-          return 0
-        }
-        fence_local_remote_root_for_secondary() {
-          return 0
-        }
-        local_remote_root_is_fenced_for_secondary() {
-          return 0
-        }
-        candidate_remote_root_has_explicit_primary_grant() {
           return 0
         }
         query_value() {
@@ -409,8 +364,6 @@ EOF
         # a BUG_ marker; the assertion at the end verifies none fired.
         make_syncerctl
         prepare_current_primary_for_switchover() { return 0; }
-        fence_local_remote_root_for_secondary() { return 0; }
-        local_remote_root_is_fenced_for_secondary() { return 0; }
         remote_root_primary_ready() { return 0; }
         verify_post_dcs_local_root_write_fenced() { return 0; }
         revoke_user_facing_root_admin_privileges_for_secondary() { return 0; }
@@ -442,9 +395,6 @@ EOF
         export SWITCHOVER_POLL_SECONDS=1
         make_syncerctl
         prepare_current_primary_for_switchover() { return 0; }
-        fence_local_remote_root_for_secondary() { return 0; }
-        local_remote_root_is_fenced_for_secondary() { return 0; }
-        remote_root_write_ready() { return 1; }
         verify_post_dcs_local_root_write_fenced() { return 0; }
         revoke_user_facing_root_admin_privileges_for_secondary() { return 0; }
         wait_candidate_promoted_via_syncerctl() { return 0; }
@@ -458,39 +408,6 @@ EOF
         The output should include "Switchover post-DCS guard passed"
         The stderr should include "reason=candidate_remote_root_primary_not_ready_in_budget"
         The stderr should include "fail-closed"
-      End
-
-      It "alpha.129 contract: fails closed when candidate read_only is open but remote root primary grants are still fenced"
-        export CANDIDATE_REMOTE_ROOT_PRIMARY_READY_WAIT_SECONDS=1
-        export SWITCHOVER_POLL_SECONDS=1
-        make_syncerctl
-        prepare_current_primary_for_switchover() { return 0; }
-        verify_post_dcs_local_root_write_fenced() { return 0; }
-        revoke_user_facing_root_admin_privileges_for_secondary() { return 0; }
-        wait_candidate_promoted_via_syncerctl() { return 0; }
-        query_value() {
-          case "$1:$2" in
-            "mdb-mariadb-1.mdb-mariadb-headless.demo.svc.cluster.local:SELECT @@global.read_only;"*) echo "0" ;;
-            "127.0.0.1:SELECT @@global.read_only;"*) echo "1" ;;
-          esac
-        }
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-case "$*" in
-  *"SHOW GRANTS"*)
-    echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'%'"
-    exit 0
-    ;;
-esac
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call run_switchover "mdb-mariadb-1" "mdb-mariadb-1.mdb-mariadb-headless.demo.svc.cluster.local"
-        The status should be failure
-        The output should include "Switchover stage candidate_primary_ready budget=1s"
-        The stderr should include "candidate_remote_root_explicit_primary_grant_verify"
-        The stderr should include "reason=core_write_priv_missing"
-        The stderr should include "reason=candidate_remote_root_primary_not_ready_in_budget"
       End
     End
 
@@ -576,34 +493,6 @@ EOF
     End
 
     Context "when guarding the old primary before DCS switchover"
-      It "alpha.62 v1: fence_local_remote_root_for_secondary grants explicit non-bypass list per host (no SUPER/READ_ONLY ADMIN/BINLOG ADMIN/CONNECTION ADMIN)"
-        export MARIADB_ROOT_USER="root"
-        export MARIADB_ROOT_PASSWORD="pw"
-        export MARIADB_ROOT_HOST="%"
-        export MARIADB_CONNECT_TIMEOUT_SECONDS="5"
-        export MARIADB_CLIENT_BIN="${TEST_DIR}/mariadb-fence"
-        export MOCK_FENCE_CALLS="${TEST_DIR}/fence-calls"
-        : > "${MOCK_FENCE_CALLS}"
-        cat > "${MARIADB_CLIENT_BIN}" <<EOF_MOCK
-#!/bin/sh
-echo "\$@" >> "${MOCK_FENCE_CALLS}"
-# Verifier reads SHOW GRANTS — return alpha.62 expected secondary-fence grants
-# so post-fence verifier passes (no bypass priv, has GRANT SELECT, ...).
-echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO \\\`root\\\`@\\\`%\\\`"
-exit 0
-EOF_MOCK
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call fence_local_remote_root_for_secondary "%"
-        The status should be success
-        The contents of file "${MOCK_FENCE_CALLS}" should include "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN"
-        The contents of file "${MOCK_FENCE_CALLS}" should not include "GRANT READ_ONLY ADMIN"
-        The contents of file "${MOCK_FENCE_CALLS}" should not include "GRANT SUPER"
-        The contents of file "${MOCK_FENCE_CALLS}" should not include "GRANT BINLOG ADMIN"
-        The contents of file "${MOCK_FENCE_CALLS}" should not include "GRANT CONNECTION ADMIN"
-        The contents of file "${MOCK_FENCE_CALLS}" should not include "GRANT ALL PRIVILEGES"
-        The output should include "fence_local_remote_root_for_secondary: host=% fence_apply_rc=0"
-      End
-
       It "[alpha.79 v1: obsolete; prepare no longer disconnects remote-root sessions or fences root@'%']"
         # alpha.61-.78 contract: prepare_current_primary_for_switchover ran
         # disconnect_local_remote_root_sessions_for_secondary +
@@ -1440,55 +1329,85 @@ EOF
     End
   End
 
-  # alpha.60 v2 (Jack 23:52 review point 2): rollback path of switchover must
-  # NOT re-grant admin bypass privileges to user-facing root, otherwise the
-  # next switchover's post-DCS revoke would have to fight ALL PRIVILEGES.
-  Describe "unfence_local_remote_root_for_primary() (rollback path)"
-    setup_unfence_env() {
-      export MARIADB_ROOT_USER="root"
-      export MARIADB_ROOT_PASSWORD="pw"
-      export MARIADB_ROOT_HOST="%"
-      export MARIADB_CONNECT_TIMEOUT_SECONDS="5"
-      export MARIADB_CLIENT_BIN="${TEST_DIR}/mariadb"
-      export MOCK_UNFENCE_CALLS="${TEST_DIR}/unfence-calls"
-      : > "${MOCK_UNFENCE_CALLS}"
-      cat > "${TEST_DIR}/mariadb" <<'EOF'
-#!/bin/sh
-echo "$@" >> "${MOCK_UNFENCE_CALLS}"
-exit 0
-EOF
-      chmod +x "${TEST_DIR}/mariadb"
-    }
-    Before "setup_unfence_env"
-
-    It "alpha.60 v2 + alpha.62 v1: grants explicit non-bypass primary list per host, never GRANT ALL PRIVILEGES, no admin bypass"
-      When call unfence_local_remote_root_for_primary "%"
-      The status should be success
-      The contents of file "${MOCK_UNFENCE_CALLS}" should include "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'root'@'%'"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should include "ON *.* TO 'root'@'%' WITH GRANT OPTION"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should include "INSERT"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should include "UPDATE"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should include "DELETE"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should include "CREATE"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should include "DROP"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT ALL PRIVILEGES ON *.*"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT SUPER"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT READ_ONLY ADMIN"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT BINLOG ADMIN"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT CONNECTION ADMIN"
-      The output should include "unfence_local_remote_root_for_primary: host=% unfence_apply_rc=0"
+  Describe "remote_root_primary_ready()"
+    Context "writable candidates"
+      Parameters
+        "0"
+        "OFF"
+        "off"
+      End
+      It "accepts $1 using just the candidate read_only query"
+        candidate_ro="$1"
+        query_value() { record_call "$1 $2"; echo "$candidate_ro"; }
+        When call remote_root_primary_ready candidate
+        The status should be success
+        The output should include "read_only=$1 rc=0"
+        The contents of file "$TEST_DIR/calls" should equal "candidate SELECT @@global.read_only;"
+      End
     End
 
-    It "alpha.62 v1 grant body invariant: SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY contains all 5 core write privs (strong-bind with verifier)"
-      # Verifier remote_root_has_explicit_primary_grant requires INSERT/UPDATE/DELETE/CREATE/DROP
-      # to be present. This test asserts the grant body itself contains them, locking the
-      # invariant: grant write site and grant read site share the same source of truth.
-      When call printf '%s' "${SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY}"
-      The output should include "INSERT"
-      The output should include "UPDATE"
-      The output should include "DELETE"
-      The output should include "CREATE"
-      The output should include "DROP"
+    Context "read-only or unavailable candidates"
+      Parameters
+        "numeric" "1"
+        "enabled" "ON"
+        "empty" ""
+      End
+      It "rejects a $1 read_only result '$2' even with a local rootHost"
+        MARIADB_ROOT_HOST=localhost
+        candidate_ro="$2"
+        query_value() { record_call "$1 $2"; echo "$candidate_ro"; }
+        When call remote_root_primary_ready candidate
+        The status should be failure
+        The stderr should include "rc=1"
+        The contents of file "$TEST_DIR/calls" should equal "candidate SELECT @@global.read_only;"
+      End
+    End
+  End
+
+  It "leaves writes and grants untouched when syncer may have already demoted the old primary"
+    set_local_read_only() { record_call "read_only=$1"; }
+    cat > "$MARIADB_CLIENT_BIN" <<'EOF'
+#!/bin/sh
+echo sql >> "$DATA_DIR/calls"
+EOF
+    When call rollback_current_primary_switchover_guard
+    The status should be success
+    The output should include "preserve syncer authority"
+    The path "$TEST_DIR/calls" should not be exist
+  End
+
+  Describe "post-DCS global grant checks"
+    setup_grant_scope() {
+      cat > "$MARIADB_CLIENT_BIN" <<'EOF'
+#!/bin/sh
+case "$*" in
+  *"SELECT Host FROM mysql.user"*) echo '%' ;;
+  *"SHOW GRANTS FOR "*)
+    echo "GRANT SELECT ON *.* TO 'root'@'%'"
+    echo "GRANT ALL PRIVILEGES ON $GRANT_SCOPE TO 'root'@'%'"
+    ;;
+esac
+EOF
+    }
+    Before "setup_grant_scope"
+
+    Parameters
+      "verify_post_dcs_local_root_write_fenced"
+      "revoke_user_facing_root_admin_privileges_for_secondary"
+    End
+    It "$1 accepts database ALL PRIVILEGES"
+      export GRANT_SCOPE='`app_db`.*'
+      When call "$1"
+      The status should be success
+      The output should include "post-DCS"
+    End
+
+    It "$1 rejects residual global ALL PRIVILEGES"
+      export GRANT_SCOPE='*.*'
+      When call "$1"
+      The status should be failure
+      The stderr should include "bypass"
+      The output should not include "failed_hosts=0"
     End
   End
 
@@ -2198,555 +2117,6 @@ EOF
     End
   End
 
-  # alpha.62 v1 (Jack 04:08 review): contract drift fix between switchover-side
-  # pre-DCS fence and roleProbe-side secondary fence + verifier口径漂移. Tests
-  # cover the new helpers (now POSIX 时基 + per-host enumeration), the
-  # observable verifier (structured log + grants_sha + probe_host attribution),
-  # and the renamed rollback verifier remote_root_has_explicit_primary_grant.
-  Describe "alpha.62 v1 helpers and verifiers"
-    setup_alpha62_env() {
-      export MARIADB_ROOT_USER="root"
-      export MARIADB_ROOT_PASSWORD="pw"
-      export MARIADB_INTERNAL_ROOT_USER="kb_internal_root"
-      export MARIADB_CONNECT_TIMEOUT_SECONDS="5"
-      export MARIADB_CLIENT_BIN="${TEST_DIR}/mariadb-a62"
-    }
-    Before "setup_alpha62_env"
-
-    Context "compute_grants_sha() / split_grants_sha_field()"
-      It "alpha.62 v2: compute_grants_sha returns '<hash>|sha256' when sha256sum is available"
-        When call compute_grants_sha "hello world"
-        The status should be success
-        The output should match pattern "*|sha256"
-        The output should not include "unavailable"
-      End
-
-      It "alpha.62 v2: compute_grants_sha returns 'unavailable|hash_tool_unavailable' when no hash tool exists (NOT colon-separated; field-split-friendly)"
-        command() {
-          case "$1 $2" in
-            "-v sha256sum"|"-v sha1sum"|"-v md5sum") return 1 ;;
-            *) builtin command "$@" ;;
-          esac
-        }
-        When call compute_grants_sha "anything"
-        The status should be success
-        The output should equal "unavailable|hash_tool_unavailable"
-      End
-
-      It "alpha.62 v2: split_grants_sha_field emits 'grants_sha=<h> reason_hash=<algo>' two-field structured form"
-        When call split_grants_sha_field "deadbeef|sha256"
-        The status should be success
-        The output should equal "grants_sha=deadbeef reason_hash=sha256"
-      End
-
-      It "alpha.62 v2: split_grants_sha_field on unavailable emits 'grants_sha=unavailable reason_hash=hash_tool_unavailable' (NOT colon-joined)"
-        When call split_grants_sha_field "unavailable|hash_tool_unavailable"
-        The status should be success
-        The output should equal "grants_sha=unavailable reason_hash=hash_tool_unavailable"
-      End
-
-      It "alpha.62 v2: split_grants_sha_field defends against unexpected single-token input → grants_sha=unavailable reason_hash=hash_split_failed"
-        When call split_grants_sha_field "no_pipe_here"
-        The status should be success
-        The output should equal "grants_sha=unavailable reason_hash=hash_split_failed"
-      End
-    End
-
-    Context "enumerate_user_facing_root_hosts()"
-      It "returns newline-separated host list on rc=0"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-printf "%%\n127.0.0.1\nlocalhost\n"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call enumerate_user_facing_root_hosts
-        The status should be success
-        The output should include "127.0.0.1"
-        The output should include "localhost"
-      End
-
-      It "fails closed with reason=root_host_query_failed when query rc!=0 (NOT silent root_account_not_found)"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-echo "ERROR 1045 (28000): Access denied for user" >&2
-echo "ERROR 1045 (28000): Access denied for user"
-exit 1
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call enumerate_user_facing_root_hosts
-        The status should be failure
-        The stderr should include "reason=root_host_query_failed"
-        The stderr should include "fail-closed"
-      End
-    End
-
-    Context "_verify_host_is_fenced() per-host structured verifier"
-      It "alpha.62 v1: 127.0.0.1 with non-bypass grants + write probe rc=1 errno=1044 → ok_by_local_probe:1044 with structured log"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-# Internal SHOW GRANTS reads return clean fence; root probe returns 1044.
-case "$*" in
-  *"-ukb_internal_root"*"SHOW GRANTS"*)
-    echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'127.0.0.1'"
-    exit 0
-    ;;
-  *"-uroot"*"SHOW GRANTS"*)
-    echo "ERROR 1044 (42000): Access denied for user 'root'@'127.0.0.1' to database 'mysql'"
-    exit 1
-    ;;
-esac
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "127.0.0.1"
-        The status should be success
-        The output should include "remote_root_fence_verify host=127.0.0.1"
-        The output should include "verified_host=127.0.0.1"
-        The output should include "probe_host=127.0.0.1"
-        The output should include "write_probe_attempted=true"
-        The output should include "write_probe_errno=1044"
-        The output should include "reason=ok_by_local_probe:1044"
-        # alpha.62 v2 (Jack 04:38 tightening): grants_sha + reason_hash MUST appear
-        # as TWO separate fields in the structured log (NOT colon-joined like
-        # alpha.62 v1 emitted "grants_sha=unavailable:hash_tool_unavailable").
-        The output should include "grants_sha="
-        The output should include "reason_hash=sha256"
-      End
-
-      It "alpha.127 v2: 127.0.0.1 SHOW GRANTS rc=0 with no write grants is accepted as read-only fenced"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-case "$*" in
-  *"-ukb_internal_root"*"SHOW GRANTS"*)
-    echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'127.0.0.1'"
-    exit 0
-    ;;
-  *"-uroot"*"SHOW GRANTS"*)
-    echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'127.0.0.1'"
-    exit 0
-    ;;
-esac
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "127.0.0.1"
-        The status should be success
-        The output should include "write_probe_rc=0"
-        The output should include "write_probe_errno=1290"
-        The output should include "reason=ok_by_local_probe:1290"
-      End
-
-      It "alpha.62 v1: localhost host → grants-only path (no socket probe), reason=ok_by_grants_only:localhost_socket_not_attempted"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'localhost'"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "localhost"
-        The status should be success
-        The output should include "probe_host=none:localhost_socket_not_attempted"
-        The output should include "write_probe_attempted=false"
-        The output should include "reason=ok_by_grants_only:localhost_socket_not_attempted"
-      End
-
-      It "alpha.62 v1: % wildcard host → grants-only, reason=ok_by_grants_only:wildcard_or_remote_not_locally_probable"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'%'"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "%"
-        The status should be success
-        The output should include "probe_host=none:wildcard_or_remote_not_locally_probable"
-        The output should include "write_probe_attempted=false"
-        The output should include "reason=ok_by_grants_only:wildcard_or_remote_not_locally_probable"
-      End
-
-      It "alpha.62 v1: grants contain READ_ONLY ADMIN → fail-closed bypass_priv_residual:READ_ONLY ADMIN with grants dump"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'%'"
-echo "GRANT READ_ONLY ADMIN ON *.* TO 'root'@'%'"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "%"
-        The status should be failure
-        The stderr should include "reason=bypass_priv_residual:READ_ONLY ADMIN"
-        The stderr should include "grants_dump_begin"
-        The stderr should include "grants_dump_end"
-      End
-
-      It "alpha.62 v1: grants contain INSERT (user-facing write) → fail-closed bypass_priv_residual:INSERT"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-echo "GRANT SELECT, INSERT, PROCESS, RELOAD ON *.* TO 'root'@'127.0.0.1'"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "127.0.0.1"
-        The status should be failure
-        The stderr should include "reason=bypass_priv_residual:INSERT"
-      End
-
-      It "alpha.62 v1: 127.0.0.1 write probe rc=0 (writable_unexpected) → fail-closed (fence not applied)"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-case "$*" in
-  *"-ukb_internal_root"*"SHOW GRANTS"*)
-    echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'127.0.0.1'"
-    exit 0
-    ;;
-  *"-uroot"*"SHOW GRANTS"*)
-    echo "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'127.0.0.1'"
-    exit 0
-    ;;
-esac
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "127.0.0.1"
-        The status should be failure
-        The stderr should include "reason=writable_unexpected"
-        The stderr should include "write_probe_rc=0"
-      End
-
-      It "alpha.62 v1: grants_query_failed (unrelated stderr) → fail-closed (NOT silent treat as account_absent)"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-echo "ERROR 2003 (HY000): Can't connect to MySQL server" >&2
-echo "ERROR 2003 (HY000): Can't connect to MySQL server"
-exit 1
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "%"
-        The status should be failure
-        The stderr should include "reason=grants_query_failed"
-      End
-    End
-
-    Context "_verify_host_has_explicit_primary_grant() per-host rollback verifier"
-      It "alpha.62 v1: grants contain INSERT/UPDATE/DELETE/CREATE/DROP + no admin bypass → ok"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-echo "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'%' WITH GRANT OPTION"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_has_explicit_primary_grant "%"
-        The status should be success
-        The output should include "remote_root_explicit_primary_grant_verify host=%"
-        The output should include "core_priv_present="
-        The output should include "INSERT"
-        The output should include "UPDATE"
-        The output should include "DELETE"
-        The output should include "CREATE"
-        The output should include "DROP"
-        The output should include "reason=ok"
-      End
-
-      It "alpha.62 v1: grants contain GRANT ALL PRIVILEGES → fail-closed all_privileges_residual"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-echo "GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_has_explicit_primary_grant "%"
-        The status should be failure
-        The stderr should include "reason=all_privileges_residual"
-      End
-
-      It "alpha.62 v1: grants missing core write subset → fail-closed core_write_priv_missing"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-echo "GRANT SELECT, PROCESS, RELOAD ON *.* TO 'root'@'%'"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_has_explicit_primary_grant "%"
-        The status should be failure
-        The stderr should include "reason=core_write_priv_missing"
-      End
-
-      It "alpha.62 v1: grants contain admin bypass priv (READ_ONLY ADMIN) → fail-closed admin_bypass_residual"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-echo "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, READ_ONLY ADMIN ON *.* TO 'root'@'%'"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_has_explicit_primary_grant "%"
-        The status should be failure
-        The stderr should include "reason=admin_bypass_residual:READ_ONLY ADMIN"
-      End
-    End
-
-    Context "fence_local_remote_root_for_secondary() drift detection"
-      It "alpha.62 v1: fence detects root_host_list_drift between two enumerations and fail-closes"
-        # Mock: first enumeration returns "%", second returns "% 127.0.0.1" → drift
-        export DRIFT_COUNTER="${TEST_DIR}/drift-counter"
-        : > "${DRIFT_COUNTER}"
-        cat > "${MARIADB_CLIENT_BIN}" <<EOF_MOCK
-#!/bin/sh
-case "\$*" in
-  *"SELECT Host FROM mysql.user"*)
-    n=\$(cat "${DRIFT_COUNTER}" 2>/dev/null || echo 0)
-    n=\$((n+1))
-    echo "\$n" > "${DRIFT_COUNTER}"
-    if [ "\$n" = "1" ]; then
-      printf "%%\n"
-    else
-      printf "%%\n127.0.0.1\n"
-    fi
-    exit 0
-    ;;
-esac
-exit 0
-EOF_MOCK
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call fence_local_remote_root_for_secondary
-        The status should be failure
-        The output should include "fence_local_remote_root_for_secondary: enumerated host list sha="
-        The stderr should include "reason=root_host_list_drift"
-        The stderr should include "sha_initial="
-        The stderr should include "sha_current="
-      End
-    End
-  End
-
-  # alpha.63 v1 (Jack 05:22 RED closeout I-1 + I-2 + 05:24 instrumentation):
-  # close two alpha.62 v1/v2 verifier implementation bugs that escaped both
-  # ShellSpec coverage and 8-class XP review because they only surface
-  # against runtime-realism inputs (default GRANT PROXY row + multi-line
-  # SQL stderr).
-  Describe "alpha.63 v1 helpers and verifiers"
-    setup_alpha63_env() {
-      export MARIADB_ROOT_USER="root"
-      export MARIADB_ROOT_PASSWORD="pw"
-      export MARIADB_INTERNAL_ROOT_USER="kb_internal_root"
-      export MARIADB_CONNECT_TIMEOUT_SECONDS="5"
-      export MARIADB_CLIENT_BIN="${TEST_DIR}/mariadb-a63"
-    }
-    Before "setup_alpha63_env"
-
-    Context "grants whitelist helpers (Jack instrumentation 2)"
-      It "alpha.63 v1: _filter_grants_keep_unmatched filters out the default GRANT PROXY ... WITH GRANT OPTION row from output"
-        input_grants="GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'%'
-GRANT PROXY ON ''@'%' TO 'root'@'%' WITH GRANT OPTION"
-        When call _filter_grants_keep_unmatched "${input_grants}"
-        The status should be success
-        The output should include "GRANT SELECT, PROCESS, RELOAD"
-        The output should not include "GRANT PROXY"
-      End
-
-      It "alpha.63 v1: _count_grants_matched_whitelist returns 1 when input has one GRANT PROXY row"
-        input_grants="GRANT SELECT, PROCESS ON *.* TO 'root'@'%'
-GRANT PROXY ON ''@'%' TO 'root'@'%' WITH GRANT OPTION"
-        When call _count_grants_matched_whitelist "${input_grants}"
-        The status should be success
-        The output should equal "1"
-      End
-
-      It "alpha.63 v1: _filter_grants_keep_unmatched does NOT whitelist non-proxy 'WITH GRANT OPTION' lines (line-anchored pattern is precise, not broad grep -v PROXY)"
-        # Hypothetical malicious / surprise grant that contains WITH GRANT OPTION but is NOT a proxy grant.
-        input_grants="GRANT SELECT, PROCESS ON *.* TO 'root'@'%'
-GRANT INSERT, UPDATE ON *.* TO 'root'@'%' WITH GRANT OPTION"
-        When call _filter_grants_keep_unmatched "${input_grants}"
-        The status should be success
-        # Both lines should pass through (filter only removes PROXY-shape lines).
-        The output should include "GRANT SELECT, PROCESS"
-        The output should include "GRANT INSERT, UPDATE"
-        The output should include "WITH GRANT OPTION"
-      End
-
-      It "alpha.63 v1: _count_grants_matched_whitelist returns 0 when no PROXY-shape line is present"
-        input_grants="GRANT SELECT, PROCESS ON *.* TO 'root'@'%'
-GRANT INSERT, UPDATE ON *.* TO 'root'@'%' WITH GRANT OPTION"
-        When call _count_grants_matched_whitelist "${input_grants}"
-        The status should be success
-        The output should equal "0"
-      End
-
-      It "alpha.63 v1: _count_grants_matched_whitelist returns 2 when input has multiple PROXY rows + dump matches both"
-        input_grants="GRANT SELECT ON *.* TO 'root'@'%'
-GRANT PROXY ON ''@'%' TO 'root'@'%' WITH GRANT OPTION
-GRANT PROXY ON ''@'localhost' TO 'root'@'%' WITH GRANT OPTION"
-        When call _count_grants_matched_whitelist "${input_grants}"
-        The status should be success
-        The output should equal "2"
-      End
-    End
-
-    Context "_verify_host_is_fenced() runtime-realism: GRANT PROXY default row (alpha.62 RED I-1 close)"
-      It "alpha.63 v1: % host with non-bypass main grant + default GRANT PROXY row → reason=ok_by_grants_only + grants_ignored_count=1 in log (alpha.62 v1/v2 was false-RED bypass_priv_residual:GRANT OPTION)"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-# Internal SHOW GRANTS returns the alpha.62 fence's main grant + default PROXY row.
-echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'%'"
-echo "GRANT PROXY ON ''@'%' TO 'root'@'%' WITH GRANT OPTION"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "%"
-        The status should be success
-        The output should include "remote_root_fence_verify host=%"
-        The output should include "grants_ignored_count=1"
-        The output should include "reason=ok_by_grants_only:wildcard_or_remote_not_locally_probable"
-      End
-
-      It "alpha.63 v1: localhost host with PROXY default row → ok_by_grants_only + grants_ignored_count=1 (alpha.62 RED parity case)"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'localhost'"
-echo "GRANT PROXY ON ''@'localhost' TO 'root'@'localhost' WITH GRANT OPTION"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "localhost"
-        The status should be success
-        The output should include "grants_ignored_count=1"
-        The output should include "reason=ok_by_grants_only:localhost_socket_not_attempted"
-      End
-
-      It "alpha.63 v2 (Jack 08:36 v1 HOLD blocker): non-proxy 'WITH GRANT OPTION' line with NO write priv name (e.g. GRANT SELECT WITH GRANT OPTION) → fail-closed reason=grant_option_residual"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-# Construct the exact Jack reproducer: SELECT-only grant + WITH GRANT OPTION
-# clause. v1 false-passed this because no write priv name (INSERT/UPDATE/...)
-# matched the residual scan and GRANT OPTION had been removed from
-# SWITCHOVER_USER_FACING_WRITE_PATTERN. v2's grant_option_residual catches it.
-echo "GRANT SELECT ON *.* TO 'root'@'%' WITH GRANT OPTION"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "%"
-        The status should be failure
-        The stderr should include "reason=grant_option_residual"
-        The stderr should include "probe_host=none:grant_option_residual_short_circuit"
-        The stderr should include "grants_bypass=GRANT_OPTION"
-        The stderr should include "grant_option_residual_dump_begin"
-        The stderr should include "GRANT SELECT ON *.* TO 'root'@'%' WITH GRANT OPTION"
-        The stderr should include "grant_option_residual_dump_end"
-      End
-
-      It "alpha.63 v2: short-circuit order — write priv (INSERT) still hits bypass_priv_residual FIRST, NOT grant_option_residual, even when WITH GRANT OPTION also present"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-# INSERT priv name + WITH GRANT OPTION clause. write_residual scan runs
-# BEFORE grant_option_residual, so reason should be bypass_priv_residual:INSERT
-# (with possible UPDATE), NOT grant_option_residual. This locks the
-# precedence Jack confirmed in 08:37 ACK.
-echo "GRANT INSERT, UPDATE ON *.* TO 'root'@'%' WITH GRANT OPTION"
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "%"
-        The status should be failure
-        The stderr should include "reason=bypass_priv_residual:INSERT,UPDATE"
-        The stderr should not include "reason=grant_option_residual"
-      End
-    End
-
-    Context "_local_root_write_probe_127() global var hardening (Jack instrumentation 1 + alpha.62 RED I-2 close)"
-      It "alpha.63 v1: pre-clear globals before call defends against stale value reuse (caller MUST clear; if not, post-validate would still catch via __PROBE_RC malformed)"
-        # Simulate stale globals from a prior call.
-        __PROBE_RC="stale_rc_42"
-        __PROBE_ERRNO="stale_errno_99"
-        __PROBE_OUT="stale_out_data"
-        # Now stub MARIADB_CLIENT_BIN to NOT actually run (so probe doesn't overwrite the globals).
-        # Pre-clear contract: caller must reset globals BEFORE invoking the probe.
-        # Here we simulate caller doing that:
-        __PROBE_RC=""
-        __PROBE_ERRNO=""
-        __PROBE_OUT=""
-        # Verify cleared state (can't call probe without real mariadb, just verify the protocol).
-        When call printf '%s|%s|%s' "${__PROBE_RC}" "${__PROBE_ERRNO}" "${__PROBE_OUT}"
-        The output should equal "||"
-      End
-
-      It "alpha.63 v1: 127.0.0.1 with multi-line SQL stderr containing 1044 → __PROBE_ERRNO=1044 correctly extracted (alpha.62 RED root cause closed)"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-# Simulate alpha.62 RED scenario: mariadb client SHOW GRANTS returns multi-line SQL stderr containing 1044.
-case "$*" in
-  *"-ukb_internal_root"*"SHOW GRANTS"*)
-    echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'127.0.0.1'"
-    echo "GRANT PROXY ON ''@'%' TO 'root'@'127.0.0.1' WITH GRANT OPTION"
-    exit 0
-    ;;
-  *"-uroot"*"SHOW GRANTS"*)
-    cat <<MULTILINE
-ERROR 1044 (42000): Access denied for user 'root'@'127.0.0.1'
-to database 'mysql'
-MULTILINE
-    exit 1
-    ;;
-esac
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        When call _verify_host_is_fenced "127.0.0.1"
-        The status should be success
-        The output should include "remote_root_fence_verify host=127.0.0.1"
-        The output should include "write_probe_errno=1044"
-        The output should include "reason=ok_by_local_probe:1044"
-        The output should include "grants_ignored_count=1"
-      End
-
-      It "alpha.63 v1: post-validate __PROBE_RC non-numeric → fail-closed reason=probe_result_malformed"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-case "$*" in
-  *"-ukb_internal_root"*"SHOW GRANTS"*)
-    echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'127.0.0.1'"
-    exit 0
-    ;;
-esac
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        # Override _local_root_write_probe_127 to set __PROBE_RC to a malformed value.
-        _local_root_write_probe_127() {
-          __PROBE_RC="not_a_number"
-          __PROBE_ERRNO="1044"
-          __PROBE_OUT="some output"
-        }
-        When call _verify_host_is_fenced "127.0.0.1"
-        The status should be failure
-        The stderr should include "reason=probe_result_malformed"
-        The stderr should include "write_probe_rc=<malformed:not_a_number>"
-      End
-
-      It "alpha.63 v1: post-validate __PROBE_ERRNO not in 5-value valid set → fail-closed reason=probe_result_malformed_errno"
-        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
-#!/bin/sh
-case "$*" in
-  *"-ukb_internal_root"*"SHOW GRANTS"*)
-    echo "GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO 'root'@'127.0.0.1'"
-    exit 0
-    ;;
-esac
-exit 0
-EOF
-        chmod +x "${MARIADB_CLIENT_BIN}"
-        # Override _local_root_write_probe_127 to set __PROBE_ERRNO to an out-of-set value.
-        _local_root_write_probe_127() {
-          __PROBE_RC="1"
-          __PROBE_ERRNO="9999"
-          __PROBE_OUT="ERROR 9999 unknown"
-        }
-        When call _verify_host_is_fenced "127.0.0.1"
-        The status should be failure
-        The stderr should include "reason=probe_result_malformed_errno"
-        The stderr should include "write_probe_errno=<malformed:9999>"
-      End
-    End
-  End
-
   # alpha.61 v2: ensure the runtime script remains POSIX-clean (Blocker 1
   # surfaced because v1 had bash-only $SECONDS / $'\n' under #!/bin/sh).
   # The spec runs with --execdir @specfile, so the script lives at
@@ -2961,9 +2331,7 @@ EOF
 
     Context "Tier B caller-side rc propagation pattern (per Jack 10:38 v2 fix recommendation)"
       It "alpha.64 v2: \`set_replica_read_only\` body propagates rc to return 1 (replaces v1 internal \`|| true\`) [product-blocker]"
-        # Function body must contain `return 1` and not contain
-        # `lock_remote_root_writes "replica-read-only" || true` or
-        # `lock_local_root_writes "replica-read-only" || true`.
+        # Only local locking remains mandatory alongside read_only.
         When run sh -c '
           awk "
             /^[[:space:]]*set_replica_read_only\\(\\)[[:space:]]*\\{/ { in_func = 1; next }
@@ -2973,8 +2341,8 @@ EOF
         '
         The status should be success
         The output should include "return 1"
-        The output should not include "lock_remote_root_writes \"replica-read-only\" || true"
-        The output should not include "lock_local_root_writes \"replica-read-only\" || true"
+        The output should not include "lock_remote_root_writes"
+        The output should include 'lock_local_root_writes "${label}" || rc=1'
       End
 
       It "alpha.64 v2: \`keep_replica_pending_until_healthy\` body propagates rc to return 1 [product-blocker]"
@@ -2987,8 +2355,8 @@ EOF
         '
         The status should be success
         The output should include "return 1"
-        The output should not include "lock_remote_root_writes \"\${label}-pending\" || true"
-        The output should not include "lock_local_root_writes \"\${label}-pending\" || true"
+        The output should not include "lock_remote_root_writes"
+        The output should include 'lock_local_root_writes "${label}-pending" || rc=1'
       End
 
       It "alpha.64 v2: \`expose_sql_listener_for_safe_role\` body returns 1 BEFORE touch .sql-listener-ready when required local LOCK fails [product-blocker]"
@@ -3191,10 +2559,9 @@ EOF
         #   reconcile_secondary + configure_from_primary; the body of
         #   set_replica_read_only itself is the function definition not a
         #   self-call, so 4 caller patterns)
-        # + 1 (prestop_lock_failed_both literal in preStop script) + 14 (tier-annotated swallow lines;
-        #   reduced from 16 after CMPD consolidation PR #2933)
+        # + 1 preStop failure token + 10 defensive local lock calls
         The status should be success
-        The output should equal "1 1 4 1 14 "
+        The output should equal "1 1 4 1 10 "
       End
     End
   End
@@ -3447,9 +2814,8 @@ EOF
         '
         The status should be success
         # Expected: 1 grant body explicit + 1 secondary fence + 4 explicit set_replica_read_only caller +
-        # 1 prestop_lock_failed_both (in prestop script) + 14 tier-annotated swallow (reduced from 16 after CMPD
-        # consolidation PR #2933) + 2 inline-quoted MONITOR loops
-        The output should equal "1 1 4 1 14 2 "
+        # 1 preStop failure token + 10 defensive local lock calls + 2 quoted MONITOR loops
+        The output should equal "1 1 4 1 10 2 "
       End
     End
   End

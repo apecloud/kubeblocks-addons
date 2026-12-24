@@ -89,18 +89,8 @@ SERVICE_ID=$((POD_INDEX + 1))
 PRIMARY_HOST="${CLUSTER_NAME}-${COMPONENT_NAME}.${CLUSTER_NAMESPACE}.svc.${CLUSTER_DOMAIN:-cluster.local}"
 SOCK="/run/mysqld/mysqld.sock"
 MARIADB_INTERNAL_ROOT_USER="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}"
-# alpha.64 v1 (Jack 09:35 RED root cause + 10:01 v2 design ack):
-# cmpd runtime sql-listener-fence GRANT statements MUST NOT introduce
-# admin-bypass privileges (SUPER / READ_ONLY ADMIN / BINLOG ADMIN /
-# CONNECTION ADMIN / REPLICATION SLAVE ADMIN / REPLICATION MASTER
-# ADMIN / GRANT ALL PRIVILEGES) onto user-facing root, because those
-# privileges bypass @@global.read_only=ON and let user-facing root
-# write through fence intent. The previous wider grants leaked these
-# privileges back to root@%/127.0.0.1/localhost between switchover-
-# side fence and verifier read, producing the alpha.63 fresh-gatefix
-# RED. The constants below are inlined non-bypass grant lists kept
-# in sync with switchover.sh's SWITCHOVER_*_GRANT_BODY constants;
-# ShellSpec strong-binds the alignment.
+# External root has the same explicit grants on both roles. Replicas use
+# read_only to fence writes, so these grants must exclude bypass privileges.
 # alpha.81 v1: explicitly add SLAVE MONITOR to the grant bodies.
 # Root cause: MariaDB 11.4 split legacy `REPLICATION CLIENT` into
 # `BINLOG MONITOR` + `SLAVE MONITOR`. `GRANT REPLICATION CLIENT`
@@ -120,8 +110,7 @@ CMPD_SECONDARY_FENCE_GRANT_BODY="SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REP
 # restore BINLOG ADMIN to user-facing root @socket+loopback so the
 # chart-internal `SET SESSION sql_log_bin=0; ...; SET SESSION
 # sql_log_bin=1;` wrap mechanism in `set_local_root_account_state`
-# / `set_remote_root_account_state` / `grant_optional_local_root_
-# privileges` / `grant_optional_remote_root_privileges` actually
+# and the optional monitoring grants actually
 # takes effect. Background: from alpha.64 (security hardening to
 # drop user-facing root admin-bypass) through alpha.107, the chart
 # author's intended `sql_log_bin=0` wrap was structurally
@@ -193,13 +182,6 @@ SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS="${MARIADB_SYNCER_PRIMARY_BOOTSTRAP_GRACE
 SYNCER_PRIMARY_BOOTSTRAP_GRACE_UNTIL="$(($(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS))"
 # Pod-0's own window starts only when its default primary role is published.
 POD0_DCS_BOOTSTRAP_GRACE_UNTIL=0
-# alpha.80 v1 (Helen): the alpha.76 `switchover_fence_active_is_fresh`
-# function + `SWITCHOVER_FENCE_MARKER_MAX_AGE_SECONDS` env are
-# removed. alpha.79 v1 minimalist deleted the marker writer in
-# switchover.sh, so this consumer-side function never observed a
-# fresh marker; the consumer checks in `reconcile_sql_listener_for_
-# syncer_primary_once` and `set_remote_root_account_state` always
-# fell through. Pure dead-code cleanup, no runtime behavior change.
 ROOT_LOCAL=(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -S "${SOCK}" -N -s)
 INTERNAL_LOCAL=(mariadb "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -S "${SOCK}" -N -s)
 LOCAL=("${ROOT_LOCAL[@]}")
@@ -230,6 +212,7 @@ if [ ! -f "${LIFECYCLE_MARKER}" ]; then
     ${DATA_DIR}/.prestop-fence-watchdog-active \
     ${DATA_DIR}/.sql-listener-ready \
     ${DATA_DIR}/.primary-read-write-ready \
+    ${DATA_DIR}/.remote-root-fence-role \
     ${DATA_DIR}/.replication-ready
 elif [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
   mkdir -p ${DATA_DIR}/log 2>/dev/null || true
@@ -300,10 +283,6 @@ set_replica_read_only() {
   [ "${syncer_primary_rc}" -eq 2 ] && return 2
   rm -f ${DATA_DIR}/.primary-read-write-ready
   local rc=0
-  lock_remote_root_writes "${label}" || rc=1
-  replica_lock_abort_if_syncer_primary "${label}-after-remote-lock"
-  syncer_primary_rc=$?
-  [ "${syncer_primary_rc}" -eq 2 ] && return 2
   set_fail_closed_read_only "${label}" || rc=1
   replica_lock_abort_if_syncer_primary "${label}-after-read-only"
   syncer_primary_rc=$?
@@ -357,7 +336,6 @@ fail_primary_read_write_gate() {
   # already-failed primary write gate; defensive locking is
   # best-effort observability. The caller has already concluded
   # the gate failed and is not about to publish ready/role.
-  lock_remote_root_writes "${label}-${reason}" || true # tier=fail-path-defensive
   set_fail_closed_read_only "${label}-${reason}" || true # tier=fail-path-defensive
   lock_local_root_writes "${label}-${reason}" || true # tier=fail-path-defensive
   prestop_watchdog_log "primary-read-write ${reason} rc=1"
@@ -374,8 +352,8 @@ set_primary_read_write() {
     prestop_watchdog_log "primary-read-write local-root-unlock rc=1 label=${label}"
     return 1
   fi
-  if ! unlock_remote_root_writes "${label}"; then
-    fail_primary_read_write_gate "${label}" "remote-root-unlock"
+  if ! ensure_remote_root_account "${label}"; then
+    fail_primary_read_write_gate "${label}" "remote-root-ensure"
     return 1
   fi
   if "${LOCAL[@]}" -e "SET GLOBAL read_only = 0;" 2>/dev/null; then
@@ -387,7 +365,6 @@ set_primary_read_write() {
       fail_primary_read_write_gate "${label}" "prestop-fence-started"
       return 1
     fi
-    rm -f ${DATA_DIR}/.remote-root-fence-role
     touch ${DATA_DIR}/.primary-read-write-ready
     prestop_watchdog_log "primary-read-write rc=0 label=${label}"
     return 0
@@ -401,7 +378,6 @@ set_primary_read_write() {
       fail_primary_read_write_gate "${label}" "prestop-fence-started"
       return 1
     fi
-    rm -f ${DATA_DIR}/.remote-root-fence-role
     touch ${DATA_DIR}/.primary-read-write-ready
     prestop_watchdog_log "primary-read-write rc=0 label=${label}"
     return 0
@@ -424,7 +400,6 @@ mark_replication_pending() {
   # demoted peer to re-acquire leader and write orphan events.
   # Bind-state is only reset by the bootstrap start_mariadbd_process
   # at line 1901 (a fresh container restart will rebuild it).
-  rm -f ${DATA_DIR}/.remote-root-fence-role
   touch ${DATA_DIR}/.replication-pending
 }
 mark_replication_ready() {
@@ -520,7 +495,6 @@ block_existing_datadir_self_election_without_primary() {
   local_state=$("${LOCAL[@]}" -e "SELECT @@global.gtid_binlog_state;" 2>/dev/null || echo "")
   slave_status=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null || true)
   "${LOCAL[@]}" -e "STOP SLAVE;" 2>/dev/null || true
-  lock_remote_root_writes "no-primary-existing-datadir" || true # tier=fail-path-defensive
   set_fail_closed_read_only "no-primary-existing-datadir" || true # tier=fail-path-defensive
   mark_replication_pending
   lock_local_root_writes "no-primary-existing-datadir" || true # tier=fail-path-defensive
@@ -561,7 +535,6 @@ fail_closed_for_gtid_divergence() {
   # tier=fail-path-defensive: divergence has already been detected;
   # function returns 0 only after marking pending and never publishes
   # ready/role. Defensive locks are best-effort observability.
-  lock_remote_root_writes "gtid-divergence" || true # tier=fail-path-defensive
   set_fail_closed_read_only "gtid-divergence" || true # tier=fail-path-defensive
   mark_replication_divergence_pending
   lock_local_root_writes "gtid-divergence" || true # tier=fail-path-defensive
@@ -705,11 +678,7 @@ ensure_internal_local_admin() {
   # an explicit `REVOKE ALL PRIVILEGES, GRANT OPTION FROM` step
   # between `CREATE USER ... @'%'` and `ALTER USER ... @'%'
   # ACCOUNT LOCK` so the zero-privilege state is enforced at the
-  # write site, not just declared. This pattern matches the
-  # alpha.64 v1 LOCK paths (set_local/remote_root_account_state
-  # LOCK and lock_local_root_for_prestop) which already use the
-  # same REVOKE statement before re-applying the non-bypass grant
-  # body.
+  # write site.
   #
   # alpha.68 v2 (Jack 15:39 alpha.67 v1 live-gate RED + 15:45
   # alpha.68 v1 design HOLD + 15:58 alpha.68 v2 Direction B
@@ -832,6 +801,7 @@ ensure_internal_local_admin() {
     CREATE TABLE IF NOT EXISTS kubeblocks.kb_post_dcs_fence_probe(probe_id VARCHAR(64) PRIMARY KEY, ts BIGINT);
     CREATE TABLE IF NOT EXISTS kubeblocks.kb_addon_write_probe(probe_id VARCHAR(64) PRIMARY KEY, ts BIGINT);
     CREATE USER IF NOT EXISTS '${user}'@'%' IDENTIFIED BY '${password}';
+    ALTER USER '${user}'@'%' IDENTIFIED BY '${password}';
     ALTER USER '${user}'@'%' ACCOUNT UNLOCK;
     REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${user}'@'%';
     GRANT RELOAD, PROCESS ON *.* TO '${user}'@'%';
@@ -1032,8 +1002,7 @@ set_local_root_account_state() {
       "
     else
       # alpha.64 v1: replace GRANT ALL PRIVILEGES with explicit
-      # primary grant body (CMPD_EXPLICIT_PRIMARY_GRANT_BODY)
-      # aligned with switchover.sh's SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY.
+      # primary grant body derived from CMPD_EXPLICIT_PRIMARY_GRANT_BODY.
       # GRANT ALL PRIVILEGES bundled SUPER/READ_ONLY ADMIN/BINLOG
       # ADMIN which let user-facing root bypass read_only.
       #
@@ -1081,68 +1050,6 @@ set_local_root_account_state() {
     return 1
   done
 }
-set_remote_root_account_state() {
-  local state="$1"
-  local label="$2"
-  local user host password mode sql
-  mkdir -p ${DATA_DIR}/log 2>/dev/null || true
-  user="$(sql_quote "${MARIADB_ROOT_USER}")"
-  host="$(sql_quote "${MARIADB_ROOT_HOST:-%}")"
-  password="$(sql_quote "${MARIADB_ROOT_PASSWORD}")"
-  case "${MARIADB_ROOT_HOST:-%}" in
-    localhost|127.0.0.1|::1)
-      prestop_watchdog_log "remote-root-account-${state} label=${label} host=${host} rc=0 decision=skip-local-host"
-      return 0
-      ;;
-  esac
-  # alpha.80 v1 (Helen): the alpha.77 in-function marker check
-  # has been removed. alpha.79 v1 minimalist deleted the marker
-  # writer in switchover.sh, so this gate could never trip. Pure
-  # dead-code cleanup, no runtime behavior change.
-  if [ "${state}" = "LOCK" ]; then
-    # alpha.64 v1 (Jack 09:35 RED): drop SUPER (admin bypass).
-    # Use CMPD_SECONDARY_FENCE_GRANT_BODY shared with local LOCK.
-    mode="read-replication-only-no-bypass"
-    sql="
-      SET SESSION sql_log_bin=0;
-      CREATE USER IF NOT EXISTS '${user}'@'${host}' IDENTIFIED BY '${password}';
-      ALTER USER '${user}'@'${host}' IDENTIFIED BY '${password}';
-      ALTER USER '${user}'@'${host}' ACCOUNT UNLOCK;
-      REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${user}'@'${host}';
-      GRANT ${CMPD_SECONDARY_FENCE_GRANT_BODY} ON *.* TO '${user}'@'${host}';
-      FLUSH PRIVILEGES;
-      SET SESSION sql_log_bin=1;
-    "
-  else
-    # alpha.64 v1: replace GRANT ALL PRIVILEGES with explicit
-    # CMPD_EXPLICIT_PRIMARY_GRANT_BODY.
-    mode="primary-write-no-bypass"
-    sql="
-      SET SESSION sql_log_bin=0;
-      CREATE USER IF NOT EXISTS '${user}'@'${host}' IDENTIFIED BY '${password}';
-      ALTER USER '${user}'@'${host}' IDENTIFIED BY '${password}';
-      ALTER USER '${user}'@'${host}' ACCOUNT UNLOCK;
-      REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${user}'@'${host}';
-      GRANT ${CMPD_EXPLICIT_PRIMARY_GRANT_BODY} ON *.* TO '${user}'@'${host}' WITH GRANT OPTION;
-      FLUSH PRIVILEGES;
-      SET SESSION sql_log_bin=1;
-    "
-  fi
-  # alpha.108 P0a (Jack 2026-05-29): defense-in-depth wrapper
-  # swap ${LOCAL[@]} → ${INTERNAL_LOCAL[@]} so sql_log_bin=0
-  # wrap works on this @'%' grant path even if the @'%'
-  # alpha.64 hardening (BINLOG ADMIN dropped, intentionally
-  # retained by alpha.108) is ever further tightened.
-  if "${INTERNAL_LOCAL[@]}" -e "${sql}" \
-    >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
-    prestop_watchdog_log "remote-root-account-${state} mode=${mode} label=${label} host=${host} rc=0 tier=required"
-    return 0
-  fi
-  # Tier B (Jack 10:05): remote root account-state grant required;
-  # failure MUST fail-closed; caller does NOT publish ready/role.
-  prestop_watchdog_log "remote-root-account-${state} mode=${mode} label=${label} host=${host} rc=1 tier=required 1227_swallowed=true fail_closed=true"
-  return 1
-}
 grant_optional_remote_root_privileges() {
   local label="${1:-remote-root-optional-privileges}"
   local user host privilege
@@ -1179,13 +1086,237 @@ grant_optional_remote_root_privileges() {
     fi
   done
 }
-lock_remote_root_writes() {
-  set_remote_root_account_state "LOCK" "$1" || return 1
-  grant_optional_remote_root_privileges "$1" || true
+
+# Only global grants on *.* can confer these administrative privileges.
+EXTRA_ROOT_BYPASS_PRIVILEGES="SUPER, READ_ONLY ADMIN, SET USER, BINLOG ADMIN, REPLICATION SLAVE ADMIN, CONNECTION ADMIN"
+
+bypass_revoke_list_from_grants() {
+  local grants="$1"
+  awk -v revoke="${EXTRA_ROOT_BYPASS_PRIVILEGES}" '
+    {
+      line = toupper($0)
+      gsub(/[[:space:]]+/, " ", line)
+      if (!sub(/^GRANT /, "", line)) next
+      pos = index(line, " ON *.* TO ")
+      if (!pos) next
+      n = split(substr(line, 1, pos - 1), privileges, / *, */)
+      for (i = 1; i <= n; i++) {
+        p = privileges[i]
+        if (p == "READ ONLY ADMIN") p = "READ_ONLY ADMIN"
+        if (p != "") { held[p] = 1; found = 1 }
+      }
+    }
+    END {
+      if (!found) exit 1
+      count = split(revoke, names, ", ")
+      for (i = 1; i <= count; i++) {
+        if (held["ALL PRIVILEGES"] || held[names[i]]) {
+          result = result sep names[i]
+          sep = ", "
+        }
+      }
+      print result
+    }
+  ' <<< "${grants}"
 }
-unlock_remote_root_writes() {
-  set_remote_root_account_state "UNLOCK" "$1"
+
+extra_root_bypass_revoke_list() {
+  local user host grants
+  user="$(sql_quote "${MARIADB_ROOT_USER}")"
+  host="$(sql_quote "$1")"
+  grants="$("${INTERNAL_LOCAL[@]}" -e "SHOW GRANTS FOR '${user}'@'${host}';" 2>/dev/null)" || return 1
+  bypass_revoke_list_from_grants "${grants}"
 }
+
+query_root_role_pairs() {
+  local user
+  user="$(sql_quote "${MARIADB_ROOT_USER}")"
+  "${INTERNAL_LOCAL[@]}" --raw -N -s -e "
+    WITH RECURSIVE granted_roles(account_host, direct_role, role_name) AS (
+      SELECT rm.Host, rm.Role, rm.Role
+      FROM mysql.roles_mapping rm
+      JOIN mysql.user u ON u.User = rm.User AND u.Host = rm.Host
+      WHERE rm.User = '${user}' AND u.is_role = 'N'
+      UNION
+      SELECT gr.account_host, gr.direct_role, rm.Role FROM mysql.roles_mapping rm
+      JOIN granted_roles gr ON rm.User = gr.role_name AND rm.Host = ''
+    )
+    SELECT DISTINCT CONCAT('@', account_host), CONCAT('@', direct_role), CONCAT('@', role_name)
+    FROM granted_roles;
+  " 2>/dev/null
+}
+
+clear_unreachable_root_default_roles() {
+  local user rows row host
+  user="$(sql_quote "${MARIADB_ROOT_USER}")"
+  rows="$("${INTERNAL_LOCAL[@]}" --raw -N -s -e "
+    WITH RECURSIVE remaining_roles(account_host, role_name) AS (
+      SELECT rm.Host, rm.Role
+      FROM mysql.roles_mapping rm
+      JOIN mysql.user u ON u.User = rm.User AND u.Host = rm.Host
+      WHERE rm.User = '${user}' AND u.is_role = 'N'
+      UNION
+      SELECT rr.account_host, rm.Role FROM mysql.roles_mapping rm
+      JOIN remaining_roles rr ON rm.User = rr.role_name AND rm.Host = ''
+    )
+    SELECT DISTINCT CONCAT('@', u.Host)
+    FROM mysql.user u
+    LEFT JOIN remaining_roles rr
+      ON rr.account_host = u.Host AND rr.role_name = u.default_role
+    WHERE u.User = '${user}' AND u.is_role = 'N'
+      AND COALESCE(u.default_role, '') <> ''
+      AND rr.role_name IS NULL;
+  " 2>/dev/null)" || return 1
+  [ -n "${rows}" ] || return 0
+  while IFS= read -r row; do
+    [[ "${row}" = @* ]] || return 1
+    host="$(sql_quote "${row#@}")"
+    "${INTERNAL_LOCAL[@]}" -e "
+      SET SESSION sql_log_bin=0;
+      SET DEFAULT ROLE NONE FOR '${user}'@'${host}';
+      FLUSH PRIVILEGES;
+      SET SESSION sql_log_bin=1;
+    " >> "${DATA_DIR}/log/sql-listener-fence.log" 2>&1 || return 1
+  done <<< "${rows}"
+}
+
+revoke_all_root_bypass_roles() {
+  local label="${1:-root-role-harden}"
+  local user pairs host_col direct_col role_col raw_host direct_raw role_raw
+  local host quoted_direct quoted_role role_grants role_bypass pair_key
+  local detached_any=false detached_pairs=""
+  user="$(sql_quote "${MARIADB_ROOT_USER}")"
+  pairs="$(query_root_role_pairs)" || return 1
+  if [ -n "${pairs}" ]; then
+    while IFS=$'\t' read -r host_col direct_col role_col; do
+      [[ "${host_col}" = @* && "${direct_col}" = @* && "${role_col}" = @* ]] || return 1
+      raw_host="${host_col#@}"
+      direct_raw="${direct_col#@}"
+      role_raw="${role_col#@}"
+      pair_key="${raw_host}"$'\t'"${direct_raw}"
+      if [ -n "${detached_pairs}" ] && printf '%s\n' "${detached_pairs}" | grep -Fqx -- "${pair_key}"; then
+        continue
+      fi
+      quoted_role="$(sql_quote "${role_raw}")"
+      role_grants="$("${INTERNAL_LOCAL[@]}" -e "SHOW GRANTS FOR '${quoted_role}';" 2>/dev/null)" || return 1
+      role_bypass="$(bypass_revoke_list_from_grants "${role_grants}")" || return 1
+      if [ -n "${role_bypass}" ]; then
+        host="$(sql_quote "${raw_host}")"
+        quoted_direct="$(sql_quote "${direct_raw}")"
+        "${INTERNAL_LOCAL[@]}" -e "
+          SET SESSION sql_log_bin=0;
+          DELETE FROM mysql.roles_mapping
+            WHERE User = '${user}' AND Host = '${host}' AND Role = '${quoted_direct}';
+          FLUSH PRIVILEGES;
+          SET SESSION sql_log_bin=1;
+        " >> "${DATA_DIR}/log/sql-listener-fence.log" 2>&1 || return 1
+        prestop_watchdog_log "root-bypass-role-detach label=${label} host=${host} direct_role=${quoted_direct} via_role=${quoted_role} bypass=${role_bypass} rc=0"
+        detached_pairs="${detached_pairs:+${detached_pairs}$'\n'}${pair_key}"
+        detached_any=true
+      fi
+    done <<< "${pairs}"
+  fi
+  # Always sweep unreachable default_role even when detached_any=false so a
+  # previous startup interrupted after DELETE FROM mysql.roles_mapping still
+  # converges deterministically on retry.
+  clear_unreachable_root_default_roles || return 1
+  if [ "${detached_any}" = "true" ]; then
+    pairs="$(query_root_role_pairs)" || return 1
+    if [ -n "${pairs}" ]; then
+      while IFS=$'\t' read -r host_col direct_col role_col; do
+        [[ "${host_col}" = @* && "${direct_col}" = @* && "${role_col}" = @* ]] || return 1
+        quoted_role="$(sql_quote "${role_col#@}")"
+        role_grants="$("${INTERNAL_LOCAL[@]}" -e "SHOW GRANTS FOR '${quoted_role}';" 2>/dev/null)" || return 1
+        role_bypass="$(bypass_revoke_list_from_grants "${role_grants}")" || return 1
+        [ -z "${role_bypass}" ] || return 1
+      done <<< "${pairs}"
+    fi
+  fi
+  return 0
+}
+
+revoke_extra_remote_root_bypass_privileges() {
+  local label="${1:-extra-remote-root-harden}"
+  local user configured rows row raw_host host list
+  user="$(sql_quote "${MARIADB_ROOT_USER}")"
+  configured="$(sql_quote "${MARIADB_ROOT_HOST:-%}")"
+  rows="$("${INTERNAL_LOCAL[@]}" --raw -N -s -e "SELECT CONCAT('@', Host) FROM mysql.user
+    WHERE User = '${user}' AND is_role = 'N' AND Host NOT IN ('localhost', '127.0.0.1', '::1', '${configured}');" 2>/dev/null)" || return 1
+  [ -n "${rows}" ] || return 0
+  while IFS= read -r row; do
+    [[ "${row}" = @* ]] || return 1
+    raw_host="${row#@}"
+    host="$(sql_quote "${raw_host}")"
+    list="$(extra_root_bypass_revoke_list "${raw_host}")" || return 1
+    if [ -n "${list}" ]; then
+      "${INTERNAL_LOCAL[@]}" -e "
+        SET SESSION sql_log_bin=0;
+        REVOKE ${list} ON *.* FROM '${user}'@'${host}';
+        FLUSH PRIVILEGES;
+        SET SESSION sql_log_bin=1;
+      " >> "${DATA_DIR}/log/sql-listener-fence.log" 2>&1 || return 1
+      prestop_watchdog_log "extra-remote-root-revoke label=${label} host=${host} revoked=${list} rc=0"
+    fi
+    list="$(extra_root_bypass_revoke_list "${raw_host}")" || return 1
+    [ -z "${list}" ] || return 1
+  done <<< "${rows}"
+}
+
+ensure_remote_root_account() {
+  local label="${1:-startup-remote-root}"
+  local raw_configured="${MARIADB_ROOT_HOST:-%}"
+  local user host password sql configured_bypass orig_ro="" rc=0
+  mkdir -p "${DATA_DIR}/log" 2>/dev/null || true
+  user="$(sql_quote "${MARIADB_ROOT_USER}")"
+  host="$(sql_quote "${raw_configured}")"
+  password="$(sql_quote "${MARIADB_ROOT_PASSWORD}")"
+  if [ "$(read_only_value)" = "NO_LOCK_NO_ADMIN" ]; then
+    orig_ro="NO_LOCK_NO_ADMIN"
+    "${INTERNAL_LOCAL[@]}" -e "SET GLOBAL read_only = ON;" 2>/dev/null || true
+  fi
+  case "${raw_configured}" in
+    localhost|127.0.0.1|::1)
+      prestop_watchdog_log "remote-root-account-ensure label=${label} host=${host} rc=0 decision=skip-local-host"
+      ;;
+    *)
+      sql="
+        SET SESSION sql_log_bin=0;
+        CREATE USER IF NOT EXISTS '${user}'@'${host}' IDENTIFIED BY '${password}';
+        ALTER USER '${user}'@'${host}' IDENTIFIED BY '${password}';
+        ALTER USER '${user}'@'${host}' ACCOUNT UNLOCK;
+        GRANT SELECT ON *.* TO '${user}'@'${host}';
+        REVOKE ALL PRIVILEGES ON *.* FROM '${user}'@'${host}';
+        GRANT ${CMPD_EXPLICIT_PRIMARY_GRANT_BODY} ON *.* TO '${user}'@'${host}' WITH GRANT OPTION;
+        FLUSH PRIVILEGES;
+        SET SESSION sql_log_bin=1;
+      "
+      if "${INTERNAL_LOCAL[@]}" -e "${sql}" >> "${DATA_DIR}/log/sql-listener-fence.log" 2>&1; then
+        prestop_watchdog_log "remote-root-account-ensure mode=normal-no-bypass label=${label} host=${host} rc=0 tier=required"
+        grant_optional_remote_root_privileges "${label}" || true
+        if ! configured_bypass="$(extra_root_bypass_revoke_list "${raw_configured}")" || [ -n "${configured_bypass}" ]; then
+          rc=1
+        fi
+      else
+        rc=1
+      fi
+      ;;
+  esac
+  if [ "${rc}" -eq 0 ] && ! revoke_extra_remote_root_bypass_privileges "${label}"; then
+    rc=1
+  fi
+  if [ "${rc}" -eq 0 ] && ! revoke_all_root_bypass_roles "${label}"; then
+    rc=1
+  fi
+  if [ -n "${orig_ro}" ]; then
+    "${INTERNAL_LOCAL[@]}" -e "SET GLOBAL read_only = ${orig_ro};" 2>/dev/null || rc=1
+  fi
+  if [ "${rc}" -ne 0 ]; then
+    prestop_watchdog_log "remote-root-account-ensure mode=normal-no-bypass label=${label} host=${host} rc=1 tier=required 1227_swallowed=true fail_closed=true"
+    return 1
+  fi
+  return 0
+}
+
 lock_local_root_writes() {
   set_local_root_account_state "LOCK" "$1"
 }
@@ -1322,6 +1453,75 @@ wait_for_replication_healthy() {
     sleep "${sleep_seconds}"
   done
 }
+
+# Capture a fixed watermark. Healthy replica threads may still have pending
+# account changes in the relay log.
+query_primary_gtid_binlog_pos() {
+  local user row sid gtid
+  for user in "${MARIADB_ROOT_USER}" "${MARIADB_INTERNAL_ROOT_USER}"; do
+    if row=$(timeout 5 mariadb "-u${user}" "-p${MARIADB_ROOT_PASSWORD}" \
+      -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT CONCAT(@@server_id, '|', COALESCE(@@global.gtid_binlog_pos, ''));" 2>/dev/null); then
+      row="$(printf '%s' "${row}" | tr -d '\r\n')"
+      case "${row}" in
+        *"|"*)
+          sid="${row%%|*}"
+          gtid="${row#*|}"
+          if [ -n "${sid}" ] && [ "${sid}" != "${SERVICE_ID}" ]; then
+            printf '%s' "${gtid}"
+            return 0
+          fi
+          ;;
+      esac
+    fi
+  done
+  return 1
+}
+
+wait_for_gtid_caught_up_with_primary() {
+  local label="$1"
+  local timeout_seconds="${2:-120}"
+  local sleep_seconds="${3:-2}"
+  local start now elapsed current_syncer_role target_gtid="" target_captured=false
+  local local_current_pos="" local_binlog_state=""
+  start="$(date +%s)"
+  while true; do
+    current_syncer_role="$(query_local_syncer_role || true)"
+    if [ "${current_syncer_role}" = "primary" ]; then
+      elapsed=$(($(date +%s) - start))
+      prestop_watchdog_log "rejoin-gtid-catch-up-exit-on-dcs-primary label=${label} elapsed=${elapsed}s reason=dcs_promoted_during_gtid_catch_up"
+      return 2
+    fi
+    if [ "${target_captured}" != "true" ]; then
+      if target_gtid="$(query_primary_gtid_binlog_pos)"; then
+        target_captured=true
+        prestop_watchdog_log "rejoin-gtid-catch-up-target label=${label} target_gtid=${target_gtid:-<empty>}"
+      fi
+    fi
+    if [ "${target_captured}" = "true" ]; then
+      if [ -z "${target_gtid}" ]; then
+        elapsed=$(($(date +%s) - start))
+        prestop_watchdog_log "rejoin-gtid-catch-up-done label=${label} elapsed=${elapsed}s target_gtid=<empty>"
+        return 0
+      fi
+      local_current_pos="$("${LOCAL[@]}" -e "SELECT @@global.gtid_current_pos;" 2>/dev/null | tr -d '\r\n' || true)"
+      local_binlog_state="$("${LOCAL[@]}" -e "SELECT @@global.gtid_binlog_state;" 2>/dev/null | tr -d '\r\n' || true)"
+      if gtid_state_is_covered_by "${target_gtid}" "${local_current_pos}" || \
+         gtid_state_is_covered_by "${target_gtid}" "${local_binlog_state}"; then
+        elapsed=$(($(date +%s) - start))
+        prestop_watchdog_log "rejoin-gtid-catch-up-done label=${label} elapsed=${elapsed}s target_gtid=${target_gtid}"
+        return 0
+      fi
+    fi
+    now="$(date +%s)"
+    elapsed=$((now - start))
+    if [ "${elapsed}" -ge "${timeout_seconds}" ]; then
+      prestop_watchdog_log "rejoin-gtid-catch-up-timeout label=${label} elapsed=${elapsed}s target_captured=${target_captured} target_gtid=${target_gtid:-<empty>} local_current_pos=${local_current_pos:-<empty>}"
+      return 1
+    fi
+    sleep "${sleep_seconds}"
+  done
+}
+
 keep_replica_pending_until_healthy() {
   # alpha.64 v2 (Jack 10:32 HOLD blocker 1): Tier B required LOCK
   # failures MUST propagate rc to caller. Caller pattern is
@@ -1332,10 +1532,6 @@ keep_replica_pending_until_healthy() {
   local rc=0 syncer_primary_rc
   mark_replication_pending
   replica_lock_abort_if_syncer_primary "${label}-pending-before-lock"
-  syncer_primary_rc=$?
-  [ "${syncer_primary_rc}" -eq 2 ] && return 2
-  lock_remote_root_writes "${label}-pending" || rc=1
-  replica_lock_abort_if_syncer_primary "${label}-pending-after-remote-lock"
   syncer_primary_rc=$?
   [ "${syncer_primary_rc}" -eq 2 ] && return 2
   set_fail_closed_read_only "${label}-pending" || rc=1
@@ -1367,6 +1563,21 @@ publish_replica_after_rejoin_ready() {
   fi
   if [ "${replica_rejoin_rc}" -ne 0 ]; then
     return 1
+  fi
+  if [ ! -f "${DATA_DIR}/.sql-listener-ready" ] || ! mariadbd_listen_on_all_interfaces; then
+    wait_for_gtid_caught_up_with_primary "${label}-before-expose-gtid-catch-up" 120 2
+    replica_rejoin_rc=$?
+    if [ "${replica_rejoin_rc}" -eq 2 ]; then
+      accept_syncer_primary_promotion_from_replica_path "replica-rejoin-before-expose-catch-up-${label}"
+      return $?
+    fi
+    if [ "${replica_rejoin_rc}" -ne 0 ]; then
+      return 1
+    fi
+    if ! ensure_remote_root_account "${label}-before-expose"; then
+      prestop_watchdog_log "publish-replica-rejoin label=${label} step=before-expose-root-ensure rc=1 tier=required fail_closed=true"
+      return 1
+    fi
   fi
   set_replica_read_only "${label}-before-expose"
   replica_rejoin_rc=$?
@@ -1402,12 +1613,24 @@ publish_replica_after_rejoin_ready() {
     # tier=fail-path-defensive: replication is already
     # known unhealthy; we mark pending and best-effort lock.
     mark_replication_pending
-    lock_remote_root_writes "${label}-after-expose-not-healthy" || true # tier=fail-path-defensive
     set_fail_closed_read_only "${label}-after-expose-not-healthy" || true # tier=fail-path-defensive
     lock_local_root_writes "${label}-after-expose-not-healthy" || true # tier=fail-path-defensive
     return 1
   fi
   recover_semisync_slave_health_after_rejoin
+  wait_for_gtid_caught_up_with_primary "${label}-after-expose-gtid-catch-up" 120 2
+  replica_rejoin_rc=$?
+  if [ "${replica_rejoin_rc}" -eq 2 ]; then
+    accept_syncer_primary_promotion_from_replica_path "replica-rejoin-after-expose-catch-up-${label}"
+    return $?
+  fi
+  if [ "${replica_rejoin_rc}" -ne 0 ] || ! ensure_remote_root_account "${label}-post-catch-up"; then
+    mark_replication_pending
+    set_fail_closed_read_only "${label}-post-catch-up-failed" || true # tier=fail-path-defensive
+    lock_local_root_writes "${label}-post-catch-up-failed" || true # tier=fail-path-defensive
+    prestop_watchdog_log "publish-replica-rejoin label=${label} step=post-catch-up rc=1 gtid_rc=${replica_rejoin_rc} tier=required fail_closed=true"
+    return 1
+  fi
   mark_replication_ready
   return 0
 }
@@ -1715,6 +1938,11 @@ expose_sql_listener_for_primary_role() {
   fi
   mark_replication_pending
   prestop_watchdog_log "sql-listener-primary-expose-begin label=${label}"
+  "${LOCAL[@]}" -e "STOP SLAVE; RESET SLAVE ALL;" 2>/dev/null || true
+  if ! ensure_remote_root_account "sql-listener-primary-${label}"; then
+    prestop_watchdog_log "sql-listener-primary-expose-failed label=${label} reason=fresh-listener-remote-root-ensure"
+    return 1
+  fi
   stop_mariadbd_process "sql-listener-primary-${label}"
   start_mariadbd_process "0.0.0.0" "sql-listener-primary-${label}"
   if ! wait_for_mariadb_local; then
@@ -1759,6 +1987,91 @@ syncer_dcs_leader_configmap_absent() {
   esac
   return 1
 }
+
+query_syncer_dcs_leader_configmap_state() {
+  local out rc=0
+  out=$(timeout 3 "${SYNCERCTL_BIN:-/tools/syncerctl}" dcs-leader-status 2>&1) || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    printf 'present\n'
+    return 0
+  fi
+  if [ "${rc}" -eq 1 ]; then
+    case "${out}" in
+      *" is not found."*)
+        printf 'absent\n'
+        return 0
+        ;;
+      *empty*|*Empty*)
+        printf 'present\n'
+        return 0
+        ;;
+    esac
+  fi
+  printf 'unknown\n'
+  return 0
+}
+
+probe_restricted_pod0_primary_service() {
+  local root_err="${1:-}"
+  local internal_err="${DATA_DIR}/tmp/.pod0-internal-probe.err"
+  local sid=""
+  mkdir -p "${DATA_DIR}/tmp" 2>/dev/null || true
+  if [ -z "${root_err}" ]; then
+    root_err="${DATA_DIR}/tmp/.pod0-root-probe.err"
+    sid=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
+      -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>"${root_err}" || echo "")
+  fi
+  if [ -z "${sid}" ]; then
+    sid=$(timeout 10 mariadb "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
+      -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>"${internal_err}" || echo "")
+    if [ -n "${sid}" ] && [ "${sid}" != "${SERVICE_ID}" ]; then
+      echo "WARN: root@'${MARIADB_ROOT_HOST}' cannot reach the Primary Service; detected peer server_id=${sid} via internal admin"
+    fi
+  fi
+  if [ -n "${sid}" ] && [ "${sid}" != "${SERVICE_ID}" ]; then
+    PRIMARY_SID="${sid}"
+    rm -f "${root_err}" "${internal_err}" 2>/dev/null || true
+    return 0
+  fi
+  if grep -qE 'ERROR (1044|1045|1130|1227|4151)([^0-9]|$)' "${root_err}" "${internal_err}" 2>/dev/null; then
+    PRIMARY_SID="peer-auth-denied"
+    echo "WARN: Primary Service responded with authentication error; keeping pod-0 read-only instead of self-electing"
+    rm -f "${root_err}" "${internal_err}" 2>/dev/null || true
+    return 0
+  fi
+  rm -f "${root_err}" "${internal_err}" 2>/dev/null || true
+  return 1
+}
+
+resolve_restricted_pod0_startup() {
+  local initial_root_err="$1" dcs_state
+  if probe_restricted_pod0_primary_service "${initial_root_err}"; then
+    return 0
+  fi
+  while true; do
+    dcs_state="$(query_syncer_dcs_leader_configmap_state)"
+    case "${dcs_state}" in
+      absent)
+        PRIMARY_SID=""
+        return 0
+        ;;
+      present)
+        PRIMARY_SID="await-syncer-or-peer"
+        echo "WARN: DCS leader ConfigMap already exists under restricted rootHost; awaiting syncer decision"
+        return 0
+        ;;
+    esac
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ] || ! kill -0 "${MARIADB_PID}" 2>/dev/null; then
+      return 1
+    fi
+    echo "WARN: restricted rootHost pod-0 cannot confirm DCS leader ConfigMap state yet; keeping read_only=ON and retrying in 3s"
+    sleep 3
+    if probe_restricted_pod0_primary_service ""; then
+      return 0
+    fi
+  done
+}
+
 publish_default_pod0_primary() {
   if expose_sql_listener_for_primary_role "default-pod0-primary"; then
     mark_replication_ready
@@ -1806,7 +2119,7 @@ reconcile_sql_listener_for_syncer_primary_once() {
   if [ -f "${DATA_DIR}/.sql-listener-ready" ]; then
     role="$(query_local_syncer_role || true)"
     [ "${role}" = "primary" ] || return 0
-    if [ -f "${DATA_DIR}/.primary-read-write-ready" ] && [ ! -f "${DATA_DIR}/.remote-root-fence-role" ] && [ ! -f "${DATA_DIR}/master.info" ] && mariadbd_listen_on_all_interfaces; then
+    if [ -f "${DATA_DIR}/.primary-read-write-ready" ] && [ ! -f "${DATA_DIR}/master.info" ] && mariadbd_listen_on_all_interfaces; then
       return 0
     fi
     prestop_watchdog_log "runtime-primary-listener-reconcile-repair-begin reason=primary-role-state-drift role=${role}"
@@ -1961,6 +2274,15 @@ reconcile_sql_listener_for_syncer_secondary_once() {
     prestop_watchdog_log "${message}"
     return 0
   fi
+  # The first demotion must clear primary readiness and recheck grants.
+  if [ -f "${DATA_DIR}/.replication-ready" ] && [ ! -f "${DATA_DIR}/.replication-pending" ] && \
+    [ ! -f "${DATA_DIR}/.primary-read-write-ready" ] && [ -f "${DATA_DIR}/.sql-listener-ready" ] && \
+    [ -f "${DATA_DIR}/master.info" ] && mariadbd_listen_on_all_interfaces && read_only_is_fail_closed; then
+    slave_status="$(query_slave_status_verbose || true)"
+    if slave_status_is_healthy "${slave_status}"; then
+      return 0
+    fi
+  fi
   set_replica_read_only "runtime-secondary-reconcile"
   slave_rejoin_rc=$?
   if [ "${slave_rejoin_rc}" -eq 2 ]; then
@@ -2034,10 +2356,7 @@ if [ -r /scripts/reconcile-runtime-overrides.sh ]; then
   sh /scripts/reconcile-runtime-overrides.sh || true
 fi
 
-# Start local-only until the pod has a safe role. During replacement
-# startup, read_only does not block privileged root writes in MariaDB,
-# so root write privileges are fenced until the pod is a confirmed
-# primary or a healthy replica.
+# Reconcile root grants while the server is only reachable via loopback.
 start_mariadbd_process "127.0.0.1" "bootstrap-local-only"
 
 # Wait for MariaDB to accept connections
@@ -2051,19 +2370,28 @@ wait_for_internal_local_admin "startup-before-role-decision"
 # each install their own required Tier B locks (set_replica_read_only,
 # expose_sql_listener_for_*_role) before publishing ready/role.
 lock_local_root_writes "startup-before-role-decision-pre-remote" || true # tier=startup-defensive
-lock_remote_root_writes "startup-before-role-decision" || true # tier=startup-defensive
+if ! ensure_remote_root_account "startup-before-role-decision"; then
+  stop_mariadbd_process "remote-root-ensure-failed"
+  exit 1
+fi
 set_fail_closed_read_only "startup-before-role-decision" || true # tier=startup-defensive
 lock_local_root_writes "startup-before-role-decision" || true # tier=startup-defensive
 
 # Determine role by querying the primary service VIP.
-# timeout 10 prevents an indefinite hang if the primary is temporarily unresponsive
-# (e.g. its semi-sync ACK receiver is stalled) — treat it as "no primary".
+mkdir -p "${DATA_DIR}/tmp" 2>/dev/null || true
+_root_probe_err="${DATA_DIR}/tmp/.pod0-root-probe.err"
 PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
-  -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>/dev/null || echo "")
+  -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>"${_root_probe_err}" || echo "")
 
-# Check for existing slave config.
-# Use tabular SHOW SLAVE STATUS (not \G) because -N suppresses field names in \G format.
 SLAVE_STATUS=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)
+if [ "${POD_INDEX}" = "0" ] && [ -z "${PRIMARY_SID}" ] && [ -z "${SLAVE_STATUS}" ] && \
+  [ "${MARIADB_ROOT_HOST:-%}" != "%" ]; then
+  if ! resolve_restricted_pod0_startup "${_root_probe_err}"; then
+    wait "${MARIADB_PID}" 2>/dev/null || true
+    exit 1
+  fi
+fi
+rm -f "${_root_probe_err}" 2>/dev/null || true
 
 if [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; then
   # Primary service routes to us — we are the current primary.
