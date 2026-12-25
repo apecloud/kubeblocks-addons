@@ -126,7 +126,10 @@ check_environment_exist() {
 
 check_redis_role() {
   local host=$1 port=${2:-${SERVICE_PORT:-$redis_service_port}} role_info
-  if ! role_info=$(data_cli "$host" "$port" INFO replication); then
+  local rc=0
+  role_info=$(data_cli "$host" "$port" INFO replication) || rc=$?
+  (( rc != 3 )) || return 3
+  if (( rc != 0 )); then
     echo "Failed to get role info from $host" >&2
     return 1
   fi
@@ -215,13 +218,18 @@ verify_unknown_failover() {
     # A previously unreachable primary can reappear before the cluster converges.
     if [[ -n $initial_master ]]; then
       check_budget || break
-      role=$(check_redis_role "$initial_master" "$redis_service_port") || true
-      if [[ $role == secondary ]]; then
+      rc=0
+      role=$(check_redis_role "$initial_master" "$redis_service_port") || rc=$?
+      (( rc != 3 )) || break
+      if (( rc == 0 )) && [[ $role == secondary ]]; then
         new_primary=
         for pod in "${pods[@]}"; do
           [[ $pod != "$initial_master" ]] || continue
           check_budget || break 2
-          if role=$(check_redis_role "$pod" "$redis_service_port") && [[ $role == primary ]]; then
+          rc=0
+          role=$(check_redis_role "$pod" "$redis_service_port") || rc=$?
+          (( rc != 3 )) || break 2
+          if (( rc == 0 )) && [[ $role == primary ]]; then
             if [[ -n $new_primary ]]; then
               new_primary=
               break

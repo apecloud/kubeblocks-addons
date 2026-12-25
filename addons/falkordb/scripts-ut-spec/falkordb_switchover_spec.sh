@@ -214,6 +214,15 @@ master_host:redis-master"
       The output should eq secondary
     End
 
+    It "returns 3 without probing the role when the call cannot fit"
+      phase_deadline=1
+      redis-cli() { echo "unexpected call" >&2; }
+      When call check_redis_role localhost 6379
+      The status should eq 3
+      The stderr should be blank
+      The stdout should be blank
+    End
+
     It "fails a role check on a timeout"
       timeout() { return 124; }
       redis-cli() { echo role:master; }
@@ -381,10 +390,12 @@ master_host:redis-master"
                 if (( $(budget_now) < 14 )); then echo role:master; else echo role:slave; fi ;;
               timeout_partition*:pod-10.svc) echo role:master ;;
               timeout_partition_lost:pod-0.svc) return 1 ;;
+              timeout_new_primary_expired:pod-10.svc) echo role:master ;;
+              timeout_new_primary_offline:pod-10.svc) return 1 ;;
               timeout_multi:pod-10.svc)
                 if (( $(budget_now) < 14 )); then echo role:master; else echo role:slave; fi ;;
-              timeout_lost:pod-0.svc|timeout_new_primary:pod-0.svc|eof_new_primary:pod-0.svc|timeout_multi:pod-0.svc) echo role:slave ;;
-              timeout_lost:pod-1.svc|timeout_new_primary:pod-1.svc|eof_new_primary:pod-1.svc|timeout_demotion:pod-1.svc|timeout_multi:pod-1.svc) echo role:master ;;
+              timeout_lost:pod-0.svc|timeout_new_primary*:pod-0.svc|eof_new_primary:pod-0.svc|timeout_multi:pod-0.svc) echo role:slave ;;
+              timeout_lost:pod-1.svc|timeout_new_primary*:pod-1.svc|eof_new_primary:pod-1.svc|timeout_demotion:pod-1.svc|timeout_multi:pod-1.svc) echo role:master ;;
               timeout_*:pod-0.svc|eof_*:pod-0.svc) echo role:master ;;
               timeout_*:*|eof_*:*) echo role:slave ;;
               lost_candidate:pod-1.svc) return 124 ;;
@@ -1008,6 +1019,38 @@ master_host:redis-master"
           The value "$(grep -c 'pod-0.svc INFO replication' "$calls")" should eq "$3"
           The value "$(budget_now)" should eq "$2"
         End
+      End
+
+      It "does not confirm a primary when the last role probe runs out of budget before dispatch"
+        scenario=timeout_new_primary_expired
+        work_budget=6
+        budget_now() {
+          # The outer check sees 13, then the last probe sees 14 with only two seconds left.
+          echo "$(<"$calls.clock")"
+          if grep -q '13 pod-1.svc INFO replication' "$calls"; then
+            echo 14 >"$calls.clock"
+          fi
+        }
+        When call switchover_without_candidate
+        The status should eq 1
+        The stdout should not include "Confirmed new primary"
+        The stderr should include "Sentinel failover outcome unknown on sent-0"
+        The stderr should not include "Failed to get role info from pod-10.svc"
+        The contents of file "$calls" should include "13 pod-1.svc INFO replication"
+        The value "$(grep -c 'pod-10.svc INFO replication' "$calls")" should eq 1
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$calls" should not include sent-1
+      End
+
+      It "confirms a unique new primary when the last role probe reaches an offline replica"
+        scenario=timeout_new_primary_offline
+        When call switchover_without_candidate
+        The status should be success
+        The stdout should include "Confirmed new primary pod-1.svc"
+        The stderr should include "Failed to get role info from pod-10.svc"
+        The contents of file "$calls" should include "13 pod-10.svc INFO replication"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$calls" should not include sent-1
       End
 
       Context "unconfirmed FAILOVER"
