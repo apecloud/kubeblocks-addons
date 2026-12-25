@@ -239,10 +239,11 @@ get_current_comp_nodes_for_scale_out_replica() {
   }
 
   # get current pod ip list from KB_POD_LIST
-  IFS=',' read -ra CURRENT_SHARD_ANNOUNCE_IP_LIST <<< "$CURRENT_SHARD_POD_NAME_LIST"
+  IFS=',' read -ra CURRENT_POD_LIST <<< "$CURRENT_SHARD_POD_NAME_LIST"
   CURRENT_SHARD_ANNOUNCE_IP_LIST=()
-  for pod_name in "${CURRENT_SHARD_ANNOUNCE_IP_LIST[@]}"; do
-    local pod_fqdn="$pod_name.$CURRENT_SHARD_COMPONENT_NAME-headless.$CLUSTER_NAMESPACE.svc.cluster.local"
+  for pod_name in "${CURRENT_POD_LIST[@]}"; do
+    local pod_fqdn
+    pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$CURRENT_SHARD_POD_FQDN_LIST" "$pod_name")
     if [ "$network_mode" == "advertised_svc" ]; then
       svc_and_port=$(parse_advertised_svc_and_port "$pod_name" "$CURRENT_SHARD_ADVERTISED_PORT" "true")
       svc_name=${svc_and_port%:*}
@@ -321,8 +322,40 @@ remove_rebuild_instance_flag() {
   fi
 }
 
+# Redis 5 nodes have no hostname, so the previous identity of a rebuilt pod only leaves a failed node with an
+# obsolete ip behind. `redis-cli --cluster` connects to every known node first and hangs if that ip drops packets.
+# Failed nodes are forgotten only when the healthy nodes are exactly all the other pods, so they can not belong to a live pod.
+forget_obsolete_failed_nodes() {
+  local nodes_info healthy_addrs other_pod_addrs pod_fqdn node_addr node_id
+  nodes_info=$(get_cluster_nodes_info_with_retry "$1" "$2") || return 0
+  healthy_addrs=$(echo "$nodes_info" | awk '$3 !~ /fail|handshake|noaddr/ {split($2, addr, "@"); print addr[1]}' | sort)
+  other_pod_addrs=$(for pod_fqdn in $(get_all_shards_pod_fqdns | tr ',' ' '); do
+    if [ "${pod_fqdn%%.*}" != "$CURRENT_POD_NAME" ]; then
+      echo "$(getent hosts "$pod_fqdn" | awk '{ print $1; exit }'):$service_port"
+    fi
+  done | sort)
+  if [ "$healthy_addrs" != "$other_pod_addrs" ]; then
+    echo "The healthy nodes are not exactly all the other pods, skip forgetting failed nodes"
+    return 0
+  fi
+  unset_xtrace_when_ut_mode_false
+  local auth_args=()
+  if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
+    auth_args=(-a "$REDIS_DEFAULT_PASSWORD")
+  fi
+  for node_id in $(echo "$nodes_info" | awk '$3 ~ /fail|noaddr/ && $3 !~ /fail\?/ && NF == 8 {print $1}'); do
+    echo "Forgetting obsolete failed node $node_id"
+    for node_addr in $healthy_addrs; do
+      timeout 5 redis-cli -h "${node_addr%:*}" -p "${node_addr##*:}" "${auth_args[@]}" cluster forget "$node_id" || true
+    done
+  done
+  set_xtrace_when_ut_mode_false
+}
+
 # scale out replica of redis cluster shard if needed
 scale_redis_cluster_replica() {
+  # exact address of the current node in the `cluster nodes` output, a bare ip also matches other nodes, e.g. 10.0.0.1 and 10.0.0.12
+  current_node_announce_addr="$redis_announce_host_value:${redis_announce_port_value:-$service_port}@"
   # Waiting for redis-server to start
   check_current_ready_ip="127.0.0.1"
   if [ -n "$redis_announce_host_value" ]; then
@@ -379,14 +412,14 @@ scale_redis_cluster_replica() {
   primary_node_endpoint=$(echo "$primary_node_endpoint_with_port" | awk -F ':' '{print $1}')
   primary_node_port=$(echo "$primary_node_endpoint_with_port" | awk -F ':' '{print $2}')
   primary_node_bus_port=$(echo "$primary_node_info" | awk -F '@' '{print $2}')
-  if contains "$primary_node_endpoint" "$redis_announce_host_value"; then
+  if contains "$primary_node_info" "#$current_node_announce_addr"; then
      echo "Current pod $CURRENT_POD_NAME is primary node, check and correct other primary nodes..."
      check_and_meet_other_primary_nodes "$primary_node_endpoint" "$primary_node_port"
      echo "Node $CURRENT_POD_NAME is already in the cluster, skipping scale out replica..."
      exit 0
   fi
   # if the current pod is not a rebuild-instance and is already in the cluster, skip scale out replica
-  if ! is_rebuild_instance && check_node_in_cluster_with_retry "$primary_node_endpoint" "$primary_node_port" "$redis_announce_host_value"; then
+  if ! is_rebuild_instance && check_node_in_cluster_with_retry "$primary_node_endpoint" "$primary_node_port" "$current_node_announce_addr"; then
     # if current pod is primary node, check the others primary info, if the others primary node info is expired, send cluster meet command again
     echo "Current pod $CURRENT_POD_NAME is a secondary node, check and meet current primary node..."
     check_and_meet_current_primary_node "$primary_node_endpoint" "$primary_node_port" "$primary_node_bus_port"
@@ -405,47 +438,17 @@ scale_redis_cluster_replica() {
   fi
   # current_node_with_port do not use advertised svc and port, because advertised svc and port are not ready when Pod is not Ready.
   if is_rebuild_instance; then
-    echo "Current instance is a rebuild-instance, forget all the stale node ids of ${redis_announce_host_value} in the cluster firstly."
-    if ! node_ids=$(get_cluster_ids_with_retry "$primary_node_endpoint" "$primary_node_port" "$redis_announce_host_value"); then
-      echo "Failed to get the cluster ids of ${redis_announce_host_value}, shutdown redis server to retry" >&2
-      shutdown_redis_server "$service_port"
-      exit 1
-    fi
-    if is_empty "$node_ids"; then
-      echo "No stale node id of ${redis_announce_host_value} is found in the cluster, continue to add the instance."
-    fi
-    for node_id in $node_ids; do
-      echo "Forgetting stale node id ${node_id} of ${redis_announce_host_value} from the cluster."
-      forget_cluster_node "$primary_node_endpoint_with_port" "$node_id" "$service_port" || true
-    done
-    # The forget above is best effort, some nodes of the cluster may be unreachable.
-    # Verify it instead of blindly calling add-node afterwards: a leftover id makes
-    # `cluster add-node` fail, and a stale unreachable node makes it block forever.
-    forgotten=false
-    for attempt in 1 2 3 4 5; do
-      sleep_when_ut_mode_false 2
-      if ! leftover_node_ids=$(get_cluster_ids_with_retry "$primary_node_endpoint" "$primary_node_port" "$redis_announce_host_value"); then
-        echo "Failed to get the cluster ids of ${redis_announce_host_value}, shutdown redis server to retry" >&2
-        continue
-      fi
-      if is_empty "$leftover_node_ids"; then
-        forgotten=true
-        break
-      fi
-      echo "Stale node ids [${leftover_node_ids}] of ${redis_announce_host_value} still exist, forget them again (attempt ${attempt})."
-      for node_id in $leftover_node_ids; do
-        forget_cluster_node "$primary_node_endpoint_with_port" "$node_id" "$service_port" || true
-      done
-    done
-    if [ "$forgotten" != "true" ]; then
-      echo "Failed to forget the stale node ids of ${redis_announce_host_value}, shutdown redis server to retry" >&2
-      shutdown_redis_server "$service_port"
-      exit 1
-    fi
+    forget_obsolete_failed_nodes "$primary_node_endpoint" "$primary_node_port"
   fi
   current_node_with_port="$redis_announce_host_value:$service_port"
-  replicated_output=$(secondary_replicated_to_primary "$current_node_with_port" "$primary_node_endpoint_with_port" "$primary_node_cluster_id")
+  # the errors are printed to stderr, and the output contains the password if xtrace is enabled
+  unset_xtrace_when_ut_mode_false
+  replicated_output=$(secondary_replicated_to_primary "$current_node_with_port" "$primary_node_endpoint_with_port" "$primary_node_cluster_id" 2>&1)
   status=$?
+  if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
+    replicated_output=${replicated_output//"$REDIS_DEFAULT_PASSWORD"/********}
+  fi
+  set_xtrace_when_ut_mode_false
   if [ $status -ne 0 ] ; then
     if is_rebuild_instance && contains "$replicated_output" "is not empty"; then
       echo "Current instance is a rebuild-instance, but the node already knows other nodes (check with CLUSTER NODES) or contains some key in database 0, shutdown redis server..." >&2
@@ -484,7 +487,7 @@ scale_redis_cluster_replica() {
 
     # meet current component primary node if not met yet
     if ! $current_primary_met; then
-      if scale_out_replica_send_meet "$primary_node_endpoint" "$primary_node_port" "$primary_node_bus_port" "$redis_announce_host_value"; then
+      if scale_out_replica_send_meet "$primary_node_endpoint" "$primary_node_port" "$primary_node_bus_port" "$current_node_announce_addr"; then
         echo "Successfully meet the primary node $primary_node_endpoint_with_port in scale_redis_cluster_replica"
         current_primary_met=true
       else
@@ -501,7 +504,7 @@ scale_redis_cluster_replica() {
         node_port=$(echo "$node_endpoint_with_port" | awk -F ':' '{print $2}')
         node_bus_port=$(echo "$node_info" | awk -F '@' '{print $2}')
 
-        if scale_out_replica_send_meet "$node_endpoint" "$node_port" "$node_bus_port" "$redis_announce_host_value"; then
+        if scale_out_replica_send_meet "$node_endpoint" "$node_port" "$node_bus_port" "$current_node_announce_addr"; then
           echo "Successfully meet the primary node $node_endpoint_with_port in scale_redis_cluster_replica"
           other_primary_met["$node_info"]=true
         else
