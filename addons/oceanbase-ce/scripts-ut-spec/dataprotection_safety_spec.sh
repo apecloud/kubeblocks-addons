@@ -173,14 +173,15 @@ Describe 'OceanBase CE data protection safety'
     sed -n '/^length=$(json_array_len/,$p' ../dataprotection/restore.sh > "$SHELLSPEC_TMPBASE/ob-restore-loop.sh"
     role_query="SELECT tenant_role FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='tenant_a' AND tenant_type='USER';"
     progress_query="SELECT count(*) FROM oceanbase.CDB_OB_RESTORE_PROGRESS;"
-    history_query="SELECT STATUS, RESTORE_TENANT_ID FROM oceanbase.CDB_OB_RESTORE_HISTORY WHERE RESTORE_TENANT_NAME='tenant_a' AND TENANT_ID != 1 ORDER BY START_TIMESTAMP DESC, JOB_ID DESC LIMIT 1;"
+    history_query="SELECT STATUS, RESTORE_TENANT_ID FROM oceanbase.CDB_OB_RESTORE_HISTORY WHERE RESTORE_TENANT_NAME='tenant_a' AND TENANT_ID = 1 ORDER BY START_TIMESTAMP DESC, JOB_ID DESC LIMIT 1;"
     target_query="SELECT tenant_id FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='tenant_a' AND tenant_type='USER' AND tenant_role IN ('PRIMARY', 'STANDBY') AND status='NORMAL';"
     tenant_a='{"name":"tenant_a","tenantId":"1002","minRestoreSCN":"300","poolList":"pool_a","archivePath":"/archive"}'
 
     setup_restore() {
       extras="[$tenant_a]"
       progress=0
-      mock_history=$'SUCCESS\t2002'
+      system_history=$'SUCCESS\t2002'
+      user_history=''
       target_id=2002
       fail_query=''
     }
@@ -204,7 +205,8 @@ Describe 'OceanBase CE data protection safety'
           case "$1" in
             "SELECT TENANT_ID,"*) printf '2002\ttenant_a\tFAIL\tfailed\n' ;;
             *"RESTORE_TENANT_NAME='tenant_b'"*) printf 'FAIL\t2004\n' ;;
-            *) echo "$mock_history" ;;
+            *"TENANT_ID = 1 "*) echo "$system_history" ;;
+            *) echo "$user_history" ;;
           esac
           ;;
         "SELECT tenant_id "*) echo "$target_id" ;;
@@ -265,13 +267,29 @@ Describe 'OceanBase CE data protection safety'
     End
 
     It 'rejects a failed latest job even if an older restore succeeded'
-      mock_history=$'FAIL\t2002'
+      system_history=$'FAIL\t2002'
       When run run_restore_loop RESTORE
       The status should equal 1
       The output should include 'ERROR: restore tenant tenant_a failed'
       The output should not include 'INFO: restore data completed'
       The contents of file restore.dp should include 'ERROR: restore tenant tenant_a failed'
       The contents of file "$sql_log" should equal "$(printf '%s\n' "$role_query" "$progress_query" "$history_query")"
+    End
+
+    Describe 'system restore job'
+      Parameters
+        'failed' $'FAIL\t2002'
+        'missing' ''
+      End
+
+      It "rejects a $1 system job even when the tenant subtask succeeded"
+        system_history=$2
+        user_history=$'SUCCESS\t2002'
+        When run run_restore_loop RESTORE
+        The status should equal 1
+        The output should include 'ERROR: restore tenant tenant_a failed'
+        The contents of file "$sql_log" should equal "$(printf '%s\n' "$role_query" "$progress_query" "$history_query")"
+      End
     End
 
     It 'waits for the latest job to succeed without resubmitting or checking older failures'
@@ -311,7 +329,7 @@ Describe 'OceanBase CE data protection safety'
       End
 
       It "rejects $1 for an in-flight restore"
-        mock_history=$2
+        system_history=$2
         if [[ "$1" == 'query failure' ]]; then fail_query=$history_query; fi
         When run run_restore_loop RESTORE
         The status should equal 1
@@ -355,7 +373,7 @@ Describe 'OceanBase CE data protection safety'
       End
 
       It "submits once and checks the $1 result"
-        mock_history="$1"$'\t2002'
+        system_history="$1"$'\t2002'
         When run run_restore_loop ''
         The status should equal "$2"
         The output should include 'execute restore SQL for tenant tenant_a'

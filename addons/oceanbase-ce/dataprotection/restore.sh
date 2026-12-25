@@ -55,8 +55,9 @@ function verifyTenantRestore() {
   local history restored_id current_id
   local success_row=$'^SUCCESS\t([0-9]+)$'
 
-  # Select the latest job before checking its status so an older success cannot mask a failure.
-  if ! history=$(${mysql_cmd} "SELECT STATUS, RESTORE_TENANT_ID FROM oceanbase.CDB_OB_RESTORE_HISTORY WHERE RESTORE_TENANT_NAME='${tenant_name}' AND TENANT_ID != 1 ORDER BY START_TIMESTAMP DESC, JOB_ID DESC LIMIT 1;" 2>/dev/null); then
+  # The sys job records the final outcome, including failures outside the tenant subtask.
+  # Check its latest status so an older success cannot mask a failure.
+  if ! history=$(${mysql_cmd} "SELECT STATUS, RESTORE_TENANT_ID FROM oceanbase.CDB_OB_RESTORE_HISTORY WHERE RESTORE_TENANT_NAME='${tenant_name}' AND TENANT_ID = 1 ORDER BY START_TIMESTAMP DESC, JOB_ID DESC LIMIT 1;" 2>/dev/null); then
     echo "ERROR: failed to query restore history for tenant ${tenant_name}"
     return 1
   fi
