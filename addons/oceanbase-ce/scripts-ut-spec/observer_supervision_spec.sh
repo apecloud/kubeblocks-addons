@@ -58,13 +58,23 @@ Describe "OceanBase CE observer supervision"
 
   # shellcheck disable=SC2329
   run_stage() {
-    local scenario="$2"
+    local scenario="$2" sql_calls=0
     OBSERVER_PID=42
     create_ready_flag && [ -f "$OB_READY_FLAG_FILE" ] || exit 2
     getent() { [ "$scenario" != dns ] && echo 127.0.0.1; }
     probe_tcp_port() { [ "$scenario" != port ]; }
-    conn_remote() { exit 2; }
-    conn_local_obdb() { return 1; }
+    mock_sql() {
+      [ "$scenario" != port ] || exit 2
+      sql_calls=$((sql_calls + 1))
+      if [ "$scenario" = "sql-$sql_calls" ]; then
+        echo "ERROR 2013 (HY000): Lost connection to MySQL server during query" >&2
+        echo "State: Z" > "$OB_PROC_ROOT/42/status"
+        return 1
+      fi
+      echo ACTIVE
+    }
+    conn_remote() { mock_sql; }
+    conn_local_obdb() { mock_sql; }
     conn_local_wo_passwd() {
       [ "$scenario" != bootstrap-failure ] && return 0
       echo "SQL client failure" >&2
@@ -86,7 +96,12 @@ Describe "OceanBase CE observer supervision"
       bootstrap_obcluster after-bootstrap
       bootstrap_obcluster dns
       add_server port
-      wait_for_observer_active sql
+      add_server sql-1
+      add_server sql-2
+      add_server sql-3
+      add_server sql-4
+      wait_for_observer_active sql-1
+      wait_for_observer_active sql-2
       wait_for_observer_to_term running
     End
     It "clears readiness and exits once during $1 ($2)"

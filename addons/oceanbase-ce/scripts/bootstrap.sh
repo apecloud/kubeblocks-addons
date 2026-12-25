@@ -101,14 +101,14 @@ function add_server {
   replica_ip=$(get_pod_ip "$replica") || abort_observer_startup "add_server"
 
   until ensure_observer_alive "add_server" && probe_tcp_port "$replica_ip" "$OB_SERVICE_PORT" &&
-    conn_remote "$replica_ip" "SELECT * FROM oceanbase.DBA_OB_SERVERS\G"; do
+    conn_remote "$replica_ip" "SELECT * FROM oceanbase.DBA_OB_SERVERS\G" 2>/dev/null; do
     echo "the cluster has not been bootstrapped, wait for them..."
     sleep_with_supervision 10 "add_server"
   done
 
   echo "Add server ${curr_pod_ip}:${OB_RPC_PORT} to the cluster"
   until ensure_observer_alive "add_server" && probe_tcp_port "$replica_ip" "$OB_SERVICE_PORT" &&
-    conn_remote "$replica_ip" "SET SESSION ob_query_timeout=1000000000;ALTER SYSTEM ADD SERVER '${curr_pod_ip}:${OB_RPC_PORT}' ZONE '${ZONE_NAME}'"; do
+    conn_remote "$replica_ip" "SET SESSION ob_query_timeout=1000000000;ALTER SYSTEM ADD SERVER '${curr_pod_ip}:${OB_RPC_PORT}' ZONE '${ZONE_NAME}'" 2>/dev/null; do
     echo "Failed to add server ${curr_pod_ip}:$OB_RPC_PORT to the cluster, retry..."
     sleep_with_supervision 10 "add_server"
   done
@@ -116,11 +116,11 @@ function add_server {
   echo "Get all ob servers"
   ensure_observer_alive "add_server"
   if probe_tcp_port "$replica_ip" "$OB_SERVICE_PORT"; then
-    conn_remote "$replica_ip" "SELECT * FROM oceanbase.DBA_OB_SERVERS"
+    conn_remote "$replica_ip" "SELECT * FROM oceanbase.DBA_OB_SERVERS" 2>/dev/null
   fi
 
   until ensure_observer_alive "add_server" && probe_tcp_port "$replica_ip" "$OB_SERVICE_PORT" &&
-    [ -n "$(conn_remote "$replica_ip" "SELECT * FROM oceanbase.DBA_OB_SERVERS WHERE SVR_IP = '${curr_pod_ip}' and STATUS = 'ACTIVE' and START_SERVICE_TIME IS NOT NULL")" ]; do
+    [ -n "$(conn_remote "$replica_ip" "SELECT * FROM oceanbase.DBA_OB_SERVERS WHERE SVR_IP = '${curr_pod_ip}' and STATUS = 'ACTIVE' and START_SERVICE_TIME IS NOT NULL" 2>/dev/null)" ]; do
     echo "Wait for the server to be ready..."
     sleep_with_supervision 10 "add_server"
   done
