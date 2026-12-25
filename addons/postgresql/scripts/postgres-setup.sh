@@ -81,14 +81,14 @@ function current_component_pod_names() {
   token=$(<"${token_file}") || return 1
   [[ -n "${token}" ]] || return 1
 
-  pod_list=$(curl \
+  pod_list=$(printf 'Authorization: Bearer %s\n' "${token}" | curl \
     --fail \
     --silent \
     --show-error \
     --connect-timeout 3 \
     --max-time 5 \
     --cacert "${ca_file}" \
-    --header "Authorization: Bearer ${token}" \
+    --header @- \
     --get \
     --data-urlencode "labelSelector=${selector}" \
     "https://${api_host}:${api_port}/api/v1/namespaces/${CLUSTER_NAMESPACE}/pods") || return 1

@@ -156,7 +156,9 @@ Describe "PostgreSQL Initialization Script Tests"
       args=" $* "
       [[ "${args}" == *" --fail "* ]] || exit 64
       [[ "${args}" == *" --cacert ${KUBERNETES_SERVICE_ACCOUNT_CA_FILE} "* ]] || exit 65
-      [[ "${args}" == *" --header Authorization: Bearer test-token "* ]] || exit 66
+      [[ "${args}" != *"test-token"* ]] || exit 66
+      [[ "${args}" == *" --header @- "* ]] || exit 69
+      [[ "$(cat)" == "Authorization: Bearer test-token" ]] || exit 70
       [[ "${args}" == *" --data-urlencode labelSelector=app.kubernetes.io/instance=pg-cluster,apps.kubeblocks.io/component-name=postgresql "* ]] || exit 67
       [[ "${args}" == *" https://kubernetes.default.svc:443/api/v1/namespaces/default/pods "* ]] || exit 68
       printf '%s' '{"items":[{"metadata":{"name":"pg-cluster-postgresql-2"}},{"metadata":{"name":"pg-cluster-postgresql-0"}},{"metadata":{"name":"pg-cluster-postgresql-1","deletionTimestamp":"2026-07-28T00:00:00Z"}}]}'
@@ -240,7 +242,7 @@ Describe "PostgreSQL Initialization Script Tests"
       The status should be success
     End
 
-    It "reads the current component membership from the Kubernetes API"
+    It "reads component membership with the bearer token only on stdin"
       When call current_component_pod_names
       The output should equal "pg-cluster-postgresql-0,pg-cluster-postgresql-2"
       The status should be success
