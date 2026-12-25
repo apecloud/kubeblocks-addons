@@ -70,6 +70,56 @@ function waitArchiveCheckpoint() {
   done
 }
 
+# Print only a safe log suffix and return success for retryable timeouts.
+function classifyBackupDestError() {
+  local message=$1 timeout=false otherError=false line code codes=""
+  local sqlState='[[:space:]]+\([0-9A-Za-z]{5}\)'
+  local atLine='([[:space:]]+at line [0-9]+)?'
+  local codePattern="^ERROR[[:space:]]+([0-9]+)(${sqlState}${atLine}(:|$)|${atLine}:)"
+  # Only trust client headers and standalone timeouts. SQL echoes may contain credentials.
+  while IFS= read -r line; do
+    if [[ $line =~ ^[[:space:]]*Timeout[[:space:]]*$ ]]; then
+      timeout=true
+      continue
+    fi
+    [[ $line =~ $codePattern ]] || continue
+    code=${BASH_REMATCH[1]}
+    codes+="${codes:+, }ERROR $code"
+    if [[ $code == 4012 ]]; then
+      timeout=true
+    else
+      otherError=true
+    fi
+  done <<< "$message"
+  if [[ -n $codes ]]; then
+    printf ' (%s)' "$codes"
+  fi
+  [[ $timeout == true && $otherError == false ]]
+}
+
+function setTenantBackupDest() {
+  local tenant=$1 setting=$2 destination=$3
+  local attempt error codeSuffix
+  # Allow remote storage validation to outlive the default 10s session timeout.
+  local sql="SET SESSION ob_query_timeout=1000000000; ALTER SYSTEM SET ${setting}=\"${destination}\" TENANT=${tenant};"
+  for attempt in 1 2 3; do
+    # Capture only stderr for classification. Both streams may contain credentials.
+    if error=$(${mysql_cmd} "$sql" 2>&1 >/dev/null); then
+      return 0
+    fi
+    if ! codeSuffix=$(classifyBackupDestError "$error"); then
+      echo "ERROR: failed to set ${setting} for tenant ${tenant} (attempt ${attempt}/3)${codeSuffix}"
+      return 1
+    fi
+    if [[ $attempt == 3 ]]; then
+      echo "ERROR: timed out setting ${setting} for tenant ${tenant} (attempt ${attempt}/3)${codeSuffix}"
+      return 1
+    fi
+    echo "WARN: timed out setting ${setting} for tenant ${tenant} (attempt ${attempt}/3), retrying in 5s${codeSuffix}"
+    sleep 5
+  done
+}
+
 function prepareTenantLogArchive() {
   tenant_id=${1:?missing tenant id}
   tenant_name=${2:?missing tenant name}
@@ -80,18 +130,13 @@ function prepareTenantLogArchive() {
   save_defer_archivelog_tenants "${tenant_id}"
   destUrl=$(getDestURL archive ${tenant_name} ${tenant_id})
   echo "INFO: prepare log archive dest for tenant ${tenant_name}"
-  # Allow remote storage validation to outlive the default 10s session timeout.
-  result=`${mysql_cmd} "SET SESSION ob_query_timeout=1000000000; ALTER SYSTEM SET LOG_ARCHIVE_DEST=\"LOCATION=${destUrl}\" TENANT=${tenant_name};"`
-  if [[ $? -ne 0 ]];then
-     echo "ERROR: alert log_archive_dest for tenant ${tenant_name} failed: ${result}"
-     exit 1
-  fi
-  # enable dest
-  echo "ALTER SYSTEM SET LOG_ARCHIVE_DEST_STATE='ENABLE' TENANT=${tenant_name};"
-  result=`${mysql_cmd} "ALTER SYSTEM SET LOG_ARCHIVE_DEST_STATE='ENABLE' TENANT=${tenant_name};"`
-  if [[ $? -ne 0 ]];then
-     echo "ERROR: enable log_archive_dest for tenant ${tenant_name} failed: ${result}"
-     exit 1
+  setTenantBackupDest "${tenant_name}" LOG_ARCHIVE_DEST "LOCATION=${destUrl}" || return 1
+  # ENABLE runs once even if the client reports a timeout.
+  local error codeSuffix
+  if ! error=$(${mysql_cmd} "ALTER SYSTEM SET LOG_ARCHIVE_DEST_STATE='ENABLE' TENANT=${tenant_name};" 2>&1 >/dev/null); then
+    codeSuffix=$(classifyBackupDestError "$error") || true
+    echo "ERROR: enable log_archive_dest for tenant ${tenant_name} failed${codeSuffix}"
+    return 1
   fi
   # add recovery window to auto-clean backup.
   #deletePolicyCount=`${mysql_cmd} "SELECT count(*) FROM oceanbase.CDB_OB_BACKUP_DELETE_POLICY where TENANT_ID=${tenant_id};" |awk -F '\t' '{print}'`
@@ -105,11 +150,7 @@ function prepareTenantDataBackup() {
   tenant_name=${1:?missing tenant name}
   destUrl=$(getDestURL data ${tenant_name})
   echo "INFO: prepare data backup dest for tenant ${tenant_name}"
-  result=`${mysql_cmd} "ALTER SYSTEM SET DATA_BACKUP_DEST=\"${destUrl}\" TENANT=${tenant_name};"`
-  if [[ $? -ne 0 ]];then
-     echo "ERROR: alert data_backup_dest for tenant ${tenant_name} failed: ${result}"
-     exit 1
-  fi
+  setTenantBackupDest "${tenant_name}" DATA_BACKUP_DEST "${destUrl}"
 }
 
 function saveUnitCreateStatement(){
