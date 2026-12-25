@@ -10,6 +10,8 @@ Describe "MariaDB replication startup role convergence"
       /^(mark_replication_pending|mark_replication_ready|mark_replication_divergence_pending)\(\) \{/ { fn=1 }
       /^(persist_gtid_divergence_evidence|gtid_state_is_covered_by|fail_closed_for_gtid_divergence)\(\) \{/ { fn=1 }
       /^(local_syncer_primary|divergence_peer_confirmed|local_primary_role_published)\(\) \{/ { fn=1 }
+      /^(open_ha_startup_gate|ha_startup_gate_is_closed|reconcile_pod0_ha_startup_gate_without_primary)\(\) \{/ { fn=1 }
+      /^(local_syncer_confirmed_secondary_or_gate_closed|wait_primary_can_configure_replication)\(\) \{/ { fn=1 }
       /^(syncer_dcs_leader_configmap_absent|pod0_can_bootstrap_without_dcs_lease|publish_default_pod0_primary)\(\) \{/ { fn=1 }
       /^(reconcile_sql_listener_for_syncer_primary_once|configure_replication_from_primary_service_once|slave_status_is_healthy)\(\) \{/ { fn=1 }
       fn { print }
@@ -35,7 +37,8 @@ Describe "MariaDB replication startup role convergence"
     trace="$DATA_DIR/events"
     marker="$DATA_DIR/.replication-divergence-pending"
     : > "$trace"
-    unset KB_MARIADB_HA_STARTUP_GATE_FILE SYNCER_DCS_LEADER_CONFIGMAP_NAME KB_CLUSTER_COMP_NAME CLUSTER_COMPONENT_NAME
+    unset HA_STARTUP_GATE_FILE KB_MARIADB_HA_STARTUP_GATE_FILE
+    unset SYNCER_DCS_LEADER_CONFIGMAP_NAME KB_CLUSTER_COMP_NAME CLUSTER_COMPONENT_NAME
     unset KB_CLUSTER_NAME KB_COMP_NAME KB_NAMESPACE POD_NAMESPACE KB_TTL
     CLUSTER_NAME=db COMPONENT_NAME=mariadb CLUSTER_NAMESPACE=ns CLUSTER_DOMAIN=cluster.local
     SYNCERCTL_BIN=mock-syncerctl
@@ -46,7 +49,7 @@ Describe "MariaDB replication startup role convergence"
     clock=100 SYNCER_PRIMARY_BOOTSTRAP_GRACE_UNTIL=145
     SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS=45 POD0_DCS_BOOTSTRAP_GRACE_UNTIL=0
     DIVERGENCE_PEER="" DIVERGENCE_PEER_SINCE=0
-    local_role=secondary peer_role=primary peer_pod=db-mariadb-0
+    local_role=secondary local_role_rc=0 health_schema=no peer_role=primary peer_pod=db-mariadb-0
     service_sid=1 sample_sid=1 sample_rc=0 local_rc=0
     binlog_pos=1-1-11 slave_pos=1-1-11 peer_gtid=1-1-10
     stored="" healthy=yes dcs=empty
@@ -66,7 +69,8 @@ Describe "MariaDB replication startup role convergence"
   set_replica_read_only() { return 0; }
   local_has_user_tables() { return 0; }
   query_primary_service_server_id() { echo "$service_sid"; }
-  query_local_syncer_role() { echo "$local_role"; }
+  local_health_check_schema_present() { [ "$health_schema" = yes ]; }
+  query_local_syncer_role() { printf '%s' "$local_role"; return "${local_role_rc:-0}"; }
   mariadbd_listen_on_all_interfaces() { [ -f "$DATA_DIR/listening" ]; }
   expose_sql_listener_for_primary_role() {
     record expose "$1"
@@ -97,6 +101,8 @@ Describe "MariaDB replication startup role convergence"
       *gtid_binlog_pos*|*gtid_binlog_state*) echo "$binlog_pos" ;;
       *"SHOW SLAVE STATUS"*) echo "$stored" ;;
       *"CHANGE MASTER"*) record sql-change-master; stored=configured; healthy=yes ;;
+      "START SLAVE SQL_THREAD;") record start-sql-thread ;;
+      "START SLAVE;") record start-slave ;;
       *"STOP SLAVE"*) record stop-slave ;;
       *) return 1 ;;
     esac
@@ -818,5 +824,174 @@ Describe "MariaDB replication startup role convergence"
   It "56 propagates timeout, SQL error and successful empty results from the real verbose query"
     When call verbose_query_exit_codes
     The status should be success
+  End
+
+  configure_gate() {
+    KB_MARIADB_HA_STARTUP_GATE_FILE="$DATA_DIR/.syncer-ha-ready"
+    HA_STARTUP_GATE_FILE="$KB_MARIADB_HA_STARTUP_GATE_FILE"
+  }
+  start_pod0_without_heartbeat() {
+    pod0
+    configure_gate
+    mark_replication_pending
+    tick() {
+      # InitializeDCS and Promote cannot run until syncer passes the gate.
+      [ -f "$KB_MARIADB_HA_STARTUP_GATE_FILE" ] || return 0
+      ! local_primary_role_published && [ ! -f "$DATA_DIR/.replication-ready" ] &&
+        [ ! -f "$DATA_DIR/listening" ] && [ -f "$DATA_DIR/.replication-pending" ] || exit 97
+      case "$dcs" in
+        active) dcs=absent ;;
+        empty) local_role=primary ;;
+      esac
+    }
+    run_startup startup_role_dispatch
+  }
+
+  It "57 lets syncer clear the previous generation's ConfigMap before pod-0 bootstraps"
+    HAS_EXISTING_DATA=false dcs=active
+    When call start_pod0_without_heartbeat
+    The status should be success
+    The contents of file "$trace" should include "read-only wait-primary-loop-entry"
+    The contents of file "$trace" should include "ha-startup-gate-open reason=pod0-no-primary-dcs-reconcile"
+    The contents of file "$trace" should include "expose default-pod0-primary"
+    The contents of file "$trace" should not include "expose syncer-promoted-primary"
+  End
+
+  check_first_promotion() {
+    configure_gate
+    PRIMARY_SID="" service_sid="" HAS_EXISTING_DATA=false
+    tick() { exit 77; }
+    check_rc 77 run_startup startup_role_dispatch && [ ! -f "$HA_STARTUP_GATE_FILE" ] || return 1
+
+    pod0
+    PRIMARY_SID=2 service_sid=2 slave_pos=""
+    tick() { :; }
+    run_startup startup_role_dispatch && [ ! -f "$HA_STARTUP_GATE_FILE" ] || return 1
+
+    # Restart pod-0 before the first Promote created the heartbeat table.
+    rm -f "$DATA_DIR/.sql-listener-ready"
+    HAS_EXISTING_DATA=true dcs=empty
+    start_pod0_without_heartbeat
+  }
+  It "58 keeps replicas gated but allows the first promotion with an existing empty leader"
+    When call check_first_promotion
+    The status should be success
+    The contents of file "$trace" should include "sql-change-master"
+    The contents of file "$trace" should include "ha-startup-gate-open reason=pod0-no-primary-dcs-reconcile"
+    The contents of file "$trace" should include "expose syncer-promoted-primary"
+    The contents of file "$trace" should not include "expose default-pod0-primary"
+  End
+
+  promotion_in_progress() {
+    local_role_rc=255
+    local_role='getrole failed: {"errorCode":"ERR_OPERATION_FAILED","message":"operation exec failed: mariadb primary promotion in progress"}'
+  }
+  load_role_query() {
+    eval "$(awk '/^query_local_syncer_role\(\) \{/ { fn=1 } fn { print } fn && /^}$/ { exit }' "$ENTRYPOINT")"
+    unset -f timeout
+    export local_role local_role_rc
+    SYNCERCTL_BIN="$DATA_DIR/syncerctl"
+    cat > "$SYNCERCTL_BIN" <<'EOF'
+#!/bin/sh
+[ "$*" = "--host 127.0.0.1 --port 3601 getrole" ] || exit 99
+printf '%s\r\n' "$local_role"
+exit "$local_role_rc"
+EOF
+    chmod +x "$SYNCERCTL_BIN"
+  }
+  check_role_exit_codes() {
+    load_role_query
+    local out rc=0
+    out=$(query_local_syncer_role) && [ "$out" = secondary ] || return 1
+    local_role=primary
+    local_syncer_primary || return 1
+    promotion_in_progress
+    out=$(query_local_syncer_role) || rc=$?
+    [ "$rc" = 255 ] && [ "$out" = "$local_role" ] && ! local_syncer_primary || return 1
+    local_role=primary local_role_rc=124
+    check_rc 124 query_local_syncer_role && ! local_syncer_primary
+  }
+  It "59 strips CRLF and preserves getrole errors, including timeouts with partial output"
+    When call check_role_exit_codes
+    The status should be success
+  End
+
+  check_promotion_rejoin() {
+    promotion_in_progress
+    DIVERGENCE_PEER=old
+    check_rc 2 fail_closed_for_gtid_divergence && [ -z "$DIVERGENCE_PEER" ] || return 1
+    covered
+    check_rc 1 configure_replication_from_primary_service_once || return 1
+    configure_gate
+    touch "$HA_STARTUP_GATE_FILE"
+    tick() { if [ "$1" = 3 ]; then local_role=primary local_role_rc=0; fi; }
+    run_startup wait_loop || return 1
+    if grep -Eq 'sql-change-master|stop-slave|wait-primary-loop-entry' "$trace"; then return 1; fi
+
+    # A fresh replica must replay the heartbeat DDL before syncer can start.
+    (
+      DATA_DIR="$DATA_DIR/cold"
+      mkdir "$DATA_DIR"
+      configure_gate
+      HAS_EXISTING_DATA=false slave_pos=""
+      wait_loop
+    ) >> "$DATA_DIR/stdout"
+  }
+  It "60 defers runtime and startup reconfiguration during promotion except behind a closed gate"
+    When call check_promotion_rejoin
+    The status should be success
+    The contents of file "$trace" should include "reason=local-syncer-not-secondary"
+    The contents of file "$trace" should include "wait-primary-rejoin-defer reason=local-syncer-role-uncertain rc=255"
+    The contents of file "$trace" should include "expose syncer-promoted-primary"
+    The contents of file "$trace" should include "sql-change-master"
+    The contents of file "$trace" should include "start-sql-thread"
+    The contents of file "$trace" should include "published-replica"
+  End
+
+  probe_transition() {
+    local DATA_DIR="$DATA_DIR/$1" trigger=yes
+    local trace="$DATA_DIR/events"
+    mkdir "$DATA_DIR"
+    local_role=secondary local_role_rc=0 stored=configured
+    lock_remote_root_writes() {
+      record remote-lock "$1"
+      if [ "$trigger" = yes ]; then
+        trigger=no
+        promotion_in_progress
+      fi
+    }
+    check_rc 1 reconcile_sql_listener_for_syncer_secondary_once || return 1
+    grep -q 'replica-lock-abort-on-syncer-role-uncertain label=runtime-secondary-reconcile-after-remote-lock rc=255' "$trace" || return 1
+    reconcile_sql_listener_for_syncer_secondary_once || return 1
+    reconcile_sql_listener_for_syncer_primary_once || return 1
+    if grep -Eq '^(read-only|local-lock|semisync|start-slave|expose)' "$trace"; then return 1; fi
+    [ ! -f "$DATA_DIR/.replication-ready" ] || return 1
+
+    local_role="$1" local_role_rc=0
+    reconcile_sql_listener_for_syncer_secondary_once || return 1
+    reconcile_sql_listener_for_syncer_primary_once
+  }
+  check_promotion_transitions() {
+    load_role_query
+    eval "$(awk '
+      /^(replica_lock_abort_if_syncer_primary|set_replica_read_only|accept_syncer_primary_promotion_from_replica_path)\(\) \{/ { fn=1 }
+      /^(reconcile_sql_listener_for_syncer_secondary_once|pod0_dcs_bootstrap_grace_active)\(\) \{/ { fn=1 }
+      /^(keep_replica_pending_until_healthy|wait_for_replication_healthy|publish_replica_after_rejoin_ready)\(\) \{/ { fn=1 }
+      fn { print }
+      fn && /^}$/ { fn=0 }
+    ' "$ENTRYPOINT")"
+    ensure_semisync_replica_role() { record semisync "$1"; }
+    expose_sql_listener_for_safe_role() { record safe-listener "$1"; }
+    recover_semisync_slave_health_after_rejoin() { :; }
+    probe_transition primary && probe_transition secondary
+  }
+  It "61 interrupts replica fencing during promotion and resumes the confirmed role on the next probe"
+    When call check_promotion_transitions
+    The status should be success
+    The contents of file "$DATA_DIR/primary/events" should include "expose syncer-promoted-primary"
+    The contents of file "$DATA_DIR/primary/events" should not include "read-only runtime-secondary-reconcile"
+    The contents of file "$DATA_DIR/secondary/events" should include "read-only runtime-secondary-reconcile"
+    The contents of file "$DATA_DIR/secondary/events" should include "local-lock runtime-secondary-reconcile"
+    The file "$DATA_DIR/secondary/.replication-ready" should be exist
   End
 End

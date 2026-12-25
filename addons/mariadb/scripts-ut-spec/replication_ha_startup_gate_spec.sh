@@ -78,7 +78,7 @@ Describe "MariaDB replication HA startup gate"
 
   replica_gate_order() {
     awk '
-      index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]; then") == 1 { replica = 1 }
+      index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]") == 1 { replica = 1 }
       replica && /^else$/ { done = 1; exit }
       !replica || /^[[:space:]]*#/ { next }
       /open_ha_startup_gate/ { opened = 1 }
@@ -100,7 +100,9 @@ Describe "MariaDB replication HA startup gate"
       DATA_DIR=$(mktemp -d)
       HA_STARTUP_GATE_FILE="$DATA_DIR/.syncer-ha-ready"
       eval "$(entrypoint_function open_ha_startup_gate)"
+      eval "$(entrypoint_function ha_startup_gate_is_closed)"
       eval "$(entrypoint_function local_health_check_schema_present)"
+      eval "$(entrypoint_function reconcile_pod0_ha_startup_gate_without_primary)"
       eval "$(entrypoint_function ha_startup_gate_watch_once)"
       eval "$(entrypoint_function start_ha_startup_gate_watcher)"
     }
@@ -151,6 +153,37 @@ EOF
       The status should be success
       The output should equal "ha-startup-gate-open reason=primary-path-test"
       The contents of file "$DATA_DIR/watchdog.log" should equal "ha-startup-gate-open reason=primary-path-test"
+    End
+
+    It "lets pod-0 reconcile DCS without a primary or heartbeat table"
+      POD_INDEX=0
+      local_health_check_schema_present() { return 1; }
+      When call reconcile_pod0_ha_startup_gate_without_primary
+      The status should be success
+      The file "$HA_STARTUP_GATE_FILE" should be exist
+      The output should equal "ha-startup-gate-open reason=pod0-no-primary-dcs-reconcile"
+    End
+
+    check_pod0_gate_exclusions() {
+      local_health_check_schema_present() { [ "$schema" = yes ]; }
+      POD_INDEX=1 schema=no
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      POD_INDEX=0 schema=yes
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      schema=no
+      touch "$DATA_DIR/master.info"
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      rm "$DATA_DIR/master.info"
+      touch "$DATA_DIR/.prestop-fence-started"
+      reconcile_pod0_ha_startup_gate_without_primary
+    }
+
+    It "skips DCS gate reconciliation on replicas, after table creation or during preStop"
+      When call check_pod0_gate_exclusions
+      The status should be success
+      The output should be blank
+      The file "$HA_STARTUP_GATE_FILE" should not be exist
+      The file "$DATA_DIR/watchdog.log" should not be exist
     End
 
     check_watch_once() {
