@@ -315,7 +315,8 @@ Describe "PostgreSQL Initialization Script Tests"
             unknown:*|degraded:2) echo '{"state":"running","replication_state":"unknown","pending_restart":true}' ;;
             standby:*) echo '{"role":"standby_leader","state":"in archive recovery","pending_restart":true}' ;;
             replica:*|leader:*) printf '{"role":"%s","state":"in archive recovery","pending_restart":true}' "$scenario" ;;
-            archive:*) echo '{"state":"running","replication_state":"in archive recovery","pending_restart":true}' ;;
+            archive-replica:*|archive-standby_leader:*)
+              printf '{"role":"%s","state":"running","replication_state":"in archive recovery","pending_restart":true}' "${scenario#archive-}" ;;
             legacy:*) echo '{"state":"streaming","pending_restart":true}' ;;
             empty-replication:*) echo '{"state":"running","replication_state":"","pending_restart":true}' ;;
             *) echo '{"state":"running","replication_state":"streaming","pending_restart":true}' ;;
@@ -358,7 +359,8 @@ Describe "PostgreSQL Initialization Script Tests"
       timeout-self-2    "self cluster pods sleep5 cluster pods self"
       streaming         "self cluster pods sleep5 cluster pods self post wait"
       standby           "self cluster pods sleep5 cluster pods self post wait"
-      archive           "self cluster pods sleep5 cluster pods self post wait"
+      archive-replica        "self"
+      archive-standby_leader "self cluster pods sleep5 cluster pods self post wait"
       legacy            "self cluster pods sleep5 cluster pods self post wait"
       empty-replication "self cluster pods sleep5 cluster pods self post wait"
     End

@@ -123,7 +123,8 @@ function local_pod_ready_for_pending_restart() {
     (.state == "running" or .state == "streaming" or
      (.role == "standby_leader" and .state == "in archive recovery")) and
     (.replication_state == null or .replication_state == "" or
-     .replication_state == "streaming" or .replication_state == "in archive recovery")' <<< "$pod_info" >/dev/null
+     .replication_state == "streaming" or
+     (.role == "standby_leader" and .replication_state == "in archive recovery"))' <<< "$pod_info" >/dev/null
 }
 
 function restart_pending_once() {
