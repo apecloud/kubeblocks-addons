@@ -174,13 +174,18 @@ Describe 'OceanBase CE data protection safety'
     role_query="SELECT tenant_role FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='tenant_a' AND tenant_type='USER';"
 
     run_restore_loop() {
-      local role=$1 TENANT_NAME='' DP_RESTORE_TIME='' tenant_restored_signal=restore.done
+      set -e
+      set +o pipefail
+      local role=$1 query_status=${2:-0} TENANT_NAME='' DP_RESTORE_TIME='' tenant_restored_signal=restore.done
       local extras='[{"name":"tenant_a","tenantId":"1002","minRestoreSCN":"300","poolList":"pool_a","archivePath":"/archive"}]'
       getDestURL() { echo "file:///$1"; }
       mysql_cmd=restore_mysql
       restore_mysql() {
         mock_mysql "$1"
         if [[ "$1" == "$role_query" ]]; then
+          if [[ "$query_status" != 0 ]]; then
+            return "$query_status"
+          fi
           echo "$role"
         fi
       }
@@ -200,6 +205,13 @@ Describe 'OceanBase CE data protection safety'
         The output should include 'skipping RESTORE'
         The contents of file "$sql_log" should equal "$role_query"
       End
+    End
+
+    It 'stops before RESTORE when the role query fails without output'
+      When run run_restore_loop '' 2
+      The status should equal 1
+      The output should include 'ERROR: failed to query role for tenant tenant_a'
+      The contents of file "$sql_log" should equal "$role_query"
     End
 
     It 'fails without restoring an unexpected role'

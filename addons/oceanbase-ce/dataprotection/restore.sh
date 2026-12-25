@@ -174,7 +174,11 @@ for i in $(seq 0 ${index}); do
   archivePath=$(json_array_get "$i" archivePath "$extras")
   uri="$(getDestURL data "${tenant_name}"),$(getDestURL restoreFromArchive "${tenant_name}" "${tenant_id}" "${archivePath}")"
   restoreFragment=$(getRestoreFragment "${tenant_name}" "${minRestoreSCN}")
-  existing_role=$(${mysql_cmd} "SELECT tenant_role FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='${tenant_name}' AND tenant_type='USER';" 2>/dev/null | awk 'NF {print; exit}')
+  if ! role_result=$(${mysql_cmd} "SELECT tenant_role FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='${tenant_name}' AND tenant_type='USER';" 2>/dev/null); then
+    echo "ERROR: failed to query role for tenant ${tenant_name}"
+    exit 1
+  fi
+  existing_role=$(awk 'NF {print; exit}' <<< "$role_result")
   if [[ -n "$existing_role" ]]; then
     case "$existing_role" in
       PRIMARY)
