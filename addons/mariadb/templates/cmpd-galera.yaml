@@ -165,6 +165,7 @@ spec:
             name: ist
           - containerPort: 4444
             name: sst
+        {{- include "mariadb.container.readinessProbe" . | nindent 8 }}
         env:
           - name: MARIADB_ROOT_HOST
             value: {{ .Values.auth.rootHost | default "%" | quote }}
