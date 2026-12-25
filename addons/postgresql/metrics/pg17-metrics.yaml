@@ -233,10 +233,10 @@ pg_statio_user_tables:
 pg_stat_statements_by_mean_exec_time:
   query: |
     /*kb-monitor*/SELECT
-    t2.rolname,
-    t3.datname,
+    rolname,
+    datname,
     queryid,
-    left(regexp_replace(trim(both ' ' from lower(query)),'\s+',' ','g'), 256) as query,
+    left(regexp_replace(trim(both ' ' from lower(left(query, 1024))),'\s+',' ','g'), 256) as query,
     plans,
     total_plan_time / 1000 as plan_time_seconds,
     min_plan_time / 1000 as min_plan_time_seconds,
@@ -265,17 +265,18 @@ pg_stat_statements_by_mean_exec_time:
     wal_records,
     wal_fpi,
     wal_bytes
-    FROM
-    pg_stat_statements t1
-    JOIN
-    pg_roles t2
-    ON (t1.userid=t2.oid)
-    JOIN
-    pg_database t3
-    ON (t1.dbid=t3.oid)
-    WHERE t2.rolname != 'rdsadmin'
-    ORDER BY mean_exec_time DESC
-    LIMIT 50
+    FROM (
+      SELECT
+        t2.rolname,
+        t3.datname,
+        t1.*
+      FROM pg_stat_statements t1
+      JOIN pg_roles t2 ON (t1.userid=t2.oid)
+      JOIN pg_database t3 ON (t1.dbid=t3.oid)
+      WHERE t2.rolname != 'rdsadmin'
+      ORDER BY t1.mean_exec_time DESC
+      LIMIT 50
+    ) sub
   master: true
   metrics:
     - rolname:
@@ -378,10 +379,10 @@ pg_stat_statements_by_mean_exec_time:
 pg_stat_statements_by_calls:
   query: |
     /*kb-monitor*/SELECT
-    t2.rolname,
-    t3.datname,
+    rolname,
+    datname,
     queryid,
-    left(regexp_replace(trim(both ' ' from lower(query)),'\s+',' ','g'), 256) as query,
+    left(regexp_replace(trim(both ' ' from lower(left(query, 1024))),'\s+',' ','g'), 256) as query,
     plans,
     total_plan_time / 1000 as plan_time_seconds,
     min_plan_time / 1000 as min_plan_time_seconds,
@@ -410,17 +411,18 @@ pg_stat_statements_by_calls:
     wal_records,
     wal_fpi,
     wal_bytes
-    FROM
-    pg_stat_statements t1
-    JOIN
-    pg_roles t2
-    ON (t1.userid=t2.oid)
-    JOIN
-    pg_database t3
-    ON (t1.dbid=t3.oid)
-    WHERE t2.rolname != 'rdsadmin'
-    ORDER BY calls DESC
-    LIMIT 50
+    FROM (
+      SELECT
+        t2.rolname,
+        t3.datname,
+        t1.*
+      FROM pg_stat_statements t1
+      JOIN pg_roles t2 ON (t1.userid=t2.oid)
+      JOIN pg_database t3 ON (t1.dbid=t3.oid)
+      WHERE t2.rolname != 'rdsadmin'
+      ORDER BY t1.calls DESC
+      LIMIT 50
+    ) sub
   master: true
   metrics:
     - rolname:
