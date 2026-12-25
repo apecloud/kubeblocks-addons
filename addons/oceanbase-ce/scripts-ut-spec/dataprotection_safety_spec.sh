@@ -171,7 +171,7 @@ Describe 'OceanBase CE data protection safety'
 
   Describe 'postReady tenant restore'
     sed -n '/^length=$(json_array_len/,$p' ../dataprotection/restore.sh > "$SHELLSPEC_TMPBASE/ob-restore-loop.sh"
-    role_query="SELECT tenant_role FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='tenant_a' AND tenant_type='USER';"
+    role_query="SELECT tenant_role, status FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='tenant_a' AND tenant_type='USER';"
     progress_query="SELECT count(*) FROM oceanbase.CDB_OB_RESTORE_PROGRESS;"
     history_query="SELECT STATUS, RESTORE_TENANT_ID FROM oceanbase.CDB_OB_RESTORE_HISTORY WHERE RESTORE_TENANT_NAME='tenant_a' AND TENANT_ID = 1 ORDER BY START_TIMESTAMP DESC, JOB_ID DESC LIMIT 1;"
     target_query="SELECT tenant_id FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='tenant_a' AND tenant_type='USER' AND tenant_role IN ('PRIMARY', 'STANDBY') AND status='NORMAL';"
@@ -190,7 +190,9 @@ Describe 'OceanBase CE data protection safety'
     restore_mysql() {
       mock_mysql "$1"
       case "$1" in
-        "SELECT tenant_role "*) echo "$role" ;;
+        "SELECT tenant_role, status "*)
+          if [[ -n "$role" ]]; then printf '%s\t%s\n' "$role" "$tenant_status"; fi
+          ;;
         *"ALTER SYSTEM RESTORE "*) : ;;
         *CDB_OB_RESTORE_PROGRESS*)
           # Each query runs in a fresh subshell. Only the first poll can be nonzero.
@@ -222,7 +224,7 @@ Describe 'OceanBase CE data protection safety'
     run_restore_loop() {
       set -e
       set +o pipefail
-      local role=$1 TENANT_NAME='' DP_RESTORE_TIME='' tenant_restored_signal=restore.done
+      local role=$1 tenant_status=${2:-RESTORE} TENANT_NAME='' DP_RESTORE_TIME='' tenant_restored_signal=restore.done
       getDestURL() { echo "file:///$1"; }
       sleep() { :; }
       mysql_cmd=restore_mysql
@@ -235,12 +237,22 @@ Describe 'OceanBase CE data protection safety'
         STANDBY
       End
 
-      It "skips duplicate RESTORE and verification for $1"
-        When run run_restore_loop "$1"
+      It "skips duplicate RESTORE and verification for $1 with NORMAL status"
+        When run run_restore_loop "$1" NORMAL
         The status should be success
         The output should include 'skipping RESTORE'
         The contents of file "$sql_log" should equal "$role_query"
       End
+    End
+
+    It 'rejects a failed system job after STANDBY with RESTORE status'
+      progress=1
+      system_history=$'FAIL\t2002'
+      When run run_restore_loop STANDBY RESTORE
+      The status should equal 1
+      The output should include 'ERROR: restore tenant tenant_a failed'
+      The output should not include 'INFO: restore data completed'
+      The contents of file "$sql_log" should equal "$(printf '%s\n' "$role_query" "$progress_query" "$progress_query" "$history_query")"
     End
 
     It 'skips all queries when the restore signal exists'
@@ -260,9 +272,16 @@ Describe 'OceanBase CE data protection safety'
     End
 
     It 'fails without restoring an unexpected role'
-      When run run_restore_loop UNKNOWN
+      When run run_restore_loop UNKNOWN NORMAL
       The status should equal 1
-      The output should include "unexpected role 'UNKNOWN'"
+      The output should include 'unexpected role'
+      The contents of file "$sql_log" should equal "$role_query"
+    End
+
+    It 'rejects STANDBY with an unexpected status without resubmitting'
+      When run run_restore_loop STANDBY DROPPING
+      The status should equal 1
+      The output should include 'ERROR:'
       The contents of file "$sql_log" should equal "$role_query"
     End
 
@@ -292,13 +311,22 @@ Describe 'OceanBase CE data protection safety'
       End
     End
 
-    It 'waits for the latest job to succeed without resubmitting or checking older failures'
-      progress=1
-      When run run_restore_loop RESTORE
-      The status should be success
-      The output should include 'skipping RESTORE command'
-      The output should include 'INFO: restore data completed'
-      The contents of file "$sql_log" should equal "$(printf '%s\n' "$role_query" "$progress_query" "$progress_query" "$history_query" "$target_query")"
+    Describe 'in-flight restore'
+      Parameters
+        RESTORE RESTORE
+        RESTORE NORMAL
+        STANDBY RESTORE
+        PRIMARY RESTORE
+      End
+
+      It "waits for $1 with $2 status and verifies success without resubmitting"
+        progress=1
+        When run run_restore_loop "$1" "$2"
+        The status should be success
+        The output should include 'skipping RESTORE command'
+        The output should include 'INFO: restore data completed'
+        The contents of file "$sql_log" should equal "$(printf '%s\n' "$role_query" "$progress_query" "$progress_query" "$history_query" "$target_query")"
+      End
     End
 
     Describe 'progress query'

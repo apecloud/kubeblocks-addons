@@ -194,25 +194,22 @@ for i in $(seq 0 ${index}); do
   archivePath=$(json_array_get "$i" archivePath "$extras")
   uri="$(getDestURL data "${tenant_name}"),$(getDestURL restoreFromArchive "${tenant_name}" "${tenant_id}" "${archivePath}")"
   restoreFragment=$(getRestoreFragment "${tenant_name}" "${minRestoreSCN}")
-  if ! role_result=$(${mysql_cmd} "SELECT tenant_role FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='${tenant_name}' AND tenant_type='USER';" 2>/dev/null); then
+  if ! tenant_state=$(${mysql_cmd} "SELECT tenant_role, status FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='${tenant_name}' AND tenant_type='USER';" 2>/dev/null); then
     echo "ERROR: failed to query role for tenant ${tenant_name}"
     exit 1
   fi
-  existing_role=$(awk 'NF {print; exit}' <<< "$role_result")
-  if [[ -n "$existing_role" ]]; then
-    case "$existing_role" in
-      PRIMARY)
-        echo "INFO: tenant ${tenant_name} already PRIMARY, skipping RESTORE"
+  if [[ -n "$tenant_state" ]]; then
+    # The role can switch to STANDBY before the sys restore job finishes.
+    case "$tenant_state" in
+      $'PRIMARY\tNORMAL'|$'STANDBY\tNORMAL')
+        echo "INFO: tenant ${tenant_name} already ${tenant_state%%$'\t'*}, skipping RESTORE"
         ;;
-      STANDBY)
-        echo "INFO: tenant ${tenant_name} already STANDBY (restore completed), skipping RESTORE"
-        ;;
-      RESTORE)
+      $'RESTORE\tRESTORE'|$'RESTORE\tNORMAL'|$'STANDBY\tRESTORE'|$'PRIMARY\tRESTORE')
         awaited_tenants+=("$tenant_name")
         echo "INFO: tenant ${tenant_name} in RESTORE state, skipping RESTORE command"
         ;;
       *)
-        echo "ERROR: tenant ${tenant_name} exists with unexpected role '${existing_role}'"
+        echo "ERROR: tenant ${tenant_name} exists with unexpected role or status '${tenant_state}'"
         exit 1
         ;;
     esac
