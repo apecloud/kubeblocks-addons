@@ -55,7 +55,7 @@ Describe "Valkey Sentinel Start Bash Script Tests"
         The contents of file "${_sentinel_calls_file}" should include "SENTINEL MONITOR mycluster-valkey valkey-0.h.ns.svc 6379 2"
         The contents of file "${_sentinel_calls_file}" should include "SENTINEL SET mycluster-valkey down-after-milliseconds 20000"
         The contents of file "${_sentinel_calls_file}" should include "SENTINEL SET mycluster-valkey failover-timeout 60000"
-        The contents of file "${_sentinel_calls_file}" should include "SENTINEL SET mycluster-valkey parallel-syncs 1"
+        The contents of file "${_sentinel_calls_file}" should include "SENTINEL SET mycluster-valkey parallel-syncs 4"
         The contents of file "${_sentinel_calls_file}" should include "SENTINEL SET mycluster-valkey auth-user default"
         The contents of file "${_sentinel_calls_file}" should include "SENTINEL SET mycluster-valkey auth-pass datapass"
       End
