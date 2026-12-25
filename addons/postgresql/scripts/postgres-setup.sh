@@ -12,10 +12,97 @@ function wait_pod_restarted() {
   done
 }
 
-function pending_restart_parameters_values() {
-  sql="select setting from pg_settings where name in ('max_connections','max_locks_per_transaction','max_worker_processes','max_prepared_transactions','wal_level','track_commit_timestamp')"
-  result=$(psql "host=$1 dbname=postgres user=${POSTGRES_USER}  connect_timeout=5" -t -c "${sql}" 2>/dev/null)
-  echo $result
+# NOTE: this loop used to compare a 6-parameter whitelist against the primary
+# and skip the restart when those values matched — which starved every OTHER
+# restart-class parameter (shared_buffers, max_wal_senders, archive_mode, ...):
+# secondaries kept the old value and stayed pending_restart forever. Patroni's
+# own per-member pending_restart flag (already checked at the top of the loop)
+# is the ground truth for "this node needs a restart"; no extra gate is needed.
+
+# Select one cluster-wide restart candidate from a Patroni cluster snapshot.
+# The leader goes first when it is pending; otherwise replicas are ordered by
+# member name. Every pod therefore reaches the same decision before posting to
+# its local /restart endpoint.
+function pending_restart_candidate() {
+  local cluster_state=$1
+  local expected_pod_names=$2
+
+  printf '%s\n' "${cluster_state}" | jq -r --arg expected "${expected_pod_names}" '
+    def healthy: .state == "running" or .state == "streaming";
+    ($expected | split(",")) as $expected_names |
+    (.members // []) as $members |
+    ([$members[]?.name]) as $observed_names |
+    if $expected == ""
+       or ($expected_names | any(. == ""))
+       or (($expected_names | unique | length) != ($expected_names | length))
+       or (($observed_names | unique | length) != ($observed_names | length))
+       or (($expected_names | sort) != ($observed_names | sort))
+       or any($members[]?; (healthy | not))
+    then
+      ""
+    else
+      (([$members[]? | select(.role == "leader" and .pending_restart == true and healthy) | .name] | sort | .[0]) //
+       ([$members[]? | select(.role != "leader" and .pending_restart == true and healthy) | .name] | sort | .[0]) //
+       "")
+    end
+  '
+}
+
+function component_pod_names_from_api() {
+  local pod_list=$1
+
+  printf '%s\n' "${pod_list}" | jq -er '
+    [.items[]?
+      | select(.metadata.deletionTimestamp == null)
+      | .metadata.name
+      | select(type == "string" and length > 0)] as $names |
+    if ($names | length) == 0 then
+      error("component pod list is empty")
+    else
+      $names | sort | join(",")
+    end
+  '
+}
+
+# Component vars are expanded into a Pod only at creation, so podNames becomes
+# stale after scale-out or scale-in. Query the live component Pods for every
+# arbitration snapshot; a failed or empty API read leaves the loop fail-closed.
+function current_component_pod_names() {
+  local token_file="${KUBERNETES_SERVICE_ACCOUNT_TOKEN_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/token}"
+  local ca_file="${KUBERNETES_SERVICE_ACCOUNT_CA_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/ca.crt}"
+  local api_host="${KUBERNETES_API_HOST:-${KUBERNETES_SERVICE_HOST:-kubernetes.default.svc}}"
+  local api_port="${KUBERNETES_API_PORT:-${KUBERNETES_SERVICE_PORT_HTTPS:-443}}"
+  local selector token pod_list
+
+  [[ -n "${CLUSTER_NAMESPACE:-}" && -n "${CLUSTER_NAME:-}" && -n "${POSTGRES_COMPONENT_SHORT_NAME:-}" ]] || return 1
+  [[ -r "${token_file}" && -r "${ca_file}" ]] || return 1
+
+  selector="app.kubernetes.io/instance=${CLUSTER_NAME},apps.kubeblocks.io/component-name=${POSTGRES_COMPONENT_SHORT_NAME}"
+  token=$(<"${token_file}") || return 1
+  [[ -n "${token}" ]] || return 1
+
+  pod_list=$(curl \
+    --fail \
+    --silent \
+    --show-error \
+    --connect-timeout 3 \
+    --max-time 5 \
+    --cacert "${ca_file}" \
+    --header "Authorization: Bearer ${token}" \
+    --get \
+    --data-urlencode "labelSelector=${selector}" \
+    "https://${api_host}:${api_port}/api/v1/namespaces/${CLUSTER_NAMESPACE}/pods") || return 1
+
+  component_pod_names_from_api "${pod_list}"
+}
+
+# Decide whether this pod is the single candidate selected from the latest
+# cluster snapshot. An empty candidate is fail-closed, not permission for every
+# pending replica to restart.
+function need_restart_for_pending() {
+  local pending_restart=$1
+  local restart_candidate=$2
+  [[ "${pending_restart}" == "true" && -n "${restart_candidate}" && "${restart_candidate}" == "${CURRENT_POD_NAME}" ]]
 }
 
 function restart_for_pending_restart_flag() {
@@ -50,24 +137,32 @@ function restart_for_pending_restart_flag() {
     result=$(<${result_tmp_path})
     rm -f ${result_tmp_path}
 
-    leader_pending_restart_pod=$(echo ${result} | jq -r ".members[] | select(.role == \"leader\" and .pending_restart == true) | .name")
-    if [[ -z "$leader_pending_restart_pod"  ]]; then
-      # check if the pending_restart parameters are inconsistent
-      primary_pod_ip=$(echo $result | jq -r ".members[] | select(.role == \"leader\") | .host")
-      primary_parameter_values=$(pending_restart_parameters_values ${primary_pod_ip})
-      curr_parameter_values=$(pending_restart_parameters_values localhost)
-      if [[ -z "${primary_parameter_values}" || "${curr_parameter_values}" == "${primary_parameter_values}" ]]; then
-         continue
-      fi
-      echo "$(date) primary parameters values: ${primary_parameter_values}, current parameters values: ${curr_parameter_values}"
+    if ! expected_pod_names=$(current_component_pod_names); then
+      continue
     fi
-    # Re-check pending_restart to avoid duplicate restarts
+    if ! restart_candidate=$(pending_restart_candidate "${result}" "${expected_pod_names}"); then
+      continue
+    fi
+    if [[ -z "${restart_candidate}" ]]; then
+      continue
+    fi
+
+    # Re-read the whole cluster after the arbitration delay. Rechecking only
+    # this pod's pending flag lets two followers act on the same stale snapshot.
     sleep 5
+    if ! result=$(curl --connect-timeout 3 -s http://localhost:8008/cluster); then
+      continue
+    fi
+    if ! expected_pod_names=$(current_component_pod_names); then
+      continue
+    fi
+    if ! restart_candidate=$(pending_restart_candidate "${result}" "${expected_pod_names}"); then
+      continue
+    fi
     pending_restart=$(curl --connect-timeout 3 -s http://localhost:8008 | jq -r .pending_restart)
-    if [[ "${pending_restart}" == "true" && (-z $leader_pending_restart_pod || "${leader_pod}" == "${CURRENT_POD_NAME}") ]]; then
-      # if leader pod is not pending_restart or current pod is leader pod, restart it
+    if need_restart_for_pending "${pending_restart}" "${restart_candidate}"; then
       echo "$(date) ${CURRENT_POD_NAME} is pending restart, restart it"
-      curl -XPOST http://localhost:8008/restart
+      curl -m 30 -XPOST http://localhost:8008/restart
       wait_pod_restarted
     fi
   done
@@ -100,7 +195,7 @@ init_etcd_dcs_config_if_needed() {
 }
 
 regenerate_spilo_configuration_and_start_postgres() {
-  restart_for_pending_restart_flag 2>&1 >> /home/postgres/.kb_set_up.log &
+  restart_for_pending_restart_flag >> /home/postgres/.kb_set_up.log 2>&1 &
   echo "$(date) restart_for_pending_restart_flag PID=$!" >> /home/postgres/.kb_set_up.log
   if [ -f "${RESTORE_DATA_DIR}"/kb_restore.signal ]; then
       chown -R postgres "${RESTORE_DATA_DIR}"
