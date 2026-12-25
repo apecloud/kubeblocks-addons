@@ -203,7 +203,8 @@ Describe "PostgreSQL Initialization Script Tests"
       printf '%s' "test-ca" > "${KUBERNETES_SERVICE_ACCOUNT_CA_FILE}"
       export CLUSTER_NAMESPACE CLUSTER_NAME POSTGRES_COMPONENT_SHORT_NAME
       export KUBERNETES_SERVICE_ACCOUNT_TOKEN_FILE KUBERNETES_SERVICE_ACCOUNT_CA_FILE
-      unset KUBE_API_FAIL
+      unset KUBE_API_FAIL KUBERNETES_API_HOST KUBERNETES_SERVICE_HOST EXPECTED_HOST
+      unset KUBERNETES_API_PORT KUBERNETES_SERVICE_PORT_HTTPS
     }
     Before 'setup'
 
@@ -215,7 +216,8 @@ Describe "PostgreSQL Initialization Script Tests"
       unset POSTGRES_COMPONENT_SHORT_NAME
       unset KUBERNETES_SERVICE_ACCOUNT_TOKEN_FILE
       unset KUBERNETES_SERVICE_ACCOUNT_CA_FILE
-      unset KUBE_API_FAIL
+      unset KUBE_API_FAIL KUBERNETES_API_HOST KUBERNETES_SERVICE_HOST EXPECTED_HOST
+      unset KUBERNETES_API_PORT KUBERNETES_SERVICE_PORT_HTTPS
       rm -rf "${KUBE_API_TMPDIR}"
     }
     After 'un_setup'
@@ -228,10 +230,46 @@ Describe "PostgreSQL Initialization Script Tests"
       args=" $* "
       [[ "${args}" == *" --fail "* ]] || exit 64
       [[ "${args}" == *" --cacert ${KUBERNETES_SERVICE_ACCOUNT_CA_FILE} "* ]] || exit 65
-      [[ "${args}" == *" --header Authorization: Bearer test-token "* ]] || exit 66
+      [[ "${args}" != *test-token* && "${args}" == *" --header @- "* ]] || exit 66
+      IFS= read -r header && [[ "$header" == "Authorization: Bearer test-token" ]] || exit 69
       [[ "${args}" == *" --data-urlencode labelSelector=app.kubernetes.io/instance=pg-cluster,apps.kubeblocks.io/component-name=postgresql "* ]] || exit 67
-      [[ "${args}" == *" https://kubernetes.default.svc:443/api/v1/namespaces/default/pods "* ]] || exit 68
+      [[ "${args}" == *" https://${EXPECTED_HOST:-kubernetes.default.svc}:443/api/v1/namespaces/default/pods "* ]] || exit 68
       printf '%s' '{"items":[{"metadata":{"name":"pg-cluster-postgresql-2"}},{"metadata":{"name":"pg-cluster-postgresql-0"}},{"metadata":{"name":"pg-cluster-postgresql-1","deletionTimestamp":"2026-07-28T00:00:00Z"}}]}'
+    End
+
+    Context "Kubernetes API hosts"
+      Parameters
+        "fd00::1" "[fd00::1]"
+        "[fd00::1]" "[fd00::1]"
+        "10.0.0.1" "10.0.0.1"
+        "api.example.com" "api.example.com"
+      End
+
+      It "formats API host $1 and passes authorization only on stdin"
+        export KUBERNETES_SERVICE_HOST="$1" EXPECTED_HOST="$2"
+        When call current_component_pod_names
+        The output should equal "pg-cluster-postgresql-0,pg-cluster-postgresql-2"
+        The status should be success
+      End
+    End
+
+    It "prioritizes a pending standby leader over a lower-named replica"
+      cluster_state='{"members":[{"name":"a","role":"replica","state":"streaming","pending_restart":true},{"name":"b","role":"standby_leader","state":"streaming","pending_restart":true}]}'
+      When call pending_restart_candidate "$cluster_state" "a,b"
+      The output should equal "b"
+    End
+
+    It "allows a pending replica when the standby leader is in archive recovery"
+      cluster_state='{"members":[{"name":"a","role":"replica","state":"streaming","pending_restart":true},{"name":"b","role":"standby_leader","state":"in archive recovery"}]}'
+      When call pending_restart_candidate "$cluster_state" "a,b"
+      The output should equal "a"
+    End
+
+    It "blocks even a pending leader when a replica is in archive recovery"
+      cluster_state='{"members":[{"name":"a","role":"leader","state":"running","pending_restart":true},{"name":"b","role":"replica","state":"in archive recovery"}]}'
+      When call pending_restart_candidate "$cluster_state" "a,b"
+      The output should equal ""
+      The status should be success
     End
 
     It "selects a pending leader before replicas"
@@ -343,6 +381,65 @@ Describe "PostgreSQL Initialization Script Tests"
     It "does not restart when not pending"
       When call need_restart_for_pending "false" "pg-cluster-postgresql-0"
       The status should be failure
+    End
+  End
+
+  Describe "Patroni watchdog requests"
+    # Simulate one decision and record requests across command substitutions.
+    exercise_watchdog() (
+      CURRENT_POD_NAME=pg
+      local role=$1 fault=$2 calls
+      calls=$(mktemp)
+      trap 'rm -f "$calls"' EXIT
+      sleep() { :; }
+      current_component_pod_names() { echo pg; }
+      curl() {
+        local request=${!#}
+        if [[ "$request" == http://localhost:8008/restart ]]; then
+          [[ "$*" == "-m 30 -XPOST $request" ]] || echo invalid >> "$calls"
+          echo post >> "$calls"
+          return
+        fi
+        [[ " $* " == *" --connect-timeout 3 "* && " $* " == *" --max-time 5 "* ]] || echo invalid >> "$calls"
+        if [[ "$request" == http://localhost:8008 ]]; then
+          echo self >> "$calls"
+          printf '{"role":"%s","state":"in archive recovery","pending_restart":true}' "$role"
+        elif [[ "$request" == http://localhost:8008/cluster ]]; then
+          echo cluster >> "$calls"
+          if grep -q post "$calls"; then
+            echo '{"members":[{"name":"pg","pending_restart":false}]}'
+          elif [[ "$fault" == unhealthy && $(wc -l < "$calls") -eq 3 ]]; then
+            echo '{"members":[{"name":"pg","role":"replica","state":"in archive recovery","pending_restart":true}]}'
+          else
+            echo '{"members":[{"name":"pg","role":"standby_leader","state":"in archive recovery","pending_restart":true}]}'
+          fi
+        else
+          echo invalid >> "$calls"
+          return 1
+        fi
+        # Even a complete-looking response must be discarded on timeout.
+        if [[ "$fault" != unhealthy && $(wc -l < "$calls") -eq $fault ]]; then return 28; fi
+      }
+      restart_pending_once >/dev/null
+      paste -sd ' ' "$calls"
+    )
+
+    Parameters
+      standby_leader 0 "self cluster cluster self post cluster"
+      replica 0 "self"
+      leader 0 "self"
+      standby_leader unhealthy "self cluster cluster self"
+      standby_leader 1 "self"
+      standby_leader 2 "self cluster"
+      standby_leader 3 "self cluster cluster"
+      standby_leader 4 "self cluster cluster self"
+      standby_leader 6 "self cluster cluster self post cluster cluster"
+    End
+
+    It "bounds requests for $1 with fault $2 (0 means success, numbers indicate timed-out requests)"
+      When call exercise_watchdog "$1" "$2"
+      The output should equal "$3"
+      The status should be success
     End
   End
 End

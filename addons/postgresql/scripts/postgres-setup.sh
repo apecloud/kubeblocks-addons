@@ -2,10 +2,16 @@
 
 tmp_patroni_yaml="tmp_patroni.yaml"
 
+function patroni_get() {
+  curl --connect-timeout 3 --max-time 5 -s "http://localhost:8008${1:-}"
+}
+
 function wait_pod_restarted() {
+  local i result pending_restart
   for i in $(seq 1 10); do
-    pending_restart=$(curl --connect-timeout 3 -s http://localhost:8008/cluster | jq -r ".members[] | select(.name == \"${CURRENT_POD_NAME}\") | .pending_restart")
-    if [[ "${pending_restart}" != "true" ]]; then
+    if result=$(patroni_get /cluster) &&
+       pending_restart=$(jq -r --arg pod "$CURRENT_POD_NAME" '.members[] | select(.name == $pod) | .pending_restart' <<< "$result") &&
+       [[ "$pending_restart" != "true" ]]; then
       break
     fi
     sleep 3
@@ -28,7 +34,9 @@ function pending_restart_candidate() {
   local expected_pod_names=$2
 
   printf '%s\n' "${cluster_state}" | jq -r --arg expected "${expected_pod_names}" '
-    def healthy: .state == "running" or .state == "streaming";
+    def is_leader: .role == "leader" or .role == "standby_leader";
+    def healthy: .state == "running" or .state == "streaming" or
+      (.role == "standby_leader" and .state == "in archive recovery");
     ($expected | split(",")) as $expected_names |
     (.members // []) as $members |
     ([$members[]?.name]) as $observed_names |
@@ -41,8 +49,8 @@ function pending_restart_candidate() {
     then
       ""
     else
-      (([$members[]? | select(.role == "leader" and .pending_restart == true and healthy) | .name] | sort | .[0]) //
-       ([$members[]? | select(.role != "leader" and .pending_restart == true and healthy) | .name] | sort | .[0]) //
+      (([$members[]? | select(is_leader and .pending_restart == true) | .name] | sort | .[0]) //
+       ([$members[]? | select((is_leader | not) and .pending_restart == true) | .name] | sort | .[0]) //
        "")
     end
   '
@@ -81,14 +89,18 @@ function current_component_pod_names() {
   token=$(<"${token_file}") || return 1
   [[ -n "${token}" ]] || return 1
 
-  pod_list=$(curl \
+  if [[ "$api_host" == *:* && "$api_host" != "["*"]" ]]; then
+    api_host="[$api_host]"
+  fi
+
+  pod_list=$(printf 'Authorization: Bearer %s\n' "${token}" | curl \
     --fail \
     --silent \
     --show-error \
     --connect-timeout 3 \
     --max-time 5 \
     --cacert "${ca_file}" \
-    --header "Authorization: Bearer ${token}" \
+    --header @- \
     --get \
     --data-urlencode "labelSelector=${selector}" \
     "https://${api_host}:${api_port}/api/v1/namespaces/${CLUSTER_NAMESPACE}/pods") || return 1
@@ -105,66 +117,40 @@ function need_restart_for_pending() {
   [[ "${pending_restart}" == "true" && -n "${restart_candidate}" && "${restart_candidate}" == "${CURRENT_POD_NAME}" ]]
 }
 
+function current_restart_candidate() {
+  local result expected_pod_names
+  result=$(patroni_get /cluster) || return 1
+  expected_pod_names=$(current_component_pod_names) || return 1
+  pending_restart_candidate "$result" "$expected_pod_names"
+}
+
+function restart_pending_once() {
+  local pod_info restart_candidate pending_restart
+  pod_info=$(patroni_get) || return 0
+  jq -e '.pending_restart == true and
+    (.state == "running" or .state == "streaming" or
+     (.role == "standby_leader" and .state == "in archive recovery"))' <<< "$pod_info" >/dev/null || return 0
+
+  restart_candidate=$(current_restart_candidate) || return 0
+  [[ -n "$restart_candidate" ]] || return 0
+
+  # Re-read the whole cluster after the arbitration delay. Rechecking only
+  # this pod's pending flag lets two followers act on the same stale snapshot.
+  sleep 5
+  restart_candidate=$(current_restart_candidate) || return 0
+  pod_info=$(patroni_get) || return 0
+  pending_restart=$(jq -r .pending_restart <<< "$pod_info") || return 0
+  if need_restart_for_pending "$pending_restart" "$restart_candidate"; then
+    echo "$(date) ${CURRENT_POD_NAME} is pending restart, restart it"
+    curl -m 30 -XPOST http://localhost:8008/restart
+    wait_pod_restarted
+  fi
+}
+
 function restart_for_pending_restart_flag() {
   while true; do
     sleep 5
-    pod_info_tmp_path="/tmp/pod_info.tmp"
-    curl --connect-timeout 3 -s http://localhost:8008 > ${pod_info_tmp_path}
-
-    if grep -q "pending_restart" ${pod_info_tmp_path}; then
-      pod_info=$(<${pod_info_tmp_path})
-      pending_restart=$(echo $pod_info | jq -r .pending_restart)
-      if [[ "$pending_restart" != "true" ]]; then
-        continue
-      fi
-    else
-        continue
-    fi
-
-    if grep -q "state" ${pod_info_tmp_path}; then
-      pod_info=$(<${pod_info_tmp_path})
-      rm -f ${pod_info_tmp_path}
-      state=$(echo $pod_info | jq -r .state)
-      if [[ "$state" != "running" && "$state" != "streaming" ]]; then
-        continue
-      fi
-    else
-        continue
-    fi
-
-    result_tmp_path="/tmp/cluster_result.tmp"
-    curl --connect-timeout 3 -s http://localhost:8008/cluster > ${result_tmp_path}
-    result=$(<${result_tmp_path})
-    rm -f ${result_tmp_path}
-
-    if ! expected_pod_names=$(current_component_pod_names); then
-      continue
-    fi
-    if ! restart_candidate=$(pending_restart_candidate "${result}" "${expected_pod_names}"); then
-      continue
-    fi
-    if [[ -z "${restart_candidate}" ]]; then
-      continue
-    fi
-
-    # Re-read the whole cluster after the arbitration delay. Rechecking only
-    # this pod's pending flag lets two followers act on the same stale snapshot.
-    sleep 5
-    if ! result=$(curl --connect-timeout 3 -s http://localhost:8008/cluster); then
-      continue
-    fi
-    if ! expected_pod_names=$(current_component_pod_names); then
-      continue
-    fi
-    if ! restart_candidate=$(pending_restart_candidate "${result}" "${expected_pod_names}"); then
-      continue
-    fi
-    pending_restart=$(curl --connect-timeout 3 -s http://localhost:8008 | jq -r .pending_restart)
-    if need_restart_for_pending "${pending_restart}" "${restart_candidate}"; then
-      echo "$(date) ${CURRENT_POD_NAME} is pending restart, restart it"
-      curl -m 30 -XPOST http://localhost:8008/restart
-      wait_pod_restarted
-    fi
+    restart_pending_once
   done
 }
 
