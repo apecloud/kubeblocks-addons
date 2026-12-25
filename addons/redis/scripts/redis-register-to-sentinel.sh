@@ -114,25 +114,26 @@ construct_sentinel_sub_command() {
   local redis_primary_host=$3
   local redis_primary_port=$4
 
+  sentinel_cli_cmd=()
   case $command in
     "monitor")
-      echo "SENTINEL monitor $master_name $redis_primary_host $redis_primary_port 2"
+      sentinel_cli_cmd=(SENTINEL monitor "$master_name" "$redis_primary_host" "$redis_primary_port" 2)
       ;;
     "down-after-milliseconds")
-      echo "SENTINEL set $master_name down-after-milliseconds 20000"
+      sentinel_cli_cmd=(SENTINEL set "$master_name" down-after-milliseconds 20000)
       ;;
     "failover-timeout")
-      echo "SENTINEL set $master_name failover-timeout 60000"
+      sentinel_cli_cmd=(SENTINEL set "$master_name" failover-timeout 60000)
       ;;
     "parallel-syncs")
-      echo "SENTINEL set $master_name parallel-syncs 1"
+      sentinel_cli_cmd=(SENTINEL set "$master_name" parallel-syncs 1)
       ;;
     "auth-user")
-      echo "SENTINEL set $master_name auth-user $REDIS_SENTINEL_USER"
+      sentinel_cli_cmd=(SENTINEL set "$master_name" auth-user "$REDIS_SENTINEL_USER")
       ;;
     "auth-pass")
       if ! is_empty "$REDIS_SENTINEL_PASSWORD"; then
-        echo "SENTINEL set $master_name auth-pass $REDIS_SENTINEL_PASSWORD"
+        sentinel_cli_cmd=(SENTINEL set "$master_name" auth-pass "$REDIS_SENTINEL_PASSWORD")
       fi
       ;;
     *)
@@ -161,18 +162,46 @@ check_connectivity() {
   fi
 }
 
+sentinel_cli() {
+  local host=$1 port=$2
+  shift 2
+  local auth=()
+  if ! is_empty "$SENTINEL_PASSWORD"; then
+    auth=(-a "$SENTINEL_PASSWORD")
+  fi
+  redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" "${auth[@]}" "$@"
+}
+
+get_sentinel_version() {
+  local info
+  info=$(sentinel_cli "$1" "$2" INFO server) || return 1
+  if [[ $info =~ (^|[[:space:]])redis_version:([0-9]+\.[0-9.]+) ]]; then
+    echo "${BASH_REMATCH[2]}"
+  else
+    echo "Cannot determine Sentinel version on $1:$2" >&2
+    return 1
+  fi
+}
+
+reset_sentinel_master() {
+  local pattern count
+  # RESET takes a glob. Match only this master, including custom names.
+  pattern=$(printf '%s' "$3" | sed 's/[][\\*?]/\\&/g')
+  count=$(sentinel_cli "$1" "$2" SENTINEL RESET "$pattern") || return 1
+  if [[ ! $count =~ ^[1-9][0-9]*$ ]]; then
+    echo "SENTINEL RESET did not reset master $3: $count" >&2
+    return 1
+  fi
+}
+
 # function to execute and log redis-cli command
 execute_sentinel_sub_command() {
   local sentinel_host=$1
   local sentinel_port=$2
-  local command=$3
+  shift 2
 
   local output
-  if is_empty "$SENTINEL_PASSWORD"; then
-    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" $command)
-  else
-    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" -a "$SENTINEL_PASSWORD" $command)
-  fi
+  output=$(sentinel_cli "$sentinel_host" "$sentinel_port" "$@")
   local status=$?
   echo "$output"
 
@@ -185,23 +214,51 @@ execute_sentinel_sub_command() {
   fi
 }
 
+is_valid_master_host() {
+  local host=$1
+  local label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+  local pod_fqdn="^($label\.){3}svc(\.$label)*\.?$"
+  local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+  local ipv4="($octet\.){3}$octet"
+  if [[ $host =~ $pod_fqdn || $host =~ ^$ipv4$ ]]; then
+    return 0
+  fi
+
+  # An embedded IPv4 address occupies the last two IPv6 groups.
+  if [[ $host =~ :$ipv4$ ]]; then
+    host=${host%:*}:0:0
+  fi
+  local group='[0-9a-fA-F]{1,4}'
+  local side="($group(:$group)*)?"
+  if [[ $host =~ ^$side::$side$ ]]; then
+    # A single :: must replace at least one of the eight groups.
+    local -a groups
+    read -ra groups <<< "${host//:/ }"
+    (( ${#groups[@]} < 8 ))
+  else
+    [[ $host =~ ^($group:){7}$group$ ]]
+  fi
+}
+
 get_master_addr_by_name(){
   local sentinel_host=$1
   local sentinel_port=$2
-  local command=$3
+  local master_name=$3
   local output
-  if is_empty "$SENTINEL_PASSWORD"; then
-    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" $command)
-  else
-    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_host" -p "$sentinel_port" -a "$SENTINEL_PASSWORD" $command)
-  fi
-  local status=$?
-  if [ $status -ne 0 ]; then
-    echo "Command failed with status $status." >&2
+  # Preserve extra blank lines through command substitution so they cannot hide a malformed reply.
+  output=$(sentinel_cli "$sentinel_host" "$sentinel_port" SENTINEL get-master-addr-by-name "$master_name" && printf .) || {
+    echo "Command failed with status $?." >&2
     return 1
-  fi
-  local ip_addr=$(echo "$output" | head -n1)
-  if is_empty "$ip_addr" || echo "$ip_addr" | grep -E '^([a-zA-Z0-9-]+\.[a-zA-Z0-9-]+\.default\.svc|([0-9]{1,3}\.){3}[0-9]{1,3})$' > /dev/null; then
+  }
+  output=${output%.}
+  output=${output%$'\n'}
+
+  # redis-cli can exit successfully for single-line errors such as NOAUTH and ERR.
+  local host=${output%%$'\n'*} port=${output#*$'\n'}
+  if [[ -z $output ]] || {
+    [[ $output == *$'\n'* && $port =~ ^[0-9]{1,5}$ ]] &&
+      (( 10#$port >= 1 && 10#$port <= 65535 )) && is_valid_master_host "$host"
+  }; then
     echo "$output"
     return 0
   else
@@ -225,15 +282,18 @@ register_to_sentinel() {
   call_func_with_retry 3 5 check_connectivity "$redis_primary_host" "$redis_primary_port" "$REDIS_DEFAULT_PASSWORD" || exit 1
 
   # Check if Sentinel is already monitoring the Redis primary
-  if ! master_addr=$(call_func_with_retry 3 5 get_master_addr_by_name "$sentinel_host" "$sentinel_port" "SENTINEL get-master-addr-by-name $master_name"); then
+  local master_addr sentinel_version
+  local -a sentinel_cli_cmd
+  if ! master_addr=$(call_func_with_retry 3 5 get_master_addr_by_name "$sentinel_host" "$sentinel_port" "$master_name"); then
     echo "Failed to get master address after maximum retries." >&2
     exit 1
   fi
   if is_empty "$master_addr"; then
     echo "Sentinel is not monitoring $master_name. Registering it..."
+    sentinel_version=$(call_func_with_retry 3 5 get_sentinel_version "$sentinel_host" "$sentinel_port") || exit 1
     # Register the Redis primary with Sentinel
-    sentinel_monitor_cmd="SENTINEL monitor $master_name $redis_primary_host $redis_primary_port 2"
-    call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "$sentinel_monitor_cmd" || exit 1
+    construct_sentinel_sub_command monitor "$master_name" "$redis_primary_host" "$redis_primary_port" || exit 1
+    call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "${sentinel_cli_cmd[@]}" || exit 1
   else
     echo "Sentinel is already monitoring $master_name at $master_addr. Skipping monitor registration."
   fi
@@ -244,11 +304,15 @@ register_to_sentinel() {
   fi
   for cmd in "${sentinel_configure_commands[@]}"
   do
-    sentinel_cli_cmd=$(construct_sentinel_sub_command "$cmd" "$master_name" "$redis_primary_host" "$redis_primary_port")
-    if [ -n "$sentinel_cli_cmd" ]; then
-       call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "$sentinel_cli_cmd" || exit 1
+    construct_sentinel_sub_command "$cmd" "$master_name" "$redis_primary_host" "$redis_primary_port" || exit 1
+    if (( ${#sentinel_cli_cmd[@]} )); then
+       call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "${sentinel_cli_cmd[@]}" || exit 1
     fi
   done
+  # Before Redis 7, SET auth-* leaves the original command connection open.
+  if [[ -z $master_addr && $sentinel_version == [56].* ]]; then
+    call_func_with_retry 3 5 reset_sentinel_master "$sentinel_host" "$sentinel_port" "$master_name" || exit 1
+  fi
   set_xtrace_when_ut_mode_false
   echo "redis sentinel register to $sentinel_host succeeded!"
 }

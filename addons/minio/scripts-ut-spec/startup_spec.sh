@@ -2,7 +2,7 @@
 # shellcheck disable=SC2034
 
 # validate_shell_type_and_version defined in shellspec/spec_helper.sh used to validate the expected shell type and version this script needs to run.
-if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
+if ! validate_shell_type_and_version "bash" 4 >/dev/null 2>&1; then
   echo "initialize_patch_configmap_spec.sh skip cases because dependency bash version 4 or higher is not installed."
   exit 0
 fi
@@ -121,6 +121,18 @@ Describe "Minio startup bash script tests"
       The stderr should include "the minio replicas history is 1,3,5"
       The output should eq "/usr/bin/docker-entrypoint.sh minio server  http://minio-{0...0}.minio-headless..svc.cluster.local/data http://minio-{1...2}.minio-headless..svc.cluster.local/data http://minio-{3...4}.minio-headless..svc.cluster.local/data -S /certs --address :9000 --console-address :9001"
       The status should be success
+    End
+
+    It "includes all three pools from the latest single-line history"
+      MINIO_BUCKETS=""
+      echo "[2,4,6]" > "$replicas_history_file"
+
+      When call build_startup_cmd
+      The status should be success
+      The stderr should include "the minio replicas history is 2,4,6"
+      The output should include "http://minio-{0...1}."
+      The output should include "http://minio-{2...3}."
+      The output should include "http://minio-{4...5}."
     End
 
     It "returns status 1 when replicas history file does not exist"

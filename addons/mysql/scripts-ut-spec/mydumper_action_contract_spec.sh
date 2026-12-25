@@ -26,7 +26,7 @@ Describe "MySQL mydumper ActionSet contract"
 
   verify_restore_parameters_are_consumed() {
     parameters=$(restore_parameters) || return 1
-    expected=$(printf '%s\n' threads tables drop_table)
+    expected=$(printf '%s\n' threads tables databasePairs drop_table no_data)
     [ "${parameters}" = "${expected}" ] || return 1
 
     script=$(awk '!/^[[:space:]]*#/' "$(chart_path)/dataprotection/mysql-myloader.sh") || return 1

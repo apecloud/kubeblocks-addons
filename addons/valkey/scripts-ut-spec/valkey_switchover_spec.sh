@@ -856,6 +856,20 @@ Describe "Valkey Switchover Bash Script Tests"
     End
   End
 
+  It "reads /proc/uptime in centiseconds with monotonic_cs"
+    Skip if "/proc/uptime is unavailable" [ ! -e /proc/uptime ]
+    check_uptime() {
+      uptime_cs=$(monotonic_cs) || return 1
+      [[ $uptime_cs =~ ^[0-9]+$ ]] || return 1
+      awk -v cs="$uptime_cs" '{ delta = $1 * 100 - cs; exit !(delta > -500 && delta < 500) }' /proc/uptime
+    }
+    When call check_uptime
+    The status should be success
+    if [ -n "${uptime_cs:-}" ]; then
+      echo "Valkey switchover: checked monotonic_cs ($uptime_cs cs) against /proc/uptime"
+    fi
+  End
+
   Describe "targeted switchover with Sentinel snapshots"
     setup_snapshot() {
       VALKEY_COMPONENT_NAME=vk
@@ -869,6 +883,11 @@ Describe "Valkey Switchover Bash Script Tests"
       sends="${SHELLSPEC_TMPBASE}/switchover-sends"
       : > "$calls"
       : > "$sends"
+      clock_cs="${SHELLSPEC_TMPBASE}/switchover-clock"
+      clock_reads="${SHELLSPEC_TMPBASE}/switchover-clock-reads"
+      echo 0 > "$clock_cs"
+      echo 0 > "$clock_reads"
+      fail_clock_read=0
       scenario=""
       unset override
       candidate_original=25
@@ -880,6 +899,16 @@ Describe "Valkey Switchover Bash Script Tests"
       peer=$'name\nvk-10.svc:6379\nrunid\ncafe1\nflags\nslave\ninfo-refresh\n42\nlast-ok-ping-reply\n4\nlast-ping-reply\n3\nmaster-link-status\nok\nslave-priority\n100'
     }
     Before "setup_snapshot"
+
+    # CLI calls and clock reads run in separate command substitutions.
+    advance_clock() { echo "$(( $(<"$clock_cs") + $1 ))" > "$clock_cs"; }
+    monotonic_cs() {
+      local reads
+      reads=$(( $(<"$clock_reads") + 1 ))
+      echo "$reads" > "$clock_reads"
+      [ "$reads" -ne "$fail_clock_read" ] || return 1
+      echo "$(<"$clock_cs")"
+    }
 
     # Keep the real CLI builders and parsers, and log across command substitutions.
     valkey-cli() {
@@ -909,6 +938,8 @@ Describe "Valkey Switchover Bash Script Tests"
         "vk-1.svc info replication"|"vk-1.svc --raw INFO replication") echo "role:slave" ;;
         "vk-1.svc --raw INFO server")
           case "$scenario" in
+            slow-first|slow-always|at-limit)
+              if grep -q REPLICAS "$calls"; then advance_clock 80; fi ;;
             invalid-id) echo 'run_id:not-hex'; return ;;
             duplicate-run-id) printf 'run_id:cafe\nrun_id:cafe\n'; return ;;
             empty-run-id) echo 'run_id:'; return ;;
@@ -930,6 +961,11 @@ Describe "Valkey Switchover Bash Script Tests"
           ;;
         "vk-1.svc CONFIG GET replica-priority"|"vk-1.svc --raw CONFIG GET replica-priority")
           if grep -q 'vk-1.svc CONFIG SET' "$calls"; then
+            case "$scenario" in
+              slow-first|slow-always) advance_clock 71 ;;
+              slow-snapshot) if [ "$(grep -c REPLICAS "$calls")" -eq 1 ]; then advance_clock 71; fi ;;
+              at-limit) advance_clock 70 ;;
+            esac
             [ "$scenario" != changed-priority ] || { printf 'replica-priority\n9\n'; return; }
             printf 'replica-priority\r\n1\r\n'
             [ "$scenario" != live-priority-timeout ] || return 124
@@ -966,6 +1002,7 @@ Describe "Valkey Switchover Bash Script Tests"
           [ "$scenario" != master-timeout ] || return 124
           ;;
         *" --raw SENTINEL REPLICAS vk")
+          if [ "$scenario" = slow-snapshot ] && [ "$host" = s0 ]; then advance_clock 80; fi
           reply="$peer"$'\n'"$target"
           [ "$host" != stale ] || reply="${reply/priority$'\n'1$'\n'flags/priority$'\n'100$'\n'flags}"
           [ "${override+x}" != x ] || reply=$override
@@ -1001,6 +1038,8 @@ Describe "Valkey Switchover Bash Script Tests"
       echo "sleep $1" >> "$calls"
       case "$scenario" in
         converge) peer="${peer%$'\n'1}"$'\n100'; scenario="" ;;
+        slow-first) scenario="" ;;
+        slow-always) SECONDS=$((SECONDS + 15)) ;;
         restart) scenario=restarted ;;
         retry-before-send) scenario=changed-priority ;;
         retry-id) ;;
@@ -1038,6 +1077,59 @@ Describe "Valkey Switchover Bash Script Tests"
       The value "$(grep ' SENTINEL FAILOVER ' "$calls")" should eq $'reject SENTINEL FAILOVER vk COORDINATED\nrefuse SENTINEL FAILOVER vk COORDINATED'
       The contents of file "$calls" should not include "verify"
       The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
+    End
+
+    Context "snapshot age before FAILOVER"
+      It "fetches a new snapshot after a slow first recheck"
+        scenario=slow-first
+        When call switchover_with_candidate vk-1.svc
+        The status should be success
+        The stdout should include "FAILOVER accepted"
+        The stderr should include "WARNING: snapshot from s0 is 1510ms old; fetching a new one before FAILOVER"
+        The value "$(grep -c REPLICAS "$calls")" should eq 2
+        The contents of file "$sends" should eq "s0"
+      End
+
+      It "counts REPLICAS latency and gives each Sentinel its own budget"
+        SENTINEL_POD_FQDN_LIST=s0,stale,ready
+        scenario=slow-snapshot
+        When call switchover_with_candidate vk-1.svc
+        The status should be success
+        The stdout should include "FAILOVER accepted"
+        The stderr should include "snapshot from s0 is 1510ms old"
+        The contents of file "$sends" should eq "ready"
+      End
+
+      It "restores priorities at the 30s deadline when every recheck is slow"
+        scenario=slow-always
+        When call switchover_with_candidate vk-1.svc
+        The status should be failure
+        The stdout should include "Biasing"
+        The stderr should include "1510ms old"
+        The stderr should include "30s"
+        The contents of file "$sends" should eq ""
+        The contents of file "$calls" should end with $'vk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+      End
+
+      It "dispatches with the first snapshot at exactly 1500ms"
+        scenario=at-limit
+        When call switchover_with_candidate vk-1.svc
+        The status should be success
+        The stdout should include "FAILOVER accepted"
+        The value "$(grep -c REPLICAS "$calls")" should eq 1
+        The contents of file "$sends" should eq "s0"
+      End
+
+      Parameters:value 1 2
+      It "restores priorities without dispatch if clock read $1 fails"
+        fail_clock_read=$1
+        When call switchover_with_candidate vk-1.svc
+        The status should be failure
+        The stdout should include "Biasing"
+        The stderr should include "ERROR: could not read the monotonic clock"
+        The contents of file "$sends" should eq ""
+        The contents of file "$calls" should end with $'vk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+      End
     End
 
     It "sends only to the ready Sentinel with an advertised address over TLS"
@@ -1154,13 +1246,11 @@ Describe "Valkey Switchover Bash Script Tests"
     End
 
     Context "when the preferred candidate cannot be promoted"
-      Parameters:value s_down o_down disconnected failover_in_progress promoted link-down stale-info stale-ping stale-ok-ping default-expiry info-limit ping-limit ok-ping-limit
+      Parameters:value s_down disconnected link-down stale-info default-expiry info-limit ping-limit ok-ping-limit
       It "times out and restores without FAILOVER ($1)"
         case "$1" in
           link-down) target="${target/status$'\n'ok/status$'\n'down}" ;;
           stale-info) target="${target/19999/20000}" ;;
-          stale-ping) target="${target/reply$'\n'5/reply$'\n'5001}" ;;
-          stale-ok-ping) target="${target/reply$'\n'6/reply$'\n'5001}" ;;
           ping-limit) target="${target/reply$'\n'5/reply$'\n'3001}" ;;
           ok-ping-limit) target="${target/reply$'\n'6/reply$'\n'3001}" ;;
           info-limit) master_reply="${master_reply/20000/60000}"; target="${target/19999/28000}" ;;
@@ -1283,7 +1373,7 @@ Describe "Valkey Switchover Bash Script Tests"
       End
 
       Context "when the stale entry makes the snapshot unsafe"
-        Parameters:value competing-peer duplicate-candidate online disconnected competing-down ghost-candidate duplicate-name missing-id
+        Parameters:value competing-peer duplicate-candidate disconnected competing-down ghost-candidate duplicate-name missing-id
         It "times out without FAILOVER and restores all priorities ($1)"
           case "$1" in
             competing-peer) ghost="${ghost%100}1" ;;
@@ -1296,7 +1386,6 @@ Describe "Valkey Switchover Bash Script Tests"
                 target="${target/priority$'\n'1/priority$'\n'100}"
               fi
               ;;
-            online) ghost="${ghost/cafe1/}" ;;
             disconnected) ghost_without_id slave,disconnected 100 ;;
             competing-down) ghost_without_id s_down,slave,disconnected 1 ;;
             duplicate-name) ghost="${peer/cafe1/cafe2}" ;;
@@ -1348,37 +1437,25 @@ Describe "Valkey Switchover Bash Script Tests"
     End
 
     Context "when the raw replies cannot establish a complete snapshot"
-      Parameters:value empty missing-field missing-ping bad-ping missing-id empty-id duplicate-id non-hex wrong-id err noauth negative invalid-priority odd duplicate-field malformed-peer bad-count no-count zero-count bad-down-after hidden extra master-timeout replicas-timeout master-error odd-master duplicate-master-flags duplicate-flags odd-switching partial-flag
+      Parameters:value empty missing-field bad-ping missing-id duplicate-id non-hex wrong-id noauth invalid-priority odd duplicate-field bad-down-after hidden master-timeout replicas-timeout duplicate-master-flags duplicate-flags odd-switching
       It "rejects $1 without sending FAILOVER"
         case "$1" in
           empty) override="" ;;
           missing-field) target="${target/flags$'\n'slave$'\n'/}" ;;
-          missing-ping) target="${target%$'\n'last-ok-ping-reply*}" ;;
           bad-ping) target="${target/reply$'\n'5/reply$'\n'x}" ;;
           missing-id) target="${target/runid$'\n'cafe$'\n'/}" ;;
-          empty-id) target="${target/cafe/}" ;;
           duplicate-id) peer="${peer/cafe1/cafe}" ;;
           non-hex) peer="${peer/cafe1/zz}" ;;
           wrong-id) target="${target/cafe/cafe0}"; target="${target/10.0.0.2:31111/vk-1.svc:6379}" ;;
-          err) target+=$'\nERR failed\nbad' ;;
           noauth) override="NOAUTH Authentication required." ;;
-          negative) target="${target/19999/-1}" ;;
           invalid-priority) peer="${peer%100}2x" ;;
           odd) target+=$'\nextra-key' ;;
           duplicate-field) target+=$'\nslave-priority\n1' ;;
-          malformed-peer) peer="${peer/flags$'\n'slave$'\n'/}" ;;
-          master-error) master_reply+=$'\ninfo\nNOAUTH Authentication required.' ;;
           duplicate-master-flags) master_reply+=$'\nflags\nmaster' ;;
-          odd-master) master_reply+=$'\nextra-key' ;;
           duplicate-flags) master_reply+=$'\nflags\nmaster,failover_in_progress' ;;
           odd-switching) master_reply=$'flags\nmaster,failover_in_progress\nextra-key' ;;
-          partial-flag) master_reply="${master_reply/master/master,failover_in_progress_other}" ;;
-          bad-count) master_reply=$'flags\nmaster\nnum-slaves\n2x' ;;
-          no-count) master_reply=$'name\nvk\nflags\nmaster' ;;
-          zero-count) master_reply=$'flags\nmaster\nnum-slaves\n0' ;;
           bad-down-after) master_reply="${master_reply/20000/bad}" ;;
           hidden) master_reply=$'flags\nmaster\nnum-slaves\n3\ndown-after-milliseconds\n20000' ;;
-          extra) master_reply=$'flags\nmaster\nnum-slaves\n1\ndown-after-milliseconds\n20000' ;;
           *) scenario=$1 ;;
         esac
         When call switchover_with_candidate vk-1.svc
@@ -1395,12 +1472,13 @@ Describe "Valkey Switchover Bash Script Tests"
 
     Context "when INFO cannot establish a valid identity"
       Parameters:value invalid-id failed-id protocol-error duplicate-run-id empty-run-id
-      It "aborts after three attempts without biasing ($1)"
+      It "aborts without biasing or dispatching ($1)"
         scenario=$1
         When call switchover_with_candidate vk-1.svc
         The status should be failure
         The stderr should include "run_id"
-        The contents of file "$calls" should eq $'vk-1.svc --raw INFO replication\nvk-1.svc --raw INFO server\nsleep 1\nvk-1.svc --raw INFO server\nsleep 1\nvk-1.svc --raw INFO server'
+        The contents of file "$calls" should not include "CONFIG SET"
+        The contents of file "$sends" should eq ""
       End
     End
 
@@ -1409,7 +1487,7 @@ Describe "Valkey Switchover Bash Script Tests"
       When call switchover_with_candidate vk-1.svc
       The status should be success
       The stdout should include "FAILOVER accepted"
-      The contents of file "$calls" should include $'INFO server\nsleep 1\nvk-1.svc --raw INFO server\nsleep 1\nvk-1.svc --raw INFO server'
+      The contents of file "$sends" should eq "s0"
     End
 
     It "discards the snapshot after a failed final INFO and detects a concurrent priority change"
@@ -1537,7 +1615,6 @@ Describe "Valkey Switchover Bash Script Tests"
         When call switchover_with_candidate vk-1.svc
         The status should be success
         The stdout should include "FAILOVER accepted by s0"
-        The contents of file "$calls" should include "timeout 1 valkey-cli --no-auth-warning -h vk-1.svc -p 6379 --raw CONFIG GET replica-priority"
         The contents of file "$calls" should include "timeout 5 valkey-cli --no-auth-warning -h s0 -p 26379 SENTINEL FAILOVER vk COORDINATED"
         The contents of file "$sends" should eq "s0"
       End

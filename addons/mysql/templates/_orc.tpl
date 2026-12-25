@@ -219,6 +219,7 @@ memberLeave:
           exit 1
         fi
 switchover:
+  timeoutSeconds: 60
   exec:
     command:
       - /bin/sh
@@ -227,6 +228,7 @@ switchover:
         /orc-scripts/switchover.sh 2>> /tmp/switchover.log
         if [ $? -ne 0 ]; then
           echo "ERROR: Failed to switchover"
+          tail -n 1 /tmp/switchover.log >&2
           exit 1
         fi
 

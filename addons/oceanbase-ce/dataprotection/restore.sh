@@ -13,11 +13,12 @@ primary_host="${OB_COMPONENT_NAME}-0.${SUBDOMAIN}"
 target_host="${primary_host}"
 
 
-primaryCmd="mysql -u root -P${DP_DB_PORT} -h ${primary_host} -p${OB_ROOT_PASSWD} -N -e"
+detect_mysql_bin
+primaryCmd="${OB_MYSQL_BIN} -u root -P${DP_DB_PORT} -h ${primary_host} -p${OB_ROOT_PASSWD} -N -e"
 
 echo "INFO: primary host: ${primary_host}, current pod host: ${DP_DB_HOST}, target host: ${target_host}"
 
-mysql_cmd="mysql -u root -P${DP_DB_PORT} -h ${target_host} -p${OB_ROOT_PASSWD} -N -e"
+mysql_cmd="${OB_MYSQL_BIN} -u root -P${DP_DB_PORT} -h ${target_host} -p${OB_ROOT_PASSWD} -N -e"
 
 OlD_IFS=$IFS
 
@@ -40,22 +41,41 @@ function execute() {
 function restoreTenant() {
   local tenant_name=${1:?missing tenant_name}
   local sql=${2:?missing restore sql}
-  local time=0
-  while true; do
-    if [[ "$tenant_name" == ${TENANT_NAME} ]]; then
-      echo "INFO: drop init tenant ${tenant_name}"
-      ${mysql_cmd} "SET SESSION ob_query_timeout=1000000000; DROP TENANT IF EXISTS ${TENANT_NAME} FORCE;"
-    fi
-    echo "INFO: $sql"
-    `${mysql_cmd} "${sql}"`
-    if [[ $? -eq 0 ]]  ; then
-      break
-    fi
-    if [[ $time -ge 2 ]]; then
-        return 1
-    fi
-    time=$((time+1))
-  done
+  if [[ "$tenant_name" == "${TENANT_NAME}" ]]; then
+    echo "INFO: drop init tenant ${tenant_name}"
+    ${mysql_cmd} "SET SESSION ob_query_timeout=1000000000; DROP TENANT IF EXISTS ${TENANT_NAME} FORCE;" || return 1
+  fi
+  # A submission error may be ambiguous. Let postReady recheck the role before retrying.
+  echo "INFO: execute restore SQL for tenant ${tenant_name}"
+  ${mysql_cmd} "${sql}" >/dev/null 2>&1
+}
+
+function verifyTenantRestore() {
+  local tenant_name=${1:?missing tenant name}
+  local history restored_id current_id
+  local success_row=$'^SUCCESS\t([0-9]+)$'
+
+  # The sys job records the final outcome, including failures outside the tenant subtask.
+  # Check its latest status so an older success cannot mask a failure.
+  if ! history=$(${mysql_cmd} "SELECT STATUS, RESTORE_TENANT_ID FROM oceanbase.CDB_OB_RESTORE_HISTORY WHERE RESTORE_TENANT_NAME='${tenant_name}' AND TENANT_ID = 1 ORDER BY START_TIMESTAMP DESC, JOB_ID DESC LIMIT 1;" 2>/dev/null); then
+    echo "ERROR: failed to query restore history for tenant ${tenant_name}"
+    return 1
+  fi
+  if [[ ! $history =~ $success_row ]]; then
+    echo "ERROR: restore tenant ${tenant_name} failed or success could not be confirmed" | tee -a restore.dp
+    return 1
+  fi
+  restored_id=${BASH_REMATCH[1]}
+
+  # The backup tenant ID can differ from the restored tenant ID.
+  if ! current_id=$(${mysql_cmd} "SELECT tenant_id FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='${tenant_name}' AND tenant_type='USER' AND tenant_role IN ('PRIMARY', 'STANDBY') AND status='NORMAL';" 2>/dev/null); then
+    echo "ERROR: failed to query restored tenant ${tenant_name}"
+    return 1
+  fi
+  if [[ $current_id != "$restored_id" ]]; then
+    echo "ERROR: could not confirm restored tenant ${tenant_name}"
+    return 1
+  fi
 }
 
 function executeSQLFile() {
@@ -115,9 +135,9 @@ function getRestoreFragment() {
       if [ -z "$line" ]; then
           continue
       fi
-      tenant=`echo ${line} | jq -r ".name"`
+      tenant=$(json_get name "$line")
       if [ "${tenant}" == "${tenantName}" ]; then
-          checkPointTime=`echo ${line} | jq -r ".checkPointTime"`
+          checkPointTime=$(json_get checkPointTime "$line")
           if [ $(date -d "${DP_RESTORE_TIME}" +%s) -gt $(date -d "${checkPointTime}" +%s) ]; then
             echo "TIME='$(date -d "${checkPointTime}" "+%Y-%m-%d %H:%M:%S")'"
             return
@@ -159,57 +179,76 @@ analysisToolConfig
 pullArchiveStatusFile
 # global_comp_index=$(echo $OB_COMPONENT_NAME | awk -F '-' '{print $(NF)}')
 extras=$(cat /dp_downward/status_extras)
-length=$(echo "$extras" | jq length)
+length=$(json_array_len "$extras")
 index=$((length-1))
+awaited_tenants=()
 for i in $(seq 0 ${index}); do
   if [[ -f ${tenant_restored_signal} ]]; then
     echo "INFO: primary cluster has been restored, skip the restore process."
     continue
   fi
-  tenant_name=$(echo "$extras" | jq -r ".[${i}].name")
-  tenant_id=$(echo "$extras"  | jq -r ".[${i}].tenantId")
-  minRestoreSCN=$(echo "$extras"  | jq -r ".[${i}].minRestoreSCN")
-  poolList=$(echo "$extras"  | jq -r ".[${i}].poolList")
-  archivePath=$(echo "$extras"  | jq -r ".[${i}].archivePath")
+  tenant_name=$(json_array_get "$i" name "$extras")
+  tenant_id=$(json_array_get "$i" tenantId "$extras")
+  minRestoreSCN=$(json_array_get "$i" minRestoreSCN "$extras")
+  poolList=$(json_array_get "$i" poolList "$extras")
+  archivePath=$(json_array_get "$i" archivePath "$extras")
   uri="$(getDestURL data "${tenant_name}"),$(getDestURL restoreFromArchive "${tenant_name}" "${tenant_id}" "${archivePath}")"
   restoreFragment=$(getRestoreFragment "${tenant_name}" "${minRestoreSCN}")
-  echo "INFO: start to restore tenant ${tenant_name} until ${restoreFragment}"
-  # TODO: check if the sql executed successfully. if restore time is over than actual time, it will failed.
-  # ERROR 4018 (HY000) at line 1: No enough log for restore
-  restoreTenant "${tenant_name}" "SET SESSION ob_query_timeout=1000000000; ALTER SYSTEM RESTORE ${tenant_name} FROM '${uri}' UNTIL ${restoreFragment} WITH 'pool_list=${poolList}'"
-  if [ $? -eq 1 ]; then
+  if ! tenant_state=$(${mysql_cmd} "SELECT tenant_role, status FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='${tenant_name}' AND tenant_type='USER';" 2>/dev/null); then
+    echo "ERROR: failed to query role for tenant ${tenant_name}"
     exit 1
   fi
+  if [[ -n "$tenant_state" ]]; then
+    # The role can switch to STANDBY before the sys restore job finishes.
+    case "$tenant_state" in
+      $'PRIMARY\tNORMAL'|$'STANDBY\tNORMAL')
+        echo "INFO: tenant ${tenant_name} already ${tenant_state%%$'\t'*}, skipping RESTORE"
+        ;;
+      $'RESTORE\tRESTORE'|$'RESTORE\tNORMAL'|$'STANDBY\tRESTORE'|$'PRIMARY\tRESTORE')
+        awaited_tenants+=("$tenant_name")
+        echo "INFO: tenant ${tenant_name} in RESTORE state, skipping RESTORE command"
+        ;;
+      *)
+        echo "ERROR: tenant ${tenant_name} exists with unexpected role or status '${tenant_state}'"
+        exit 1
+        ;;
+    esac
+    continue
+  fi
+  echo "INFO: start to restore tenant ${tenant_name} until ${restoreFragment}"
+  if ! restoreTenant "${tenant_name}" "SET SESSION ob_query_timeout=1000000000; ALTER SYSTEM RESTORE ${tenant_name} FROM '${uri}' UNTIL ${restoreFragment} WITH 'pool_list=${poolList}'"; then
+    echo "ERROR: failed to submit restore for tenant ${tenant_name}"
+    exit 1
+  fi
+  awaited_tenants+=("$tenant_name")
   echo "INFO: restoring tenant ${tenant_name}"
 done
-sleep 5
 
-# step 3 ===> wait for restore complete
-echo "INFO: step 3 ===> wait for restore data completed."
+if [[ ${#awaited_tenants[@]} -eq 0 ]]; then
+  exit 0
+fi
+
+# step 3 ===> wait for restore jobs to finish
+sleep 5
+echo "INFO: step 3 ===> wait for restore jobs to finish."
 while true; do
-  res=$(${mysql_cmd} "SELECT count(*) FROM oceanbase.CDB_OB_RESTORE_PROGRESS;" | awk -F '\t' '{print}')
-  if [[ $res -eq 0 ]];then
+  if ! res=$(${mysql_cmd} "SELECT count(*) FROM oceanbase.CDB_OB_RESTORE_PROGRESS;" 2>/dev/null) || [[ ! $res =~ ^[0-9]+$ ]]; then
+    echo "ERROR: failed to determine restore progress"
+    exit 1
+  fi
+  if [[ $res =~ ^0+$ ]]; then
     break
   fi
   echo "INFO: wait for restore data completed, uncompleted job count: ${res}"
   sleep 10
 done
-echo "INFO: restore data completed"
 sleep 5
 
-# step 4 ===> promote the tenants of the first replicas to PRIMARY and record the failed restore jobs.
-echo "INFO: step 4 ===> promote the tenants."
-restoreFile="restore.dp"
-${mysql_cmd} "SELECT TENANT_ID,RESTORE_TENANT_NAME,STATUS,COMMENT FROM oceanbase.CDB_OB_RESTORE_HISTORY;" | while IFS=$'\t' read -a row; do
-  IFS=$OlD_IFS
-  tenant_id=${row[0]}
-  tenant_name=${row[1]}
-  status="${row[2]}"
-  if [[ $tenant_id -eq 1 ]]; then
-     continue
-  fi
-  if [[ $status != "SUCCESS" ]]; then
-    echo "ERROR: restore tenant ${tenant_name} failed: ${row[3]}" >> $restoreFile
-    continue
+# step 4 ===> verify both newly submitted and in-flight restores
+echo "INFO: step 4 ===> verify restored tenants."
+for tenant_name in "${awaited_tenants[@]}"; do
+  if ! verifyTenantRestore "$tenant_name"; then
+    exit 1
   fi
 done
+echo "INFO: restore data completed"

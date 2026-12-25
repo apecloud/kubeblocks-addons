@@ -235,3 +235,9 @@ scripts:
     volumeName: scripts
     defaultMode: 0555
 {{- end -}}
+
+{{- define "oceanbase-ce.versionObserverImage" -}}
+{{- $repository := .root.Values.image.observer.repository -}}
+{{- if .ver.officialImage -}}{{- $repository = .root.Values.image.officialObserver.repository -}}{{- end -}}
+{{ .root.Values.image.registry | default "docker.io" }}/{{ $repository }}:{{ .ver.observerTag }}
+{{- end -}}

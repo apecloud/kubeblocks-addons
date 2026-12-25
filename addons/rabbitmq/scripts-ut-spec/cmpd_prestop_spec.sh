@@ -20,7 +20,7 @@ Describe "RabbitMQ preStop hook"
   It "renders the complete preStop command"
     # Compare the literal hook without expanding it in the test shell.
     # shellcheck disable=SC2016
-    The variable cmd should eq 'if [ ! -z "$(cat /etc/pod-info/skipPreStopChecks)" ]; then exit 0; fi; rabbitmq-upgrade await_online_quorum_plus_one -t 604800 && if [ "${RABBITMQ_VERSION%%.*}" = "3" ]; then rabbitmq-upgrade await_online_synchronized_mirror -t 604800; fi && rabbitmq-upgrade drain -t 604800'
+    The variable cmd should eq 'rabbitmq-upgrade await_online_quorum_plus_one -t 604800 && if [ "${RABBITMQ_VERSION%%.*}" = "3" ]; then rabbitmq-upgrade await_online_synchronized_mirror -t 604800; fi && rabbitmq-upgrade drain -t 604800'
   End
 
   It "renders valid Bash syntax"
@@ -40,7 +40,7 @@ BASH
     chmod +x "$tmp_dir/rabbitmq-upgrade" || return
     export UPGRADE_LOG="$tmp_dir/calls"
     rc=0
-    env PATH="$tmp_dir:$PATH" RABBITMQ_VERSION="$1" "${@:2}" bash -c "$cmd" 2>/dev/null || rc=$?
+    env PATH="$tmp_dir:$PATH" RABBITMQ_VERSION="$1" "${@:2}" bash -c "$cmd" || rc=$?
     cat "$UPGRADE_LOG"
     exit "$rc"
   )

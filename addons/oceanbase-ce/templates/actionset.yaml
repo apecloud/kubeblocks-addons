@@ -16,11 +16,13 @@ spec:
       value: "2006-01-02 15:04:05"
     - name: SUPPORT_S3
       value: "true"
+    - name: OB_IMAGE
+      value: {{ include "oceanbase-ce.observer.repository" . }}:{{ .Values.image.observer.tag }}
   backup:
     preBackup: []
     postBackup: []
     backupData:
-      image: {{ include "oceanbase-ce.observer.repository" . }}:{{ .Values.image.observer.tag }}
+      image: $(OB_IMAGE)
       runOnTargetPodNode: true
       command:
       - sh
@@ -35,7 +37,7 @@ spec:
   restore:
     postReady:
     - job:
-        image: {{ include "oceanbase-ce.observer.repository" . }}:{{ .Values.image.observer.tag }}
+        image: $(OB_IMAGE)
         runOnTargetPodNode: true
         command:
         - bash

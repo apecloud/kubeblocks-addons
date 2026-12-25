@@ -46,8 +46,11 @@ function DP_pull_directory() {
   local dir_path="$1"
   local local_path="$2"
 
+  # Report downloaded paths relative to the restore directory, as tar -xvf does.
+  local filename
   while IFS= read -r filename; do
-      datasafed pull "$filename" "${local_path}/${filename#*/}"
+    datasafed pull "$filename" "${local_path}/${filename#*/}" >&2 || return 1
+    printf '%s\n' "${filename#*/}"
   done < <(datasafed list -r -f "$dir_path")
 }
 
