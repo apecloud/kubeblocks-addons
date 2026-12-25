@@ -13,7 +13,8 @@ Describe "MariaDB single-shot XA recovery"
     printf './old.000001\n./%s\r\n\n' "${binlog##*/}" > "$prefix.index"
     # 128 bytes, with bit zero clear in the FDE flags at offset 21.
     printf '%021d\002%0106d' 0 0 > "$binlog"
-    XA_HEURISTIC_ATTEMPTED_MARKER="$DATA_DIR/tmp/attempted"
+    unset XA_HEURISTIC_ATTEMPTED_MARKER
+    attempted="$DATA_DIR/.mariadb-xa-heuristic-attempted"
     XA_PROBE_OUT_FILE="$DATA_DIR/tmp/probe"
     XA_RECOVER_OUT_FILE="$DATA_DIR/tmp/recover"
     probe="Found 12 prepared transactions! You have to start server with --tc-heuristic-recover switch"
@@ -153,7 +154,7 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
     fi
     case "$*" in
       *--tc-heuristic-recover=COMMIT)
-        [ -f "$XA_HEURISTIC_ATTEMPTED_MARKER" ] || return 2
+        [ -f "$attempted" ] || return 2
         if [ "${fence_at:-}" = recovery ]; then touch "$DATA_DIR/.prestop-fence-started"; fi
         echo "$recovery" >&2
         return "${recover_rc:-1}" ;;
@@ -181,7 +182,7 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
         "preStop") touch "$DATA_DIR/.prestop-fence-started" ;;
         "fresh datadir") rmdir "$DATA_DIR/mysql" ;;
         "missing state") rm "$prefix.state" ;;
-        "already attempted") touch "$XA_HEURISTIC_ATTEMPTED_MARKER" ;;
+        "already attempted") touch "$attempted" ;;
         "unbounded probe") XA_PROBE_TIMEOUT_SECONDS=0 ;;
         "unbounded recovery") XA_RECOVER_TIMEOUT_SECONDS=0 ;;
       esac
@@ -198,6 +199,7 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
       "crash recovery failed"
       "TC error"
       "probe timeout"
+      "probe killed"
       "preStop"
     End
     It "withholds COMMIT for $1"
@@ -207,14 +209,39 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
         "crash recovery failed") probe="$probe Crash recovery failed" ;;
         "TC error") probe="$probe Can't init tc log" ;;
         "probe timeout") probe_rc=124 ;;
+        "probe killed") probe_rc=137 ;;
         "preStop") fence_at=probe ;;
       esac
       When call recover_prepared_xa_on_startup_exit_once 1
       The status should equal 1
       The stderr should include "$probe"
-      The path "$XA_HEURISTIC_ATTEMPTED_MARKER" should not be exist
+      The path "$attempted" should not be exist
       The path "$XA_RECOVER_OUT_FILE" should not be exist
     End
+  End
+
+  run_stalled_probe() (
+    unset -f timeout
+    export DATA_DIR PATH="$DATA_DIR/bin:$PATH"
+    mkdir -p "$DATA_DIR/bin"
+    cat > "$DATA_DIR/bin/docker-entrypoint.sh" <<'SH'
+#!/bin/sh
+trap '' TERM
+echo "probe started" >&2
+sleep 30
+touch "$DATA_DIR/survived"
+SH
+    chmod +x "$DATA_DIR/bin/docker-entrypoint.sh"
+    XA_PROBE_TIMEOUT_SECONDS=1 recover_prepared_xa_on_startup_exit_once 1
+  )
+
+  It "kills a probe that ignores TERM before its sleep completes"
+    When call run_stalled_probe
+    The status should equal 1
+    The stderr should include "probe started"
+    The path "$DATA_DIR/survived" should not be exist
+    The path "$attempted" should not be exist
+    The path "$XA_RECOVER_OUT_FILE" should not be exist
   End
 
   Context "offline COMMIT"
@@ -223,6 +250,7 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
       "missing restart"
       "failed"
       "recovery timeout"
+      "recovery killed"
       "preStop"
     End
     It "blocks the retry for $1 and consumes the attempt"
@@ -231,12 +259,13 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
         "missing restart") recovery="Heuristic crash recovery mode" ;;
         "failed") recovery="$recovery Heuristic crash recovery failed" ;;
         "recovery timeout") recover_rc=124 ;;
+        "recovery killed") recover_rc=137 ;;
         "preStop") fence_at=recovery ;;
       esac
       When call recover_prepared_xa_on_startup_exit_once 1
       The status should equal 1
       The stderr should include "$recovery"
-      The file "$XA_HEURISTIC_ATTEMPTED_MARKER" should be exist
+      The file "$attempted" should be exist
     End
   End
 
@@ -251,27 +280,72 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
     The stderr should include "decision=xa-heuristic-commit-recovery"
     The stderr should include "Can't init tc log"
     The contents of file "$DATA_DIR/log/startup-fence.log" should include "decision=xa-heuristic-commit-recovery"
-    The contents of file "$DATA_DIR/calls" should equal "0 30 $args
-0 60 $args --tc-heuristic-recover=COMMIT"
+    The contents of file "$DATA_DIR/calls" should equal "0 --kill-after=5 30 $args
+0 --kill-after=10 60 $args --tc-heuristic-recover=COMMIT"
   End
 
-  It "overrides log_error only for the offline probe and recovery"
+  configure_log_error() {
     mkdir -p "$DATA_DIR/runtime-overrides.d"
     printf '[mysqld]\nlog_error = %s/user-error.log\n' "$DATA_DIR" > "$DATA_DIR/runtime-overrides.d/log_error.cnf"
-    startup=$(sed -n '/^start_mariadbd_process() {$/,/^}$/p' "$entrypoint")
+  }
+
+  It "overrides log_error for the offline probe and recovery"
+    configure_log_error
     When call recover_prepared_xa_on_startup_exit_once 1
     The status should be success
     The stderr should include "decision=xa-heuristic-commit-recovery"
     The path "$DATA_DIR/user-error.log" should not be exist
-    The variable startup should include "--defaults-extra-file"
-    The variable startup should not include "--skip-log-error"
+  End
+
+  run_normal_start() (
+    export DATA_DIR PATH="$DATA_DIR/bin:$PATH"
+    mkdir -p "$DATA_DIR/bin"
+    cat > "$DATA_DIR/bin/docker-entrypoint.sh" <<'SH'
+#!/bin/sh
+echo "$*"
+[ "$2" = "--defaults-extra-file=$DATA_DIR/runtime-overrides.cnf" ] || exit 1
+case " $* " in *" --skip-log-error "*) exit 1 ;; esac
+log=$(awk '$1 == "log_error" {print $3}' "$DATA_DIR/runtime-overrides.d/log_error.cnf")
+echo started >> "$log"
+SH
+    chmod +x "$DATA_DIR/bin/docker-entrypoint.sh"
+    eval "$(sed -n '/^start_mariadbd_process() {$/,/^}$/p' "$entrypoint")"
+    prestop_watchdog_log() { :; }
+    prestop_fence_watchdog() { :; }
+    start_mariadbd_process "127.0.0.1" "bootstrap-local-only"
+    wait "$PRESTOP_WATCHDOG_PID"
+    wait "$MARIADB_PID"
+  )
+
+  It "preserves the configured log_error during normal startup"
+    configure_log_error
+    When call run_normal_start
+    The status should be success
+    The output should include "mariadbd --defaults-extra-file=$DATA_DIR/runtime-overrides.cnf"
+    The output should not include "--skip-log-error"
+    The contents of file "$DATA_DIR/user-error.log" should equal "started"
   End
 
   bootstrap() (
+    eval "$(sed -n '
+      /^mark_replication_pending() {$/,/^}$/p
+      /^stop_mariadbd_process() {$/,/^}$/p
+    ' "$entrypoint")"
+    prestop_watchdog_log() { :; }
     start_mariadbd_process() { echo "$*"; MARIADB_PID=$2; PRESTOP_WATCHDOG_PID=42; }
-    wait_for_mariadb_local() { [ "$MARIADB_PID" != bootstrap-local-only ] && [ "$retry_rc" = 0 ]; }
+    wait_for_mariadb_local() {
+      if [ "${fence_at:-}" = "$MARIADB_PID" ]; then
+        touch "$DATA_DIR/.prestop-fence-started"
+        return 1
+      fi
+      if [ "$MARIADB_PID" = bootstrap-local-only ]; then
+        [ "${initial_ready:-}" = yes ]
+      else
+        [ "$retry_rc" = 0 ]
+      fi
+    }
     wait_for_internal_local_admin() { echo ready; }
-    kill() { echo "kill $*"; }
+    kill() { [ "$1" = -0 ] || echo "kill $*"; }
     wait() {
       echo "wait $*"
       case "$1" in
@@ -289,6 +363,16 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
     The path "$DATA_DIR/calls" should not be exist
   End
 
+  It "clears an old attempt after a successful initial bootstrap"
+    touch "$attempted"
+    initial_ready=yes
+    When call bootstrap
+    The status should be success
+    The output should include "ready"
+    The path "$attempted" should not be exist
+    The path "$DATA_DIR/calls" should not be exist
+  End
+
   Context "bootstrap retry"
     Parameters
       0
@@ -303,6 +387,51 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
 kill 42
 wait 42
 127.0.0.1 bootstrap-local-only-after-xa-recover"
+      if [ "$retry_rc" = 0 ]; then
+        The path "$attempted" should not be exist
+      else
+        The file "$attempted" should be exist
+      fi
     End
+  End
+
+  restart_after_failed_retry() {
+    retry_rc=18
+    rc=0
+    bootstrap || rc=$?
+    [ "$rc" = 18 ] || return 2
+    rm -f "$XA_PROBE_OUT_FILE" "$XA_RECOVER_OUT_FILE" "$DATA_DIR/calls"
+    bootstrap
+  }
+
+  It "blocks another recovery after a container restart on the same datadir"
+    When call restart_after_failed_retry
+    The status should equal 17
+    The output should include "bootstrap-local-only-after-xa-recover"
+    The stderr should include "decision=xa-heuristic-commit-recovery"
+    The file "$attempted" should be exist
+    The path "$DATA_DIR/calls" should not be exist
+  End
+
+  Parameters
+    "bootstrap-local-only"
+    "bootstrap-local-only-after-xa-recover"
+  End
+  It "stops $1 and reaps its watchdog if preStop interrupts local readiness"
+    fence_at=$1
+    retry_rc=18
+    When call bootstrap
+    The status should equal 1
+    The output should include "kill -TERM $1
+wait $1
+kill 42
+wait 42"
+    The file "$DATA_DIR/.replication-pending" should be exist
+    if [ "$1" = bootstrap-local-only ]; then
+      The path "$DATA_DIR/calls" should not be exist
+    else
+      The stderr should include "decision=xa-heuristic-commit-recovery"
+      The file "$attempted" should be exist
+    fi
   End
 End

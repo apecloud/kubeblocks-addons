@@ -1620,6 +1620,11 @@ expose_sql_listener_for_safe_role() {
   fi
   start_mariadbd_process "0.0.0.0" "sql-listener-${label}"
   if ! wait_for_mariadb_local; then
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+      mark_replication_pending
+      stop_mariadbd_process "sql-listener-${label}-prestop"
+      exit 1
+    fi
     wait ${MARIADB_PID}
     exit $?
   fi
@@ -1732,6 +1737,11 @@ expose_sql_listener_for_primary_role() {
   fi
   start_mariadbd_process "0.0.0.0" "sql-listener-primary-${label}"
   if ! wait_for_mariadb_local; then
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+      mark_replication_pending
+      stop_mariadbd_process "sql-listener-primary-${label}-prestop"
+      exit 1
+    fi
     wait ${MARIADB_PID}
     exit $?
   fi
@@ -2098,7 +2108,7 @@ verify_clean_binlog_close_for_xa_commit_o1() {
 
 recover_prepared_xa_on_startup_exit_once() {
   local initial_rc="${1:-0}"
-  local attempted_marker="${XA_HEURISTIC_ATTEMPTED_MARKER:-/tmp/.mariadb-xa-heuristic-attempted}"
+  local attempted_marker="${XA_HEURISTIC_ATTEMPTED_MARKER:-${DATA_DIR}/.mariadb-xa-heuristic-attempted}"
   local probe_out="${XA_PROBE_OUT_FILE:-/tmp/mariadbd-xa-probe.out}"
   local recover_out="${XA_RECOVER_OUT_FILE:-/tmp/mariadbd-xa-recover.out}"
   local probe_timeout="${XA_PROBE_TIMEOUT_SECONDS:-30}"
@@ -2128,7 +2138,7 @@ recover_prepared_xa_on_startup_exit_once() {
   )
   local rc=0
   {
-    MARIADB_AUTO_UPGRADE=0 timeout "${probe_timeout}" docker-entrypoint.sh mariadbd \
+    MARIADB_AUTO_UPGRADE=0 timeout --kill-after=5 "${probe_timeout}" docker-entrypoint.sh mariadbd \
       "${offline_args[@]}" || rc=$?
   } >"${probe_out}" 2>&1 || return 1
   cat "${probe_out}" >&2 || return 1
@@ -2137,7 +2147,7 @@ recover_prepared_xa_on_startup_exit_once() {
   if grep -Eq "Crash recovery failed|Can't init tc log" "${probe_out}"; then return 1; fi
 
   # The probe cannot prove individual XIDs. Consume the attempt before
-  # committing so a failed recovery cannot loop in this container.
+  # committing so a failed recovery cannot loop across container restarts.
   [ ! -f "${fence}" ] || return 1
   touch "${attempted_marker}" || return 1
   local decision="decision=xa-heuristic-commit-recovery pod_name=${POD_NAME} initial_rc=${initial_rc}"
@@ -2145,7 +2155,7 @@ recover_prepared_xa_on_startup_exit_once() {
   echo "${decision}" >> "${DATA_DIR}/log/startup-fence.log" || return 1
   rc=0
   {
-    MARIADB_AUTO_UPGRADE=0 timeout "${recover_timeout}" docker-entrypoint.sh mariadbd \
+    MARIADB_AUTO_UPGRADE=0 timeout --kill-after=10 "${recover_timeout}" docker-entrypoint.sh mariadbd \
       "${offline_args[@]}" --tc-heuristic-recover=COMMIT || rc=$?
   } >"${recover_out}" 2>&1 || return 1
   cat "${recover_out}" >&2 || return 1
@@ -2174,6 +2184,15 @@ start_mariadbd_process "127.0.0.1" "bootstrap-local-only"
 
 # Wait for MariaDB to accept connections
 if ! wait_for_mariadb_local; then
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    mark_replication_pending
+    stop_mariadbd_process "bootstrap-local-only-prestop"
+    if [ -n "${PRESTOP_WATCHDOG_PID:-}" ]; then
+      kill "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
+      wait "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
+    fi
+    exit 1
+  fi
   bootstrap_rc=0
   wait "${MARIADB_PID}" || bootstrap_rc=$?
   if [ -n "${PRESTOP_WATCHDOG_PID:-}" ]; then
@@ -2185,10 +2204,20 @@ if ! wait_for_mariadb_local; then
   fi
   start_mariadbd_process "127.0.0.1" "bootstrap-local-only-after-xa-recover"
   if ! wait_for_mariadb_local; then
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+      mark_replication_pending
+      stop_mariadbd_process "bootstrap-local-only-after-xa-recover-prestop"
+      if [ -n "${PRESTOP_WATCHDOG_PID:-}" ]; then
+        kill "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
+        wait "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
+      fi
+      exit 1
+    fi
     wait "${MARIADB_PID}"
     exit $?
   fi
 fi
+rm -f "${XA_HEURISTIC_ATTEMPTED_MARKER:-${DATA_DIR}/.mariadb-xa-heuristic-attempted}"
 wait_for_internal_local_admin "startup-before-role-decision"
 # tier=startup-defensive: pre-role-decision defensive locks. Role
 # has not been determined yet; subsequent role-decision branches

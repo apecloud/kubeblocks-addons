@@ -1,4 +1,5 @@
 #!/bin/sh
+prestop_start_ts="$(date +%s 2>/dev/null || true)"
 DATA_DIR="${MARIADB_DATADIR:-/var/lib/mysql}"
 LOG_DIR="${DATA_DIR}/log"
 LOG_FILE="${LOG_DIR}/prestop-fence.log"
@@ -33,8 +34,7 @@ fence_read_only() {
   mode="$2"
   run_sql "${label}-no-lock-no-admin" "${mode}" "SET GLOBAL read_only = NO_LOCK_NO_ADMIN;" \
     || run_sql "${label}-fallback-on" "${mode}" "SET GLOBAL read_only = ON;" \
-    || run_sql "${label}-fallback-1" "${mode}" "SET GLOBAL read_only = 1;" \
-    || true
+    || run_sql "${label}-fallback-1" "${mode}" "SET GLOBAL read_only = 1;"
 }
 prestop_sql_quote() {
   printf "%s" "$1" | sed "s/'/''/g"
@@ -132,8 +132,9 @@ else
 fi
 
 run_sql "socket-state-before" "socket" "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" || true
-fence_read_only "socket-read-only" "socket"
-fence_read_only "tcp-read-only" "tcp"
+fence_read_only "socket-read-only" "socket" \
+  || fence_read_only "tcp-read-only" "tcp" \
+  || true
 # Close replica IO with FIN and drain SQL before flushing commit redo.
 # On TERM, MariaDB can mark the binlog closed before InnoDB shuts down.
 run_sql_with_timeout 10 "socket-stop-slave" "socket" "STOP SLAVE;" \
@@ -159,6 +160,23 @@ else
   esac
   if ! [ "${term_wait_seconds}" -gt 0 ] 2>/dev/null; then
     term_wait_seconds=75
+  fi
+  # Allow 5s for KILL and 10s of slack within the 120s termination grace period.
+  now_ts="$(date +%s 2>/dev/null || true)"
+  case "${prestop_start_ts}" in ''|*[!0-9]*) prestop_start_ts="" ;; esac
+  case "${now_ts}" in ''|*[!0-9]*) now_ts="" ;; esac
+  if [ -n "${prestop_start_ts}" ] && [ -n "${now_ts}" ]; then
+    elapsed=$((now_ts - prestop_start_ts))
+    if [ "${elapsed}" -lt 0 ]; then
+      elapsed=0
+    fi
+    remaining_term_budget=$((105 - elapsed))
+    if [ "${remaining_term_budget}" -lt 1 ]; then
+      remaining_term_budget=1
+    fi
+    if [ "${term_wait_seconds}" -gt "${remaining_term_budget}" ]; then
+      term_wait_seconds="${remaining_term_budget}"
+    fi
   fi
   # shellcheck disable=SC2086
   if ! wait_mariadbd_exit "${term_wait_seconds}" ${pids}; then

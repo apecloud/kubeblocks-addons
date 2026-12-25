@@ -12,18 +12,31 @@ Describe "MariaDB replication shutdown"
   # Run the entire hook under sh. Intercept signals, SQL and the clock.
   prestop() {
     MARIADB_DATADIR="$dir" MARIADB_PRESTOP_TERM_WAIT_SECONDS="$2" \
-      sh -s -- "$1" <<'SH'
+      sh -s -- "$1" "${3:-0}" <<'SH'
 scenario=$1
+sql_delay=$2
 elapsed=0
 exec 3>"$MARIADB_DATADIR/actions"
+date() {
+  if [ "$1" = +%s ]; then
+    echo $((1700000000 + elapsed))
+  else
+    command date "$@"
+  fi
+}
 timeout() {
   [ "$2" = mariadb ] || return 0
   case "$5" in -S) transport=socket ;; *) transport=tcp ;; esac
   case "$8" in
     *"REVOKE ALL"*) [ "$scenario" != lock-failure ]; return ;;
-    "SET GLOBAL read_only = NO_LOCK_NO_ADMIN;") echo "fence $transport" >&3; return ;;
+    "SET GLOBAL read_only = "*)
+      echo "fence $transport" >&3
+      [ "$scenario" != fallback ] || [ "$transport" = tcp ]
+      return ;;
     "STOP SLAVE;") action=stop ;;
-    "SET SESSION sql_log_bin=0; FLUSH ENGINE LOGS; SET SESSION sql_log_bin=1;") action=flush ;;
+    "SET SESSION sql_log_bin=0; FLUSH ENGINE LOGS; SET SESSION sql_log_bin=1;")
+      elapsed=$((elapsed + sql_delay))
+      action=flush ;;
     *) return 0 ;;
   esac
   echo "$action $transport $1" >&3
@@ -53,7 +66,6 @@ SH
     The status should be success
     The output should include "end status=complete"
     The contents of file "$dir/actions" should equal "fence socket
-fence tcp
 stop socket 10
 flush socket 5
 lookup
@@ -65,7 +77,11 @@ lookup
     When call prestop fallback ""
     The status should be success
     The output should include "end status=complete"
-    The contents of file "$dir/actions" should include "stop socket 10
+    The contents of file "$dir/actions" should include "fence socket
+fence socket
+fence socket
+fence tcp
+stop socket 10
 stop tcp 10
 flush socket 5
 flush tcp 5"
@@ -96,6 +112,22 @@ flush tcp 5"
       The contents of file "$dir/actions" should include "lookup
 0 -TERM 41 42
 $1 -KILL 42"
+    End
+  End
+
+  Context "remaining TERM budget"
+    Parameters
+      69 "" 105
+      105 "" 106
+      110 "" 111
+      69 "2" 71
+    End
+    It "limits the TERM wait after $1 seconds of SQL work with override '$2'"
+      When call prestop slow "$2" "$1"
+      The status should be success
+      The output should include "end status=complete"
+      The contents of file "$dir/actions" should include "$1 -TERM 41 42
+$3 -KILL 42"
     End
   End
 
@@ -162,10 +194,15 @@ wait 42"
     ' ../scripts/replication-entrypoint.sh)"
     prestop_watchdog_log() { echo "$*"; }
     open_ha_startup_gate() { :; }
-    kill() { :; }
-    # The hook fences the pod while stop_mariadbd_process waits for the old PID.
-    wait() { echo "wait $1"; touch "$DATA_DIR/.prestop-fence-started"; }
-    start_mariadbd_process() { echo "unexpected start $*"; exit 99; }
+    kill() { [ "$1" = -0 ] || echo "kill $*"; }
+    if [ "${2:-}" = startup ]; then
+      wait() { echo "wait $1"; }
+      start_mariadbd_process() { echo "start $1"; MARIADB_PID=43; }
+      wait_for_mariadb_local() { touch "$DATA_DIR/.prestop-fence-started"; return 1; }
+    else
+      wait() { echo "wait $1"; touch "$DATA_DIR/.prestop-fence-started"; }
+      start_mariadbd_process() { echo "unexpected start $*"; exit 99; }
+    fi
     "$1" rebind
   )
 
@@ -180,6 +217,17 @@ wait 42"
     The output should include "wait 42"
     The output should include "reason=prestop-fence-started"
     The output should not include "unexpected start"
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+    The path "$dir/.sql-listener-ready" should not be exist
+  End
+
+  It "$1 stops the new child if preStop interrupts listener startup"
+    When call rebind_during_prestop "$1" startup
+    The status should equal 1
+    The output should include "start 0.0.0.0"
+    The output should include "kill -TERM 43
+wait 43"
     The file "$dir/.replication-pending" should be exist
     The path "$dir/.replication-ready" should not be exist
     The path "$dir/.sql-listener-ready" should not be exist

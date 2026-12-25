@@ -30,9 +30,23 @@ Describe "MariaDB replication binlog durability"
     ' "$manifest"
   }
 
-  It "keeps sync_binlog dynamically reconfigurable"
-    When run awk '/^[[:alpha:]]/ { section = $1 } $2 == "sync_binlog" { print section }' "$chart/config/mariadb-config-effect-scope.yaml"
-    The output should equal "dynamicParameters:"
+  check_parameters() {
+    manifest="${SHELLSPEC_TMPBASE:?}/mariadb-binlog-params.yaml"
+    helm template mariadb "$chart" --show-only templates/paramsdef.yaml > "$manifest" || return 1
+    awk '
+      /^---$/ { name = section = "" }
+      /^  name: mariadb-.*-pd$/ { name = $2 }
+      /^  [[:alpha:]]+Parameters:/ { section = $1 }
+      $1 == "-" && $2 == "sync_binlog" { print name, section }
+    ' "$manifest" | sort
+  }
+
+  It "renders sync_binlog only as a dynamic parameter in each ParametersDefinition"
+    When call check_parameters
+    The status should be success
+    The output should equal "mariadb-galera-pd dynamicParameters:
+mariadb-replication-pd dynamicParameters:
+mariadb-standalone-pd dynamicParameters:"
   End
 
   Parameters
