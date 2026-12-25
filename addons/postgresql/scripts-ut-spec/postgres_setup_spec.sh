@@ -131,7 +131,7 @@ Describe "PostgreSQL Initialization Script Tests"
       printf '%s' "test-ca" > "${KUBERNETES_SERVICE_ACCOUNT_CA_FILE}"
       export CLUSTER_NAMESPACE CLUSTER_NAME POSTGRES_COMPONENT_SHORT_NAME
       export KUBERNETES_SERVICE_ACCOUNT_TOKEN_FILE KUBERNETES_SERVICE_ACCOUNT_CA_FILE
-      unset KUBE_API_FAIL
+      unset KUBE_API_FAIL KUBERNETES_API_HOST KUBERNETES_SERVICE_HOST EXPECTED_HOST
     }
     Before 'setup'
 
@@ -143,7 +143,7 @@ Describe "PostgreSQL Initialization Script Tests"
       unset POSTGRES_COMPONENT_SHORT_NAME
       unset KUBERNETES_SERVICE_ACCOUNT_TOKEN_FILE
       unset KUBERNETES_SERVICE_ACCOUNT_CA_FILE
-      unset KUBE_API_FAIL
+      unset KUBE_API_FAIL KUBERNETES_API_HOST KUBERNETES_SERVICE_HOST EXPECTED_HOST
       rm -rf "${KUBE_API_TMPDIR}"
     }
     After 'un_setup'
@@ -160,8 +160,43 @@ Describe "PostgreSQL Initialization Script Tests"
       [[ "${args}" == *" --header @- "* ]] || exit 69
       [[ "$(cat)" == "Authorization: Bearer test-token" ]] || exit 70
       [[ "${args}" == *" --data-urlencode labelSelector=app.kubernetes.io/instance=pg-cluster,apps.kubeblocks.io/component-name=postgresql "* ]] || exit 67
-      [[ "${args}" == *" https://kubernetes.default.svc:443/api/v1/namespaces/default/pods "* ]] || exit 68
+      [[ "${args}" == *" https://${EXPECTED_HOST:-kubernetes.default.svc}:443/api/v1/namespaces/default/pods "* ]] || exit 68
       printf '%s' '{"items":[{"metadata":{"name":"pg-cluster-postgresql-2"}},{"metadata":{"name":"pg-cluster-postgresql-0"}},{"metadata":{"name":"pg-cluster-postgresql-1","deletionTimestamp":"2026-07-28T00:00:00Z"}}]}'
+    End
+
+    Context "Kubernetes API hosts"
+      Parameters
+        "fd00::1" "[fd00::1]"
+        "[fd00::1]" "[fd00::1]"
+        "10.0.0.1" "10.0.0.1"
+        "api.example.com" "api.example.com"
+      End
+
+      It "formats API host $1 and passes authorization only on stdin"
+        export KUBERNETES_SERVICE_HOST="$1" EXPECTED_HOST="$2"
+        When call current_component_pod_names
+        The output should equal "pg-cluster-postgresql-0,pg-cluster-postgresql-2"
+        The status should be success
+      End
+    End
+
+    It "prioritizes a pending standby leader over a lower-named replica"
+      cluster_state='{"members":[{"name":"a","role":"replica","state":"streaming","pending_restart":true},{"name":"b","role":"standby_leader","state":"streaming","pending_restart":true}]}'
+      When call pending_restart_candidate "$cluster_state" "a,b"
+      The output should equal "b"
+    End
+
+    It "allows a pending replica when the standby leader is in archive recovery"
+      cluster_state='{"members":[{"name":"a","role":"replica","state":"streaming","pending_restart":true},{"name":"b","role":"standby_leader","state":"in archive recovery"}]}'
+      When call pending_restart_candidate "$cluster_state" "a,b"
+      The output should equal "a"
+    End
+
+    It "blocks even a pending leader when a replica is in archive recovery"
+      cluster_state='{"members":[{"name":"a","role":"leader","state":"running","pending_restart":true},{"name":"b","role":"replica","state":"in archive recovery"}]}'
+      When call pending_restart_candidate "$cluster_state" "a,b"
+      The output should equal ""
+      The status should be success
     End
 
     It "selects a pending leader before replicas"
@@ -254,25 +289,124 @@ Describe "PostgreSQL Initialization Script Tests"
       The output should equal ""
       The status should be failure
     End
+  End
 
-    It "restarts only when the current pod is the selected candidate"
-      When call need_restart_for_pending "true" "pg-cluster-postgresql-0"
+  Describe "Patroni watchdog requests"
+    # Record calls on fd 3 even when the watchdog captures stdout.
+    exercise_watchdog() (
+      local scenario=$1 round=1 CURRENT_POD_NAME=b
+      if [[ "$scenario" == empty-name ]]; then CURRENT_POD_NAME=""; fi
+      sleep() { echo "sleep$1" >&3; round=2; }
+      current_component_pod_names() { echo pods >&3; echo a,b; }
+      wait_pod_restarted() { echo wait >&3; }
+      curl() {
+        local request=${!#} other=false state=streaming
+        if [[ "$*" == "-m 30 -XPOST http://localhost:8008/restart" ]]; then
+          echo post >&3
+          return
+        fi
+        [[ "$*" == "--connect-timeout 3 --max-time 5 -s $request" ]] || echo invalid >&3
+        if [[ "$request" == http://localhost:8008 ]]; then
+          echo self >&3
+          case "$scenario:$round" in
+            cleared:2|not-pending:1) echo '{"state":"running","pending_restart":false}' ;;
+            empty-self:2) return 0 ;;
+            stopped:2) echo '{"state":"stopped","pending_restart":true}' ;;
+            unknown:*|degraded:2) echo '{"state":"running","replication_state":"unknown","pending_restart":true}' ;;
+            standby:*) echo '{"role":"standby_leader","state":"in archive recovery","pending_restart":true}' ;;
+            replica:*|leader:*) printf '{"role":"%s","state":"in archive recovery","pending_restart":true}' "$scenario" ;;
+            archive:*) echo '{"state":"running","replication_state":"in archive recovery","pending_restart":true}' ;;
+            legacy:*) echo '{"state":"streaming","pending_restart":true}' ;;
+            empty-replication:*) echo '{"state":"running","replication_state":"","pending_restart":true}' ;;
+            *) echo '{"state":"running","replication_state":"streaming","pending_restart":true}' ;;
+          esac
+          [[ "$scenario" != "timeout-self-$round" ]]
+        elif [[ "$request" == http://localhost:8008/cluster ]]; then
+          echo cluster >&3
+          # A nonwinner must not use a later snapshot that would elect it.
+          case "$scenario:$round" in
+            other-first:1|other-second:2) other=true ;;
+            unhealthy:2|no-candidate:1|empty-name:1) state=stopped ;;
+          esac
+          printf '{"members":[{"name":"a","role":"replica","state":"%s","pending_restart":%s},{"name":"b","role":"replica","state":"streaming","pending_restart":true}]}' "$state" "$other"
+          [[ "$scenario" != "timeout-cluster-$round" ]]
+        else
+          echo invalid >&3
+          return 1
+        fi
+      }
+      restart_pending_once 3>&1 >/dev/null | paste -sd ' ' -
+    )
+
+    Parameters
+      other-first       "self cluster pods"
+      no-candidate      "self cluster pods"
+      empty-name        "self cluster pods"
+      other-second      "self cluster pods sleep5 cluster pods"
+      unhealthy         "self cluster pods sleep5 cluster pods"
+      not-pending       "self"
+      unknown           "self"
+      leader            "self"
+      replica           "self"
+      cleared           "self cluster pods sleep5 cluster pods self"
+      empty-self        "self cluster pods sleep5 cluster pods self"
+      stopped           "self cluster pods sleep5 cluster pods self"
+      degraded          "self cluster pods sleep5 cluster pods self"
+      timeout-self-1    "self"
+      timeout-cluster-1 "self cluster"
+      timeout-cluster-2 "self cluster pods sleep5 cluster"
+      timeout-self-2    "self cluster pods sleep5 cluster pods self"
+      streaming         "self cluster pods sleep5 cluster pods self post wait"
+      standby           "self cluster pods sleep5 cluster pods self post wait"
+      archive           "self cluster pods sleep5 cluster pods self post wait"
+      legacy            "self cluster pods sleep5 cluster pods self post wait"
+      empty-replication "self cluster pods sleep5 cluster pods self post wait"
+    End
+
+    It "checks the request order and restart decision for $1"
+      When call exercise_watchdog "$1"
+      The output should equal "$2"
       The status should be success
     End
+  End
 
-    It "does not restart when another pod is the selected candidate"
-      When call need_restart_for_pending "true" "pg-cluster-postgresql-1"
-      The status should be failure
+  Describe "wait_pod_restarted()"
+    exercise_wait() (
+      local scenario=$1 retries=0 CURRENT_POD_NAME=pg
+      sleep() { [[ "$1" == 3 ]] || exit 1; retries=$((retries + 1)); }
+      curl() {
+        [[ "$*" == "--connect-timeout 3 --max-time 5 -s http://localhost:8008/cluster" ]] || return 1
+        if [[ "$retries" == 0 || "$scenario" == persistent ]]; then
+          case "$scenario" in
+            timeout) echo '{"members":[{"name":"pg","pending_restart":false}]}'; return 28 ;;
+            empty) return 0 ;;
+            missing) echo '{"members":[]}'; return ;;
+            malformed) echo '{'; return ;;
+            pending|persistent) echo '{"members":[{"name":"pg","pending_restart":true}]}'; return ;;
+            omitted) echo '{"members":[{"name":"pg"}]}'; return ;;
+          esac
+        fi
+        echo '{"members":[{"name":"pg","pending_restart":false}]}'
+      }
+      wait_pod_restarted 2>/dev/null
+      echo "$retries"
+    )
+
+    Parameters
+      timeout 1
+      empty 1
+      missing 1
+      malformed 1
+      pending 1
+      persistent 10
+      omitted 0
+      cleared 0
     End
 
-    It "does not restart without a candidate"
-      When call need_restart_for_pending "true" ""
-      The status should be failure
-    End
-
-    It "does not restart when not pending"
-      When call need_restart_for_pending "false" "pg-cluster-postgresql-0"
-      The status should be failure
+    It "retries $2 times for $1"
+      When call exercise_wait "$1"
+      The output should equal "$2"
+      The status should be success
     End
   End
 End
