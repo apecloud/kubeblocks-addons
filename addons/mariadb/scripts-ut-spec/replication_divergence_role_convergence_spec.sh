@@ -39,7 +39,7 @@ Describe "MariaDB replication startup role convergence"
     : > "$trace"
     unset HA_STARTUP_GATE_FILE KB_MARIADB_HA_STARTUP_GATE_FILE
     unset SYNCER_DCS_LEADER_CONFIGMAP_NAME KB_CLUSTER_COMP_NAME CLUSTER_COMPONENT_NAME
-    unset KB_CLUSTER_NAME KB_COMP_NAME KB_NAMESPACE POD_NAMESPACE KB_TTL
+    unset KB_CLUSTER_NAME KB_COMP_NAME KB_NAMESPACE POD_NAMESPACE POD_NAME KB_TTL
     CLUSTER_NAME=db COMPONENT_NAME=mariadb CLUSTER_NAMESPACE=ns CLUSTER_DOMAIN=cluster.local
     SYNCERCTL_BIN=mock-syncerctl
     LOCAL=(local_sql)
@@ -49,7 +49,7 @@ Describe "MariaDB replication startup role convergence"
     clock=100 SYNCER_PRIMARY_BOOTSTRAP_GRACE_UNTIL=145
     SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS=45 POD0_DCS_BOOTSTRAP_GRACE_UNTIL=0
     DIVERGENCE_PEER="" DIVERGENCE_PEER_SINCE=0
-    local_role=secondary local_role_rc=0 health_schema=no peer_role=primary peer_pod=db-mariadb-0
+    local_role=secondary local_role_rc=0 health_schema=no peer_role=primary peer_role_rc=0 peer_pod=db-mariadb-0
     service_sid=1 sample_sid=1 sample_rc=0 local_rc=0
     binlog_pos=1-1-11 slave_pos=1-1-11 peer_gtid=1-1-10
     stored="" healthy=yes dcs=empty
@@ -134,6 +134,7 @@ Describe "MariaDB replication startup role convergence"
       esac
     fi
     printf '%s\r\n' "$peer_role"
+    return "${peer_role_rc:-0}"
   }
   tick() { :; }
   sleep() {
@@ -839,6 +840,7 @@ Describe "MariaDB replication startup role convergence"
       [ -f "$KB_MARIADB_HA_STARTUP_GATE_FILE" ] || return 0
       ! local_primary_role_published && [ ! -f "$DATA_DIR/.replication-ready" ] &&
         [ ! -f "$DATA_DIR/listening" ] && [ -f "$DATA_DIR/.replication-pending" ] || exit 97
+      record gate-observed "$clock"
       case "$dcs" in
         active) dcs=absent ;;
         empty) local_role=primary ;;
@@ -848,10 +850,11 @@ Describe "MariaDB replication startup role convergence"
   }
 
   It "57 lets syncer clear the previous generation's ConfigMap before pod-0 bootstraps"
-    HAS_EXISTING_DATA=false dcs=active
+    HAS_EXISTING_DATA=false dcs=active peer_role=secondary
     When call start_pod0_without_heartbeat
     The status should be success
     The contents of file "$trace" should include "read-only wait-primary-loop-entry"
+    The contents of file "$trace" should include "gate-observed 103"
     The contents of file "$trace" should include "ha-startup-gate-open reason=pod0-no-primary-dcs-reconcile"
     The contents of file "$trace" should include "expose default-pod0-primary"
     The contents of file "$trace" should not include "expose syncer-promoted-primary"
@@ -993,5 +996,64 @@ EOF
     The contents of file "$DATA_DIR/secondary/events" should include "read-only runtime-secondary-reconcile"
     The contents of file "$DATA_DIR/secondary/events" should include "local-lock runtime-secondary-reconcile"
     The file "$DATA_DIR/secondary/.replication-ready" should be exist
+  End
+
+  rebuild_during_service_gap() {
+    pod0
+    configure_gate
+    PRIMARY_SID="$1" HAS_EXISTING_DATA=false slave_pos="" dcs=active peer_role=primary
+    tick() {
+      [ ! -f "$HA_STARTUP_GATE_FILE" ] || exit 97
+      if [ "$1" = 3 ]; then
+        [ "${_peer_primary_seen:-false}" = true ] || exit 96
+        service_sid=2
+      fi
+    }
+    run_startup startup_role_dispatch
+  }
+  It "62 keeps a rebuilt pod-0 gated when the Service disappears after the initial primary probe"
+    When call rebuild_during_service_gap 2
+    The status should be success
+    The contents of file "$trace" should not include "getrole"
+    The contents of file "$trace" should not include "pod0-no-primary-dcs-reconcile"
+    The contents of file "$trace" should include "sql-change-master"
+    The contents of file "$trace" should include "published-replica"
+    The file "$HA_STARTUP_GATE_FILE" should not be exist
+  End
+
+  It "63 checks the live DCS leader when the Service is unavailable from startup"
+    When call rebuild_during_service_gap ""
+    The status should be success
+    The contents of file "$trace" should include "syncer 3 --port 3601 --host db-mariadb-1.db-mariadb-headless.ns.svc.cluster.local getrole"
+    The contents of file "$trace" should not include "pod0-no-primary-dcs-reconcile"
+    The contents of file "$trace" should include "sql-change-master"
+    The contents of file "$trace" should include "published-replica"
+    The file "$HA_STARTUP_GATE_FILE" should not be exist
+  End
+
+  It "64 remembers a primary first seen inside the loop across a replica publication retry"
+    pod0
+    configure_gate
+    HAS_EXISTING_DATA=false service_sid=2 stored=configured healthy=no
+    tick() {
+      case "$1" in
+        5) service_sid="" ;;
+        3) service_sid=2 healthy=yes ;;
+      esac
+    }
+    When call run_startup startup_role_dispatch
+    The status should be success
+    The contents of file "$trace" should include "sleep 3"
+    The contents of file "$trace" should not include "pod0-no-primary-dcs-reconcile"
+    The contents of file "$trace" should include "published-replica"
+    The file "$HA_STARTUP_GATE_FILE" should not be exist
+  End
+
+  It "65 retries an unreachable old leader once before allowing stale ConfigMap cleanup"
+    HAS_EXISTING_DATA=false dcs=active peer_role="" peer_role_rc=124
+    When call start_pod0_without_heartbeat
+    The status should be success
+    The contents of file "$trace" should include "gate-observed 106"
+    The contents of file "$trace" should include "expose default-pod0-primary"
   End
 End

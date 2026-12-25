@@ -1929,10 +1929,55 @@ pod0_can_bootstrap_without_dcs_lease() {
 reconcile_pod0_ha_startup_gate_without_primary() {
   local HA_STARTUP_GATE_FILE="${HA_STARTUP_GATE_FILE:-${KB_MARIADB_HA_STARTUP_GATE_FILE:-}}"
   [ "${POD_INDEX}" = 0 ] || return 0
+  [ "${_peer_primary_seen:-false}" != true ] || return 0
   ha_startup_gate_is_closed || return 0
   [ ! -f "${DATA_DIR}/master.info" ] || return 0
   [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 0
   local_health_check_schema_present && return 0
+
+  # The Service may be temporarily unavailable while the DCS leader is live.
+  # Opening the gate then lets Follow skip the heartbeat table DDL.
+  local cm="${SYNCER_DCS_LEADER_CONFIGMAP_NAME:-${KB_CLUSTER_COMP_NAME:-${CLUSTER_COMPONENT_NAME:-}}}"
+  local cl="${KB_CLUSTER_NAME:-${CLUSTER_NAME:-}}" comp="${KB_COMP_NAME:-${COMPONENT_NAME:-}}"
+  local ns="${KB_NAMESPACE:-${POD_NAMESPACE:-${CLUSTER_NAMESPACE:-}}}"
+  if [ -z "${cm}" ] && [ -n "${cl}" ] && [ -n "${comp}" ]; then
+    cm="${cl}-${comp}"
+  fi
+  if [ -n "${cm}" ]; then
+    if [ -z "${SYNCER_DCS_LEADER_CONFIGMAP_NAME:-}" ] && [[ "${cm}" != *-leader ]]; then
+      cm="${cm}-leader"
+    fi
+    local syncerctl="${SYNCERCTL_BIN:-/tools/syncerctl}" out rc=0
+    local -a args=(dcs-leader-status --configmap "${cm}")
+    [ -z "${ns}" ] || args+=(-n "${ns}")
+    out=$(timeout 3 "${syncerctl}" "${args[@]}" 2>&1) || rc=$?
+    if [ "${rc}" -eq 0 ]; then
+      local self_pod="${POD_NAME:-${cl:+${comp:+${cl}-${comp}-${POD_INDEX}}}}" leader_pod
+      out="${out//$'\r'/ }"
+      out="${out//$'\n'/ }"
+      out="${out%"${out##*[! ]}"}"
+      leader_pod="${out##* }"
+      leader_pod="${leader_pod%.}"
+      if [ -n "${leader_pod}" ] && [ "${leader_pod}" != "${self_pod}" ] && \
+          [ -n "${cl}" ] && [ -n "${comp}" ] && [ -n "${ns}" ]; then
+        local role peer_rc=0
+        role=$(timeout 3 "${syncerctl}" --port 3601 \
+          --host "${leader_pod}.${cl}-${comp}-headless.${ns}.svc.${CLUSTER_DOMAIN:-cluster.local}" getrole 2>/dev/null) || peer_rc=$?
+        if [ "${peer_rc}" -eq 0 ] && [ "${role//$'\r'/}" = primary ]; then
+          _peer_primary_seen=true
+          return 0
+        fi
+        [[ "${role}" != *"promotion in progress"* ]] || return 0
+        # Retry once for transient DNS failures. A previous generation's
+        # leader may never come up in a newly created cluster.
+        if [ "${peer_rc}" -ne 0 ] && [ "${_no_primary_iters:-0}" -lt 1 ]; then
+          return 0
+        fi
+      fi
+    elif [ "${rc}" -ne 1 ] || [[ "${out}" != *"leader is empty"* ]]; then
+      return 0
+    fi
+  fi
   # Let syncer remove a stale leader ConfigMap or complete the first
   # promotion. The database stays read-only on loopback until then.
   open_ha_startup_gate "pod0-no-primary-dcs-reconcile" || true
@@ -2425,6 +2470,12 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
   fi
   _reconfigure_stored_slave=false
   _no_primary_iters=0
+  # Once a peer primary has been observed, only the heartbeat table watcher
+  # may open the replica's gate, even if the next Service probe fails.
+  _peer_primary_seen=false
+  if [ -n "${PRIMARY_SID}" ] && [ "${PRIMARY_SID}" != "${SERVICE_ID}" ]; then
+    _peer_primary_seen=true
+  fi
   while true; do
     # Step 1: find primary (timeout 10 prevents hang if primary unresponsive)
     PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
@@ -2456,6 +2507,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
       sleep 3
       continue
     fi
+    _peer_primary_seen=true
     # The Service can still route to the old primary during election.
     # Follow may also have repaired a stored connection during our backoff.
     if [ "${_reconfigure_stored_slave}" = true ] && \
