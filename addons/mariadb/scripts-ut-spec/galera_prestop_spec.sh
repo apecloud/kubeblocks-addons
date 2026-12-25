@@ -9,6 +9,7 @@ Describe "galera-prestop.sh"
     MARIADB_ROOT_USER=root
     MARIADB_ROOT_PASSWORD='test password'
     export GALERA_PRESTOP_LOG_PATH="$TEST_DIR/log"
+    unset MYSQL_PWD
     unset GALERA_PRESTOP_FIRST_SHRINK_SECONDS GALERA_PRESTOP_MAX_WAIT_SECONDS
     unset GALERA_PRESTOP_READ_FAILURE_LIMIT GALERA_PRESTOP_POLL_SECONDS GALERA_PRESTOP_SOCKET
     echo 100000 > "$TEST_DIR/clock"
@@ -35,9 +36,13 @@ Describe "galera-prestop.sh"
     advance_ms "$(( ${1%%.*} * 1000 + 10#${fraction:0:3} + wake_delay_ms ))"
   }
   timeout() {
-    local probe_seconds=$1
+    local probe_seconds=$1 arg
     echo "$(( $(_now_seconds) - 100 )):$1" >> "$TEST_DIR/probes"
     shift
+    for arg in "$@"; do
+      [[ $arg != -p* && $arg != --password* ]] || return 1
+      [[ -z $MARIADB_ROOT_PASSWORD || $arg != *"$MARIADB_ROOT_PASSWORD"* ]] || return 1
+    done
     "$@"
   }
   mariadb() {
@@ -49,10 +54,11 @@ Describe "galera-prestop.sh"
     else
       echo missing >> "$TEST_DIR/marker"
     fi
-    [[ $1 == "-u$MARIADB_ROOT_USER" && $2 == "-p$MARIADB_ROOT_PASSWORD" &&
-       $3 == -S && $4 == "${GALERA_PRESTOP_SOCKET:-/run/mysqld/mysqld.sock}" &&
-       $5 == -N && $6 == -s && $7 == -e &&
-       $8 == "SHOW STATUS WHERE Variable_name IN ('wsrep_cluster_status','wsrep_cluster_size','wsrep_local_index','wsrep_local_state')" ]] || return 1
+    [[ ${MYSQL_PWD+set} == set && ${MYSQL_PWD:-} == "$MARIADB_ROOT_PASSWORD" &&
+       $# -eq 7 && $1 == "-u$MARIADB_ROOT_USER" &&
+       $2 == -S && $3 == "${GALERA_PRESTOP_SOCKET:-/run/mysqld/mysqld.sock}" &&
+       $4 == -N && $5 == -s && $6 == -e &&
+       $7 == "SHOW STATUS WHERE Variable_name IN ('wsrep_cluster_status','wsrep_cluster_size','wsrep_local_index','wsrep_local_state')" ]] || return 1
     # Each sample is "size [index [status [state]]]". Repeat the last view.
     sample=${views[n]:-${views[-1]}}
     case "$sample" in

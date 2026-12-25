@@ -21,7 +21,7 @@ _positive_or_default() {
 
 _read_view() {
   local rows key value cluster="" members="" position="" sync=""
-  rows=$(timeout "$1" mariadb -u"$MARIADB_ROOT_USER" -p"$MARIADB_ROOT_PASSWORD" \
+  rows=$(MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout "$1" mariadb -u"$MARIADB_ROOT_USER" \
     -S "${GALERA_PRESTOP_SOCKET:-/run/mysqld/mysqld.sock}" -N -s \
     -e "SHOW STATUS WHERE Variable_name IN ('wsrep_cluster_status','wsrep_cluster_size','wsrep_local_index','wsrep_local_state')" 2>/dev/null) || return 1
   while read -r key value; do
