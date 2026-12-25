@@ -45,6 +45,12 @@ Redis is an open source (BSD licensed), in-memory data structure store, used as 
 
 Create a Redis replication cluster with two components, one for Redis, and one for Redis Sentinel[^1].
 
+> [!IMPORTANT]
+> Redis 5.0 and 6.0 clusters with Sentinel do not support the default networking mode, which uses dynamic Pod IPs and registers the primary by its fully qualified domain name (FQDN).
+> Before Redis 6.2, `SENTINEL MONITOR` requires an IP address and rejects FQDNs.
+> Use [NodePort](#create-redis-replication-with-nodeport), `LoadBalancer` with numeric IP addresses, or Fixed Pod IP mode.
+> Redis Sentinel 6.2 and later support FQDNs natively when `resolve-hostnames` is enabled.
+
 For optimal reliability, you should run at least three Redis Sentinel replicas. Having three or more Sentinels ensures a quorum can be reached during failover decisions, maintaining the high availability of your Redis deployment.
 
 ```yaml
@@ -1275,6 +1281,10 @@ Redis has various deployment topology, such as standalone, replication, sharding
 
 #### Create Redis Replication with NodePort
 
+For Redis 5.0 and 6.0 with Sentinel, you can use `NodePort` to advertise IP addresses even when all clients run inside the Kubernetes cluster.
+Set `serviceType: NodePort` and `podService: true` for both `redis-advertised` and `sentinel-advertised`.
+The example below uses Redis 7.2.7. Set `serviceVersion` on both components to the Redis version you want to deploy.
+
 Redis and Sentinel's advertise port is mainly used for correct node discovery and communication in distributed deployment environments. The advertise port is the port that a Redis or Sentinel node announces to other nodes or clients as its externally accessible service port. This is especially important in containerized, NAT, or port-mapped environments where the actual listening port inside the container may differ from the port exposed to the outside world.
 
 - For Redis, the `cluster-announce-port` configuration allows the node to advertise a different port than the one it listens on. This ensures that other nodes or clients can connect to the correct external port.
@@ -1357,7 +1367,8 @@ spec:
 kubectl apply -f examples/redis/cluster-with-nodeport.yaml
 ```
 
-This example shows how to create a redis replication cluster and override the service type of the `redis-advertised` service to `NodePort`.
+The following snippet shows the service overrides for both components.
+
 ```yaml
 apiVersion: apps.kubeblocks.io/v1
 kind: Cluster
@@ -1376,7 +1387,8 @@ spec:
       podService: true
 # irrelevant lines commited
 ```
-Service `redis-advertised` and `redis-sentinel` are defined in `ComponentDefinition` name `redis-7` and `redis-sentinel-7`.  They are used to to parse the advertised endpoints of the Redis pods and Sentinel Pods.
+
+The `redis-advertised` and `sentinel-advertised` Services provide the advertised endpoints for the Redis and Sentinel Pods, respectively.
 
 
 #### Create Redis with Proxy
