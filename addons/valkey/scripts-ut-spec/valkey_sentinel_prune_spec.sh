@@ -115,8 +115,8 @@ Describe "Valkey Sentinel pruning on data pod startup"
   End
 
   Describe "prune_main()"
-    # Advance only the monotonic test clock. A delayed sample jumps on the
-    # second clock read, *after* the final MASTER reply was timestamped.
+    # A jump advances the clock when send_query timestamps the reply.
+    # A gap advances it on the next read, after the reply was timestamped.
     read_uptime() {
       if [[ -s "$work/jump" ]]; then
         read -r elapsed < "$work/jump"
@@ -212,6 +212,8 @@ Describe "Valkey Sentinel pruning on data pod startup"
             ping) ping=2000 ;;
             down) down=4999 ;;
             final_flags) flags=master,s_down ;;
+            slow_master) echo "$((elapsed + 280))" > "$work/jump" ;;
+            slow_master_once) if ((count == 1)); then echo "$((elapsed + 280))" > "$work/jump"; fi ;;
             delay) echo 200 > "$work/gap" ;;
             delay_once|delay_lost|delay_dead|delay_id) if ((count == 1)); then echo 200 > "$work/gap"; fi ;;
             gap_*) if ((count == 1)); then echo "${scenario#gap_}" > "$work/gap"; fi ;;
@@ -273,6 +275,10 @@ Describe "Valkey Sentinel pruning on data pod startup"
               late_01) echo 26001 > "$work/jump" ;;
               late_92) echo 26092 > "$work/jump" ;;
             esac
+          fi ;;
+        slow_master_once)
+          if [[ $node == s0 && $lists == 2 && -f $work/samples ]]; then
+            echo "$((elapsed + 85))" > "$work/jump"
           fi ;;
         delay_dead) if [[ $node == s2 && -f $work/samples ]]; then flags=slave,s_down; fi ;;
         delay_id) if [[ $node == s2 && -f $work/samples ]]; then id=44; fi ;;
@@ -410,7 +416,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
     }
 
     Context "stable views"
-      Parameters:value alias nodeport misbound ipv6 local_primary discovery valk21 joining_disconnected count_mismatch takeover delay_once gap_100 gap_101 gap_179
+      Parameters:value alias nodeport misbound ipv6 local_primary discovery valk21 joining_disconnected count_mismatch takeover delay_once slow_master_once gap_100 gap_101 gap_179
       It "resets and persists one Sentinel at a time ($1)"
         scenario=$1
         checks=4
@@ -418,7 +424,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
         waits=0
         if [[ $scenario == takeover ]]; then checks=5; retries=1; fi
         case "$scenario" in
-          delay_once|gap_101|gap_179) checks=5 ;;
+          delay_once|slow_master_once|gap_101|gap_179) checks=5 ;;
           discovery|valk21) waits=2 ;;
           joining_disconnected|count_mismatch) waits=1 ;;
         esac
@@ -549,15 +555,19 @@ Describe "Valkey Sentinel pruning on data pod startup"
       End
     End
 
-    It "abandons the target after three consecutive late samples"
-      scenario=delay
-      When run prune_main
-      The status should be success
-      The stdout should include "stop:"
-      The value "$(writes)" should eq lease
-      The contents of file "$work/lists" should eq 4
-      The value "$(grep -c 's2 26379 SENTINEL REPLICAS' "$calls")" should eq 5
-      The contents of file "$work/samples" should eq 3
+    Context "three consecutive late samples"
+      Parameters:value delay slow_master
+      It "abandons the target without RESET ($1)"
+        scenario=$1
+        When run prune_main
+        The status should be success
+        The stdout should include "stop: s0 primary sample too old after three attempts"
+        The value "$(writes)" should eq lease
+        The contents of file "$work/lists" should eq 4
+        The value "$(grep -c 's2 26379 SENTINEL REPLICAS' "$calls")" should eq 5
+        The contents of file "$work/samples" should eq 3
+        The value "$(lease_state)" should eq closed
+      End
     End
 
     Context "failed RESET or convergence"
