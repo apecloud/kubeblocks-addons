@@ -85,7 +85,7 @@ Describe "OceanBase CE observer supervision"
       touch "$work/slept"
       echo "State: Z" > "$OB_PROC_ROOT/42/status"
     }
-    "$1" >/dev/null
+    "$1"
   }
 
   Context "failure paths"
@@ -108,7 +108,57 @@ Describe "OceanBase CE observer supervision"
       When run run_stage "$1" "$2"
       The status should eq 1
       The file "$OB_READY_FLAG_FILE" should not be exist
-      The stderr should eq "ERROR: observer exited or failed during stage [$1]; check /home/admin/workdir/log/observer.log.wf for details"
+      The stderr should include "ERROR: observer exited or failed during stage [$1]; check /home/admin/workdir/log/observer.log.wf for details"
+      The output should not include "Add the server to zone successfully"
+      case "$2" in
+        sql-*)
+          The stderr should include "ERROR 2013 (HY000): Lost connection to MySQL server during query"
+          ;;
+        bootstrap-failure)
+          The stderr should include "SQL client failure"
+          ;;
+      esac
+    End
+  End
+
+  # shellcheck disable=SC2329
+  run_first_rs() {
+    local fail_sql="$1"
+    export ORDINAL_INDEX=0 POD_NAME=ob-0
+    is_recovering() { echo False; }
+    adjust_ob_cluster_ip_feat() { :; }
+    prepare_dirs() { :; }
+    start_observer() { :; }
+    getent() { echo 127.0.0.1; }
+    probe_tcp_port() { return 0; }
+    sleep() { :; }
+    wait_for_observer_to_term() { exit 2; }
+    conn_local_wo_passwd() {
+      [[ "$1" == "$fail_sql"* ]] || return 0
+      [ -f "$OB_READY_FLAG_FILE" ] || exit 2
+      echo "State: Z" > "$OB_PROC_ROOT/42/status"
+      echo "SQL client failure during $fail_sql" >&2
+      return 1
+    }
+    sed '/^source /d' ../scripts/entrypoint.sh > "$work/entrypoint.sh"
+    # shellcheck source=/dev/null
+    source "$work/entrypoint.sh"
+  }
+
+  Context "first RS bootstrap"
+    Parameters:value SELECT "ALTER USER"
+    It "aborts before reporting success if observer dies during $1"
+      When run run_first_rs "$1"
+      The status should eq 1
+      The file "$OB_READY_FLAG_FILE" should not be exist
+      The stderr should include "SQL client failure during $1"
+      The stderr should include "ERROR: observer exited or failed during stage [bootstrap_obcluster]; check /home/admin/workdir/log/observer.log.wf for details"
+      The output should include "Choose the first RS to bootstrap cluster"
+      The output should not include "Bootstrap successfully"
+      The output should not include "Cluster starts successfully"
+      if [ "$1" = SELECT ]; then
+        The output should not include "update root password"
+      fi
     End
   End
 

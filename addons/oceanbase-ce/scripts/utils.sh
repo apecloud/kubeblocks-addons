@@ -177,13 +177,13 @@ function wait_for_observer_ready {
 
 function wait_for_observer_active {
   curr_pod_ip=$(get_pod_ip "$POD_NAME") || abort_observer_startup "wait_for_observer_active"
-  until ensure_observer_alive "wait_for_observer_active" && conn_local_obdb "SELECT * FROM DBA_OB_SERVERS\G" 2>/dev/null; do
+  until ensure_observer_alive "wait_for_observer_active" && conn_local_obdb "SELECT * FROM DBA_OB_SERVERS\G"; do
     echo "the server is not ready yet, wait for it..."
     sleep_with_supervision 10 "wait_for_observer_active"
   done
 
   until ensure_observer_alive "wait_for_observer_active" &&
-    [ -n "$(conn_local_obdb "SELECT * FROM DBA_OB_SERVERS WHERE SVR_IP = '${curr_pod_ip}' and STATUS = 'ACTIVE' and START_SERVICE_TIME IS NOT NULL" 2>/dev/null)" ]; do
+    [ -n "$(conn_local_obdb "SELECT * FROM DBA_OB_SERVERS WHERE SVR_IP = '${curr_pod_ip}' and STATUS = 'ACTIVE' and START_SERVICE_TIME IS NOT NULL")" ]; do
     echo "Wait for the server to be ready..."
     sleep_with_supervision 10 "wait_for_observer_active"
   done
