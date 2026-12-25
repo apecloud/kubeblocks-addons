@@ -35,16 +35,31 @@ Describe "Galera state snapshot transfer"
   }
 
   Describe "effective method"
+    Context "server option groups"
+      Parameters:value mysqld server mariadb mariadbd galera
+      It "reads the method and respects backup-threads from [$1]"
+        printf '%s\n' --wsrep_sst_method=mariabackup --backup_threads=3 > "$TEST_DIR/$1"
+        GALERA_SST_BACKUP_THREADS=2
+        read_overrides() {
+          resolve_effective_sst_method && generate_sst_cnf
+        }
+        When call read_overrides
+        The status should be success
+        The output should equal "mariabackup"
+        The contents of file "$SST_CNF" should not include "backup-threads"
+      End
+    End
+
     It "keeps rsync when my.cnf is missing"
       command rm "$GALERA_CONF_FILE"
-      FAIL_GROUPS="mysqld mariadb"
+      FAIL_GROUPS="mysqld server mariadb mariadbd galera"
       When call resolve_effective_sst_method
       The status should be success
       The output should equal "rsync"
     End
 
     It "fails when an existing my.cnf cannot be parsed"
-      FAIL_GROUPS="mysqld mariadb"
+      FAIL_GROUPS="mysqld server mariadb mariadbd galera"
       When call resolve_effective_sst_method
       The status should be failure
       The output should equal ""
@@ -185,7 +200,7 @@ Describe "Galera state snapshot transfer"
       Parameters
         "sst"
         "sst xtrabackup mariabackup"
-        "mysqld mariadb server sst xtrabackup mariabackup"
+        "mysqld server mariadb mariadbd galera sst xtrabackup mariabackup"
       End
       It "fails closed on a parse error for $1"
         GALERA_SST_BACKUP_THREADS=2
@@ -204,6 +219,14 @@ Describe "Galera state snapshot transfer"
       "MARIADB_SST_USER" 'bad;comment'
       "MARIADB_SST_PASSWORD" 'bad\nline'
       "MARIADB_SST_USER" 'bad\rline'
+      "MARIADB_SST_USER" 'bad\\name'
+      "MARIADB_SST_PASSWORD" 'bad\\pass'
+      "MARIADB_SST_USER" "bad'name"
+      "MARIADB_SST_PASSWORD" 'bad"pass'
+      "MARIADB_SST_USER" 'bad`name'
+      "MARIADB_SST_PASSWORD" 'bad pass'
+      "MARIADB_SST_USER" 'bad\tname'
+      "MARIADB_SST_PASSWORD" 'bad\001pass'
       "GALERA_SST_BACKUP_THREADS" "0"
       "GALERA_SST_BACKUP_THREADS" "1.5"
       "GALERA_SST_USE_MEMORY" "0M"
@@ -218,13 +241,30 @@ Describe "Galera state snapshot transfer"
   End
 
   Describe "initdb"
-    It "escapes backslashes and quotes and grants only the four global privileges locally"
-      MARIADB_SST_PASSWORD="a'b\\c"
+    It "defensively escapes backslashes and quotes in SQL literals"
+      When call _sql_escape "a'b\\c"
+      The output should equal "a''b\\\\c"
+    End
+
+    Context "unsafe credentials"
+      Parameters
+        "a'b"
+        'a\b'
+      End
+      It "rejects unsafe passwords before writing SQL ($1)"
+        MARIADB_SST_PASSWORD="$1"
+        When call prepare_sst_initdb_sql
+        The status should be failure
+        The path "$SST_INIT_SQL" should not be exist
+      End
+    End
+
+    It "grants only the four global privileges locally"
       When call prepare_sst_initdb_sql
       The status should be success
       The contents of file "$SST_INIT_SQL" should include "SET SESSION sql_log_bin=0;"
       The contents of file "$SST_INIT_SQL" should include "CREATE USER IF NOT EXISTS 'kb_sst'@'localhost'"
-      The contents of file "$SST_INIT_SQL" should include "ALTER USER 'kb_sst'@'localhost' IDENTIFIED BY 'a''b\\\\c';"
+      The contents of file "$SST_INIT_SQL" should include "ALTER USER 'kb_sst'@'localhost' IDENTIFIED BY 'testonly';"
       The contents of file "$SST_INIT_SQL" should include "ALTER USER 'kb_sst'@'localhost' ACCOUNT UNLOCK;"
       The contents of file "$SST_INIT_SQL" should include "GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.* TO 'kb_sst'@'localhost';"
       The contents of file "$SST_INIT_SQL" should include "FLUSH PRIVILEGES;"
@@ -294,24 +334,30 @@ SELECT 1;"
   Describe "watcher account reconciliation"
     # Simulate state shared between socket sessions, including a concurrent TOI.
     timeout() {
-      [ "$1" -gt 0 ] && [ "$1" -le 5 ] || return 1
+      [ "$1" = 2 ] || return 1
+      echo "${SST_USER_TICK:-0}" >> "$TEST_DIR/calls"
       shift
       "$@"
     }
     sleep() {
       echo "$1" >> "$TEST_DIR/sleeps"
-      if [ "${OTHER_DONOR:-}" = yes ]; then touch "$TEST_DIR/ready"; fi
     }
     mariadb() {
       case "$*" in
         *testonly*|*testroot*) return 1 ;;
       esac
-      [ "$1" = --protocol=socket ] && [ "$2" = -S ] && [ "$3" = /test.sock ] || return 1
-      case "$4" in
-        -ukb_sst)
+      [ "$1" = --protocol=socket ] || return 1
+      shift
+      local skip=no
+      if [ "$1" = --skip-print-query-on-error ]; then skip=yes; shift; fi
+      [ "$1" = -S ] && [ "$2" = /test.sock ] || return 1
+      case "$3" in
+        -u"$MARIADB_SST_USER")
           [ "$MYSQL_PWD" = testonly ] && [[ "$*" = *"SHOW GRANTS FOR CURRENT_USER()"* ]] || return 1
-          if [ -f "$TEST_DIR/ready" ]; then
-            echo "GRANT PROCESS, RELOAD, BINLOG MONITOR, LOCK TABLES ON *.* TO 'kb_sst'@'localhost'"
+          if [ -n "${GRANTEE:-}" ]; then
+            echo "GRANT PROCESS, RELOAD, BINLOG MONITOR, LOCK TABLES ON *.* TO $GRANTEE"
+          elif [ -f "$TEST_DIR/ready" ]; then
+            echo 'GRANT PROCESS, RELOAD, BINLOG MONITOR, LOCK TABLES ON *.* TO `kb_sst`@`localhost`'
           elif [ -n "${PARTIAL:-}" ]; then
             echo "GRANT $PARTIAL ON *.* TO 'kb_sst'@'localhost'"
           else
@@ -319,7 +365,7 @@ SELECT 1;"
           fi
           ;;
         -uroot)
-          [ "$MYSQL_PWD" = testroot ] || return 1
+          [ "$MYSQL_PWD" = testroot ] && [ "$skip" = yes ] || return 1
           cat >> "$TEST_DIR/ddl"
           if [ "${CONFLICT:-}" = always ]; then return 1; fi
           if [ "${CONFLICT:-}" = once ] && [ ! -e "$TEST_DIR/tried" ]; then
@@ -332,6 +378,41 @@ SELECT 1;"
         *) return 1 ;;
       esac
     }
+
+    Context "grant targets"
+      Parameters
+        '`kb_sst`@`localhost`' 0
+        "'kb_sst'@'localhost'" 0
+        '"kb_sst"@"localhost" WITH GRANT OPTION' 0
+        '`kb_sst`@`%`' 1
+        "'kb_sst'@'%'" 1
+        "'kb_sst'@'127.0.0.1'" 1
+        "'kb_sst'@'localhost.localdomain'" 1
+        "'kb_sst'@'localhost'x" 1
+        "'other'@'localhost'" 1
+      End
+      It "checks the exact grantee $1"
+        GRANTEE="$1"
+        When call _sst_user_grants_ok /test.sock
+        The status should equal "$2"
+      End
+    End
+
+    It "treats the account name literally"
+      MARIADB_SST_USER=kb.sst
+      GRANTEE='`kb_sst`@`localhost`'
+      When call _sst_user_grants_ok /test.sock
+      The status should be failure
+    End
+
+    It "stops on malformed credentials before connecting"
+      MARIADB_SST_PASSWORD='unsafe password'
+      When call ensure_sst_user_once /test.sock
+      The status should equal 2
+      The stderr should include "WARNING"
+      The stderr should not include "$MARIADB_SST_PASSWORD"
+      The path "$TEST_DIR/calls" should not be exist
+    End
 
     It "skips DDL and stagger when all grants are present"
       POD_NAME=galera-2
@@ -351,31 +432,44 @@ SELECT 1;"
 
     Context "staggered repair"
       Parameters
-        "1" "2" "PROCESS, LOCK TABLES, BINLOG MONITOR"
-        "2" "4" "RELOAD, LOCK TABLES, BINLOG MONITOR"
-        "3" "6" "RELOAD, PROCESS, BINLOG MONITOR"
-        "4" "8" "RELOAD, PROCESS, LOCK TABLES"
-        "8" "10" ""
+        "1" "1" "PROCESS, LOCK TABLES, BINLOG MONITOR"
+        "2" "2" "RELOAD, LOCK TABLES, BINLOG MONITOR"
+        "3" "3" "RELOAD, PROCESS, BINLOG MONITOR"
+        "8" "3" "RELOAD, PROCESS, LOCK TABLES"
       End
-      It "repairs a missing grant or failed login on galera-$1 even under rsync"
+      It "defers the first repair on galera-$1 for $2 ticks without sleeping"
         POD_NAME="galera-$1"
         PARTIAL="$3"
-        echo "--wsrep-sst-method=rsync" > "$TEST_DIR/mysqld"
-        When call ensure_sst_user_once /test.sock
+        repair() {
+          local i rc
+          for ((i=0; i<$1; i++)); do
+            rc=0
+            ensure_sst_user_once /test.sock || rc=$?
+            [ "$rc" = 1 ] && [ ! -e "$TEST_DIR/ddl" ] || return 1
+          done
+          ensure_sst_user_once /test.sock
+        }
+        When call repair "$2"
         The status should be success
-        The contents of file "$TEST_DIR/sleeps" should equal "$2"
+        The path "$TEST_DIR/sleeps" should not be exist
         The contents of file "$TEST_DIR/ddl" should include "ALTER USER 'kb_sst'@'localhost' IDENTIFIED BY"
         The contents of file "$TEST_DIR/ddl" should include "GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.*"
         The contents of file "$TEST_DIR/ddl" should not include "wsrep_on"
       End
     End
 
-    It "checks grants again after staggering to avoid duplicate DDL"
+    It "observes a peer repair during stagger without duplicate DDL"
       POD_NAME=galera-2
-      OTHER_DONOR=yes
-      When call ensure_sst_user_once /test.sock
+      peer_repair() {
+        local rc=0
+        ensure_sst_user_once /test.sock || rc=$?
+        [ "$rc" = 1 ] || return 1
+        touch "$TEST_DIR/ready"
+        ensure_sst_user_once /test.sock
+      }
+      When call peer_repair
       The status should be success
-      The contents of file "$TEST_DIR/sleeps" should equal "4"
+      The path "$TEST_DIR/sleeps" should not be exist
       The path "$TEST_DIR/ddl" should not be exist
     End
 
@@ -386,22 +480,46 @@ SELECT 1;"
       The path "$TEST_DIR/sleeps" should not be exist
     End
 
-    Parameters
-      "once" "0"
-      "always" "1"
-    End
-    It "retries only once when DDL conflicts ($1)"
-      CONFLICT="$1"
-      reconcile() {
+    It "retries a failed DDL on the next tick"
+      CONFLICT=once
+      retry_conflict() {
         local rc=0
         ensure_sst_user_once /test.sock || rc=$?
-        grep -c 'CREATE USER' "$TEST_DIR/ddl"
+        [ "$rc" = 1 ] && [ "$SST_USER_ATTEMPTS" = 1 ] || return 1
+        ensure_sst_user_once /test.sock
+      }
+      When call retry_conflict
+      The status should be success
+      The path "$TEST_DIR/sleeps" should not be exist
+    End
+
+    Parameters
+      "default" "1 2 4 8 16" 5
+      "6" "1 2 4 8 16 24" 6
+    End
+    It "caps backoff at eight ticks and stops after $3 attempts"
+      CONFLICT=always
+      unset GALERA_SST_USER_MAX_ATTEMPTS
+      if [ "$1" != default ]; then GALERA_SST_USER_MAX_ATTEMPTS="$1"; fi
+      exhaust() {
+        local i rc
+        for ((i=1; i<=24; i++)); do
+          rc=0
+          ensure_sst_user_once /test.sock || rc=$?
+          [ "$rc" = 1 ] || break
+        done
+        # Only due ticks may connect, each with one lookup, DDL and recheck.
+        awk '++count[$1] == 1 {printf "%s%s", sep, $1; sep=" "}
+             END {for (n in count) if (count[n] != 3) exit 1}' "$TEST_DIR/calls" || return 1
         return "$rc"
       }
-      When call reconcile
-      The status should equal "$2"
-      The output should equal "2"
-      The contents of file "$TEST_DIR/sleeps" should equal "1"
+      When call exhaust
+      The status should equal 2
+      The output should equal "$2"
+      The stderr should equal "Galera watcher: WARNING: failed to reconcile local SST account after $3 attempts; stopping automatic retries."
+      The stderr should not include "$MARIADB_SST_PASSWORD"
+      The stderr should not include "CREATE USER"
+      The path "$TEST_DIR/sleeps" should not be exist
     End
   End
 
@@ -464,7 +582,7 @@ SELECT 1;"
 
     It "cleans up PVC credentials even when parsing prevents startup"
       touch "$DATA_DIR/.galera-sst-auth.cnf"
-      FAIL_GROUPS="mysqld mariadb"
+      FAIL_GROUPS="mysqld server mariadb mariadbd galera"
       When call start_node mariabackup
       The status should be failure
       The path "$DATA_DIR/.galera-sst-auth.cnf" should not be exist
@@ -474,27 +592,62 @@ SELECT 1;"
 End
 
 Describe "Galera SST Helm values"
-  chart="${SHELLSPEC_CWD:?}/addons/mariadb"
-  missing_helm() { ! command -v helm >/dev/null 2>&1; }
-  missing_kblib() { ! ls "$chart"/charts/kblib* >/dev/null 2>&1; }
-  Skip if "helm not available" missing_helm
-  Skip if "run helm dependency build addons/mariadb first" missing_kblib
+  prepare_chart() {
+    local addons="${SHELLSPEC_CWD:?}/addons"
+    tmp_dir=$(mktemp -d) || return 1
+    chart="$tmp_dir/mariadb"
+    mkdir "$chart" || return 1
+    cp -R "$addons/kblib" "$tmp_dir/" || return 1
+    (set -o pipefail
+     tar -C "$addons/mariadb" --exclude=charts --exclude=Chart.lock -cf - . | tar -C "$chart" -xf -) || return 1
+    helm dependency build --skip-refresh "$chart" >/dev/null || return 1
+  }
+  cleanup_chart() { rm -rf "${tmp_dir:?}"; }
+  BeforeAll prepare_chart
+  AfterAll cleanup_chart
 
-  render_method() {
-    helm template mariadb "$chart" --show-only templates/configmap.yaml "$@" |
-      awk '$1 == "wsrep_sst_method" {print $3}'
+  check_templates() {
+    local expected="$1"
+    shift
+    helm template mariadb "$chart" "$@" > "$tmp_dir/rendered.yaml" || return 1
+    ruby -ryaml -e '
+      chart, manifest, method = ARGV
+      version = YAML.load_file(chart).fetch("version").tr("+._", "---")
+      docs = YAML.load_stream(File.read(manifest)).compact
+      lookup = lambda do |kind, name|
+        matches = docs.select { |d| d["kind"] == kind && d.dig("metadata", "name") == name }
+        abort "expected one #{kind} #{name}" unless matches.size == 1
+        matches.first
+      end
+      config = "mariadb-galera-config-template"
+      scripts = "mariadb-galera-scripts"
+      data = {}
+      ["", "-#{version}"].each do |suffix|
+        [config, scripts].each do |base|
+          cm = lookup.call("ConfigMap", base + suffix)
+          abort "missing keep on #{base + suffix}" unless cm.dig("metadata", "annotations", "helm.sh/resource-policy") == "keep"
+          data[base + suffix] = cm.fetch("data")
+        end
+        expected = suffix.empty? ? "rsync" : method
+        abort "unexpected SST method" unless data[config + suffix].fetch("my.cnf").scan(/^wsrep_sst_method\s*=\s*(\S+)/).flatten == [expected]
+      end
+      abort "scripts differ" unless data[scripts].size == 5 && data[scripts] == data["#{scripts}-#{version}"]
+      spec = docs.find { |d| d["kind"] == "ComponentDefinition" && d.dig("metadata", "name").start_with?("mariadb-galera-") }.fetch("spec")
+      abort "wrong config binding" unless spec.dig("configs", 0, "name") == "mariadb-galera-config" && spec.dig("configs", 0, "template") == "#{config}-#{version}"
+      abort "wrong script binding" unless spec.dig("scripts", 0, "name") == scripts && spec.dig("scripts", 0, "template") == "#{scripts}-#{version}"
+      pd = lookup.call("ParametersDefinition", "mariadb-galera-pd").fetch("spec")
+      abort "SST must require restart" unless pd.fetch("staticParameters").include?("wsrep_sst_method") && !pd.fetch("dynamicParameters").include?("wsrep_sst_method")
+    ' "$chart/Chart.yaml" "$tmp_dir/rendered.yaml" "$expected"
   }
 
-  It "defaults to mariabackup"
-    When call render_method
+  It "pins legacy templates to rsync and binds new clusters to versioned mariabackup templates"
+    When call check_templates mariabackup
     The status should be success
-    The output should equal "mariabackup"
   End
 
-  It "supports the rsync fallback"
-    When call render_method --set galera.sst.method=rsync
+  It "supports the rsync fallback on upgrade"
+    When call check_templates rsync --is-upgrade --set galera.sst.method=rsync
     The status should be success
-    The output should equal "rsync"
   End
 
   It "wires the account, tmpfs, init hook and tuning into the Galera component on upgrade"
@@ -512,13 +665,20 @@ Describe "Galera SST Helm values"
     The output should include 'value: "2"'
   End
 
+  render_invalid() { helm template mariadb "$chart" --set "$1" >/dev/null; }
   Parameters
     "galera.sst.method=invalid"
     "galera.sst.method="
+    "galera.sst.useMemory=16Mi"
+    "galera.sst.useMemory=0M"
+    "galera.sst.useMemory=0"
+    "galera.sst.backupThreads=0"
+    "galera.sst.backupThreads=1.5"
+    "galera.sst.backupThreads=-1"
   End
   It "rejects [$1] at render time"
-    When run helm template mariadb "$chart" --set "$1"
+    When call render_invalid "$1"
     The status should be failure
-    The stderr should include "invalid galera.sst.method"
+    The stderr should include "invalid ${1%%=*}"
   End
 End

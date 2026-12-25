@@ -34,9 +34,25 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: mariadb-galera-config-template
+  name: {{ include "mariadb.galera.configTemplateName" . }}
   labels:
     {{- include "mariadb.labels" . | nindent 4 }}
+  annotations:
+    {{- include "mariadb.annotations" . | nindent 4 }}
 data:
   my.cnf: |-
     {{- tpl (.Files.Get "config/mariadb-galera.tpl") . | nindent 4 }}
+
+---
+# Older definitions still resolve this name on scale-out and reconfiguration.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mariadb-galera-config-template
+  labels:
+    {{- include "mariadb.labels" . | nindent 4 }}
+  annotations:
+    {{- include "mariadb.annotations" . | nindent 4 }}
+data:
+  my.cnf: |-
+    {{- tpl (.Files.Get "config/mariadb-galera.tpl") (merge (dict "galeraLegacyRsync" true) .) | nindent 4 }}

@@ -65,8 +65,8 @@ _any_peer_alive() {
       # as "no peer" would let this node bootstrap a SECOND Primary. So we
       # retry briefly, and if the status is still unknown while the port stays
       # open, we conservatively treat the peer as alive (block bootstrap).
-      local cluster_status="" attempt
-      for attempt in 1 2 3; do
+      local cluster_status="" _attempt
+      for _attempt in 1 2 3; do
         cluster_status=$(MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout 5 mariadb \
           -u"${MARIADB_ROOT_USER}" \
           -h "${peer}" -P3306 --ssl=0 -N -s \
@@ -429,7 +429,7 @@ _galera_cnf_value() {
 
 resolve_effective_sst_method() {
   local method
-  method=$(_galera_cnf_value wsrep-sst-method mysqld mariadb) || return 1
+  method=$(_galera_cnf_value wsrep-sst-method mysqld server mariadb mariadbd galera) || return 1
   printf '%s\n' "${method:-rsync}"
 }
 
@@ -462,13 +462,15 @@ compute_sst_use_memory() {
   echo 128M
 }
 
-_validate_sst_credentials() {
+# Keep the INI and SQL interpretations of the credentials identical.
+_validate_sst_credentials() (
+  LC_ALL=C
   [ -n "${MARIADB_SST_USER:-}" ] && [ -n "${MARIADB_SST_PASSWORD:-}" ] || return 1
   case "$MARIADB_SST_USER" in *:*) return 1 ;; esac
   case "$MARIADB_SST_USER$MARIADB_SST_PASSWORD" in
-    *$'\r'*|*$'\n'*|*'#'*|*';'*) return 1 ;;
+    *[[:cntrl:][:space:]]*|*'#'*|*';'*|*'\'*|*'"'*|*"'"*|*'`'*) return 1 ;;
   esac
-}
+)
 
 _ensure_sst_run_dir() {
   # The initdb hook needs write access to the directory to unlink its SQL.
@@ -534,7 +536,7 @@ generate_sst_cnf() {
     memory=$(compute_sst_use_memory) || return 1
     options+=("use-memory = $memory")
   }
-  _cnf_has_option backup-threads mysqld mariadb server sst xtrabackup mariabackup || {
+  _cnf_has_option backup-threads mysqld server mariadb mariadbd galera sst xtrabackup mariabackup || {
     [ "$?" = 1 ] || return 1
     if [ -n "$threads" ]; then options+=("backup-threads = $threads"); fi
   }
@@ -553,37 +555,59 @@ remove_stale_memory_sst_cnf() {
 _sst_user_grants_ok() {
   MYSQL_PWD="$MARIADB_SST_PASSWORD" timeout 2 mariadb --protocol=socket -S "$1" \
     -u"$MARIADB_SST_USER" -N -s -e "SHOW GRANTS FOR CURRENT_USER();" 2>/dev/null |
-    awk '/ ON \*\.\* / && /RELOAD/ && /PROCESS/ && /LOCK TABLES/ && /BINLOG MONITOR/ { ok = 1 }
-         END { exit !ok }'
+    awk -v user="$MARIADB_SST_USER" '
+      function matches(q, target, pos, nextchar) {
+        target = " ON *.* TO " q user q "@" q "localhost" q
+        pos = index($0, target)
+        if (!pos) return 0
+        nextchar = substr($0, pos + length(target), 1)
+        return nextchar == "" || nextchar == " "
+      }
+      /^GRANT / && (matches("`") || matches("\047") || matches("\"")) {
+        grants = substr($0, 7, index($0, " ON *.* TO ") - 7)
+        if (grants ~ /(^|, *)RELOAD(,|$)/ && grants ~ /(^|, *)PROCESS(,|$)/ &&
+            grants ~ /(^|, *)LOCK TABLES(,|$)/ && grants ~ /(^|, *)BINLOG MONITOR(,|$)/) ok = 1
+      }
+      END { exit !ok }'
 }
 
+# One step per Primary/Synced tick. Return 0 when ready, 1 to retry, 2 to stop.
 ensure_sst_user_once() {
-  local sock="${1:-/run/mysqld/mysqld.sock}" pod_index stagger sql attempt
+  local sock="${1:-/run/mysqld/mysqld.sock}" pod_index stagger_ticks=0 sql backoff
+  local max_attempts="${GALERA_SST_USER_MAX_ATTEMPTS:-5}"
   [ -n "${MARIADB_SST_USER:-}" ] && [ -n "${MARIADB_SST_PASSWORD:-}" ] || return 0
-  _validate_sst_credentials || return 1
-  _sst_user_grants_ok "$sock" && return 0
-
-  # Give earlier pods time to replicate the change via TOI. Bound both the
-  # stagger and each socket call to stay inside the 30s marker freshness gate.
-  pod_index="${POD_NAME##*-}"
-  if [[ "$pod_index" =~ ^[1-9][0-9]*$ ]]; then
-    stagger=$((pod_index * 2))
-    if [ "$stagger" -gt 10 ]; then stagger=10; fi
-    sleep "$stagger"
-    _sst_user_grants_ok "$sock" && return 0
+  if ! _validate_sst_credentials; then
+    echo "Galera watcher: WARNING: invalid SST credentials; stopping automatic retries." >&2
+    return 2
   fi
 
+  SST_USER_TICK=$(( ${SST_USER_TICK:-0} + 1 ))
+  SST_USER_ATTEMPTS="${SST_USER_ATTEMPTS:-0}"
+  [ "$SST_USER_TICK" -ge "${SST_USER_NEXT_TICK:-0}" ] || return 1
+  _sst_user_grants_ok "$sock" && return 0
+
+  # Let earlier pods replicate the account through TOI before our first DDL.
+  pod_index="${POD_NAME##*-}"
+  if [[ "$pod_index" =~ ^[1-9][0-9]*$ ]]; then
+    stagger_ticks=$((pod_index <= 3 ? pod_index : 3))
+  fi
+  if [ "$SST_USER_ATTEMPTS" = 0 ] && [ "$SST_USER_TICK" -le "$stagger_ticks" ]; then
+    return 1
+  fi
+
+  # Budget at most three 2s socket calls, including verification after a conflict.
   sql=$(_sst_user_sql) || return 1
-  for attempt in 1 2; do
-    if [ "$attempt" = 2 ]; then
-      sleep 1
-      _sst_user_grants_ok "$sock" && return 0
-    fi
-    # Another node can win the DDL race. Verify the account after either outcome.
-    printf '%s\n' "$sql" | MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout 2 mariadb \
-      --protocol=socket -S "$sock" -u"${MARIADB_ROOT_USER:-root}" 2>/dev/null || true
-    _sst_user_grants_ok "$sock" && return 0
-  done
+  printf '%s\n' "$sql" | MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout 2 mariadb \
+    --protocol=socket --skip-print-query-on-error -S "$sock" -u"${MARIADB_ROOT_USER:-root}" 2>/dev/null || true
+  _sst_user_grants_ok "$sock" && return 0
+
+  SST_USER_ATTEMPTS=$((SST_USER_ATTEMPTS + 1))
+  if [ "$SST_USER_ATTEMPTS" -ge "$max_attempts" ]; then
+    echo "Galera watcher: WARNING: failed to reconcile local SST account after $SST_USER_ATTEMPTS attempts; stopping automatic retries." >&2
+    return 2
+  fi
+  backoff=$((SST_USER_ATTEMPTS >= 4 ? 8 : 1 << (SST_USER_ATTEMPTS - 1)))
+  SST_USER_NEXT_TICK=$((SST_USER_TICK + backoff))
   return 1
 }
 
@@ -656,6 +680,9 @@ main() {
     SOCK=/run/mysqld/mysqld.sock
     SYNCED_ONCE=0
     SST_USER_ENSURED=0
+    SST_USER_TICK=0
+    SST_USER_NEXT_TICK=0
+    SST_USER_ATTEMPTS=0
     NON_PRIMARY_COUNT=0
     NON_PRIMARY_THRESHOLD=30  # 30 × 3s = 90s
     NO_SOCKET_COUNT=0
@@ -692,11 +719,13 @@ main() {
         touch "${DATA_DIR}/.galera-synced"
         chown mysql:mysql "${DATA_DIR}/.galera-synced" 2>/dev/null || true
         # Reconcile after a restore and prepare existing rsync clusters for migration.
-        if [ "$SST_USER_ENSURED" = 0 ] && [ -n "${MARIADB_SST_USER:-}" ] && [ -n "${MARIADB_SST_PASSWORD:-}" ]; then
-          if ensure_sst_user_once "$SOCK"; then
-            SST_USER_ENSURED=1
-            unset MARIADB_SST_PASSWORD
-          fi
+        if [ "$SST_USER_ENSURED" = 0 ]; then
+          sst_rc=0
+          ensure_sst_user_once "$SOCK" || sst_rc=$?
+          case "$sst_rc" in
+            0) SST_USER_ENSURED=1; unset MARIADB_SST_PASSWORD ;;
+            2) SST_USER_ENSURED=-1; unset MARIADB_SST_PASSWORD ;;
+          esac
         fi
         if [ "${SYNCED_ONCE}" = "0" ]; then
           SYNCED_ONCE=1

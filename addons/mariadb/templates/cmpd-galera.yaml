@@ -38,13 +38,13 @@ spec:
       participatesInQuorum: false
   configs:
     - name: mariadb-galera-config
-      template: mariadb-galera-config-template
+      template: {{ include "mariadb.galera.configTemplateName" . }}
       volumeName: mariadb-config
       namespace: {{ .Release.Namespace }}
       externalManaged: true
       {{- include "mariadb.config.reconfigureAction" . | nindent 6 }}
   scripts:
-    - name: {{ include "mariadb.galera.scriptConfigMapName" . }}
+    - name: mariadb-galera-scripts
       template: {{ include "mariadb.galera.scriptConfigMapName" . }}
       namespace: {{ .Release.Namespace }}
       volumeName: scripts
@@ -199,11 +199,10 @@ spec:
           - containerPort: 4444
             name: sst
         env:
-          {{- $sst := (.Values.galera | default dict).sst | default dict }}
           - name: GALERA_SST_USE_MEMORY
-            value: {{ get $sst "useMemory" | quote }}
+            value: {{ include "mariadb.galera.sst.useMemory.validate" . | quote }}
           - name: GALERA_SST_BACKUP_THREADS
-            value: {{ get $sst "backupThreads" | quote }}
+            value: {{ include "mariadb.galera.sst.backupThreads.validate" . | quote }}
           - name: MARIADB_ROOT_HOST
             value: {{ .Values.auth.rootHost | default "%" | quote }}
           - name: POD_NAME

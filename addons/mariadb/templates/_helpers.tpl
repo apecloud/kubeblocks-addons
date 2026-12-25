@@ -43,7 +43,31 @@ affected.
 {{- if not (has $method (list "mariabackup" "rsync")) -}}
   {{- fail "invalid galera.sst.method, expected mariabackup or rsync" -}}
 {{- end -}}
-{{- $method -}}
+{{- if .galeraLegacyRsync -}}rsync{{- else -}}{{ $method }}{{- end -}}
+{{- end -}}
+
+{{- define "mariadb.galera.sst.useMemory.validate" -}}
+{{- $sst := (.Values.galera | default dict).sst | default dict -}}
+{{- $raw := get $sst "useMemory" -}}
+{{- if not (kindIs "invalid" $raw) -}}
+  {{- $value := printf "%v" $raw -}}
+  {{- if and (ne $value "") (not (regexMatch "^[1-9][0-9]*[KkMmGg]?$" $value)) -}}
+    {{- fail "invalid galera.sst.useMemory, expected a positive size such as 256M" -}}
+  {{- end -}}
+  {{- $value -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "mariadb.galera.sst.backupThreads.validate" -}}
+{{- $sst := (.Values.galera | default dict).sst | default dict -}}
+{{- $raw := get $sst "backupThreads" -}}
+{{- if not (kindIs "invalid" $raw) -}}
+  {{- $value := printf "%v" $raw -}}
+  {{- if and (ne $value "") (not (regexMatch "^[1-9][0-9]*$" $value)) -}}
+    {{- fail "invalid galera.sst.backupThreads, expected a positive integer" -}}
+  {{- end -}}
+  {{- $value -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -170,14 +194,15 @@ Define versioned replication script configmap name.
 {{- printf "mariadb-replication-scripts-%s" $version | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{/*
-Define galera script configmap name. Single source for the galera scripts CM
-referenced from configmap-scripts-galera.yaml and cmpd-galera.yaml. Per
-docs/addon-api/01-define-scope.md the resource name must come from one helper
-so that multiple template files do not each stitch the same literal.
-*/}}
+{{/* Keep new Galera definitions isolated from the fixed-name rsync templates. */}}
+{{- define "mariadb.galera.configTemplateName" -}}
+{{- $version := .Chart.Version | replace "+" "-" | replace "." "-" | replace "_" "-" -}}
+{{- printf "mariadb-galera-config-template-%s" $version | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- define "mariadb.galera.scriptConfigMapName" -}}
-mariadb-galera-scripts
+{{- $version := .Chart.Version | replace "+" "-" | replace "." "-" | replace "_" "-" -}}
+{{- printf "mariadb-galera-scripts-%s" $version | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
 {{- define "mariadb.lifecycleActions.accountProvision" -}}
