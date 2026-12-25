@@ -15,7 +15,7 @@ build_cluster_address() {
   echo "gcomm://${addr}"
 }
 
-# All three peer checks use the same normalized membership. Do not count
+# All peer checks use the same normalized membership. Do not count
 # repeated entries or confuse pod-1 with pod-10.
 _remote_peers() {
   printf '%s\n' "${PEER_FQDNS:-}" | awk -v self="$POD_NAME" '
@@ -41,6 +41,7 @@ _peer_list_has_self() {
 }
 
 _complete_membership() {
+  [ -n "${POD_NAME:-}" ] || return 1
   [[ ${COMPONENT_REPLICAS:-} =~ ^[0-9]+$ ]] || return 1
   if [ "$COMPONENT_REPLICAS" -eq 1 ]; then
     # Distinguish an explicit self-only list from missing or stale membership.
@@ -49,6 +50,12 @@ _complete_membership() {
     [ "$COMPONENT_REPLICAS" -ge 2 ] && [ "$1" -gt 0 ] &&
       [ "$(($1 + 1))" -ge "$COMPONENT_REPLICAS" ]
   fi
+}
+
+_has_complete_membership() {
+  local count=0
+  while IFS= read -r _; do count=$((count + 1)); done < <(_remote_peers)
+  _complete_membership "$count"
 }
 
 # Query wsrep_cluster_status on every peer. Only an explicit
@@ -428,6 +435,7 @@ _view_size_matches_replicas() {
 
 _advance_bootstrap_pending_in_watcher() {
   local marker="$DATA_DIR/.galera-bootstrap-pending" peer peers=() local_uuid local_conf
+  local initial_size verified_members=1
   local fields="'wsrep_local_state','wsrep_cluster_status','wsrep_cluster_state_uuid','wsrep_cluster_conf_id'"
   _exists "$marker" && [ "$2" = Primary ] || return 0
   _query_wsrep "'wsrep_cluster_size'" mariadb -S "$SOCK" || return 0
@@ -437,6 +445,7 @@ _advance_bootstrap_pending_in_watcher() {
     _revoke_pending || return 1
   fi
   [ "$1" = 4 ] && _view_size_matches_replicas || return 0
+  initial_size=$WS_SIZE
 
   _query_wsrep "'wsrep_cluster_state_uuid','wsrep_cluster_conf_id'" mariadb -S "$SOCK" || return 0
   _valid_uuid "$WS_UUID" && [[ $WS_CONF =~ ^[1-9][0-9]*$ ]] &&
@@ -444,10 +453,13 @@ _advance_bootstrap_pending_in_watcher() {
   local_uuid=$WS_UUID
   local_conf=$WS_CONF
   while IFS= read -r peer; do peers+=("$peer"); done < <(_remote_peers)
-  _complete_membership "${#peers[@]}" || return 0
+  # During scale-out the injected peer list may lag behind the live view.
+  _complete_membership "${#peers[@]}" &&
+    [ "$((${#peers[@]} + 1))" -ge "$initial_size" ] || return 0
   for peer in "${peers[@]}"; do
     _query_wsrep "$fields" timeout 3 mariadb -h "$peer" -P3306 --ssl=0 &&
       _same_synced_view "$local_uuid" "$local_conf" || return 0
+    verified_members=$((verified_members + 1))
   done
   _query_wsrep "$fields,'wsrep_cluster_size'" mariadb -S "$SOCK" || return 0
   # A peer may have joined since the first size check. Revoke even if the
@@ -456,7 +468,9 @@ _advance_bootstrap_pending_in_watcher() {
     _read_pending && [ "$PENDING_REVOKED" = 0 ]; then
     _revoke_pending || return 1
   fi
-  _same_synced_view "$local_uuid" "$local_conf" && _view_size_matches_replicas || return 0
+  _same_synced_view "$local_uuid" "$local_conf" &&
+    _view_size_matches_replicas &&
+    [ "$verified_members" -ge "$WS_SIZE" ] || return 0
   # After convergence, a failed directory sync does not justify recreating
   # an already unlinked record. If unlink failed the next tick will retry.
   _remove_marker "$marker"
@@ -665,7 +679,11 @@ should_bootstrap() {
   fi
 
   case "$GALERA_BOOTSTRAP_CATEGORY" in
-    direct) ;; # First clean election, possibly with stopped peers.
+    direct)
+      # A first clean election can tolerate stopped peers only with complete membership.
+      if ! _has_complete_membership; then
+        reason="peer membership uncertain"
+      fi ;;
     verify|none)
       if [ "$GALERA_PEER_OBSERVATION" != non-primary ]; then
         reason="peer reachability uncertain"
