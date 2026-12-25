@@ -321,7 +321,8 @@ _shutdown_requested() {
 _restart_mariadbd_for_self_heal() {
   local reason="$1" mode="${2:-non-primary}" pids pid
   local sock="${SOCK:-/run/mysqld/mysqld.sock}"
-  # preStop marks the PVC before leaving Primary. PID 1 marks /run on TERM.
+  # preStop writes .galera-shutting-down before checking the view (up to 15s wait).
+  # PID 1 marks /run on TERM.
   if _shutdown_requested; then
     echo "SELF-HEALING: skipped (${reason}): graceful shutdown in progress."
     return 0
@@ -474,6 +475,19 @@ setup_data_dir() {
   chown -R mysql:mysql "${DATA_DIR}" || true
 }
 
+_report_previous_prestop_outcome() {
+  local f="${DATA_DIR}/.galera-prestop-outcome" line="" LC_ALL=C
+  { [ -f "$f" ] && [ ! -L "$f" ]; } || return 0
+  # Bash strips NUL in command substitutions. Map it to a byte the ASCII check rejects.
+  line=$(head -c 512 -- "$f" 2>/dev/null | head -n 1 | LC_ALL=C tr '\000' '\001') || line=""
+  if [[ $line == "galera-prestop at="* && $line != *[^\ -~]* ]]; then
+    echo "Galera previous preStop: ${line}" || true
+  else
+    echo "Galera previous preStop: ignored (unexpected content)" || true
+  fi
+  return 0
+}
+
 remove_stale_galera_sst_auth() {
   local stale_sst_auth="${DATA_DIR}/.galera-sst-auth.cnf"
 
@@ -494,6 +508,7 @@ remove_stale_galera_sst_auth() {
 
 main() {
   setup_data_dir
+  _report_previous_prestop_outcome
   _capture_prior_graceful_shutdown_evidence
 
   local cluster_address

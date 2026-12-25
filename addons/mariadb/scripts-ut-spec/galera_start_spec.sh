@@ -523,6 +523,81 @@ EOF
     End
   End
 
+  Describe "_report_previous_prestop_outcome()"
+    prepare_report() {
+      report_file="$DATA_DIR/.galera-prestop-outcome"
+      line="galera-prestop at=2026-01-01T00:00:00Z outcome=tail waited=0 size=3 index=2 status=Primary state=4"
+      touch "$DATA_DIR/.galera-shutting-down"
+    }
+    BeforeEach prepare_report
+
+    report_and_capture() {
+      _report_previous_prestop_outcome && _capture_prior_graceful_shutdown_evidence
+    }
+
+    It "prints only the first line and leaves the outcome for inspection"
+      printf '%s\n%s\n' "$line" "another line" > "$report_file"
+      When call report_and_capture
+      The status should be success
+      The output should equal "Galera previous preStop: $line"
+      The contents of file "$report_file" should include "another line"
+      The path "$DATA_DIR/.galera-bootstrap-pending" should be file
+    End
+
+    It "limits the previous outcome to the first 512 bytes"
+      printf -v padded '%s%0512d' "$line" 0
+      echo "$padded" > "$report_file"
+      When call report_and_capture
+      The status should be success
+      The output should equal "Galera previous preStop: ${padded:0:512}"
+      The path "$DATA_DIR/.galera-bootstrap-pending" should be file
+    End
+
+    Context "without a regular outcome file"
+      Parameters
+        missing
+        symlink
+      End
+      It "skips a $1 and still captures the shutdown marker"
+        if [[ $1 == symlink ]]; then
+          echo "$line" > "$TEST_DIR/target"
+          ln -s "$TEST_DIR/target" "$report_file"
+        fi
+        When call report_and_capture
+        The status should be success
+        The output should equal ""
+        The path "$DATA_DIR/.galera-bootstrap-pending" should be file
+      End
+    End
+
+    Context "with an unexpected or unreadable outcome"
+      Parameters
+        prefix
+        control
+        non-ASCII
+        nul-in-prefix
+        nul-in-body
+        unreadable
+      End
+      It "reports only the ignored notice for $1 and continues startup"
+        case "$1" in
+          prefix) echo "unrecognized" > "$report_file" ;;
+          control) printf '%s\tunexpected\n' "$line" > "$report_file" ;;
+          non-ASCII) printf '%s\xc3\xa9\n' "$line" > "$report_file" ;;
+          nul-in-prefix) printf 'galera-prest\000op at=X outcome=tail\n' > "$report_file" ;;
+          nul-in-body) printf 'galera-prestop at=X outcome=ta\000il\n' > "$report_file" ;;
+          unreadable) echo "$line" > "$report_file"; head() { return 1; } ;;
+        esac
+        When call report_and_capture
+        The status should be success
+        The output should equal "Galera previous preStop: ignored (unexpected content)"
+        The error should equal ""
+        The path "$report_file" should be file
+        The path "$DATA_DIR/.galera-bootstrap-pending" should be file
+      End
+    End
+  End
+
   Describe "PID 1 supervisor"
     # Run the fixture in a separate bash so $$ and $PPID are the actual child
     # and supervisor, including on macOS where /proc is unavailable.
@@ -954,13 +1029,16 @@ CHILD
     It "keeps retry authority through both supervisor call sites and completes it only in the Primary watcher branch"
       When run sh -c '
         f="$(printf "%s/addons/mariadb/scripts/galera-start.sh" "'"${SHELLSPEC_CWD:?}"'")"
+        setup=$(grep -n "^  setup_data_dir$" "$f" | tail -1 | cut -d: -f1)
+        report=$(grep -n "^  _report_previous_prestop_outcome$" "$f" | tail -1 | cut -d: -f1)
         capture=$(grep -n "^  _capture_prior_graceful_shutdown_evidence$" "$f" | tail -1 | cut -d: -f1)
         election=$(grep -n "^  if should_bootstrap; then$" "$f" | tail -1 | cut -d: -f1)
         primary=$(grep -n "if \[ \"\${STATE}\" = \"4\" \] && \[ \"\${CLUSTER_STATUS}\" = \"Primary\" \]; then" "$f" | head -1 | cut -d: -f1)
         complete=$(grep -n "^        _complete_prior_graceful_shutdown_evidence" "$f" | head -1 | cut -d: -f1)
         run_first=$(grep -n "^[[:space:]]*_run_mariadbd " "$f" | head -1 | cut -d: -f1)
         run_last=$(grep -n "^[[:space:]]*_run_mariadbd " "$f" | tail -1 | cut -d: -f1)
-        test -n "$capture" && test -n "$election" \
+        test -n "$setup" && test -n "$report" && test -n "$capture" && test -n "$election" \
+          && test "$setup" -lt "$report" && test "$report" -lt "$capture" \
           && test -n "$primary" && test -n "$complete" \
           && test -n "$run_first" && test -n "$run_last" \
           && test "$capture" -lt "$primary" \
