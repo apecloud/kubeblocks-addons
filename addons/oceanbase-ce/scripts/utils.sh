@@ -147,25 +147,31 @@ function start_observer {
   # check if file exists
   if [ -f "/kb-config/oceanbase.conf" ]; then
     echo "observer.conf.bin exists, start observer with existing configs"
-    customized_config=$(cat "/kb-config/oceanbase.conf" | sed 's/ \+/ /g' | tr '\n' ',')
-    # remove all spaces and the last comma
-    customized_config=$(echo "$customized_config"  | sed 's/,$//' | sed 's/^,//')
+    customized_config=$(awk '
+      { gsub(/\r/, ""); sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+      /^($|#)/ { next }
+      {
+        sub(/[[:space:]]*=[[:space:]]*/, "=")
+        printf "%s%s", sep, $0
+        sep = ","
+      }
+    ' /kb-config/oceanbase.conf)
     echo "customized_config: $customized_config"
-    default_configs=$customized_config
+    default_configs=${customized_config:-$default_configs}
   fi
 
   # get IP address of the current pod
-  curr_pod_ip=$(get_pod_ip ${POD_NAME})
+  curr_pod_ip=$(get_pod_ip "${POD_NAME}")
 
   cluster_id=${OB_CLUSTER_ID:-1}
 
-  $OB_OBSERVER_BIN --appname ${OB_COMPONENT_NAME} \
-    --cluster_id ${cluster_id} --zone $ZONE_NAME \
-    -I ${curr_pod_ip} \
-    --rpc_port ${OB_RPC_PORT} \
-    --mysql_port ${OB_SERVICE_PORT} \
-    -d ${OB_HOME_DIR}/store/ \
-    -l "INFO" -o config_additional_dir=${OB_HOME_DIR}/store/etc,${default_configs}
+  "$OB_OBSERVER_BIN" --appname "${OB_COMPONENT_NAME}" \
+    --cluster_id "${cluster_id}" --zone "$ZONE_NAME" \
+    -I "${curr_pod_ip}" \
+    --rpc_port "${OB_RPC_PORT}" \
+    --mysql_port "${OB_SERVICE_PORT}" \
+    -d "${OB_HOME_DIR}/store/" \
+    -l "$loglevel" -o "config_additional_dir=${OB_HOME_DIR}/store/etc,${default_configs}"
 }
 
 function start_observer_with_exsting_configs {
