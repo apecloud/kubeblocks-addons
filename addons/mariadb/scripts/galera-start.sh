@@ -372,7 +372,7 @@ _query_wsrep() {
   local fields=$1 output key value
   shift
   WS_STATUS="" WS_UUID="" WS_COMMITTED="" WS_SIZE="" WS_STATE="" WS_CONF=""
-  output=$("$@" "-u$MARIADB_ROOT_USER" "-p$MARIADB_ROOT_PASSWORD" -N -s \
+  output=$(MYSQL_PWD="$MARIADB_ROOT_PASSWORD" "$@" "-u$MARIADB_ROOT_USER" -N -s \
     -e "SHOW STATUS WHERE Variable_name IN ($fields);" 2>/dev/null) || return 1
   while read -r key value; do
     case "$key" in
@@ -656,6 +656,18 @@ should_bootstrap() {
         _refuse_bootstrap "failed to persist suspended bootstrap authority before peer probe"
         return 1
       fi ;;
+    none)
+      # A concurrent preStop must not turn this attempt into a direct election on restart.
+      if [ "$clean" = 1 ]; then
+        PENDING_INIT=
+        PENDING_UUID=$GRA_UUID
+        PENDING_BASE=$GRA_SEQNO
+        PENDING_VERIFY=1
+        if ! _write_pending 1; then
+          _refuse_bootstrap "failed to persist suspended bootstrap authority before peer probe"
+          return 1
+        fi
+      fi ;;
   esac
   if _any_peer_alive; then
     if [ "${GALERA_PEER_OBSERVATION:-primary}" = primary ]; then
@@ -701,13 +713,8 @@ should_bootstrap() {
 
   # Only transient verification failures can retry. Restore the exact grant,
   # including an initial record, before allowing another launch attempt.
-  if [ "$GALERA_BOOTSTRAP_CATEGORY" != none ]; then
-    if ! _write_pending 0; then
-      _refuse_bootstrap "failed to restore bootstrap authority"
-      return 1
-    fi
-  elif [ -z "$reason" ] && ! _new_pending 1; then
-    _refuse_bootstrap "failed to persist verified bootstrap authority"
+  if ! _write_pending 0; then
+    _refuse_bootstrap "failed to restore bootstrap authority"
     return 1
   fi
   if [ -n "$reason" ]; then

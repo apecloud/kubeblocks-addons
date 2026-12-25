@@ -1346,6 +1346,87 @@ CHILD
     End
   End
 
+  Describe "preStop during a markerless restart"
+    Parameters
+      interrupted 1 'peer reachability uncertain'
+      joined      1 'peer reachability uncertain'
+      uncertain   0 'peer reachability uncertain'
+      mismatch    0 'local recovered position unproven or mismatched'
+      recheck     0 'remote position or membership uncertain'
+      ahead       1 'remote position ahead or UUID differs'
+      different   1 'remote position ahead or UUID differs'
+    End
+    It "requires verification on the next restart after $1"
+      write_grastate 9 1
+      scenario=$1
+      case "$scenario" in
+        joined) first_status=Primary ;;
+        uncertain) first_status=uncertain ;;
+        mismatch) recovery="WSREP: Recovered position: $uuid:8" ;;
+        recheck) last_status=uncertain ;;
+        ahead) committed=10 ;;
+        different) peer_uuid=$other ;;
+      esac
+      two_generations() {
+        # Inject preStop only in the first container, at the failing operation.
+        (
+          timeout() {
+            case "$scenario:$1:${!#}" in
+              interrupted:3:*) touch "$shutdown"; exit 42 ;;
+              joined:3:*|uncertain:3:*|mismatch:-s:*|*:5:*wsrep_last_committed*) touch "$shutdown" ;;
+            esac
+            fake_timeout "$@"
+          }
+          restart
+          rc=$?
+          [ "$GALERA_BOOTSTRAP_CATEGORY" = none ] || exit 3
+          if [ "$scenario" = joined ]; then
+            [ -z "${GALERA_BOOTSTRAP_DEFER_REASON+x}" ] || exit 4
+          else
+            [ "$GALERA_BOOTSTRAP_DEFER_REASON" = "$expected_reason" ] || exit 5
+          fi
+          exit "$rc"
+        )
+        first_rc=$?
+        [ -f "$shutdown" ] || return 2
+        first_record=$(cat "$pending" 2>/dev/null || :)
+        case "$scenario" in
+          interrupted|joined) first_status=uncertain ;;
+        esac
+        restart
+      }
+      expected_reason=$3
+      When call two_generations
+      The status should eq 1
+      The output should include "Galera bootstrap refused: reason=$3"
+      if [ "$scenario" = interrupted ]; then
+        The variable first_rc should eq 42
+      else
+        The variable first_rc should eq 1
+      fi
+      if [ "$scenario" = joined ]; then
+        The output should include "will join existing cluster"
+      fi
+      The variable first_record should equal "$(record 9 1 "$2")"
+      The variable GALERA_BOOTSTRAP_CATEGORY should equal verify
+      The variable GALERA_BOOTSTRAP_DEFER_REASON should equal "$3"
+      The path "$shutdown" should not be exist
+    End
+  End
+
+  It "blocks a markerless restart before probing if suspension cannot be persisted"
+    write_grastate 9 1
+    mv() { return 1; }
+    _any_peer_alive() { echo probe >> "$TEST_DIR/calls"; return 1; }
+    When call restart
+    The status should eq 1
+    The variable GALERA_BOOTSTRAP_CATEGORY should equal none
+    The variable GALERA_BOOTSTRAP_DEFER_REASON should equal "failed to persist suspended bootstrap authority before peer probe"
+    The output should include "Galera bootstrap refused:"
+    The stderr should include "could not persist bootstrap authority"
+    The path "$TEST_DIR/calls" should not be exist
+  End
+
   Describe "persistence barriers"
     Parameters:value truncate original tmp-write tmp-sync rename directory restore verify-restore
     It "fails closed on $1 failure and preserves the expected on-disk fence"
@@ -1558,18 +1639,12 @@ CHILD
         The output should include "Galera bootstrap refused:"
         The variable GALERA_BOOTSTRAP_DEFER_REASON should not be blank
       fi
-      if [ "$1" = none ]; then
-        The path "$pending" should not be exist
-      else
-        case "$2" in
-          primary|ahead|different)
-            The contents of file "$pending" should include revoked=1
-            ;;
-          *)
-            The contents of file "$pending" should include revoked=0
-            ;;
-        esac
-      fi
+      case "$2" in
+        primary|ahead|different)
+          The contents of file "$pending" should equal "$(record 9 1 1)" ;;
+        *)
+          The contents of file "$pending" should equal "$(record 9 1 0)" ;;
+      esac
     End
   End
 
@@ -1664,7 +1739,8 @@ CHILD
         wait|wait-fail|join) write_grastate 9 0 ;;
         mismatch) recovery="" ;;
       esac
-      setup_data_dir() { :; }
+      setup_data_dir() { echo setup >> "$order"; }
+      _report_previous_prestop_outcome() { echo report >> "$order"; }
       _capture_prior_graceful_shutdown_evidence() {
         echo capture >> "$order"
         case "$scenario" in
@@ -1704,11 +1780,63 @@ CHILD
       run_main() { main >/dev/null || return 1; }
       When run run_main
       The status should eq "$4"
-      The contents of file "$order" should equal "$(printf '%s\n' $3)"
+      The contents of file "$order" should equal "$(printf '%s\n' setup report $3)"
       if [ "$scenario" != clear-fail ]; then
         The path "$DATA_DIR/.galera-role" should not be exist
         The path "$DATA_DIR/.galera-synced" should not be exist
       fi
+    End
+  End
+
+  Describe "wsrep query credentials"
+    setup_credentials() {
+      unset MYSQL_PWD
+      MARIADB_ROOT_PASSWORD='-test $* !&?'
+    }
+    BeforeEach setup_credentials
+
+    check_credentials() {
+      local arg
+      for arg in "$@"; do
+        case "$arg" in
+          -p*|--password*|*"$MARIADB_ROOT_PASSWORD"*) return 1 ;;
+        esac
+      done
+      [ "${MYSQL_PWD:-}" = "$MARIADB_ROOT_PASSWORD" ]
+    }
+
+    It "passes the password only in the environment of the position recheck"
+      timeout() {
+        [ "$1 $2" = "5 mariadb" ] && check_credentials "$@" || return 1
+        fake_timeout "$@"
+      }
+      When call _verify_peers_non_primary_and_not_ahead "$uuid" 9
+      The status should be success
+      The contents of file "$TEST_DIR/calls" should equal recheck
+      The variable MYSQL_PWD should be undefined
+    End
+
+    It "scopes the password to local and remote watcher queries"
+      record 9 0 0 > "$pending"
+      view() {
+        printf 'wsrep_cluster_size\t2\nwsrep_cluster_conf_id\t5\nwsrep_cluster_state_uuid\t%s\nwsrep_local_state\t4\nwsrep_cluster_status\tPrimary\n' "$uuid" |
+          filter_status "${!#}"
+      }
+      mariadb() {
+        [ "$1 $2" = "-S $SOCK" ] && check_credentials "$@" || return 1
+        echo local >> "$TEST_DIR/calls"
+        view "$@"
+      }
+      timeout() {
+        [ "$1 $2" = "3 mariadb" ] && check_credentials "$@" || return 1
+        echo peer >> "$TEST_DIR/calls"
+        view "$@"
+      }
+      When call _advance_bootstrap_pending_in_watcher 4 Primary
+      The status should be success
+      The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer\nlocal')"
+      The path "$pending" should not be exist
+      The variable MYSQL_PWD should be undefined
     End
   End
 
