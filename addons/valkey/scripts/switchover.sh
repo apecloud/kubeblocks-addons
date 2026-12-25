@@ -390,7 +390,7 @@ execute_sentinel_failover() {
   local deadline="${target_deadline:-}" target_deadline=""
   local master_name="${1:-${VALKEY_COMPONENT_NAME}}"
   local -a sentinel_fqdns=()
-  local s_fqdn mode output rc
+  local s_fqdn mode now_cs output rc
   local inprog_re='^(\(error\) )?-?INPROG'
   if [ "$#" -gt 1 ]; then
     sentinel_fqdns=("$2")
@@ -407,6 +407,17 @@ execute_sentinel_failover() {
 
     for mode in coordinated legacy; do
       if [ -n "$deadline" ] && (( SECONDS >= deadline )); then return 1; fi
+      if [ "$#" -gt 1 ] && [ "$mode" = legacy ] && [ -n "${snapshot_cs:-}" ]; then
+        now_cs=$(monotonic_cs) || {
+          echo "ERROR: could not read the monotonic clock" >&2
+          clock_failed=1
+          return 1
+        }
+        if (( now_cs - snapshot_cs > ${max_snapshot_age_cs:-150} )); then
+          echo "WARNING: snapshot from $s_fqdn is $(((now_cs - snapshot_cs) * 10))ms old; fetching a new one before FAILOVER" >&2
+          return 1
+        fi
+      fi
 
       rc=0
       if [ "$mode" = coordinated ]; then
@@ -442,9 +453,18 @@ execute_sentinel_failover() {
   return 1
 }
 
+monotonic_cs() {
+  local uptime
+  read -r uptime _ < /proc/uptime || return 1
+  [[ $uptime =~ ^([0-9]+)\.([0-9]{2})$ ]] || return 1
+  echo "$((10#${BASH_REMATCH[1]}${BASH_REMATCH[2]}))"
+}
+
 wait_and_execute_targeted_failover() {
   local candidate="$1" candidate_id="$2" live_id priority sentinel sentinel_fqdns=() rc
   local target_deadline=$((SECONDS + 30))
+  # Ping age + snapshot and rechecks + dispatch margin: 3000 + 1500 + 500 = 5000ms.
+  local snapshot_cs now_cs max_snapshot_age_cs=150 clock_failed=0
   IFS=',' read -ra sentinel_fqdns <<< "$SENTINEL_POD_FQDN_LIST"
 
   while (( SECONDS < target_deadline )); do
@@ -456,6 +476,10 @@ wait_and_execute_targeted_failover() {
       [ -n "$sentinel" ] || continue
       (( SECONDS < target_deadline )) || break
       rc=0
+      snapshot_cs=$(monotonic_cs) || {
+        echo "ERROR: could not read the monotonic clock" >&2
+        return 1
+      }
       check_sentinel_priority_ready "$sentinel" "$candidate_id" || rc=$?
       if [ "$rc" -eq 2 ]; then
         echo "WARNING: failover already in progress on $sentinel; not dispatching, verifying data plane" >&2
@@ -471,10 +495,19 @@ wait_and_execute_targeted_failover() {
         echo "ERROR: candidate $candidate priority or run_id changed or unavailable before FAILOVER" >&2
         return 1
       fi
+      now_cs=$(monotonic_cs) || {
+        echo "ERROR: could not read the monotonic clock" >&2
+        return 1
+      }
+      if (( now_cs - snapshot_cs > max_snapshot_age_cs )); then
+        echo "WARNING: snapshot from $sentinel is $(((now_cs - snapshot_cs) * 10))ms old; fetching a new one before FAILOVER" >&2
+        continue
+      fi
       (( SECONDS < target_deadline )) || break
       rc=0
       execute_sentinel_failover "$VALKEY_COMPONENT_NAME" "$sentinel" || rc=$?
       if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then return 0; fi
+      if [ "$clock_failed" -eq 1 ]; then return 1; fi
     done
     (( SECONDS < target_deadline )) || break
     sleep_when_ut_mode_false 1
@@ -612,6 +645,12 @@ switchover_without_candidate() {
   fi
 
   initial_master=$(valkey_kernel_status) || return 1
+  if [ -n "${KB_SWITCHOVER_CURRENT_FQDN:-}" ] &&
+    [ "${initial_master%%.*}" != "${KB_SWITCHOVER_CURRENT_FQDN%%.*}" ]; then
+    echo "Primary already moved from $KB_SWITCHOVER_CURRENT_FQDN to $initial_master; verifying without dispatch"
+    check_switchover_result "" "$KB_SWITCHOVER_CURRENT_FQDN" || return $?
+    return 0
+  fi
 
   local rc=0
   execute_sentinel_failover "${VALKEY_COMPONENT_NAME}" || rc=$?

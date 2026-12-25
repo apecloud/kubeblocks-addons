@@ -7,6 +7,37 @@ region=
 endpoint=
 bucket=
 
+json_get() {
+  local key="$1"
+  echo "$2" | grep -o "\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | sed 's/.*:[[:space:]]*"\(.*\)"/\1/'
+}
+
+json_array_len() {
+  echo "$1" | grep -o '{' | wc -l | tr -d ' '
+}
+
+json_array_get() {
+  local idx="$1" key="$2"
+  local elem
+  elem=$(echo "$3" | grep -o '{[^}]*}' | sed -n "$((idx+1))p")
+  json_get "$key" "$elem"
+}
+
+OB_MYSQL_BIN=""
+detect_mysql_bin() {
+  if [ -n "$OB_MYSQL_BIN" ]; then
+    return
+  fi
+  for candidate in mysql /usr/bin/mysql obclient /u01/obclient/bin/obclient; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      OB_MYSQL_BIN="$candidate"
+      return
+    fi
+  done
+  echo "ERROR: no mysql-compatible client found (tried mysql, obclient)"
+  exit 1
+}
+
 # log info file
 function DP_log() {
     msg=$1
@@ -116,18 +147,28 @@ function buildJsonString() {
     echo "${jsonString}\"${key}\":\"${value}\""
 }
 
+# datasafed.conf carries the BackupRepo region; DP_STORAGE_REGION is only a fallback.
+function getStorageRegion() {
+    echo "${region:-${DP_STORAGE_REGION:-}}"
+}
+
 # get the storage host by storage provider and endpoint
 function getStorageHost() {
     if [[ ! -z ${endpoint} ]]; then
        echo $(replaceK8sSVC "${endpoint#*//}")
        return
     fi
+    local storageRegion
+    storageRegion=$(getStorageRegion)
+    if [[ -z ${storageRegion} ]]; then
+       return
+    fi
     if [[ ${provider} == "Alibaba" ]];then
-       echo "oss-${DP_STORAGE_REGION}.aliyuncs.com"
+       echo "oss-${storageRegion}.aliyuncs.com"
     elif [[ ${provider} == "TencentCOS" ]];then
-       echo "cos.${DP_STORAGE_REGION}.myqcloud.com"
+       echo "cos.${storageRegion}.myqcloud.com"
     elif [[ ${provider} == "AWS" ]]; then
-       echo "s3.${DP_STORAGE_REGION}.amazonaws.com"
+       echo "s3.${storageRegion}.amazonaws.com"
     fi
 }
 
@@ -136,7 +177,8 @@ function replaceK8sSVC() {
     if [[ ${localEndpoint} == *".svc."* ]]; then
        local port=${localEndpoint#*:}
        local host=${localEndpoint%:*}
-       hostIP=$(nslookup ${host} | tail -n 2 | grep -P "(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})" --only-matching)
+       hostIP=$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR==1{print $1}')
+       [ -z "${hostIP}" ] && return 1
        if [ -z ${port} ]; then
            echo ${hostIP}
        else
@@ -192,5 +234,15 @@ function getDestURL() {
   elif [[ ${host} = "oss"* ]]; then
      destPrefix="oss"
   fi
-  echo "${destPrefix}://${bucket}${destPath}/${tenantName}/${tenantId}?host=${host}&access_id=${access_key_id}&access_key=${secret_access_key}"
+  destUrl="${destPrefix}://${bucket}${destPath}/${tenantName}/${tenantId}?host=${host}&access_id=${access_key_id}&access_key=${secret_access_key}"
+  if [[ ${destPrefix} == "s3" ]]; then
+     storageRegion=$(getStorageRegion)
+     if [[ -n ${storageRegion} ]]; then
+        destUrl="${destUrl}&s3_region=${storageRegion}"
+     elif [[ ${provider} == "AWS" ]]; then
+        echo "ERROR: s3_region is required for AWS S3 storage"
+        exit 1
+     fi
+  fi
+  echo "${destUrl}"
 }

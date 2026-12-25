@@ -21,7 +21,26 @@ OceanBase Database is an enterprise-level native distributed database independen
 
 | Service Version | Description |
 |-----------------|-------------|
+| 4.4.2           | OceanBase CE 4.4.2 LTS (`apecloud/oceanbase-ce:4.4.2-lts`) |
+| 4.3.5           | OceanBase CE 4.3.5 LTS (`apecloud/oceanbase-ce:4.3.5-lts`) |
 | 4.3.0           | OceanBase 4.3.0.1-100000242024032211 |
+| 4.2.5           | OceanBase CE 4.2.5 LTS (`apecloud/oceanbase-ce:4.2.5-lts`) |
+| 4.2.1           | OceanBase CE 4.2.1 (`apecloud/oceanbase-ce:4.2.1.10-110010012025041414`) |
+
+If you omit `serviceVersion` when creating a cluster, KubeBlocks selects the highest compatible version, 4.4.2.
+In-place changes to `serviceVersion`, including downgrades, are unsupported.
+
+- `image.officialObserver.repository` sets the observer repository for 4.4.2, 4.3.5, 4.2.5, and 4.2.1.
+- `image.observer.repository` sets the observer repository for 4.3.0.
+- `image.observer.tag` affects only the default backup and restore image.
+- `image.registry` applies to all versions.
+
+When upgrading the addon manually, use `helm upgrade --reset-then-reuse-values`. Using `--reuse-values` alone can leave `versions` empty.
+
+`OB_IMAGE` is reserved and controls the image of both backup and restore Jobs. Do not set it in the Cluster component environment.
+`env` in a BackupPolicy backup method takes precedence for backup Jobs, and each Backup records it for later restores. `Restore.spec.env` and the target Pod environment can override it for restore Jobs.
+Grant write access to BackupPolicy and Restore resources and Cluster environment variables only to principals trusted with database and backup credentials, or use an admission policy to restrict Job image sources.
+Before upgrading the addon, check BackupPolicy objects annotated with `dataprotection.kubeblocks.io/disable-sync-from-template: "true"`. They keep their existing backup methods, including any custom `env`, and do not receive the new `OB_IMAGE` mapping.
 
 ## Prerequisites
 
@@ -71,7 +90,7 @@ spec:
     - name: oceanbase
       # ServiceVersion specifies the version of the Service expected to be
       # provisioned by this Component.
-      # Valid options are: [4.3.0]
+      # Valid options are: [4.4.2, 4.3.5, 4.3.0, 4.2.5, 4.2.1]
       serviceVersion: 4.3.0
       # Determines whether metrics exporter information is annotated on the
       # Component's headless Service.

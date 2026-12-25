@@ -184,10 +184,9 @@ parse_advertised_svc_if_exist() {
 set_cfg_metadata() {
   # independent broker component in separate cluster or combine component in combine-cluster need to set advertised.listeners
   if [[ "broker,controller" = "$KAFKA_CFG_PROCESS_ROLES" ]] || [[ "broker" = "$KAFKA_CFG_PROCESS_ROLES" ]]; then
-    # deleting this information can reacquire the controller members when the broker restarts,
-    # and avoid the mismatch between the controller in the quorum-state and the actual controller in the case of a controller scale,
-    # which will cause the broker to fail to start
-    if [ -f "$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0/quorum-state" ]; then
+    # A broker-only node is an observer and can discard quorum-state to pick up controller changes.
+    # A combined node is a voter and must retain its vote and voter set across restarts.
+    if [[ "broker" = "$KAFKA_CFG_PROCESS_ROLES" && -f "$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0/quorum-state" ]]; then
       echo "[action]Removing quorum-state file when restart."
       rm -f "$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0/quorum-state"
     fi
@@ -301,6 +300,7 @@ start_server() {
   set_cfg_metadata
   set_log_config
 
+  export JMX_PORT=5555
   exec /entrypoint.sh /run.sh
 }
 
