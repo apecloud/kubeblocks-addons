@@ -410,6 +410,7 @@ execute_sentinel_failover() {
       if [ "$#" -gt 1 ] && [ "$mode" = legacy ] && [ -n "${snapshot_cs:-}" ]; then
         now_cs=$(monotonic_cs) || {
           echo "ERROR: could not read the monotonic clock" >&2
+          # Tell the caller to abort because all snapshot checks use this clock.
           clock_failed=1
           return 1
         }

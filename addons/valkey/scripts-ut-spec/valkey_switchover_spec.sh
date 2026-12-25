@@ -1198,7 +1198,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stdout should include "FAILOVER accepted by s0 (mode=legacy)"
         The stderr should include "WARNING: Sentinel FAILOVER mode=legacy"
         The stderr should include "async replication RPO"
-        The value "$(grep ' SENTINEL FAILOVER ' "$calls")" should eq $'s0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk'
+        The value "$(grep -E ' SENTINEL FAILOVER |^verify ' "$calls")" should eq $'s0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk\nverify vk-1.svc vk-0.svc'
         The contents of file "$calls" should not include "sleep"
       End
 
@@ -1208,7 +1208,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The status should be success
         The stdout should include "FAILOVER accepted by s0 (mode=legacy)"
         The stderr should include "WARNING: snapshot from s0 is 1510ms old; fetching a new one before FAILOVER"
-        The value "$(grep -E ' SENTINEL (REPLICAS|FAILOVER) ' "$calls")" should eq $'s0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk'
+        The value "$(grep -E ' SENTINEL (REPLICAS|FAILOVER) |^verify ' "$calls")" should eq $'s0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk\nverify vk-1.svc vk-0.svc'
       End
 
       It "aborts and restores priorities if the clock fails before the plain retry"
