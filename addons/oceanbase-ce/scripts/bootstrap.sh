@@ -127,6 +127,7 @@ function add_server {
     sleep_with_supervision 10 "add_server"
   done
 
+  ensure_observer_alive "add_server"
   echo "Add the server to zone successfully"
 }
 

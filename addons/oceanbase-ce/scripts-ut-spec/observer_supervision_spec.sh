@@ -122,15 +122,22 @@ Describe "OceanBase CE observer supervision"
   End
 
   # shellcheck disable=SC2329
-  run_first_rs() {
-    local fail_sql="$1"
-    export ORDINAL_INDEX=0 POD_NAME=ob-0
+  run_entrypoint() {
     is_recovering() { echo False; }
     adjust_ob_cluster_ip_feat() { :; }
     prepare_dirs() { :; }
     start_observer() { :; }
     getent() { echo 127.0.0.1; }
     probe_tcp_port() { return 0; }
+    sed '/^source /d' ../scripts/entrypoint.sh > "$work/entrypoint.sh"
+    # shellcheck source=/dev/null
+    source "$work/entrypoint.sh"
+  }
+
+  # shellcheck disable=SC2329
+  run_first_rs() {
+    local fail_sql="$1"
+    export ORDINAL_INDEX=0 POD_NAME=ob-0
     sleep() { :; }
     wait_for_observer_to_term() { exit 2; }
     conn_local_wo_passwd() {
@@ -140,9 +147,7 @@ Describe "OceanBase CE observer supervision"
       echo "SQL client failure during $fail_sql" >&2
       return 1
     }
-    sed '/^source /d' ../scripts/entrypoint.sh > "$work/entrypoint.sh"
-    # shellcheck source=/dev/null
-    source "$work/entrypoint.sh"
+    run_entrypoint
   }
 
   Context "first RS bootstrap"
@@ -160,6 +165,29 @@ Describe "OceanBase CE observer supervision"
         The output should not include "update root password"
       fi
     End
+  End
+
+  # shellcheck disable=SC2329
+  join_with_stale_active_status() {
+    export ZONE_COUNT=1
+    sleep() { exit 2; }
+    conn_remote() {
+      [[ "$2" == *"STATUS = 'ACTIVE'"* ]] || return 0
+      [ -f "$OB_READY_FLAG_FILE" ] || exit 2
+      echo "State: Z" > "$OB_PROC_ROOT/42/status"
+      echo ACTIVE
+    }
+    run_entrypoint
+  }
+
+  It "aborts if observer dies while the remote server still reports ACTIVE"
+    When run join_with_stale_active_status
+    The status should eq 1
+    The file "$OB_READY_FLAG_FILE" should not be exist
+    The stderr should include "ERROR: observer exited or failed during stage [add_server]; check /home/admin/workdir/log/observer.log.wf for details"
+    The output should include "Add this server to cluster"
+    The output should not include "Add the server to zone successfully"
+    The output should not include "Cluster starts successfully"
   End
 
   # These stubs are called indirectly by add_server.
