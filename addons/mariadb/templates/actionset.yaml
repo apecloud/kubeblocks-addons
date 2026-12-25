@@ -18,6 +18,7 @@ spec:
         - -c
         - |
           set -eo pipefail;
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then touch "${DP_BACKUP_INFO_FILE}.exit"; fi; exit "$rc"' EXIT
           export PATH="$PATH:$DP_DATASAFED_BIN_PATH";
           export DATASAFED_BACKEND_BASE_PATH="$DP_BACKUP_BASE_PATH";
           BACKUP_DB_USER="${DP_DB_USER}";
