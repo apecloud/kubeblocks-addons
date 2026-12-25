@@ -1233,6 +1233,48 @@ CHILD
     End
   End
 
+  Describe "direct bootstrap membership"
+    Parameters
+      1 pod-0 ''                uncertain   refuse
+      1 pod-0 pod-1             uncertain   refuse
+      1 pod-0 pod-0,pod-1       uncertain   refuse
+      1 pod-0 pod-0,pod-1       non-Primary refuse
+      1 ''    pod-0             non-Primary refuse
+      1 pod-0 pod-0,pod-1       Primary     join
+      3 pod-0 ''                uncertain   refuse
+      3 pod-0 pod-0,pod-1       uncertain   refuse
+      3 pod-0 pod-0,pod-1,pod-2 uncertain   bootstrap
+      1 pod-0 pod-0.svc         uncertain   bootstrap
+    End
+    It "chooses $5 for $1 replicas, self [$2], peers [$3] and $4 status"
+      COMPONENT_REPLICAS=$1
+      POD_NAME=$2
+      PEER_FQDNS=$3
+      first_status=$4
+      write_grastate 9 1
+      touch "$shutdown"
+      When call restart
+      The variable GALERA_BOOTSTRAP_CATEGORY should equal direct
+      case "$5" in
+        refuse)
+          The status should eq 1
+          The output should include "Galera bootstrap refused:"
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should include "peer membership uncertain"
+          The contents of file "$pending" should equal "$(record 9 0 0)" ;;
+        join)
+          The status should eq 1
+          The output should include "will join existing cluster"
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
+          The contents of file "$pending" should equal "$(record 9 0 1)" ;;
+        bootstrap)
+          The status should be success
+          The output should include "will bootstrap"
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
+          The contents of file "$pending" should equal "$(record 9 0 0)" ;;
+      esac
+    End
+  End
+
   It "retries failed initialization only while the disk remains uninitialized"
     POD_NAME=pod-0
     mkdir -p "$DATA_DIR/log" "$DATA_DIR/binlog" "$DATA_DIR/tmp"
@@ -1700,6 +1742,8 @@ CHILD
           grew-new-view) current=2; conf=6 ;;
           grew-donor) current=2; conf=6; local_state=2 ;;
           grew-non-primary) current=2; local_status=non-Primary ;;
+          grew-to-three) current=3 ;;
+          grew-to-three-new-view) current=3; conf=6 ;;
         esac
       fi
       printf 'wsrep_cluster_size\t%s\nwsrep_cluster_conf_id\t%s\nwsrep_cluster_state_uuid\t%s\nwsrep_local_state\t%s\nwsrep_cluster_status\t%s\n' \
@@ -1711,6 +1755,7 @@ CHILD
       local remote_state=4 remote_status=Primary remote_uuid=$uuid conf=5 omit=""
       case "$scenario" in
         joining) remote_state=2 ;;
+        pod-2-joining) if [ "$4" = pod-2 ]; then remote_state=2; fi ;;
         partition) remote_status=non-Primary ;;
         different) remote_uuid=$other ;;
         alternate) conf=6 ;;
@@ -1864,6 +1909,39 @@ CHILD
         The status should eq 1
         The stderr should include "could not suspend bootstrap authority"
         The contents of file "$pending" should equal ""
+      End
+    End
+
+    Context "two-replica watcher membership"
+      Parameters:value stale duplicate no-name grew-to-three grew-to-three-new-view pod-2-joining all-synced
+      It "checks coverage of the actual view on $1"
+        scenario=$1
+        COMPONENT_REPLICAS=2
+        POD_NAME=pod-0
+        PEER_FQDNS=pod-0,pod-1
+        case "$scenario" in
+          duplicate) PEER_FQDNS=pod-0,pod-1,POD-1.headless.svc ;;
+          no-name) POD_NAME=""; size=2 ;;
+          grew-to-three*) size=2 ;;
+          pod-2-joining|all-synced) PEER_FQDNS=pod-0,pod-1,pod-2 ;;
+        esac
+        When call tick
+        The status should be success
+        if [ "$scenario" = all-synced ]; then
+          The path "$pending" should not be exist
+        else
+          The contents of file "$pending" should equal "$(record 9 0 1)"
+        fi
+        case "$scenario" in
+          stale|duplicate|no-name)
+            The contents of file "$TEST_DIR/calls" should not include peer ;;
+          grew-to-three*)
+            The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer\nlocal')" ;;
+          pod-2-joining)
+            The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer\npeer')" ;;
+          all-synced)
+            The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer\npeer\nlocal')" ;;
+        esac
       End
     End
 
