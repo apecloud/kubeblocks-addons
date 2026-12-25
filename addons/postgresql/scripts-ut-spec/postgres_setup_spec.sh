@@ -362,25 +362,107 @@ Describe "PostgreSQL Initialization Script Tests"
       The output should equal ""
       The status should be failure
     End
+  End
 
-    It "restarts only when the current pod is the selected candidate"
-      When call need_restart_for_pending "true" "pg-cluster-postgresql-0"
-      The status should be success
+  Describe "pending restart arbitration across two snapshots"
+    streaming='{"role":"replica","state":"running","replication_state":"streaming","pending_restart":true}'
+    archive='{"role":"standby_leader","state":"running","replication_state":"in archive recovery","pending_restart":true}'
+
+    exercise_decision() (
+      local initial=$1 final=$2 first=$3 second=$4 action=deferred
+      CURRENT_POD_NAME=$5
+      patroni_get() {
+        if [[ "$action" == deferred ]]; then echo "$initial"; else echo "$final"; fi
+      }
+      current_restart_candidate() {
+        if [[ "$action" == deferred ]]; then echo "$first"; else echo "$second"; fi
+      }
+      sleep() { action=waited; }
+      curl() { action=posted; }
+      wait_pod_restarted() { :; }
+      restart_pending_once >/dev/null
+      echo "$action"
+    )
+
+    It "restarts a streaming replica with separate runtime and replication states"
+      When call exercise_decision "$streaming" "$streaming" pg pg pg
+      The output should equal posted
     End
 
-    It "does not restart when another pod is the selected candidate"
-      When call need_restart_for_pending "true" "pg-cluster-postgresql-1"
-      The status should be failure
+    It "accepts archive recovery for a standby leader in both local checks"
+      When call exercise_decision "$archive" "$archive" pg pg pg
+      The output should equal posted
     End
 
-    It "does not restart without a candidate"
-      When call need_restart_for_pending "true" ""
-      The status should be failure
+    It "accepts a running leader with an absent or empty replication state"
+      initial='{"role":"primary","state":"running","pending_restart":true}'
+      final='{"role":"primary","state":"running","replication_state":"","pending_restart":true}'
+      When call exercise_decision "$initial" "$final" pg pg pg
+      The output should equal posted
     End
 
-    It "does not restart when not pending"
-      When call need_restart_for_pending "false" "pg-cluster-postgresql-0"
-      The status should be failure
+    Context "local readiness"
+      Parameters
+        "empty local response" ""
+        "replica in archive recovery" '{"role":"replica","state":"running","replication_state":"in archive recovery","pending_restart":true}'
+        "single-field replica in archive recovery" '{"role":"replica","state":"in archive recovery","pending_restart":true}'
+        "unknown runtime state" '{"role":"replica","state":"unknown","replication_state":"streaming","pending_restart":true}'
+        "unknown replication state" '{"role":"replica","state":"running","replication_state":"unknown","pending_restart":true}'
+        "invalid replication state" '{"role":"replica","state":"running","replication_state":false,"pending_restart":true}'
+        "cleared pending flag" '{"role":"replica","state":"running","replication_state":"streaming","pending_restart":false}'
+      End
+
+      It "defers before the delay for $1"
+        When call exercise_decision "$2" "$streaming" pg pg pg
+        The output should equal deferred
+      End
+
+      It "cancels the restart after the delay for $1"
+        When call exercise_decision "$streaming" "$2" pg pg pg
+        The output should equal waited
+      End
+    End
+
+    It "does not enter the delay when another pod wins the first snapshot"
+      When call exercise_decision "$streaming" "$streaming" other pg pg
+      The output should equal deferred
+    End
+
+    It "does not post if another pod takes priority during the delay"
+      When call exercise_decision "$streaming" "$streaming" pg other pg
+      The output should equal waited
+    End
+
+    It "does not post if the second snapshot has no candidate"
+      When call exercise_decision "$streaming" "$streaming" pg "" pg
+      The output should equal waited
+    End
+
+    It "never matches an empty candidate to an empty pod name"
+      When call exercise_decision "$streaming" "$streaming" "" "" ""
+      The output should equal deferred
+    End
+  End
+
+  Describe "wait_pod_restarted()"
+    poll_until_cleared() (
+      CURRENT_POD_NAME=pg
+      local attempt=1
+      sleep() { attempt=$((attempt + 1)); }
+      patroni_get() {
+        case "$attempt" in
+          1) return 0 ;;
+          2) echo '{"members":[]}' ;;
+          *) echo '{"members":[{"name":"pg","pending_restart":false}]}' ;;
+        esac
+      }
+      wait_pod_restarted
+      echo "$attempt"
+    )
+
+    It "retries empty responses and missing members until pending is cleared"
+      When call poll_until_cleared
+      The output should equal 3
     End
   End
 

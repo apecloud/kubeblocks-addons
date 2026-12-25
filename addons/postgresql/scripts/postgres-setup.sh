@@ -11,7 +11,7 @@ function wait_pod_restarted() {
   for i in $(seq 1 10); do
     if result=$(patroni_get /cluster) &&
        pending_restart=$(jq -r --arg pod "$CURRENT_POD_NAME" '.members[] | select(.name == $pod) | .pending_restart' <<< "$result") &&
-       [[ "$pending_restart" != "true" ]]; then
+       [[ -n "$pending_restart" && "$pending_restart" != "true" ]]; then
       break
     fi
     sleep 3
@@ -108,13 +108,22 @@ function current_component_pod_names() {
   component_pod_names_from_api "${pod_list}"
 }
 
-# Decide whether this pod is the single candidate selected from the latest
-# cluster snapshot. An empty candidate is fail-closed, not permission for every
-# pending replica to restart.
-function need_restart_for_pending() {
-  local pending_restart=$1
-  local restart_candidate=$2
-  [[ "${pending_restart}" == "true" && -n "${restart_candidate}" && "${restart_candidate}" == "${CURRENT_POD_NAME}" ]]
+# Patroni can report replication separately from the local PostgreSQL state.
+function local_pod_ready_for_pending_restart() {
+  local pod_info
+  pod_info=$(patroni_get) || return 1
+  [[ -n "$pod_info" ]] || return 1
+  jq -e '
+    def healthy_replication($state):
+      $state == "streaming" or ($state == "in archive recovery" and .role == "standby_leader");
+    .pending_restart == true and
+    (.state == "running" or healthy_replication(.state)) and
+    (.replication_state == null or .replication_state == "" or healthy_replication(.replication_state))
+  ' <<< "$pod_info" >/dev/null
+}
+
+function is_local_restart_candidate() {
+  [[ -n "$1" && "$1" == "${CURRENT_POD_NAME:-}" ]]
 }
 
 function current_restart_candidate() {
@@ -125,22 +134,17 @@ function current_restart_candidate() {
 }
 
 function restart_pending_once() {
-  local pod_info restart_candidate pending_restart
-  pod_info=$(patroni_get) || return 0
-  jq -e '.pending_restart == true and
-    (.state == "running" or .state == "streaming" or
-     (.role == "standby_leader" and .state == "in archive recovery"))' <<< "$pod_info" >/dev/null || return 0
-
+  local restart_candidate
+  local_pod_ready_for_pending_restart || return 0
   restart_candidate=$(current_restart_candidate) || return 0
-  [[ -n "$restart_candidate" ]] || return 0
+  is_local_restart_candidate "$restart_candidate" || return 0
 
-  # Re-read the whole cluster after the arbitration delay. Rechecking only
-  # this pod's pending flag lets two followers act on the same stale snapshot.
+  # Only the first winner waits. It must still win the fresh snapshot and
+  # pass the local health check immediately before posting.
   sleep 5
   restart_candidate=$(current_restart_candidate) || return 0
-  pod_info=$(patroni_get) || return 0
-  pending_restart=$(jq -r .pending_restart <<< "$pod_info") || return 0
-  if need_restart_for_pending "$pending_restart" "$restart_candidate"; then
+  local_pod_ready_for_pending_restart || return 0
+  if is_local_restart_candidate "$restart_candidate"; then
     echo "$(date) ${CURRENT_POD_NAME} is pending restart, restart it"
     curl -m 30 -XPOST http://localhost:8008/restart
     wait_pod_restarted
