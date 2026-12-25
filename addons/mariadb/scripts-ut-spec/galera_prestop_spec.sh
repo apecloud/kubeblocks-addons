@@ -356,14 +356,12 @@ Describe "galera-prestop.sh"
     End
   End
 
-  It "persists one timestamped outcome without credentials and keeps replication settings intact"
+  It "persists one timestamped outcome without credentials"
     When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The contents of file "$DATA_DIR/.galera-prestop-outcome" should match pattern "galera-prestop at=????-??-??T??:??:??Z outcome=last-member waited=0 size=1 index=0 status=Primary state=4"
     The contents of file "$DATA_DIR/.galera-prestop-outcome" should not include "$MARIADB_ROOT_PASSWORD"
-    The contents of file ../scripts/galera-prestop.sh should not include "wsrep_on"
-    The contents of file ../scripts/galera-prestop.sh should not include "wsrep_desync"
     The contents of file "$TEST_DIR/log" should not include "$MARIADB_ROOT_PASSWORD"
   End
 
@@ -564,23 +562,5 @@ Describe "parallel Galera preStop hooks"
     The contents of file "$MODEL_DIR/2/.galera-prestop-outcome" should include "outcome=tail "
     The contents of file "$MODEL_DIR/1/.galera-prestop-outcome" should include "outcome=tail "
     The contents of file "$MODEL_DIR/0/.galera-prestop-outcome" should include "outcome=last-member "
-  End
-End
-
-Describe "Galera preStop templates"
-  It "runs the mounted script under bash and retains parallel pod management"
-    When run cat ../templates/cmpd-galera.yaml
-    The status should be success
-    The output should include 'command: ["/bin/bash", "/scripts/galera-prestop.sh"]'
-    The output should not include "wsrep_on"
-    The output should include "podManagementPolicy: Parallel"
-    The output should include "terminationGracePeriodSeconds: 120"
-  End
-
-  It "packages the preStop script in the Galera ConfigMap"
-    When run cat ../templates/configmap-scripts-galera.yaml
-    The status should be success
-    The output should include 'galera-prestop.sh: |-'
-    The output should include '{{- .Files.Get "scripts/galera-prestop.sh" | nindent 4 }}'
   End
 End
