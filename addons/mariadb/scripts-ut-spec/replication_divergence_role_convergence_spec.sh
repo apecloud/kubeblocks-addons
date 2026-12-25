@@ -35,7 +35,7 @@ Describe "MariaDB replication startup role convergence"
     trace="$DATA_DIR/events"
     marker="$DATA_DIR/.replication-divergence-pending"
     : > "$trace"
-    unset SYNCER_HA_READY_FILE SYNCER_DCS_LEADER_CONFIGMAP_NAME KB_CLUSTER_COMP_NAME CLUSTER_COMPONENT_NAME
+    unset KB_MARIADB_HA_STARTUP_GATE_FILE SYNCER_DCS_LEADER_CONFIGMAP_NAME KB_CLUSTER_COMP_NAME CLUSTER_COMPONENT_NAME
     unset KB_CLUSTER_NAME KB_COMP_NAME KB_NAMESPACE POD_NAMESPACE KB_TTL
     CLUSTER_NAME=db COMPONENT_NAME=mariadb CLUSTER_NAMESPACE=ns CLUSTER_DOMAIN=cluster.local
     SYNCERCTL_BIN=mock-syncerctl
@@ -50,6 +50,7 @@ Describe "MariaDB replication startup role convergence"
     service_sid=1 sample_sid=1 sample_rc=0 local_rc=0
     binlog_pos=1-1-11 slave_pos=1-1-11 peer_gtid=1-1-10
     stored="" healthy=yes dcs=empty
+    verbose_rc=0 verbose_partial=""
   }
   cleanup() { rm -rf "${DATA_DIR:?}"; }
   BeforeEach "setup"
@@ -78,8 +79,14 @@ Describe "MariaDB replication startup role convergence"
     mark_replication_ready
   }
   query_slave_status_verbose() {
-    [ -n "$stored" ] && [ "$healthy" = yes ] || return 1
-    printf 'Slave_IO_Running: Yes\nSlave_SQL_Running: Yes\nLast_IO_Errno: 0\nLast_SQL_Errno: 0\n'
+    if [ "$verbose_rc" -ne 0 ]; then
+      printf '%s' "$verbose_partial"
+      return "$verbose_rc"
+    fi
+    [ -n "$stored" ] || return 0
+    local running=Yes
+    [ "$healthy" = yes ] || running=No
+    printf 'Slave_IO_Running: %s\nSlave_SQL_Running: %s\nLast_IO_Errno: 0\nLast_SQL_Errno: 0\n' "$running" "$running"
   }
   local_sql() {
     case "$2" in
@@ -177,9 +184,9 @@ Describe "MariaDB replication startup role convergence"
     The contents of file "$trace" should include "expose syncer-promoted-primary-existing-listener"
   End
 
-  It "05 never fences a local DCS primary with a newer heartbeat"
+  It "05 never fences a local DCS primary with newer application transactions"
     local_role=primary DIVERGENCE_PEER=old
-    binlog_pos=4294967294-2-550 peer_gtid=1-1-11,4294967294-2-545
+    binlog_pos=1-1-12 peer_gtid=1-1-11,4294967294-2-545
     When call confirm 2
     The status should be success
     The variable DIVERGENCE_PEER should equal ""
@@ -195,14 +202,20 @@ Describe "MariaDB replication startup role convergence"
     The contents of file "$trace" should not include "sql-change-master"
   End
 
-  It "07 compares the maximum sequence across servers in each domain"
-    When call gtid_state_is_covered_by "1-1-11,2-2-7" "1-1-9,2-4-7,1-3-12,1-2-10"
+  covered_sequences() {
+    gtid_state_is_covered_by "1-1-11,2-2-7" "1-3-12,2-4-7,1-2-10" &&
+      gtid_state_is_covered_by "1-1-11,2-2-7" "1-1-9,1-1-11,2-4-7"
+  }
+  It "07 takes the same server's maximum and falls back to the domain when absent"
+    When call covered_sequences
     The status should be success
   End
 
   invalid_sequences() {
     ! gtid_state_is_covered_by "1-1-+1" "1-1-2" &&
       ! gtid_state_is_covered_by "1-1-1" "1-1-2,1-2-bad" &&
+      ! gtid_state_is_covered_by "1-1-1" "1--2" &&
+      ! gtid_state_is_covered_by "4294967294-2-bad" "1-1-2" "4294967294" &&
       ! gtid_state_is_covered_by "4294967294-2-550" "4294967294-2-545"
   }
   It "08 rejects invalid sequences and includes the heartbeat domain"
@@ -215,7 +228,7 @@ Describe "MariaDB replication startup role convergence"
     When call confirm 2
     The status should be success
     The contents of file "$trace" should include "sample 10"
-    The contents of file "$marker" should equal "decision=divergence-deferred"
+    The path "$marker" should not be exist
     The path "$DATA_DIR/.replication-pending" should be exist
   End
 
@@ -245,10 +258,16 @@ Describe "MariaDB replication startup role convergence"
     The contents of file "$trace" should include "reason=no-peer-sample"
   End
 
-  It "13 treats an empty GTID column from a real peer as incomparable"
-    peer_gtid=""
-    When call confirm 1
+  empty_samples() {
+    DIVERGENCE_PEER=old peer_gtid=""
+    confirm 1 && [ -z "$DIVERGENCE_PEER" ] || return 1
+    DIVERGENCE_PEER=old binlog_pos="" slave_pos="" peer_gtid=1-1-11
+    confirm 1
+  }
+  It "13 resets confirmation when either GTID sample is empty"
+    When call empty_samples
     The status should be success
+    The variable DIVERGENCE_PEER should equal ""
     The path "$marker" should not be exist
   End
 
@@ -315,27 +334,38 @@ Describe "MariaDB replication startup role convergence"
 
   recover_coverage() {
     confirm 2 || return 1
+    clock=159
     covered
-    confirm 1
+    confirm 1 && [ -z "$DIVERGENCE_PEER" ] || return 1
+    # Another divergence at the old deadline must start a fresh interval.
+    clock=160 peer_gtid=1-1-10
+    confirm 2 || return 1
+    clock=219
+    confirm 2
   }
-  It "20 clears the deferred marker after the new primary catches up"
+  It "20 restarts the full confirmation window after the primary catches up"
     When call recover_coverage
     The status should be success
+    The variable DIVERGENCE_PEER_SINCE should equal 160
     The path "$marker" should not be exist
   End
 
   It "21 preserves a formal divergence marker when coverage returns"
-    printf 'decision=divergence-deferred\nbranch=member-join\n' > "$marker"
+    DIVERGENCE_PEER=old
+    echo "decision=divergence-pending" > "$marker"
     covered
     When call confirm 1
     The status should be success
-    The contents of file "$marker" should include "branch=member-join"
+    The variable DIVERGENCE_PEER should equal ""
+    The contents of file "$marker" should equal "decision=divergence-pending"
   End
 
   It "22 preserves a concurrent writer's marker during deferral"
+    DIVERGENCE_PEER=old peer_role=secondary
     mark_replication_pending() { echo "decision=divergence-pending" > "$marker"; }
     When call confirm 2
     The status should be success
+    The variable DIVERGENCE_PEER should equal ""
     The contents of file "$marker" should equal "decision=divergence-pending"
   End
 
@@ -516,6 +546,7 @@ Describe "MariaDB replication startup role convergence"
       When call run_startup wait_loop
       The status should be success
       The contents of file "$trace" should include "sleep 5"
+      The contents of file "$trace" should not include "reason=no-local-slave-status-verbose"
       The contents of file "$trace" should include "sql-change-master"
       The contents of file "$trace" should include "published-replica"
     End
@@ -526,6 +557,7 @@ Describe "MariaDB replication startup role convergence"
       When call run_startup wait_loop
       The status should be success
       The contents of file "$trace" should include "sleep 5"
+      The contents of file "$trace" should not include "sleep 1"
       The contents of file "$trace" should not include "sql-change-master"
       The contents of file "$trace" should include "published-replica"
     End
@@ -646,9 +678,145 @@ Describe "MariaDB replication startup role convergence"
       inject_failure "SHOW SLAVE STATUS;" "sql-change-master" partial
       When call run_startup wait_loop
       The status should be success
+      The contents of file "$trace" should include "reason=no-local-slave-status-after-change-master"
+      The contents of file "$DATA_DIR/stdout" should not include "did not store config"
       The contents of file "$trace" should include "sleep 5"
       The contents of file "$trace" should include "reason=slave-already-configured"
       The contents of file "$trace" should include "published-replica"
     End
+  End
+
+  It "50 waits for both cursor alignment and restore completion with an open HA gate"
+    KB_MARIADB_HA_STARTUP_GATE_FILE="$DATA_DIR/ha-ready"
+    touch "$KB_MARIADB_HA_STARTUP_GATE_FILE" "$DATA_DIR/.xtrabackup_restore"
+    binlog_pos=1-1-11,2-2-7
+    covered
+    tick() {
+      [ "$1" = 3 ] || return 0
+      if [ -f "$DATA_DIR/.xtrabackup_restore" ]; then
+        rm "$DATA_DIR/.xtrabackup_restore"
+      else
+        slave_pos="$binlog_pos"
+        record cursor-aligned
+      fi
+    }
+    When call run_startup wait_loop
+    The status should be success
+    The contents of file "$trace" should include "reason=await-syncer-gtid-slave-pos"
+    The contents of file "$trace" should include "cursor-aligned"
+    The contents of file "$trace" should include "sql-change-master"
+  End
+
+  It "51 starts replication while syncer is waiting for the HA gate to open"
+    KB_MARIADB_HA_STARTUP_GATE_FILE="$DATA_DIR/ha-ready"
+    binlog_pos=1-1-11,2-2-7
+    covered
+    When call run_startup wait_loop
+    The status should be success
+    The contents of file "$trace" should not include "reason=await-syncer-gtid-slave-pos"
+    The contents of file "$trace" should include "sql-change-master"
+    The contents of file "$trace" should include "published-replica"
+  End
+
+  It "52 rechecks the peer after a failed replica publication during failover"
+    stored=configured healthy=no
+    covered
+    publish_replica_after_rejoin_ready() {
+      if [ "$healthy" = no ]; then
+        peer_gtid=1-1-10 peer_role=secondary
+        return 1
+      fi
+      record published-replica
+    }
+    tick() {
+      case "$1" in
+        5) [ "$_reconfigure_stored_slave" = true ] || exit 96 ;;
+        3) covered; peer_role=primary healthy=yes ;;
+      esac
+    }
+    When call run_startup wait_loop
+    The status should be success
+    The contents of file "$trace" should include "sleep 5"
+    The contents of file "$trace" should include "reason=peer-not-confirmed"
+    The contents of file "$trace" should not include "sample 0"
+    The contents of file "$trace" should not include "stop-slave"
+    The contents of file "$trace" should not include "sql-change-master"
+    The contents of file "$trace" should not include "terminal-wait"
+    The contents of file "$trace" should include "published-replica"
+  End
+
+  heartbeat_rejoin() {
+    binlog_pos=1-1-11,4294967294-2-550
+    slave_pos=1-1-11,4294967294-2-545
+    peer_gtid="$slave_pos"
+    DIVERGENCE_PEER=old
+    check_rc 1 fail_closed_for_gtid_divergence && [ -z "$DIVERGENCE_PEER" ] || return 1
+    DIVERGENCE_PEER=old
+    confirm 1 && [ -z "$DIVERGENCE_PEER" ] || return 1
+    tick() { if [ "$1" = 3 ]; then slave_pos="$binlog_pos"; fi; }
+    run_startup wait_loop
+  }
+  It "53 ignores heartbeat lag for divergence but requires a complete local cursor"
+    When call heartbeat_rejoin
+    The status should be success
+    The contents of file "$trace" should include "reason=await-syncer-gtid-slave-pos"
+    The contents of file "$trace" should not include "stop-slave"
+    The contents of file "$trace" should include "sql-change-master"
+  End
+
+  orphan_transaction() {
+    ! gtid_state_is_covered_by "1-1-11" "1-1-10,1-2-15" || return 1
+    ! gtid_state_is_covered_by "1-1-11,2-2-7" "1-1-9,1-3-12,2-2-7" || return 1
+    peer_gtid=1-1-10,1-2-15
+    stable_peer
+  }
+  It "54 fences an orphan transaction after 60 seconds despite another server advancing"
+    When call orphan_transaction
+    The status should be success
+    The path "$marker" should be exist
+    The contents of file "$trace" should include "stop-slave"
+    The contents of file "$trace" should include "read-only gtid-divergence"
+  End
+
+  It "55 keeps Follow's repaired connection when verbose status times out with partial output"
+    stored=configured healthy=no
+    covered
+    tick() {
+      case "$1" in
+        5)
+          healthy=yes
+          # Both the early poll and Step 2 see healthy fields on a failed query.
+          verbose_partial="$(query_slave_status_verbose)"
+          verbose_rc=124 ;;
+        3)
+          [ "$_reconfigure_stored_slave" = true ] || exit 96
+          verbose_rc=0 ;;
+      esac
+    }
+    When call run_startup wait_loop
+    The status should be success
+    The contents of file "$trace" should include "reason=no-local-slave-status-verbose"
+    The contents of file "$trace" should include "sleep 3"
+    The contents of file "$trace" should not include "stop-slave"
+    The contents of file "$trace" should not include "sql-change-master"
+    The contents of file "$trace" should include "reason=slave-already-configured"
+    The contents of file "$trace" should include "published-replica"
+  End
+
+  verbose_query_exit_codes() {
+    eval "$(awk '/^query_slave_status_verbose\(\) \{/ { fn=1 } fn { print } fn && /^}$/ { exit }' "$ENTRYPOINT")"
+    local SOCK="$DATA_DIR/mysql.sock" mariadb_rc
+    mariadb() {
+      [ "$limit" = 5 ] && [ "$4" = "$SOCK" ] && [ "$6" = 'SHOW SLAVE STATUS\G' ] || return 99
+      return "$mariadb_rc"
+    }
+    for mariadb_rc in 124 1 0; do
+      check_rc "$mariadb_rc" query_slave_status_verbose || return 1
+    done
+    [ ! -s "$DATA_DIR/stdout" ]
+  }
+  It "56 propagates timeout, SQL error and successful empty results from the real verbose query"
+    When call verbose_query_exit_codes
+    The status should be success
   End
 End

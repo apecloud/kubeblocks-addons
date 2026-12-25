@@ -459,7 +459,8 @@ accept_syncer_primary_promotion_from_replica_path() {
 gtid_state_is_covered_by() {
   local local_state="$1"
   local primary_state="$2"
-  local token ptoken domain server seq pdom pserver pseq max_primary_seq
+  local skip_domain="${3:-}"
+  local token ptoken domain server seq pdom pserver pseq max_same_server_seq max_domain_seq
   local -a local_tokens primary_tokens
   [ -z "${local_state}" ] && return 0
   IFS=',' read -r -a local_tokens <<< "${local_state}"
@@ -469,20 +470,29 @@ gtid_state_is_covered_by() {
     [ -n "${token}" ] || continue
     IFS='-' read -r domain server seq <<< "${token}"
     [ -n "${domain}" ] && [ -n "${server}" ] && [[ "${seq}" =~ ^[0-9]+$ ]] || return 1
-    # A promotion can change the server ID within a domain. Check all
-    # entries from binlog_state and slave_pos, including the heartbeat domain.
-    max_primary_seq=-1
+    [ -n "${skip_domain}" ] && [ "${domain}" = "${skip_domain}" ] && continue
+    max_same_server_seq=-1
+    max_domain_seq=-1
     for ptoken in "${primary_tokens[@]}"; do
       ptoken="${ptoken//[[:space:]]/}"
       [ -n "${ptoken}" ] || continue
       IFS='-' read -r pdom pserver pseq <<< "${ptoken}"
       [ "${pdom}" = "${domain}" ] || continue
-      [[ "${pseq}" =~ ^[0-9]+$ ]] || return 1
-      if [ "${pseq}" -gt "${max_primary_seq}" ]; then
-        max_primary_seq="${pseq}"
+      [ -n "${pserver}" ] && [[ "${pseq}" =~ ^[0-9]+$ ]] || return 1
+      if [ "${pserver}" = "${server}" ] && [ "${pseq}" -gt "${max_same_server_seq}" ]; then
+        max_same_server_seq="${pseq}"
+      fi
+      if [ "${pseq}" -gt "${max_domain_seq}" ]; then
+        max_domain_seq="${pseq}"
       fi
     done
-    [ "${max_primary_seq}" -ge "${seq}" ] || return 1
+    # A new primary can advance the domain past an unreplicated transaction.
+    # Use the domain maximum only when the original server is absent.
+    if [ "${max_same_server_seq}" -ge 0 ]; then
+      [ "${max_same_server_seq}" -ge "${seq}" ] || return 1
+    else
+      [ "${max_domain_seq}" -ge "${seq}" ] || return 1
+    fi
   done
   return 0
 }
@@ -550,7 +560,6 @@ block_existing_datadir_self_election_without_primary() {
 # Existing slave configurations keep their immediate divergence check.
 fail_closed_for_gtid_divergence() {
   local primary_state local_state slave_status sample primary_sid primary_pod
-  local marker="${DATA_DIR}/.replication-divergence-pending"
   local confirm=false sample_timeout=0
   [ "${1:-}" != "confirm-peer" ] || { confirm=true; sample_timeout=10; }
   [ "${HAS_EXISTING_DATA}" = "true" ] || return 1
@@ -560,7 +569,10 @@ fail_closed_for_gtid_divergence() {
     prestop_watchdog_log "gtid-divergence-defer reason=no-local-sample"
     return 2
   fi
-  [ -n "${local_state}" ] || return 1
+  if [ -z "${local_state}" ]; then
+    DIVERGENCE_PEER=""
+    return 1
+  fi
 
   # Pin identity and GTID state to the same Service connection.
   sample=$(timeout "${sample_timeout}" mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
@@ -571,11 +583,14 @@ fail_closed_for_gtid_divergence() {
     prestop_watchdog_log "gtid-divergence-defer reason=no-peer-sample"
     return 2
   fi
-  [ -n "${primary_state}" ] || return 1
-  if gtid_state_is_covered_by "${local_state}" "${primary_state}"; then
-    if [ "$(cat "${marker}" 2>/dev/null)" = "decision=divergence-deferred" ]; then
-      rm -f "${marker}"
-    fi
+  if [ -z "${primary_state}" ]; then
+    DIVERGENCE_PEER=""
+    return 1
+  fi
+  # Syncer advances the heartbeat cursor separately. Only skip it when
+  # comparing peers, never when checking the local restart position.
+  if gtid_state_is_covered_by "${local_state}" "${primary_state}" "4294967294"; then
+    DIVERGENCE_PEER=""
     return 1
   fi
   if local_syncer_primary; then
@@ -585,8 +600,6 @@ fail_closed_for_gtid_divergence() {
   fi
   if [ "${confirm}" = true ] && ! divergence_peer_confirmed "${primary_pod}"; then
     mark_replication_pending
-    # A concurrent member join may already have written a formal fence.
-    (set -C; echo "decision=divergence-deferred" > "${marker}") 2>/dev/null || true
     prestop_watchdog_log "gtid-divergence-defer reason=peer-not-confirmed"
     return 2
   fi
@@ -1228,7 +1241,7 @@ unlock_local_root_writes() {
 }
 query_slave_status_verbose() {
   timeout 5 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
-    -S "${SOCK}" -e "SHOW SLAVE STATUS\\G" 2>/dev/null || true
+    -S "${SOCK}" -e "SHOW SLAVE STATUS\\G" 2>/dev/null
 }
 slave_status_is_healthy() {
   local slave_status="$1"
@@ -2342,7 +2355,8 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
     fi
     # The Service can still route to the old primary during election.
     # Follow may also have repaired a stored connection during our backoff.
-    if [ "${_reconfigure_stored_slave}" = true ] && slave_status_is_healthy "$(query_slave_status_verbose || true)"; then
+    if [ "${_reconfigure_stored_slave}" = true ] && \
+        _slave_status_verbose="$(query_slave_status_verbose)" && slave_status_is_healthy "${_slave_status_verbose}"; then
       _reconfigure_stored_slave=false
     fi
     for ((_dcs_primary_wait=0; _dcs_primary_wait<10; _dcs_primary_wait++)); do
@@ -2369,14 +2383,21 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
       prestop_watchdog_log "startup-wait-primary-dcs-primary action=skip-change-master"
       continue
     fi
-    if [ "${_reconfigure_stored_slave}" = true ] && slave_status_is_healthy "$(query_slave_status_verbose || true)"; then
-      _reconfigure_stored_slave=false
-    fi
     # Only a successful empty result means no stored replication connection.
     if ! SLAVE_STATUS_CHECK=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null); then
       prestop_watchdog_log "wait-primary-rejoin-defer reason=no-local-slave-status"
       sleep 3
       continue
+    fi
+    if [ -n "${SLAVE_STATUS_CHECK}" ] && [ "${_reconfigure_stored_slave}" = true ]; then
+      if ! _slave_status_verbose="$(query_slave_status_verbose)"; then
+        prestop_watchdog_log "wait-primary-rejoin-defer reason=no-local-slave-status-verbose"
+        sleep 3
+        continue
+      fi
+      if slave_status_is_healthy "${_slave_status_verbose}"; then
+        _reconfigure_stored_slave=false
+      fi
     fi
     if [ -z "${SLAVE_STATUS_CHECK}" ] || [ "${_reconfigure_stored_slave}" = true ]; then
       if ! LOCAL_GTID=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null); then
@@ -2386,7 +2407,8 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
       fi
       # Follow merges domains written as primary. A physical restore also
       # requires replication to stay stopped until syncer removes its marker.
-      if [ "${HAS_EXISTING_DATA}" = true ] && { [ -z "${SYNCER_HA_READY_FILE:-}" ] || [ -f "${SYNCER_HA_READY_FILE}" ]; }; then
+      # A closed HA gate means syncer is itself waiting for replication.
+      if [ "${HAS_EXISTING_DATA}" = true ] && { [ -z "${KB_MARIADB_HA_STARTUP_GATE_FILE:-}" ] || [ -f "${KB_MARIADB_HA_STARTUP_GATE_FILE}" ]; }; then
         if ! LOCAL_BINLOG_POS=$("${LOCAL[@]}" -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null); then
           prestop_watchdog_log "wait-primary-rejoin-defer reason=no-local-gtid-binlog-pos"
           sleep 3
@@ -2447,7 +2469,11 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
         fi
       fi
       _reconfigure_stored_slave=false
-      SLAVE_STATUS_CHECK=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null) || SLAVE_STATUS_CHECK=""
+      if ! SLAVE_STATUS_CHECK=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null); then
+        prestop_watchdog_log "wait-primary-rejoin-defer reason=no-local-slave-status-after-change-master"
+        sleep 5
+        continue
+      fi
     else
       prestop_watchdog_log "wait-primary-skip-change-master reason=slave-already-configured"
     fi
@@ -2456,10 +2482,6 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
       if publish_replica_after_rejoin_ready "new-slave-config"; then
         echo "Replication configured from primary ${PRIMARY_HOST}"
         break
-      fi
-      if fail_closed_for_gtid_divergence; then
-        wait ${MARIADB_PID}
-        exit 1
       fi
       echo "Replication stored but not healthy yet; retrying in 5s"
       _reconfigure_stored_slave=true
