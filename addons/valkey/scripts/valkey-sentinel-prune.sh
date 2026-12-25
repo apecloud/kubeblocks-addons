@@ -351,9 +351,13 @@ reset_target() {
       return 1
     fi
 
+    if ! now || (( clock > started + 26000 )); then
+      log_prune "stop: RESET deadline reached"
+      return 1
+    fi
+    sampled=$clock
     candidates=()
     read_master "$s" || { log_prune "stop: $s primary not confirmed"; return 1; }
-    sampled=$clock
     if ! [[ ${fields[last-ok-ping-reply]} =~ ^[0-9]+$ && ${fields[down-after-milliseconds]} =~ ^[0-9]+$ ]] ||
        (( fields[last-ok-ping-reply] >= 2000 || fields[down-after-milliseconds] < 5000 )); then
       log_prune "stop: $s primary ping outside safety margin"
