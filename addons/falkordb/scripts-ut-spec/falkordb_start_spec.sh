@@ -533,7 +533,9 @@ Describe "FalkorDB Start Bash Script Tests"
       sleep_when_ut_mode_false() { round=$((round + 1)); }
 
       discovery_cli() {
-        [[ "$*" == "REDIS_DEFAULT_PASSWORD db-1.db-headless.ns 6379 INFO replication" ]] || { echo role:master; return; }
+        local peer=db-1
+        if [[ $CURRENT_POD_NAME == db-1 ]]; then peer=db-0; fi
+        [[ "$*" == "REDIS_DEFAULT_PASSWORD $peer.db-headless.ns 6379 INFO replication" ]] || { echo role:master; return; }
         printf 'role:%s\r\n' "$peer_role"
       }
 
@@ -541,7 +543,7 @@ Describe "FalkorDB Start Bash Script Tests"
       sentinel_cli() {
         [[ "$2 $3 $4 $5" == "26379 SENTINEL master custom" ]] || return 1
         local -a replies
-        local address=fd00::a epoch=1 flags=master
+        local address=${reported_host:-fd00::a} port=${reported_port:-6379} epoch=1 flags=master
         read -ra replies <<< "${views[round-1]:-${views[-1]}}"
         case "${replies[${1#s}]}" in
           timeout) return 124 ;;
@@ -557,12 +559,115 @@ Describe "FalkorDB Start Bash Script Tests"
           other) address=db-1.db-headless.ns; epoch=0 ;;
           new) address="[FD00::B]"; epoch=2 ;;
           new_ip) address=fd00::b; epoch=2 ;;
+          new_lb) address=fd00:3::6; port=6379; epoch=2 ;;
           conflict) address=db-1.db-headless.ns ;;
           self) ;;
           *) flags="master,${replies[${1#s}]}" ;;
         esac
-        printf 'ip\n%s\nport\n6379\nflags\n%s\nconfig-epoch\n%s\n' "$address" "$flags" "$epoch"
+        printf 'ip\n%s\nport\n%s\nflags\n%s\nconfig-epoch\n%s\n' "$address" "$port" "$flags" "$epoch"
       }
+
+      Context "IPv6 LB startup with a host endpoint registered by postProvision"
+        setup_lb() {
+          REDIS_LB_ADVERTISED_HOST="db-0:fd00:3::5,db-1:fd00:3::6"
+          REDIS_ADVERTISED_PORT="db-0:31080,db-1:31081"
+          CURRENT_POD_HOST_IP=fd00:2::9
+          reported_host=fd00:2::9
+          reported_port=31080
+        }
+        Before 'setup_lb'
+
+        start_lb() {
+          parse_redis_announce_addr "$CURRENT_POD_NAME"
+          build_announce_ip_and_port
+          build_replicaof_config
+        }
+
+        Context "original primary"
+          Parameters
+            "o_down o_down o_down" "Confirmed cold primary"
+            "fixed absent absent" "Resuming partial Sentinel registration"
+          End
+          It "recovers after three polls of $1 and announces only the LB"
+            views=("$1")
+            When call start_lb
+            The status should be success
+            The variable round should eq 3
+            The stdout should include "$2"
+            The contents of file "$redis_real_conf" should eq "replica-announce-port 6379
+replica-announce-ip fd00:3::5"
+          End
+        End
+
+        It "waits on a fast restart and follows the newly elected LB"
+          views=("self self self" "new_lb new_lb new_lb")
+          When call start_lb
+          The status should be success
+          The variable round should eq 2
+          The stdout should include "Sentinel majority selected fd00:3::6"
+          The contents of file "$redis_real_conf" should eq "replica-announce-port 6379
+replica-announce-ip fd00:3::5
+replicaof fd00:3::6 6379"
+        End
+
+        Context "legacy port ownership"
+          Parameters
+            db-0 "db-0:6379,db-1:6379" 6379
+            db-1 "db-0:31080,db-1:31081" 31081
+          End
+          It "recognizes $1 on port $3"
+            CURRENT_POD_NAME=$1
+            REDIS_ADVERTISED_PORT=$2
+            reported_port=$3
+            views=("self self self")
+            When call start_lb
+            The status should be success
+            The variable round should eq 2
+            The stdout should include "Confirmed healthy primary"
+            The contents of file "$redis_real_conf" should not include "replicaof"
+          End
+        End
+
+        It "drops the legacy endpoint when reparsing an IPv4 LB"
+          parse_redis_announce_addr "$CURRENT_POD_NAME" >/dev/null
+          REDIS_LB_ADVERTISED_HOST="db-0:10.0.0.5"
+          views=("self self self")
+          When call start_lb
+          The status should be success
+          The variable round should eq 1
+          The stdout should include "Sentinel majority selected"
+          The contents of file "$redis_real_conf" should include "replicaof fd00:2::9 31080"
+        End
+
+        Context "another pod's endpoint"
+          Parameters
+            db-1 "db-0:31080,db-1:31081" fd00:2::9 31080
+            db-1 "db-0:6379,db-1:6379" fd00:2::9 6379
+            db-0 "db-0:31080,db-1:31081" fd00:9::9 31080
+          End
+          It "starts $1 as a replica of $3 port $4"
+            CURRENT_POD_NAME=$1
+            REDIS_ADVERTISED_PORT=$2
+            reported_host=$3
+            reported_port=$4
+            views=("self self self")
+            When call start_lb
+            The status should be success
+            The variable round should eq 1
+            The stdout should include "Sentinel majority selected"
+            The contents of file "$redis_real_conf" should include "replicaof $3 $4"
+          End
+        End
+
+        It "refuses partial registration on a co-located replica"
+          CURRENT_POD_NAME=db-1
+          views=("fixed absent absent")
+          When run start_lb
+          The status should eq 1
+          The stdout should include "attempts=3"
+          The contents of file "$redis_real_conf" should not include "replicaof"
+        End
+      End
 
       It "accepts an empty component name as standalone"
         SENTINEL_COMPONENT_NAME=""

@@ -22,6 +22,8 @@ test || __() {
 
 primary=""
 primary_port="6379"
+redis_legacy_announce_host_value=""
+redis_legacy_announce_port_value=""
 redis_template_conf="/etc/conf/redis.conf"
 redis_real_conf="/etc/redis/redis.conf"
 redis_extra_conf="/etc/conf/extra/redis.conf"
@@ -428,6 +430,12 @@ check_current_pod_is_primary() {
     echo "redis advertised svc host and port exist but not match, primary: $primary, primary port: $primary_port, advertised ip:$redis_announce_host_value, advertised port:$redis_announce_port_value"
   fi
 
+  if ! is_empty "$redis_legacy_announce_host_value" && ! is_empty "$redis_legacy_announce_port_value" &&
+     host_equals "$primary" "$redis_legacy_announce_host_value" && equals "$primary_port" "$redis_legacy_announce_port_value"; then
+    echo "current pod is primary with legacy IPv6 LB registration, primary: $primary, primary port: $primary_port"
+    return 0
+  fi
+
   if ! is_empty "$CURRENT_POD_IP" && host_equals "$primary" "$CURRENT_POD_IP" && equals "$primary_port" "$service_port"; then
     echo "current pod is primary with pod ip mapping, primary node: $primary, pod ip:$CURRENT_POD_IP, service port:$service_port"
     return 0
@@ -445,8 +453,20 @@ start_redis_server() {
     eval "$exec_cmd"
 }
 
+is_unique_advertised_port() {
+  local entry matches=0
+  for entry in "${advertised_ports[@]}"; do
+    if [[ ${entry##*:} == "$1" ]]; then
+      matches=$((matches + 1))
+    fi
+  done
+  (( matches == 1 ))
+}
+
 # TODO: if instanceTemplate is specified, the pod service could not be parsed from the pod ordinal.
 parse_redis_announce_addr() {
+  redis_legacy_announce_host_value=""
+  redis_legacy_announce_port_value=""
   if is_empty "$REDIS_ADVERTISED_PORT"; then
      REDIS_ADVERTISED_PORT="$REDIS_LB_ADVERTISED_PORT"
   fi
@@ -480,6 +500,14 @@ parse_redis_announce_addr() {
         echo "Found load balancer host for svcName '$svc_name', value is '$lb_host'."
         redis_announce_host_value="$lb_host"
         redis_announce_port_value="6379"
+        # postProvision splits IPv6 LB entries at the last colon and registers
+        # the host IP instead. Only the initial primary can claim a shared port.
+        if [[ $lb_host == *:* ]] && ! is_empty "$CURRENT_POD_HOST_IP" && ! is_empty "$port" &&
+           { is_unique_advertised_port "$port" || is_empty "${REDIS_POD_NAME_LIST:-}" ||
+             [[ $pod_name == "$(min_lexicographical_order_pod "$REDIS_POD_NAME_LIST")" ]]; }; then
+          redis_legacy_announce_host_value="$CURRENT_POD_HOST_IP"
+          redis_legacy_announce_port_value="$port"
+        fi
       else
         redis_announce_host_value="$CURRENT_POD_HOST_IP"
       fi
