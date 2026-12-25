@@ -79,7 +79,8 @@ form_cluster() {
     first=$(ordinal_zero "$list") || return 1
     primaries+=("$first:$SERVICE_PORT")
     for pod in ${list//,/ }; do
-      if ! info=$(cluster_info "$pod") || [[ "$info" == *" 16384 "* ]] ||
+      if ! read_view "$pod" >/dev/null ||
+         ! info=$(cluster_info "$pod") || [[ "$info" == *" 16384 "* ]] ||
          ! size=$(command_on "$pod" DBSIZE) || ! [[ "$size" =~ ^[0-9]+$ ]]; then
         classify formation yes "cannot confirm unformed state on $pod"
         return 1
@@ -100,14 +101,16 @@ form_cluster() {
   # designated primaries of this proven empty, incomplete group.
   if [ "$partial" -eq 1 ]; then
     for first in "${primaries[@]}"; do
-      command_ok "${first%:*}" CLUSTER RESET HARD || {
+      if ! read_view "${first%:*}" >/dev/null ||
+         ! command_ok "${first%:*}" CLUSTER RESET HARD; then
         classify formation-reset yes "RESET failed on $first"
         return 1
-      }
+      fi
     done
     while read -r shard list; do
       for pod in ${list//,/ }; do
-        if ! info=$(cluster_info "$pod") || [[ "$info" != *" 0 1" ]]; then
+        if ! read_view "$pod" >/dev/null ||
+           ! info=$(cluster_info "$pod") || [[ "$info" != *" 0 1" ]]; then
           classify formation-reset yes "$pod not isolated and slotless after reset"
           return 1
         fi

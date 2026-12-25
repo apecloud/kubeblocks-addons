@@ -99,7 +99,15 @@ Describe "Valkey Cluster formation and shard membership"
       "CLUSTER NODES")
         [ "$host" != "${broken_view:-}" ] || return 1
         if ! grep -qF " $host " "$db"; then
-          echo "fresh ${fresh_responder:-$host}:6379@16379 myself,master - 0 0 0 connected"
+          local responder=$host
+          if [ "$host" = "${fresh_target:-$host}" ]; then
+            if [ -n "${flip_after_preflight:-}" ] && [ ! -f "$sandbox/view.$host" ]; then
+              : > "$sandbox/view.$host"
+            else
+              responder=${fresh_responder:-$host}
+            fi
+          fi
+          echo "fresh $responder:6379@16379 myself,master - 0 0 0 connected"
           return
         fi
         if [ -f "$sandbox/pending" ]; then
@@ -268,6 +276,54 @@ Describe "Valkey Cluster formation and shard membership"
     The status should be failure
     The stderr should include "retry_safe=yes"
     The contents of file "$changes" should eq ""
+  End
+
+  Describe "formation with a wrong responder"
+    unformed_roster() {
+      : > "$db"
+      ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h;b=b-0.h,b-1.h"
+      fresh_target=c-0.h
+      fresh_responder=b-1.h
+    }
+    Before 'unformed_roster'
+
+    It "refuses to create an empty cluster"
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=formation retry_safe=yes"
+      The contents of file "$changes" should eq ""
+    End
+
+    It "checks all pods before resetting an interrupted formation"
+      touch "$sandbox/partial.a-0.h"
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=formation retry_safe=yes"
+      The contents of file "$changes" should eq ""
+    End
+
+    It "rechecks the first primary immediately before reset"
+      touch "$sandbox/partial.a-0.h"
+      fresh_target=a-0.h
+      flip_after_preflight=1
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=formation-reset retry_safe=yes"
+      The contents of file "$changes" should eq ""
+    End
+
+    It "rechecks a nonzero ordinal after all primaries have reset"
+      touch "$sandbox/partial.a-0.h"
+      fresh_target=b-1.h
+      fresh_responder=c-0.h
+      flip_after_preflight=1
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=formation-reset retry_safe=yes"
+      The contents of file "$changes" should eq "reset a-0.h
+reset b-0.h
+reset c-0.h"
+    End
   End
 
   It "resets interrupted ADDSLOTS before MEET and recreates the cluster"
