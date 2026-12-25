@@ -260,34 +260,122 @@ _clear_stale_markers_on_start() {
         "${DATA_DIR}/.galera-role"
 }
 
-_restart_mariadbd_for_self_heal() {
-  local reason="$1"
-  # Graceful-shutdown guard: the preStop hook drops .galera-shutting-down
-  # before it sets wsrep_on=OFF (which makes the node non-Primary) and runs a
-  # clean shutdown that can take tens of seconds toward the 120s grace. Without
-  # this guard the watcher would count that as a stuck non-Primary and SIGKILL
-  # mariadbd mid-shutdown, aborting the safe_to_bootstrap write the preStop
-  # exists to produce. Never self-heal-kill while shutting down.
-  if [ -f "${DATA_DIR}/.galera-shutting-down" ]; then
-    echo "SELF-HEALING skipped (${reason}): graceful shutdown in progress."
+# The entrypoint and gosu exec in place. Do not interrupt first-time setup
+# or signal the temporary server it starts under a different PID.
+_forward_stop() {
+  local pid="$1" comm proc_root="${GALERA_PROC_ROOT:-/proc}"
+  while kill -0 "${pid}" 2>/dev/null; do
+    if read -r comm 2>/dev/null < "${proc_root}/${pid}/comm" && [ "${comm}" = mariadbd ]; then
+      kill -TERM "${pid}" 2>/dev/null || true
+      return 0
+    fi
+    sleep 1
+  done
+}
+
+_run_mariadbd() {
+  # Stay PID 1 so the watcher can SIGKILL a stuck joiner. The stop flag
+  # belongs to this container only and must never become bootstrap evidence.
+  local pid rc=0 stopping=0 stop_flag="${GALERA_STOP_FLAG:-/run/.galera-stop-requested}"
+  rm -f "${stop_flag}" 2>/dev/null || true
+  docker-entrypoint.sh mariadbd "$@" &
+  pid=$!
+  trap '
+    if [ "${stopping}" = 0 ]; then
+      stopping=1
+      : > "${stop_flag}" || true
+      _forward_stop "${pid}" &
+    fi
+  ' TERM INT
+
+  # A trapped signal interrupts wait. Retrieve the actual child's status
+  # even if it exited during the trap. Never wait for the watcher or SST.
+  while kill -0 "${pid}" 2>/dev/null; do
+    wait "${pid}" || true
+  done
+  wait "${pid}" || rc=$?
+  exit "${rc}"
+}
+
+_innodb_state() {
+  local pid="$1" fds line state=unknown
+  if ! fds=$(gosu mysql ls -l "${GALERA_PROC_ROOT:-/proc}/${pid}/fd" 2>/dev/null); then
+    echo unknown
     return 0
   fi
-  local pids
+  # A successful but empty listing (e.g. "total 0") proves nothing.
+  while IFS= read -r line; do
+    [[ "${line}" == *" -> "* ]] || continue
+    case "${line}" in
+      */ibdata1|*/ib_logfile0) echo opened; return 0 ;;
+    esac
+    state=closed
+  done <<< "${fds}"
+  echo "${state}"
+}
+
+_shutdown_requested() {
+  [ -f "${DATA_DIR}/.galera-shutting-down" ] || [ -f "${GALERA_STOP_FLAG:-/run/.galera-stop-requested}" ]
+}
+
+_restart_mariadbd_for_self_heal() {
+  local reason="$1" mode="${2:-non-primary}" pids pid
+  local sock="${SOCK:-/run/mysqld/mysqld.sock}"
+  # preStop marks the PVC before leaving Primary. PID 1 marks /run on TERM.
+  if _shutdown_requested; then
+    echo "SELF-HEALING: skipped (${reason}): graceful shutdown in progress."
+    return 0
+  fi
   pids=$(_mariadbd_pids)
   if [ -z "${pids}" ]; then
     echo "SELF-HEALING: ${reason}. No mariadbd process found."
     return 0
   fi
 
-  echo "SELF-HEALING: ${reason}. Sending SIGTERM to mariadbd pid(s): ${pids}."
-  kill -TERM ${pids} 2>/dev/null || echo "SELF-HEALING: SIGTERM failed for mariadbd pid(s): ${pids}."
-  sleep 5
-
-  pids=$(_mariadbd_pids)
-  if [ -n "${pids}" ]; then
+  if [ "${mode}" = socketless ]; then
+    # TERM is blocked before the socket opens. A pending TERM would shut
+    # down a recovering server later. Only kill a confirmed stalled joiner.
+    local pass state
+    for pass in 1 2; do
+      for pid in ${pids}; do
+        state=$(_innodb_state "${pid}")
+        case "${state}" in
+          closed) ;;
+          opened)
+            echo "SELF-HEALING: InnoDB files opened by pid ${pid}. Skipping restart."
+            return 0 ;;
+          *)
+            echo "SELF-HEALING: WARNING: unknown InnoDB state for pid ${pid}. Skipping restart."
+            return 0 ;;
+        esac
+      done
+      # Recovery can begin during the SST process check. Inspect the same
+      # PIDs again, then use only builtins until KILL to minimize the race.
+      [ -f "${DATA_DIR}/sst_in_progress" ] && return 0
+      if [ "${pass}" = 1 ] && pgrep -f 'wsrep_sst_' >/dev/null 2>&1; then
+        return 0
+      fi
+      [ -S "${sock}" ] && return 0
+      _shutdown_requested && return 0
+    done
+    echo "SELF-HEALING: ${reason}. InnoDB files closed. Sending SIGKILL to pid(s): ${pids}."
+  else
+    local grace="${GALERA_SELF_HEAL_TERM_GRACE_SECONDS:-60}" elapsed live
+    echo "SELF-HEALING: ${reason}. Sending SIGTERM to mariadbd pid(s): ${pids}."
+    kill -TERM ${pids} 2>/dev/null || echo "SELF-HEALING: SIGTERM failed for mariadbd pid(s): ${pids}."
+    for ((elapsed=0; elapsed<grace; elapsed++)); do
+      sleep 1
+      live=""
+      for pid in ${pids}; do
+        if kill -0 "${pid}" 2>/dev/null; then live="${live:+${live} }${pid}"; fi
+      done
+      [ -n "${live}" ] || return 0
+      pids="${live}"
+    done
+    _shutdown_requested && return 0
     echo "SELF-HEALING: mariadbd still running after SIGTERM. Sending SIGKILL to pid(s): ${pids}."
-    kill -KILL ${pids} 2>/dev/null || echo "SELF-HEALING: SIGKILL failed for mariadbd pid(s): ${pids}."
   fi
+  kill -KILL ${pids} 2>/dev/null || echo "SELF-HEALING: SIGKILL failed for mariadbd pid(s): ${pids}."
 }
 
 # Determine whether this node should bootstrap.
@@ -448,7 +536,8 @@ main() {
   # Self-healing: if wsrep_cluster_status stays non-Primary/Disconnected for
   # 90s after the socket is available, the node is stuck in a dead partition.
   # If mariadbd is running for 90s without creating the local socket, it is
-  # stuck before SQL accept readiness, commonly during a failed SST/join.
+  # possibly stuck before SQL accept readiness. Rule out SST and InnoDB
+  # recovery before forcing a restart.
   # In both cases, kill mariadbd so the container restarts and re-evaluates
   # whether to join the current Primary component (e.g.
   # pod-1/2 formed a 2-node non-Primary group after losing pod-0 mid-SST
@@ -529,7 +618,7 @@ main() {
           if pgrep -x mariadbd >/dev/null 2>&1 || pidof mariadbd >/dev/null 2>&1; then
             NO_SOCKET_COUNT=$((NO_SOCKET_COUNT + 1))
             if [ ${NO_SOCKET_COUNT} -ge ${NO_SOCKET_THRESHOLD} ]; then
-              _restart_mariadbd_for_self_heal "mariadbd running without ${SOCK} for $((NO_SOCKET_COUNT * 3))s"
+              _restart_mariadbd_for_self_heal "mariadbd running without ${SOCK} for $((NO_SOCKET_COUNT * 3))s" socketless
               NO_SOCKET_COUNT=0
             fi
           else
@@ -548,7 +637,7 @@ main() {
 
   if [ "${bootstrap_mode}" = "1" ]; then
     echo "Starting Galera cluster bootstrap (--wsrep-new-cluster)..."
-    exec docker-entrypoint.sh mariadbd "${wsrep_args[@]}" --wsrep-new-cluster
+    _run_mariadbd "${wsrep_args[@]}" --wsrep-new-cluster
   else
     if [ -n "${GALERA_BOOTSTRAP_DEFER_REASON:-}" ]; then
       echo "Galera bootstrap deferred: ${GALERA_BOOTSTRAP_DEFER_REASON}"
@@ -559,7 +648,7 @@ main() {
       _wait_for_primary_peer
     fi
     echo "Joining Galera cluster at ${cluster_address}..."
-    exec docker-entrypoint.sh mariadbd "${wsrep_args[@]}"
+    _run_mariadbd "${wsrep_args[@]}"
   fi
 }
 

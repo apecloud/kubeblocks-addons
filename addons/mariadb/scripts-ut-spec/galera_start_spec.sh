@@ -4,6 +4,10 @@ Describe "galera-start.sh"
   setup() {
     TEST_DIR=$(mktemp -d)
     export DATA_DIR="${TEST_DIR}/data"
+    export GALERA_PROC_ROOT="$TEST_DIR/proc"
+    export GALERA_STOP_FLAG="$TEST_DIR/stop"
+    SOCK="$TEST_DIR/mysqld.sock"
+    unset GALERA_SELF_HEAL_TERM_GRACE_SECONDS
     export POD_NAME="mdb-galera-mariadb-1"
     export MARIADB_ROOT_USER="root"
     export MARIADB_ROOT_PASSWORD="secret"
@@ -16,7 +20,7 @@ Describe "galera-start.sh"
     rm -rf "${TEST_DIR}"
     unset DATA_DIR POD_NAME MARIADB_ROOT_USER MARIADB_ROOT_PASSWORD PEER_FQDNS
     unset GALERA_PRIMARY_PEER_WAIT_SECONDS GALERA_BOOTSTRAP_DEFER_REASON GALERA_PEER_OBSERVATION
-    unset GALERA_PRIOR_GRACEFUL_SHUTDOWN
+    unset GALERA_PRIOR_GRACEFUL_SHUTDOWN GALERA_STOP_FLAG GALERA_PROC_ROOT SOCK GALERA_SELF_HEAL_TERM_GRACE_SECONDS
   }
   AfterEach "cleanup"
 
@@ -43,11 +47,9 @@ EOF
       index($0, "NO_SOCKET_COUNT=0") && !counter { counter = NR }
       index($0, "NO_SOCKET_THRESHOLD=\"${GALERA_SOCKETLESS_MARIADBD_THRESHOLD:-30}\"") && !threshold { threshold = NR }
       threshold && index($0, "pgrep -x mariadbd") && !detects { detects = NR }
-      index($0, "_restart_mariadbd_for_self_heal") && !helper { helper = NR }
-      index($0, "mariadbd running without ${SOCK}") { message = NR }
-      index($0, "kill -TERM ${pids}") && !term { term = NR }
-      index($0, "kill -KILL ${pids}") && !kill9 { kill9 = NR }
-      END { exit(counter && threshold && detects && helper && message && term && kill9 && counter < threshold && threshold < detects && message > detects && term < kill9 ? 0 : 1) }
+      detects && /_restart_mariadbd_for_self_heal .* socketless$/ { restart = NR }
+      restart && NR == restart + 1 && /NO_SOCKET_COUNT=0/ { reset = NR }
+      END { exit(counter && counter < threshold && threshold < detects && detects < restart && restart < reset ? 0 : 1) }
     ' "$(script_file)"
   }
 
@@ -512,12 +514,236 @@ EOF
       # accumulating toward a kill.
       When run sh -c '
         f="$(printf "%s/addons/mariadb/scripts/galera-start.sh" "'"${SHELLSPEC_CWD:?}"'")"
-        sst=$(grep -n "sst_in_progress" "$f" | head -1 | cut -d: -f1)
+        sst=$(grep -n "^[[:space:]]*elif .*sst_in_progress" "$f" | head -1 | cut -d: -f1)
         inc=$(grep -n "NO_SOCKET_COUNT=\$((NO_SOCKET_COUNT + 1))" "$f" | head -1 | cut -d: -f1)
         if [ -n "$sst" ] && [ -n "$inc" ] && [ "$sst" -lt "$inc" ]; then echo OK; else echo "FAIL sst=$sst inc=$inc"; fi
       '
       The status should be success
       The output should equal "OK"
+    End
+  End
+
+  Describe "PID 1 supervisor"
+    # Run the fixture in a separate bash so $$ and $PPID are the actual child
+    # and supervisor, including on macOS where /proc is unavailable.
+    setup_child() {
+      : > "$GALERA_STOP_FLAG"
+      cat > "$TEST_DIR/child" <<'CHILD'
+[ "$1" = mariadbd ] && [ ! -e "$GALERA_STOP_FLAG" ] || exit 90
+case "$2" in
+  0|3) exit "$2" ;;
+  killed) kill -KILL "$$" ;;
+esac
+comm="$GALERA_PROC_ROOT/$$/comm"
+mkdir -p "$GALERA_PROC_ROOT/$$"
+stop() {
+  [ "$(cat "$comm")" = mariadbd ] || exit 91
+  [ -f "$GALERA_STOP_FLAG" ] || exit 92
+  if [ "$2" = repeated ]; then kill -TERM "$PPID"; fi
+  sleep 0.2
+  kill -0 "$PPID" || exit 93
+  echo stopped
+  exit 7
+}
+trap 'stop "$@"' TERM
+if [ "$2" = initializing ]; then
+  echo bash > "$comm"
+  kill -TERM "$PPID"
+  sleep 0.2
+  [ -f "$GALERA_STOP_FLAG" ] || exit 94
+  echo mariadbd > "$comm"
+else
+  echo mariadbd > "$comm"
+  kill -TERM "$PPID"
+fi
+# Bound failure if forwarding is lost.
+for ((i=0; i<100; i++)); do sleep 0.05; done
+exit 95
+CHILD
+      docker-entrypoint.sh() { exec bash "$TEST_DIR/child" "$@"; }
+    }
+    BeforeEach setup_child
+
+    Context "normal exit"
+      Parameters
+        0
+        3
+      End
+      It "returns the child's exit status $1 and removes the stale stop flag"
+        When run _run_mariadbd "$1"
+        The status should eq "$1"
+        The path "$GALERA_STOP_FLAG" should not be exist
+      End
+    End
+
+    It "returns 137 after SIGKILL"
+      run_killed() { _run_mariadbd killed 2>/dev/null; }
+      When run run_killed
+      The status should eq 137
+    End
+
+    Context "shutdown signals"
+      Parameters
+        running
+        initializing
+        repeated
+      End
+      It "forwards TERM once after exec and waits through delayed shutdown ($1)"
+        kill() {
+          if [ "$1" = -TERM ]; then echo TERM >> "$TEST_DIR/signals"; fi
+          command kill "$@"
+        }
+        When run _run_mariadbd "$1"
+        The status should eq 7
+        The output should equal "stopped"
+        The contents of file "$TEST_DIR/signals" should equal "TERM"
+        The path "$GALERA_STOP_FLAG" should be exist
+      End
+    End
+  End
+
+  Describe "socketless restart safeguards"
+    setup_socketless() {
+      : > "$TEST_DIR/signals"
+      : > "$TEST_DIR/checks"
+      _mariadbd_pids() { echo 4242; }
+      pgrep() { [ "$*" = "-f wsrep_sst_" ] && [ -f "$TEST_DIR/sst-process" ]; }
+      kill() { echo "$*" >> "$TEST_DIR/signals"; }
+      sleep() { :; }
+      gosu() {
+        [ "$*" = "mysql ls -l $GALERA_PROC_ROOT/4242/fd" ] || return 1
+        echo check >> "$TEST_DIR/checks"
+        case "$fixture" in
+          failure) return 1 ;;
+          empty) echo 'total 0' ;;
+          ibdata1|ib_logfile0) echo "3 -> $DATA_DIR/$fixture"; echo '4 -> /dev/null' ;;
+          *) echo '3 -> /dev/null' ;;
+        esac
+      }
+    }
+    BeforeEach setup_socketless
+
+    It "kills a TERM-immune child directly after two closed checks"
+      run_socketless() {
+        local child rc=0
+        (trap '' TERM; : > "$TEST_DIR/ready"; exec sleep 5) &
+        child=$!
+        while [ ! -f "$TEST_DIR/ready" ]; do
+          command kill -0 "$child" 2>/dev/null || return 1
+          command sleep 0.01
+        done
+        _mariadbd_pids() { echo "$child"; }
+        gosu() {
+          [ "$*" = "mysql ls -l $GALERA_PROC_ROOT/$child/fd" ] || return 1
+          printf x >> "$TEST_DIR/checks"
+          echo '3 -> /dev/null'
+        }
+        kill() {
+          echo "$1" >> "$TEST_DIR/signals"
+          [ "$2" = "$child" ] && command kill "$1" "$child"
+        }
+        _restart_mariadbd_for_self_heal stalled socketless
+        wait "$child" 2>/dev/null || rc=$?
+        return "$rc"
+      }
+      When call run_socketless
+      The status should eq 137
+      The output should include "SIGKILL"
+      The contents of file "$TEST_DIR/signals" should equal "-KILL"
+      The contents of file "$TEST_DIR/checks" should equal "xx"
+    End
+
+    Context "open InnoDB files"
+      Parameters
+        ibdata1
+        ib_logfile0
+      End
+      It "skips recovery with $1 open"
+        fixture="$1"
+        When call _restart_mariadbd_for_self_heal stalled socketless
+        The status should be success
+        The output should include "opened"
+        The contents of file "$TEST_DIR/signals" should equal ""
+      End
+    End
+
+    Context "unreadable descriptors"
+      Parameters
+        failure
+        empty
+      End
+      It "warns and skips unreadable fd listings ($1)"
+        fixture="$1"
+        When call _restart_mariadbd_for_self_heal stalled socketless
+        The status should be success
+        The output should include "WARNING"
+        The contents of file "$TEST_DIR/signals" should equal ""
+      End
+    End
+
+    Context "concurrent startup or shutdown"
+      Parameters
+        socket
+        sst-file
+        sst-process
+        preStop
+        stop
+      End
+      It "rechecks $1 after the first fd inspection"
+        change="$1"
+        _innodb_state() {
+          echo check >> "$TEST_DIR/checks"
+          case "$change" in
+            socket) python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$SOCK" ;;
+            sst-file) : > "$DATA_DIR/sst_in_progress" ;;
+            sst-process) : > "$TEST_DIR/sst-process" ;;
+            preStop) : > "$DATA_DIR/.galera-shutting-down" ;;
+            stop) : > "$GALERA_STOP_FLAG" ;;
+          esac
+          echo closed
+        }
+        When call _restart_mariadbd_for_self_heal stalled socketless
+        The status should be success
+        The contents of file "$TEST_DIR/checks" should equal "check"
+        The contents of file "$TEST_DIR/signals" should equal ""
+      End
+    End
+
+    Context "second InnoDB check"
+      Parameters
+        opened opened
+        unknown WARNING
+      End
+      It "protects the entire PID set when the second pass finds $1"
+        second="$1"
+        _mariadbd_pids() { echo "4242 4243"; }
+        _innodb_state() {
+          printf "%s " "$1" >> "$TEST_DIR/checks"
+          if [ "$1" = 4243 ] && [ -f "$TEST_DIR/checked" ]; then
+            echo "$second"
+          else
+            if [ "$1" = 4243 ]; then : > "$TEST_DIR/checked"; fi
+            echo closed
+          fi
+        }
+        When call _restart_mariadbd_for_self_heal stalled socketless
+        The status should be success
+        The output should include "$2"
+        The contents of file "$TEST_DIR/checks" should equal "4242 4243 4242 4243 "
+        The contents of file "$TEST_DIR/signals" should equal ""
+      End
+    End
+
+    It "checks the stop flag again immediately after the second inspection"
+      _innodb_state() {
+        if [ -f "$TEST_DIR/checked" ]; then : > "$GALERA_STOP_FLAG"; fi
+        : > "$TEST_DIR/checked"
+        echo closed
+      }
+      When call _restart_mariadbd_for_self_heal stalled socketless
+      The status should be success
+      The path "$GALERA_STOP_FLAG" should be exist
+      The contents of file "$TEST_DIR/signals" should equal ""
     End
   End
 
@@ -531,7 +757,9 @@ EOF
       KILL_COUNT_FILE="${GUARD_DIR}/kills"
       : > "${KILL_COUNT_FILE}"
       _mariadbd_pids() { echo 4242; }
-      kill() { printf 'x' >> "${KILL_COUNT_FILE}"; }
+      kill() {
+        if [ "$1" != -0 ]; then echo "$1" >> "$KILL_COUNT_FILE"; fi
+      }
       sleep() { :; }
     }
     cleanup_guard() { rm -rf "${GUARD_DIR}"; unset DATA_DIR; }
@@ -547,11 +775,55 @@ EOF
       The contents of file "${KILL_COUNT_FILE}" should equal ""
     End
 
-    It "kills mariadbd when no graceful shutdown is in progress"
+    It "escalates after 60 seconds when there is no shutdown marker"
+      simulated_seconds=0
+      sleep() { simulated_seconds=$((simulated_seconds + $1)); }
       When call _restart_mariadbd_for_self_heal "test-reason"
       The status should be success
       The output should include "SIGTERM"
-      The contents of file "${KILL_COUNT_FILE}" should not equal ""
+      The variable simulated_seconds should eq 60
+      The contents of file "$KILL_COUNT_FILE" should equal "$(printf '%s\n' -TERM -KILL)"
+    End
+
+    It "allows an eight-second shutdown and returns as soon as the process exits"
+      simulated_seconds=0
+      sleep() { simulated_seconds=$((simulated_seconds + $1)); }
+      kill() {
+        if [ "$1" = -0 ]; then [ "$simulated_seconds" -lt 8 ]; return; fi
+        echo "$1" >> "$KILL_COUNT_FILE"
+      }
+      When call _restart_mariadbd_for_self_heal non-primary
+      The status should be success
+      The output should include "SIGTERM"
+      The variable simulated_seconds should eq 8
+      The contents of file "$KILL_COUNT_FILE" should equal "-TERM"
+    End
+
+    Context "shutdown during grace"
+      Parameters
+        preStop
+        stop
+      End
+      It "respects $1 starting during the TERM grace period"
+        GALERA_SELF_HEAL_TERM_GRACE_SECONDS=2
+        simulated_seconds=0
+        marker="$GALERA_STOP_FLAG"
+        if [ "$1" = preStop ]; then marker="$DATA_DIR/.galera-shutting-down"; fi
+        sleep() { simulated_seconds=$((simulated_seconds + $1)); : > "$marker"; }
+        When call _restart_mariadbd_for_self_heal non-primary
+        The status should be success
+        The output should include "SIGTERM"
+        The variable simulated_seconds should eq 2
+        The contents of file "$KILL_COUNT_FILE" should equal "-TERM"
+      End
+    End
+
+    It "skips self-healing when PID 1 has received a stop request"
+      : > "$GALERA_STOP_FLAG"
+      When call _restart_mariadbd_for_self_heal non-primary
+      The status should be success
+      The output should include "graceful shutdown in progress"
+      The contents of file "$KILL_COUNT_FILE" should equal ""
     End
 
     # The watcher may clear stale role/liveness state, but it must preserve the
@@ -679,23 +951,23 @@ EOF
       The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "0"
     End
 
-    It "keeps retry authority through both exec call sites and completes it only in the Primary watcher branch"
+    It "keeps retry authority through both supervisor call sites and completes it only in the Primary watcher branch"
       When run sh -c '
         f="$(printf "%s/addons/mariadb/scripts/galera-start.sh" "'"${SHELLSPEC_CWD:?}"'")"
         capture=$(grep -n "^  _capture_prior_graceful_shutdown_evidence$" "$f" | tail -1 | cut -d: -f1)
         election=$(grep -n "^  if should_bootstrap; then$" "$f" | tail -1 | cut -d: -f1)
         primary=$(grep -n "if \[ \"\${STATE}\" = \"4\" \] && \[ \"\${CLUSTER_STATUS}\" = \"Primary\" \]; then" "$f" | head -1 | cut -d: -f1)
         complete=$(grep -n "^        _complete_prior_graceful_shutdown_evidence" "$f" | head -1 | cut -d: -f1)
-        exec_first=$(grep -n "^[[:space:]]*exec docker-entrypoint.sh mariadbd" "$f" | head -1 | cut -d: -f1)
-        exec_last=$(grep -n "^[[:space:]]*exec docker-entrypoint.sh mariadbd" "$f" | tail -1 | cut -d: -f1)
+        run_first=$(grep -n "^[[:space:]]*_run_mariadbd " "$f" | head -1 | cut -d: -f1)
+        run_last=$(grep -n "^[[:space:]]*_run_mariadbd " "$f" | tail -1 | cut -d: -f1)
         test -n "$capture" && test -n "$election" \
           && test -n "$primary" && test -n "$complete" \
-          && test -n "$exec_first" && test -n "$exec_last" \
+          && test -n "$run_first" && test -n "$run_last" \
           && test "$capture" -lt "$primary" \
           && test "$primary" -lt "$complete" \
           && test "$complete" -lt "$election" \
-          && test "$election" -lt "$exec_first" \
-          && test "$exec_first" -lt "$exec_last" \
+          && test "$election" -lt "$run_first" \
+          && test "$run_first" -lt "$run_last" \
           && ! sed -n "/local bootstrap_mode=0/,\$p" "$f" | grep -q "_complete_prior_graceful_shutdown_evidence"
       '
       The status should be success
