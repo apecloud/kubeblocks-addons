@@ -770,29 +770,74 @@ Describe "Valkey Switchover Bash Script Tests"
       The contents of file "$CLI_LOG" should not include "FAILOVER"
     End
 
-    Context "when the old primary cannot be confirmed as a replica"
-      Parameters
-        0 valkey-0.h ""
-        1 valkey-0.h ""
-        0 "" slave
+    Context "when the primary has already moved"
+      valkey_role() {
+        case "$1" in
+          valkey-0.h)
+            if (( SECONDS >= 5 )) && [ "${recover:-}" = yes ]; then
+              echo slave
+            else
+              return "${probe_rc:-1}"
+            fi
+            ;;
+          valkey-1.h) echo master ;;
+          *) echo slave ;;
+        esac
+      }
+
+      It "times out without dispatch if the old primary remains unreachable"
+        When call switchover_without_candidate
+        The status should eq 1
+        The stdout should include "Primary already moved from valkey-0.h to valkey-1.h; verifying without dispatch"
+        The stdout should include "Waiting for old primary valkey-0.h to step down"
+        The stderr should include "no new primary after 300s"
+        The variable SECONDS should eq 300
+        The contents of file "$CLI_LOG" should not include "PING"
+        The contents of file "$CLI_LOG" should not include "FAILOVER"
       End
-      It "discovers the primary and dispatches for FQDN '$2' and role '$3' (exit $1)"
+
+      It "verifies against the original primary and propagates the result unchanged"
+        check_switchover_result() { echo "verify $#:$1:$2"; return 17; }
+        When call switchover_without_candidate
+        The status should eq 17
+        The stdout should include "Primary already moved from valkey-0.h to valkey-1.h; verifying without dispatch"
+        The stdout should include "verify 2::valkey-0.h"
+        The contents of file "$CLI_LOG" should not include "PING"
+        The contents of file "$CLI_LOG" should not include "FAILOVER"
+      End
+
+      Parameters:value 0 1
+      It "waits for the old primary to report slave after an empty probe (exit $1)"
         probe_rc=$1
-        KB_SWITCHOVER_CURRENT_FQDN=$2
-        current_role=$3
-        valkey_role() {
-          case "$1" in
-            valkey-0.h) echo "$current_role"; return "$probe_rc" ;;
-            valkey-1.h) echo master ;;
-            *) echo slave ;;
-          esac
-        }
-        check_switchover_result() { echo "verify candidate=$1 primary=$2"; }
+        recover=yes
         When call switchover_without_candidate
         The status should be success
-        The stdout should include "verify candidate= primary=valkey-1.h"
-        The contents of file "$CLI_LOG" should eq $'--no-auth-warning -h sentinel-0.h -p 26379 PING\n--no-auth-warning -h sentinel-0.h -p 26379 SENTINEL FAILOVER mycluster-valkey COORDINATED'
+        The stdout should include "Primary already moved from valkey-0.h to valkey-1.h; verifying without dispatch"
+        The stdout should include "Waiting for old primary valkey-0.h to step down"
+        The stdout should include "Switchover successful: new primary is valkey-1.h."
+        The variable SECONDS should eq 5
+        The contents of file "$CLI_LOG" should not include "PING"
+        The contents of file "$CLI_LOG" should not include "FAILOVER"
       End
+    End
+
+    It "discovers the primary and dispatches when the old primary FQDN is empty"
+      KB_SWITCHOVER_CURRENT_FQDN=""
+      MOCK_ROLE_OVERRIDES="valkey-0.h=slave,valkey-1.h=master,valkey-2.h=slave"
+      check_switchover_result() { echo "verify candidate=$1 primary=$2"; }
+      When call switchover_without_candidate
+      The status should be success
+      The stdout should include "verify candidate= primary=valkey-1.h"
+      The value "$(grep -E ' PING| FAILOVER ' "$CLI_LOG")" should eq $'--no-auth-warning -h sentinel-0.h -p 26379 PING\n--no-auth-warning -h sentinel-0.h -p 26379 SENTINEL FAILOVER mycluster-valkey COORDINATED'
+    End
+
+    It "rejects multiple primaries before dispatch"
+      MOCK_ROLE_OVERRIDES="valkey-0.h=master,valkey-1.h=master,valkey-2.h=slave"
+      When call switchover_without_candidate
+      The status should eq 1
+      The stderr should include "multiple primaries detected"
+      The contents of file "$CLI_LOG" should not include "PING"
+      The contents of file "$CLI_LOG" should not include "FAILOVER"
     End
 
     It "fails over and waits for any new primary"
@@ -1020,11 +1065,23 @@ Describe "Valkey Switchover Bash Script Tests"
           ;;
         *" SENTINEL FAILOVER vk COORDINATED")
           echo "$host" >> "$sends"
+          if [[ $scenario = legacy* ]]; then
+            case "$scenario" in
+              legacy-limit) advance_clock 150 ;;
+              legacy-slow) advance_clock 151 ;;
+            esac
+            echo "ERR wrong number of arguments for 'sentinel|failover' command"
+            return
+          fi
           [ "$host" != reject ] || { echo "ERR failover in progress"; return; }
           [ "$host" != refuse ] || { echo "NOGOODSLAVE No suitable replica to promote"; return; }
           [ "$host" != inprog ] || { printf '%s Failover already in progress\r\n' "$inprog"; return; }
           printf 'OK\r\n'
           [ "$host" != timeout ] || return 124
+          ;;
+        *" SENTINEL FAILOVER vk")
+          echo "$host" >> "$sends"
+          echo OK
           ;;
         *) return 1 ;;
       esac
@@ -1039,6 +1096,7 @@ Describe "Valkey Switchover Bash Script Tests"
       case "$scenario" in
         converge) peer="${peer%$'\n'1}"$'\n100'; scenario="" ;;
         slow-first) scenario="" ;;
+        legacy-slow) scenario=legacy ;;
         slow-always) SECONDS=$((SECONDS + 15)) ;;
         restart) scenario=restarted ;;
         retry-before-send) scenario=changed-priority ;;
@@ -1128,6 +1186,42 @@ Describe "Valkey Switchover Bash Script Tests"
         The stdout should include "Biasing"
         The stderr should include "ERROR: could not read the monotonic clock"
         The contents of file "$sends" should eq ""
+        The contents of file "$calls" should end with $'vk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+      End
+    End
+
+    Context "targeted 8.x fallback"
+      It "retries on the same Sentinel at exactly 1500ms"
+        scenario=legacy-limit
+        When call switchover_with_candidate vk-1.svc
+        The status should be success
+        The stdout should include "FAILOVER accepted by s0 (mode=legacy)"
+        The stderr should include "WARNING: Sentinel FAILOVER mode=legacy"
+        The stderr should include "async replication RPO"
+        The value "$(grep -E ' SENTINEL FAILOVER |^verify ' "$calls")" should eq $'s0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk\nverify vk-1.svc vk-0.svc'
+        The contents of file "$calls" should not include "sleep"
+      End
+
+      It "refreshes the snapshot before a plain retry if COORDINATED took 1510ms"
+        scenario=legacy-slow
+        When call switchover_with_candidate vk-1.svc
+        The status should be success
+        The stdout should include "FAILOVER accepted by s0 (mode=legacy)"
+        The stderr should include "WARNING: snapshot from s0 is 1510ms old; fetching a new one before FAILOVER"
+        The value "$(grep -E ' SENTINEL (REPLICAS|FAILOVER) |^verify ' "$calls")" should eq $'s0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk\nverify vk-1.svc vk-0.svc'
+      End
+
+      It "aborts and restores priorities if the clock fails before the plain retry"
+        scenario=legacy
+        fail_clock_read=3
+        When call switchover_with_candidate vk-1.svc
+        The status should be failure
+        The stdout should include "Biasing"
+        The stderr should include "ERROR: could not read the monotonic clock"
+        The value "$(grep ' SENTINEL FAILOVER ' "$calls")" should eq "s0 SENTINEL FAILOVER vk COORDINATED"
+        The value "$(grep -c REPLICAS "$calls")" should eq 1
+        The contents of file "$calls" should not include "sleep"
+        The contents of file "$calls" should not include "verify"
         The contents of file "$calls" should end with $'vk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
       End
     End
