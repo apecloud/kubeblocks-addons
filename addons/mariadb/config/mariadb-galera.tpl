@@ -2,7 +2,7 @@
 binlog_format = ROW
 default_storage_engine = InnoDB
 innodb_autoinc_lock_mode = 2
-innodb_flush_log_at_trx_commit = 0
+innodb_flush_log_at_trx_commit = 1
 innodb_buffer_pool_size = 128M
 max_connections = 200
 

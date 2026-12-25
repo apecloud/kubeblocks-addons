@@ -8,6 +8,9 @@ metadata:
     dataprotection.kubeblocks.io/skip-base-backup-restore-in-pitr: "true"
 spec:
   backupType: Continuous
+  env:
+  - name: IMAGE_TAG
+    value: v8.4.0
   backup:
     backupData:
       image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.br.repository }}:$(IMAGE_TAG)

@@ -633,8 +633,9 @@ Describe "Galera SST Helm values"
         expected = suffix.empty? ? "rsync" : method
         abort "unexpected SST method" unless data[config + suffix].fetch("my.cnf").scan(/^wsrep_sst_method\s*=\s*(\S+)/).flatten == [expected]
       end
-      abort "scripts differ" unless data[scripts].size == 5 && data[scripts] == data["#{scripts}-#{version}"]
+      abort "scripts differ" unless data[scripts].keys.sort == %w[galera-init-sst-user.sh galera-member-join.sh galera-member-leave.sh galera-prestop.sh galera-roleprobe.sh galera-start.sh] && data[scripts] == data["#{scripts}-#{version}"]
       spec = docs.find { |d| d["kind"] == "ComponentDefinition" && d.dig("metadata", "name").start_with?("mariadb-galera-") }.fetch("spec")
+      abort "wrong preStop command" unless spec.dig("runtime", "containers", 0, "lifecycle", "preStop", "exec", "command") == ["/bin/bash", "/scripts/galera-prestop.sh"]
       abort "wrong config binding" unless spec.dig("configs", 0, "name") == "mariadb-galera-config" && spec.dig("configs", 0, "template") == "#{config}-#{version}"
       abort "wrong script binding" unless spec.dig("scripts", 0, "name") == scripts && spec.dig("scripts", 0, "template") == "#{scripts}-#{version}"
       pd = lookup.call("ParametersDefinition", "mariadb-galera-pd").fetch("spec")

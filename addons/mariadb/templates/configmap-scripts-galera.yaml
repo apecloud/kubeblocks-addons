@@ -3,6 +3,8 @@ galera-start.sh: |-
   {{- .Files.Get "scripts/galera-start.sh" | nindent 2 }}
 galera-init-sst-user.sh: |-
   {{- .Files.Get "scripts/galera-init-sst-user.sh" | nindent 2 }}
+galera-prestop.sh: |-
+  {{- .Files.Get "scripts/galera-prestop.sh" | nindent 2 }}
 galera-roleprobe.sh: |-
   {{- .Files.Get "scripts/galera-roleprobe.sh" | nindent 2 }}
 galera-member-join.sh: |-
