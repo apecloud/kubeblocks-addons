@@ -729,22 +729,24 @@ main() {
   prepare_sst_initdb_sql || return 1
   if [ "$effective_sst_method" = mariabackup ]; then
     generate_sst_cnf || return 1
-    wsrep_args=("--defaults-extra-file=${SST_RUN_DIR}/sst.cnf")
+    # Keep the donor from backing up non-database directories as empty schemas.
+    wsrep_args=(
+      "--defaults-extra-file=${SST_RUN_DIR}/sst.cnf"
+      "--ignore-db-dirs=lost+found"
+      "--ignore-db-dirs=log"
+      "--ignore-db-dirs=binlog"
+      "--ignore-db-dirs=tmp"
+    )
   else
     remove_stale_memory_sst_cnf || return 1
     wsrep_args=()
   fi
 
-  # Keep the donor from backing up non-database directories as empty schemas.
   wsrep_args+=(
     "--wsrep-cluster-address=${cluster_address}"
     "--wsrep-cluster-name=${CLUSTER_NAME:-mariadb-galera}"
     "--wsrep-node-name=${POD_NAME}"
     "--wsrep-node-address=${POD_IP:-127.0.0.1}"
-    "--ignore-db-dirs=lost+found"
-    "--ignore-db-dirs=log"
-    "--ignore-db-dirs=binlog"
-    "--ignore-db-dirs=tmp"
   )
 
   # Background watcher: persistently write current Galera role/state to files

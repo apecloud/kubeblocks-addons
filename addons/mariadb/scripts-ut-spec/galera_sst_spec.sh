@@ -383,7 +383,7 @@ SELECT 1;"
       Parameters
         '`kb_sst`@`localhost`' 0
         "'kb_sst'@'localhost'" 0
-        '"kb_sst"@"localhost" WITH GRANT OPTION' 0
+        "\"kb_sst\"@\"localhost\" IDENTIFIED BY PASSWORD '*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19'" 0
         '`kb_sst`@`%`' 1
         "'kb_sst'@'%'" 1
         "'kb_sst'@'127.0.0.1'" 1
@@ -535,10 +535,12 @@ SELECT 1;"
       export PATH="$TEST_DIR:$PATH"
       echo "--wsrep_sst_method=$1" > "$TEST_DIR/mysqld"
       ( main ) >/dev/null || return 1
-      local dir
-      for dir in lost+found log binlog tmp; do
-        grep -Fxq -- "--ignore-db-dirs=$dir" "$TEST_DIR/args" || return 1
-      done
+      if [ "$1" = mariabackup ]; then
+        local dir
+        for dir in lost+found log binlog tmp; do
+          grep -Fxq -- "--ignore-db-dirs=$dir" "$TEST_DIR/args" || return 1
+        done
+      fi
       sed -n '2p' "$TEST_DIR/args"
     }
 
@@ -547,6 +549,10 @@ SELECT 1;"
       When call start_node mariabackup
       The status should be success
       The output should equal "--defaults-extra-file=$SST_CNF"
+      The contents of file "$TEST_DIR/args" should include "--ignore-db-dirs=lost+found"
+      The contents of file "$TEST_DIR/args" should include "--ignore-db-dirs=log"
+      The contents of file "$TEST_DIR/args" should include "--ignore-db-dirs=binlog"
+      The contents of file "$TEST_DIR/args" should include "--ignore-db-dirs=tmp"
       The path "$DATA_DIR/.galera-sst-auth.cnf" should not be exist
       The path "$SST_CNF" should be exist
       The path "$SST_INIT_SQL" should be exist
@@ -559,6 +565,7 @@ SELECT 1;"
       The status should be success
       The output should include "--wsrep-cluster-address="
       The contents of file "$TEST_DIR/args" should not include "--defaults-extra-file"
+      The contents of file "$TEST_DIR/args" should not include "--ignore-db-dirs"
       The path "$SST_CNF" should not be exist
       The path "$SST_INIT_SQL" should be exist
     End
@@ -570,6 +577,7 @@ SELECT 1;"
       The status should be success
       The output should include "--wsrep-cluster-address="
       The contents of file "$TEST_DIR/args" should not include "--defaults-extra-file"
+      The contents of file "$TEST_DIR/args" should not include "--ignore-db-dirs"
       The path "$SST_INIT_SQL" should not be exist
     End
 

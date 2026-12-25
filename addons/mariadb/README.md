@@ -245,7 +245,9 @@ container memory limit to at least 1Gi.
 
 1. Verify that all members are `Synced` in the `Primary` component, run the
    same major version and have enough `gcache.size` for incremental state
-   transfers (IST) throughout the rolling restart.
+   transfers (IST) throughout the rolling restart. Confirm before switching
+   that no user tables exist in databases named `log`, `binlog` or `tmp`,
+   which `mariabackup` mode excludes via `--ignore-db-dirs`.
 2. Run `helm upgrade`. The old ComponentDefinition still uses the fixed-name
    templates pinned to `rsync`, and `mariadb-galera-pd` now lists
    `wsrep_sst_method` as a static parameter. **Before changing `componentDef`**,
