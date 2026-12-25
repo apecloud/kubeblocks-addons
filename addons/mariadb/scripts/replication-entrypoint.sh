@@ -1493,6 +1493,10 @@ wait_for_mariadb_local() {
     fi
     sleep 2
   done
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    prestop_watchdog_log "connection-wait-exit reason=prestop-fence-started"
+    return 1
+  fi
 }
 start_mariadbd_process() {
   local bind_address="$1"

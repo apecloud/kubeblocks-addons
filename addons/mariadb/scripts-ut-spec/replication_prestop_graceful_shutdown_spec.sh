@@ -187,6 +187,7 @@ wait 42"
     DATA_DIR=$dir
     MARIADB_PID=42
     eval "$(sed -n '
+      /^wait_for_mariadb_local() {$/,/^}$/p
       /^mark_replication_pending() {$/,/^}$/p
       /^stop_mariadbd_process() {$/,/^}$/p
       /^expose_sql_listener_for_safe_role() {$/,/^}$/p
@@ -199,6 +200,17 @@ wait 42"
       wait() { echo "wait $1"; }
       start_mariadbd_process() { echo "start $1"; MARIADB_PID=43; }
       wait_for_mariadb_local() { touch "$DATA_DIR/.prestop-fence-started"; return 1; }
+    elif [ "${2:-}" = ready-after-fence ]; then
+      LOCAL=(local_sql)
+      local_sql() { [ "$1" = -e ] && [ "$2" = "SELECT 1" ] && [ -f "$DATA_DIR/.prestop-fence-started" ]; }
+      sleep() { echo "sleep $1"; touch "$DATA_DIR/.prestop-fence-started"; }
+      wait() { echo "wait $1"; }
+      start_mariadbd_process() { echo "start $1"; MARIADB_PID=43; }
+      set_fail_closed_read_only() { :; }
+      lock_local_root_writes() { :; }
+      reset_semisync_master_ack_receiver_if_enabled() { :; }
+      ensure_semisync_primary_role() { :; }
+      set_primary_read_write() { :; }
     else
       wait() { echo "wait $1"; touch "$DATA_DIR/.prestop-fence-started"; }
       start_mariadbd_process() { echo "unexpected start $*"; exit 99; }
@@ -226,6 +238,19 @@ wait 42"
     When call rebind_during_prestop "$1" startup
     The status should equal 1
     The output should include "start 0.0.0.0"
+    The output should include "kill -TERM 43
+wait 43"
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+    The path "$dir/.sql-listener-ready" should not be exist
+  End
+
+  It "$1 stops the new child when SQL becomes ready after preStop sets the fence"
+    When call rebind_during_prestop "$1" ready-after-fence
+    The status should equal 1
+    The output should include "start 0.0.0.0"
+    The output should include "sleep 2"
+    The output should include "connection-wait-exit reason=prestop-fence-started"
     The output should include "kill -TERM 43
 wait 43"
     The file "$dir/.replication-pending" should be exist
