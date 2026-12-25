@@ -17,6 +17,7 @@ spec:
     - compDefs:
         - {{ include "mysql.componentDefPrefixMGR80" . }}
       releases:
+        - 8.0.32
         - 8.0.45
         - 8.0.46
     - compDefs:
@@ -25,6 +26,14 @@ spec:
         - 8.4.9
         - 8.4.10
   releases:
+    - name: 8.0.32
+      changes:
+      serviceVersion: 8.0.32
+      images:
+        mysql: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:8.0.32
+        accountProvision: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:8.0.32
+        init-data: {{ .Values.image.registry | default "docker.io" }}/apecloud/mysql_audit_log:8.0.33
+        {{- include "mysql.spec.runtime.images" . | nindent 8 }}
     - name: 8.0.45
       serviceVersion: 8.0.45
       images:
