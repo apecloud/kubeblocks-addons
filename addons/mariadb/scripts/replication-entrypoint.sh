@@ -2119,6 +2119,7 @@ recover_prepared_xa_on_startup_exit_once() {
     --server-id="${SERVICE_ID}"
     --gtid-domain-id="${SERVICE_ID}"
     --log-bin="${binlog_prefix}"
+    --skip-log-error
     --skip-networking
     --skip-slave-start=ON
     --read-only=ON

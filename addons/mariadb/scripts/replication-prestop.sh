@@ -153,12 +153,12 @@ else
   # shellcheck disable=SC2086
   kill -TERM ${pids} 2>/dev/null || true
 
-  term_wait_seconds="${MARIADB_PRESTOP_TERM_WAIT_SECONDS:-90}"
+  term_wait_seconds="${MARIADB_PRESTOP_TERM_WAIT_SECONDS:-75}"
   case "${term_wait_seconds}" in
-    *[!0-9]*) term_wait_seconds=90 ;;
+    *[!0-9]*) term_wait_seconds=75 ;;
   esac
   if ! [ "${term_wait_seconds}" -gt 0 ] 2>/dev/null; then
-    term_wait_seconds=90
+    term_wait_seconds=75
   fi
   # shellcheck disable=SC2086
   if ! wait_mariadbd_exit "${term_wait_seconds}" ${pids}; then

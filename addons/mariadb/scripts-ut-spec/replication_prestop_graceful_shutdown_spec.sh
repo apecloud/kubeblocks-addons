@@ -83,10 +83,10 @@ flush tcp 5"
 
   Context "TERM timeout"
     Parameters
-      90 ""
-      90 "invalid"
-      90 "-1"
-      90 "0"
+      75 ""
+      75 "invalid"
+      75 "-1"
+      75 "0"
       2 "2"
     End
     It "waits $1 seconds with override '$2' and kills only survivors"

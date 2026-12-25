@@ -143,8 +143,14 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
     The status should equal 1
   End
 
-  timeout() {
+  timeout() (
     echo "$MARIADB_AUTO_UPGRADE $*" >> "$DATA_DIR/calls"
+    if [ -f "$DATA_DIR/runtime-overrides.d/log_error.cnf" ]; then
+      case " $* " in
+        *" --defaults-extra-file=$DATA_DIR/runtime-overrides.cnf"*" --skip-log-error "*) ;;
+        *) exec 2>> "$DATA_DIR/user-error.log" ;;
+      esac
+    fi
     case "$*" in
       *--tc-heuristic-recover=COMMIT)
         [ -f "$XA_HEURISTIC_ATTEMPTED_MARKER" ] || return 2
@@ -156,7 +162,7 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
         echo "$probe" >&2
         return "${probe_rc:-1}" ;;
     esac
-  }
+  )
 
   Context "preconditions"
     Parameters
@@ -239,7 +245,7 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
     recover_prepared_xa_on_startup_exit_once 1
   }
   It "keeps the binlog and GTID context offline, audits and commits at most once"
-    args="docker-entrypoint.sh mariadbd --defaults-extra-file=$DATA_DIR/runtime-overrides.cnf --datadir=$DATA_DIR --tmpdir=$DATA_DIR/tmp --server-id=2 --gtid-domain-id=2 --log-bin=$prefix --skip-networking --skip-slave-start=ON --read-only=ON --thread-cache-size=100 --rpl-semi-sync-master-wait-point=AFTER_SYNC"
+    args="docker-entrypoint.sh mariadbd --defaults-extra-file=$DATA_DIR/runtime-overrides.cnf --datadir=$DATA_DIR --tmpdir=$DATA_DIR/tmp --server-id=2 --gtid-domain-id=2 --log-bin=$prefix --skip-log-error --skip-networking --skip-slave-start=ON --read-only=ON --thread-cache-size=100 --rpl-semi-sync-master-wait-point=AFTER_SYNC"
     When call attempt_twice
     The status should equal 1
     The stderr should include "decision=xa-heuristic-commit-recovery"
@@ -247,6 +253,18 @@ $header 128 CRC32 0xdeadbeef  Rotate" ;;
     The contents of file "$DATA_DIR/log/startup-fence.log" should include "decision=xa-heuristic-commit-recovery"
     The contents of file "$DATA_DIR/calls" should equal "0 30 $args
 0 60 $args --tc-heuristic-recover=COMMIT"
+  End
+
+  It "overrides log_error only for the offline probe and recovery"
+    mkdir -p "$DATA_DIR/runtime-overrides.d"
+    printf '[mysqld]\nlog_error = %s/user-error.log\n' "$DATA_DIR" > "$DATA_DIR/runtime-overrides.d/log_error.cnf"
+    startup=$(sed -n '/^start_mariadbd_process() {$/,/^}$/p' "$entrypoint")
+    When call recover_prepared_xa_on_startup_exit_once 1
+    The status should be success
+    The stderr should include "decision=xa-heuristic-commit-recovery"
+    The path "$DATA_DIR/user-error.log" should not be exist
+    The variable startup should include "--defaults-extra-file"
+    The variable startup should not include "--skip-log-error"
   End
 
   bootstrap() (
