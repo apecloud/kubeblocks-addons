@@ -25,6 +25,7 @@ Describe 'etcd switchover'
     export KB_SWITCHOVER_CURRENT_FQDN=etcd-0.headless KB_SWITCHOVER_CANDIDATE_FQDN=etcd-1.headless
     export CONFIG_FILE_PATH="$pod_dir/config" calls="$pod_dir/calls" leader_file="$pod_dir/leader"
     export status_fail='' status_garbage='' move_status=0 move_keeps_leader='' fail_after_move='' status_zero=''
+    unset candidate_member_id
     rm -f "$pod_dir/moved"
     echo etcd-0 > "$leader_file"
     : > "$calls"
@@ -45,6 +46,7 @@ Describe 'etcd switchover'
         [ "$pod" = "$status_fail" ] && { echo "context deadline exceeded" >&2; exit 1; }
         [ "$pod" = "$status_garbage" ] && { echo 'garbage'; exit 0; }
         member_id=$(id_of "$pod") leader_id=$(id_of "$leader") errors='[]'
+        [ "$pod" = etcd-1 ] && member_id=${candidate_member_id-$member_id}
         [ "$status_zero" = member ] && member_id=0
         [ "$status_zero" = leader ] && leader_id=0 errors='[etcdserver: no leader]'
         printf '"MemberID" : %s\n"Leader" : %s\n"IsLearner" : false\n"Errors" : %s\n' "$member_id" "$leader_id" "$errors" ;;
@@ -62,6 +64,17 @@ Describe 'etcd switchover'
   run_switchover() {
     cd "$pod_dir" || return 1
     "$SHELLSPEC_SHELL" scripts/switchover.sh
+  }
+
+  assert_candidate_calls() {
+    awk '
+      $2 == "endpoint" && $3 == "status" {
+        if (!moves) before[$1] = 1
+        else if ($1 == "etcd-2") verified = 1
+      }
+      $1 == "etcd-0" && $2 == "move-leader" && $3 == "3eb" { moves++ }
+      END { exit !(NR <= 4 && moves == 1 && before["etcd-0"] && before["etcd-2"] && verified) }
+    ' "$calls" || { cat "$calls" >&2; return 1; }
   }
 
   Context 'non-leader role'
@@ -94,9 +107,7 @@ Describe 'etcd switchover'
     The status should be success
     The stderr should include 'Switchover to candidate etcd-2.headless completed'
     The contents of file "$leader_file" should eq 'etcd-2'
-    The contents of file "$calls" should eq "$(printf '%s\n' \
-      'etcd-0 endpoint status -w fields' 'etcd-2 endpoint status -w fields' \
-      'etcd-0 move-leader 3eb' 'etcd-2 endpoint status -w fields')"
+    Assert assert_candidate_calls
   End
 
   It 'succeeds idempotently when the candidate is already leader'
@@ -197,6 +208,23 @@ Describe 'etcd switchover'
       The status should be failure
       The stderr should include 'Failed to get endpoint status from etcd-1.headless:2379'
       The contents of file "$calls" should not include 'move-leader'
+    End
+
+    Context 'when the candidate reports an invalid MemberID'
+      Parameters
+        0     'Invalid MemberID from etcd-1.headless:2379'
+        0000  'Invalid MemberID from etcd-1.headless:2379'
+        empty 'Failed to extract MemberID from endpoint status'
+      End
+      It 'aborts before move-leader'
+        export candidate_member_id="${1%empty}"
+        When run run_switchover
+        The status should be failure
+        The stderr should include "ERROR: $2"
+        The stderr should not include 'completed successfully'
+        The contents of file "$calls" should include 'etcd-1 endpoint status'
+        The contents of file "$calls" should not include 'move-leader'
+      End
     End
 
     It 'does not report success when the candidate is unreachable after move-leader'
