@@ -592,6 +592,8 @@ SELECT 1;"
 End
 
 Describe "Galera SST Helm values"
+  Include ../scripts/galera-start.sh
+
   prepare_chart() {
     local addons="${SHELLSPEC_CWD:?}/addons"
     tmp_dir=$(mktemp -d) || return 1
@@ -648,6 +650,57 @@ Describe "Galera SST Helm values"
   It "supports the rsync fallback on upgrade"
     When call check_templates rsync --is-upgrade --set galera.sst.method=rsync
     The status should be success
+  End
+
+  It "requires a persisted rsync override to roll an existing cluster before the SST Secret arrives"
+    DATA_DIR="$tmp_dir/data"
+    SST_RUN_DIR="$tmp_dir/run"
+    GALERA_CONF_FILE="$tmp_dir/my.cnf"
+    POD_NAME=galera-0
+    unset MARIADB_SST_USER MARIADB_SST_PASSWORD PEER_FQDNS
+    chown() { :; }
+    _clear_stale_markers_on_start() { exit 0; }
+
+    # Read the rendered option without requiring a local MariaDB installation.
+    my_print_defaults() {
+      [ "$1" = "--defaults-file=$GALERA_CONF_FILE" ] && [ "$2" = mysqld ] || return 1
+      awk '
+        /^\[/ { server = ($0 == "[mysqld]") }
+        server && $1 == "wsrep_sst_method" { print "--" $1 "=" $3; found = 1 }
+        END { exit !found }
+      ' "$GALERA_CONF_FILE"
+    }
+
+    migrate() {
+      mkdir -p "$DATA_DIR/mysql" || return 1
+      export PATH="$tmp_dir:$PATH" tmp_dir
+      printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$@" > "$tmp_dir/args"' > "$tmp_dir/docker-entrypoint.sh"
+      chmod +x "$tmp_dir/docker-entrypoint.sh" || return 1
+      helm template mariadb "$chart" --is-upgrade --show-only templates/configmap.yaml > "$tmp_dir/configs.yaml" || return 1
+      ruby -ryaml -e '
+        docs = YAML.load_stream(File.read(ARGV.first)).compact
+        cm = docs.find { |d| d.dig("metadata", "name").start_with?("mariadb-galera-config-template-") }
+        puts cm.fetch("data").fetch("my.cnf")
+      ' "$tmp_dir/configs.yaml" > "$GALERA_CONF_FILE" || return 1
+
+      resolve_effective_sst_method || return 1
+      ( main ) >/dev/null && return 1
+      [ ! -e "$tmp_dir/args" ] || return 1
+
+      # ComponentParameter applies the explicit assignment over the new template.
+      sed '/^\[mysqld\]/,/^\[/s/^wsrep_sst_method *=.*/wsrep_sst_method = rsync/' \
+        "$GALERA_CONF_FILE" > "$tmp_dir/pinned.cnf" || return 1
+      GALERA_CONF_FILE="$tmp_dir/pinned.cnf"
+      resolve_effective_sst_method || return 1
+      ( main ) >/dev/null
+    }
+    When call migrate
+    The status should be success
+    The output should equal "mariabackup
+rsync"
+    The contents of file "$tmp_dir/args" should include "mariadbd"
+    The contents of file "$tmp_dir/args" should not include "--defaults-extra-file"
+    The path "$SST_RUN_DIR/sst.cnf" should not be exist
   End
 
   It "wires the account, tmpfs, init hook and tuning into the Galera component on upgrade"

@@ -243,24 +243,33 @@ container memory limit to at least 1Gi.
 
 ### Migrate an existing rsync cluster
 
-1. Verify that all members are Synced in the Primary component, run the
-   same major version and have enough `gcache.size` for incremental transfers
-   throughout the rolling restart.
-2. Run `helm upgrade`. Older ComponentDefinitions still use the fixed-name
-   templates pinned to `rsync`. Set the Galera component's
-   `Cluster.spec.componentSpecs[*].componentDef` to `mariadb-galera-<chart-version>`.
-   KubeBlocks creates the `<cluster>-<comp>-account-kb-sst` Secret and rolls
-   the pods serially. Keep the existing `my.cnf` on `rsync` during this rollout.
-3. Wait for the rollout to finish and confirm the Secret exists. On each node,
+1. Verify that all members are `Synced` in the `Primary` component, run the
+   same major version and have enough `gcache.size` for incremental state
+   transfers (IST) throughout the rolling restart.
+2. Run `helm upgrade`. The old ComponentDefinition still uses the fixed-name
+   templates pinned to `rsync`, and `mariadb-galera-pd` now lists
+   `wsrep_sst_method` as a static parameter. **Before changing `componentDef`**,
+   submit a Reconfigure OpsRequest to set `wsrep_sst_method=rsync`, even if
+   the running nodes already use `rsync`. Wait for the request to succeed and
+   confirm `wsrep_sst_method: rsync` in the Galera component's
+   `ComponentParameter.spec.desired.assignments`. Changing `componentDef`
+   re-renders `my.cnf` from a new template that defaults to `mariabackup`.
+   The saved assignment keeps `rsync` in effect until the SST account is ready.
+3. Set the Galera component's `Cluster.spec.componentSpecs[*].componentDef`
+   to `mariadb-galera-<chart-version>`. KubeBlocks creates the
+   `<cluster>-<comp>-account-kb-sst` Secret and rolls the pods serially
+   (`Serial`). Each pod starts with the saved `rsync` override.
+4. Wait for the rollout to finish and confirm the Secret exists. On each node,
    run `SHOW GRANTS FOR 'kb_sst'@'localhost';` and check for `RELOAD`, `PROCESS`,
    `LOCK TABLES` and `BINLOG MONITOR` on `*.*`. If the first pod started before
    the optional Secret was available and the grants are missing, restart one
    pod after the Secret is ready. Its watcher provisions the account through
-   Galera TOI. Recheck the grants before proceeding.
-4. Use a Reconfigure OpsRequest to set the static parameter
-   `wsrep_sst_method=mariabackup`. Let the serial restart finish without
-   scaling or forcing a pod down. Verify `SELECT @@wsrep_sst_method;` and
-   Synced/Primary state on every member before a rebuild.
+   Galera TOI. Recheck the grants on every node before proceeding.
+5. Submit a Reconfigure OpsRequest to set `wsrep_sst_method=mariabackup`.
+   Wait for the serial restart to finish without scaling or forcing a pod down.
+   Before rebuilding any node, verify that `SELECT @@wsrep_sst_method;` returns
+   `mariabackup` on every member and all members are `Synced` in the `Primary`
+   component.
 
 ### Upgrade or roll back
 
