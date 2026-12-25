@@ -27,8 +27,11 @@ redis_real_conf="/etc/redis/redis.conf"
 redis_extra_conf="/etc/conf/extra/redis.conf"
 redis_acl_file="/data/users.acl"
 redis_acl_file_bak="/data/users.acl.bak"
-retry_times=3
-retry_delay_second=2
+sentinel_cli_timeout=${SENTINEL_CLI_TIMEOUT:-3}
+sentinel_poll_interval=${SENTINEL_POLL_INTERVAL:-2}
+sentinel_discovery_timeout=${SENTINEL_DISCOVERY_TIMEOUT:-75}
+sentinel_max_attempts=${SENTINEL_MAX_ATTEMPTS:-$(( sentinel_discovery_timeout / sentinel_poll_interval + 1 ))}
+sentinel_cold_recovery_polls=${SENTINEL_COLD_RECOVERY_POLLS:-3}
 service_port=${SERVICE_PORT:-6379}
 
 load_common_library() {
@@ -50,7 +53,7 @@ extract_lb_host_by_svc_name() {
   local svc_name="$1"
   for lb_composed_name in $(echo "$REDIS_LB_ADVERTISED_HOST" | tr ',' '\n' ); do
     if [[ ${lb_composed_name} == *":"* ]]; then
-       if [[ ${lb_composed_name%:*} == "$svc_name" ]]; then
+       if [[ ${lb_composed_name%%:*} == "$svc_name" ]]; then
          echo "${lb_composed_name#*:}"
          break
        fi
@@ -113,7 +116,8 @@ build_redis_service_port() {
 }
 
 build_replicaof_config() {
-  init_or_get_primary_from_redis_sentinel
+  init_or_get_primary_from_redis_sentinel || exit 1
+  ! is_empty "$primary" || exit 1
   if check_current_pod_is_primary; then
     return
   else
@@ -131,124 +135,265 @@ rebuild_redis_acl_file() {
   fi
 }
 
+normalize_host() {
+  local host=${1#\[}
+  printf '%s\n' "${host%\]}"
+}
+
+host_equals() {
+  local left right
+  left=$(normalize_host "$1")
+  right=$(normalize_host "$2")
+  [[ ${left,,} == "${right,,}" ]]
+}
+
+# Pass only the variable name through traced calls. Never put credentials in argv.
+discovery_cli() (
+  { set +x; } 2>/dev/null
+  local auth_var=$1 host=$2 port=$3 limit=$sentinel_cli_timeout
+  local -a tls_args
+  shift 3
+  if [[ $ut_mode != true && -n ${deadline:-} ]]; then
+    local remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || return 124
+    if (( remaining < limit )); then limit=$remaining; fi
+  fi
+  read -r -a tls_args <<< "${REDIS_CLI_TLS_CMD:-}"
+  if [[ -n ${!auth_var:-} ]]; then
+    export REDISCLI_AUTH="${!auth_var}"
+  else
+    unset REDISCLI_AUTH
+  fi
+  timeout "$limit" redis-cli "${tls_args[@]}" --raw --no-auth-warning -h "$host" -p "$port" "$@" 2>/dev/null
+)
+
+sentinel_cli() {
+  discovery_cli SENTINEL_PASSWORD "$@"
+}
+
+data_peer_cli() {
+  local reply
+  reply=$(discovery_cli REDIS_DEFAULT_PASSWORD "$@") || return 1
+  printf '%s\n' "${reply//$'\r'/}"
+}
+
+query_sentinel_master_info() {
+  local reply first record ip rest
+  reply=$(sentinel_cli "$1" "$2" SENTINEL master "$3") || return 1
+  reply=${reply//$'\r'/}
+  first=${reply%%$'\n'*}
+  if [[ $first == "ERR No such master"* ]]; then
+    echo no_such_master
+    return 0
+  fi
+  [[ ! $first =~ ^[A-Z][A-Z_]+(\ |$) ]] || return 1
+
+  # Keep empty values in the alternating key/value stream.
+  record=$(awk '
+    NR % 2 == 1 { key = $0; next }
+    { field[key] = $0 }
+    END {
+      if (NR % 2 || field["ip"] !~ /^[[:alnum:]_.:\[\]-]+$/ ||
+          field["port"] !~ /^[0-9]+$/ || field["flags"] !~ /^[a-z_,]+$/ ||
+          field["config-epoch"] !~ /^[0-9]+$/) exit 1
+      down = field["down-after-milliseconds"]
+      fail = field["failover-timeout"]
+      if (down !~ /^[0-9]+$/) down = 5000
+      if (fail !~ /^[0-9]+$/) fail = 60000
+      printf "%s|%s|%s|%s|%s|%s", field["ip"], field["port"], field["flags"], field["config-epoch"], down, fail
+    }' <<< "$reply") || return 1
+  ip=$(normalize_host "${record%%|*}")
+  [[ -n $ip && $ip != *'['* && $ip != *']'* ]] || return 1
+  rest=${record#*|}
+  echo "monitored|$ip|$rest"
+}
+
+peer_has_active_primary() {
+  local peer info
+  local -a peers
+  IFS=',' read -ra peers <<< "${REDIS_POD_FQDN_LIST:-}"
+  for peer in "${peers[@]}"; do
+    [[ -z $peer || $peer == "$CURRENT_POD_NAME."* || $peer == "${POD_FQDN:-}" ]] && continue
+    info=$(data_peer_cli "$peer" "$service_port" INFO replication) || continue
+    if grep -qx 'role:master' <<< "$info"; then
+      echo "Peer $peer still reports role:master, waiting for convergence."
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Only the minimum pod itself knows its fixed IP or advertised endpoint.
+points_to_default_primary() {
+  local primary=$1 primary_port=$2
+  if [[ $primary_port == "$service_port" ]] && host_equals "$primary" "$min_lex_pod_fqdn"; then
+    return 0
+  fi
+  [[ -n $min_lex_pod && $CURRENT_POD_NAME == "$min_lex_pod" ]] && check_current_pod_is_primary >/dev/null
+}
+
+# Classify a complete poll. Only the highest epoch can elect a primary,
+# but a failover reported at any epoch blocks the election.
+poll_sentinels() {
+  local sentinel record state ip port flags epoch down key
+  local monitored=0 absent=0 errors=0 failover=false clean=true
+  local o_down=0 s_down=0 best_votes=0 best_key=""
+  local -A votes=()
+  decision="wait"
+  summary=""
+  max_epoch=-1
+  max_down_ms=0
+
+  for sentinel in "${sentinels[@]}"; do
+    if ! record=$(query_sentinel_master_info "$sentinel" "${SENTINEL_SERVICE_PORT:-26379}" "$master_name"); then
+      errors=$((errors + 1))
+      summary+=" $sentinel=error"
+      continue
+    fi
+    summary+=" $sentinel=$record"
+    if [[ $record == no_such_master ]]; then
+      absent=$((absent + 1))
+      continue
+    fi
+    IFS='|' read -r state ip port flags epoch down _ <<< "$record"
+    monitored=$((monitored + 1))
+    [[ $flags == master ]] || clean=false
+    case ",$flags," in
+      *,failover_in_progress,*|*,force_failover,*) failover=true ;;
+    esac
+    if (( 10#$down > max_down_ms )); then max_down_ms=$((10#$down)); fi
+    epoch=$((10#$epoch))
+    if (( epoch > max_epoch )); then
+      max_epoch=$epoch
+      votes=()
+      best_votes=0
+      o_down=0
+      s_down=0
+    fi
+    (( epoch == max_epoch )) || continue
+    [[ ,$flags, == *,o_down,* ]] && o_down=$((o_down + 1))
+    [[ ,$flags, == *,s_down,* ]] && s_down=$((s_down + 1))
+    key="${ip,,}|$port"
+    votes[$key]=$((${votes[$key]:-0} + 1))
+    if (( votes[$key] > best_votes )); then
+      best_votes=${votes[$key]}
+      best_key=$key
+    fi
+  done
+
+  summary="monitored=$monitored absent=$absent errors=$errors max_epoch=$max_epoch$summary"
+  if (( absent >= quorum && monitored == 0 )); then
+    decision=initialize
+  elif (( monitored > 0 && monitored < quorum && absent > 0 && monitored + absent >= quorum && max_epoch == 0 )); then
+    local min_lex_pod min_lex_pod_fqdn
+    min_lex_pod=$(min_lexicographical_order_pod "$REDIS_POD_NAME_LIST")
+    min_lex_pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$REDIS_POD_FQDN_LIST" "$min_lex_pod")
+    for key in "${!votes[@]}"; do
+      points_to_default_primary "${key%|*}" "${key#*|}" || return 0
+    done
+    decision=partial
+  elif (( best_votes >= quorum )) && [[ $failover == false ]]; then
+    IFS='|' read -r primary primary_port <<< "$best_key"
+    if ! check_current_pod_is_primary >/dev/null; then
+      decision=replica
+    elif (( ${#votes[@]} == 1 )); then
+      if [[ $clean == true ]]; then
+        decision=healthy
+      elif (( best_votes == total_sentinels &&
+             (o_down == total_sentinels ||
+              ((total_sentinels == 1 || ${COMPONENT_REPLICAS:-3} <= 1) && s_down == total_sentinels)) )); then
+        decision=cold
+      fi
+    fi
+  fi
+}
+
 init_or_get_primary_from_redis_sentinel() {
-  # check redis sentinel component env
-  if ! env_exist SENTINEL_COMPONENT_NAME; then
-    # return default primary node if redis sentinel component name is not set
+  if is_empty "${SENTINEL_COMPONENT_NAME:-}"; then
     echo "SENTINEL_COMPONENT_NAME env is not set, try to use default primary node."
     get_default_initialize_primary_node
     return
   fi
 
-  # parse redis sentinel pod fqdn list from $SENTINEL_POD_FQDN_LIST env
-  if ! env_exist SENTINEL_POD_FQDN_LIST; then
+  local -a sentinels
+  IFS=',' read -ra sentinels <<< "${SENTINEL_POD_FQDN_LIST:-}"
+  local total_sentinels=${#sentinels[@]}
+  if (( total_sentinels == 0 )) || [[ ,$SENTINEL_POD_FQDN_LIST, == *,,* ]]; then
     echo "Error: Required environment variable SENTINEL_POD_FQDN_LIST is not set."
     exit 1
   fi
 
-  declare -A master_count_map
-  local first_redis_primary_host=""
-  local first_redis_primary_port=""
-  sentinel_pod_fqdn_list=($(split "$SENTINEL_POD_FQDN_LIST" ","))
-  for sentinel_pod_fqdn in "${sentinel_pod_fqdn_list[@]}"; do
-    # get primary info from sentinel
-    if retry_get_master_addr_by_name_from_sentinel $retry_times $retry_delay_second "$sentinel_pod_fqdn"; then
-      echo "sentinel:$sentinel_pod_fqdn has master info: ${REDIS_SENTINEL_PRIMARY_INFO[*]}"
-      if [ "${#REDIS_SENTINEL_PRIMARY_INFO[@]}" -ne 2 ] || [ -z "${REDIS_SENTINEL_PRIMARY_INFO[0]}" ] || [ -z "${REDIS_SENTINEL_PRIMARY_INFO[1]}" ]; then
-        echo "Empty primary info retrieved from sentinel: $sentinel_pod_fqdn. Skipping this sentinel."
-        continue
-      fi
+  local master_name="${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}"
+  local quorum=$((total_sentinels / 2 + 1)) start_sec=$SECONDS
+  local deadline=$((start_sec + sentinel_discovery_timeout)) attempt=0
+  # poll_sentinels sets these per-round results in the caller.
+  local decision summary max_epoch max_down_ms
+  local pre_sdown_wait required_polls
+  local view previous="" stable_polls=0 first_seen=0 ready
 
-      # increment the count of this master in the map
-      host_port_key="${REDIS_SENTINEL_PRIMARY_INFO[0]}:${REDIS_SENTINEL_PRIMARY_INFO[1]}"
-      master_count_map[$host_port_key]=$((${master_count_map[$host_port_key]} + 1))
+  while (( attempt < sentinel_max_attempts )); do
+    attempt=$((attempt + 1))
+    poll_sentinels
+    [[ $ut_mode == true ]] || (( SECONDS < deadline )) || break
+    case "$decision" in
+      initialize)
+        echo "Sentinel majority reports no registered master."
+        get_default_initialize_primary_node
+        return ;;
+      replica)
+        echo "Sentinel majority selected $primary port $primary_port epoch $max_epoch."
+        return 0 ;;
+    esac
 
-      # track the primary host and port from the first sentinel
-      if is_empty "$first_redis_primary_host" && is_empty "$first_redis_primary_port"; then
-        first_redis_primary_host=${REDIS_SENTINEL_PRIMARY_INFO[0]}
-        first_redis_primary_port=${REDIS_SENTINEL_PRIMARY_INFO[1]}
-      fi
-
-      # log if sentinel has different primary node info
-      if ! equals "$first_redis_primary_host" "${REDIS_SENTINEL_PRIMARY_INFO[0]}" || ! equals "$first_redis_primary_port" "${REDIS_SENTINEL_PRIMARY_INFO[1]}"; then
-        echo "The sentinel:$sentinel_pod_fqdn has different primary node info. First: $first_redis_primary_host:$first_redis_primary_port, Current: ${REDIS_SENTINEL_PRIMARY_INFO[0]}:${REDIS_SENTINEL_PRIMARY_INFO[1]}"
-      fi
-    else
-      echo "Failed to retrieve primary info from sentinel: $sentinel_pod_fqdn. Skipping this sentinel."
+    # A change of path, epoch or endpoint invalidates every prior confirmation.
+    view="$decision|$max_epoch|$primary|$primary_port"
+    if [[ $view != "$previous" ]]; then
+      stable_polls=0
+      first_seen=$SECONDS
+      previous=$view
     fi
+    stable_polls=$((stable_polls + 1))
+    pre_sdown_wait=$(((max_down_ms + 999) / 1000 + 2))
+    if (( pre_sdown_wait < 7 )); then pre_sdown_wait=7; fi
+    if (( pre_sdown_wait > 15 )); then pre_sdown_wait=15; fi
+    ready=false
+    case "$decision" in
+      partial)
+        (( stable_polls >= 3 )) && ready=true ;;
+      healthy)
+        if [[ $ut_mode == true ]]; then
+          required_polls=${SENTINEL_SELF_CONFIRM_POLLS:-$(((pre_sdown_wait + sentinel_poll_interval - 1) / sentinel_poll_interval + 1))}
+          (( stable_polls >= required_polls )) && ready=true
+        elif (( stable_polls >= 2 && SECONDS - first_seen >= pre_sdown_wait )); then
+          ready=true
+        fi ;;
+      cold)
+        if (( stable_polls >= sentinel_cold_recovery_polls )) &&
+           { [[ $ut_mode == true ]] || (( SECONDS - start_sec >= pre_sdown_wait )); }; then
+          ready=true
+        fi ;;
+    esac
+    if [[ $ready == true ]]; then
+      if peer_has_active_primary; then
+        previous=""
+      else
+        [[ $ut_mode == true ]] || (( SECONDS < deadline )) || break
+        if [[ $decision == partial ]]; then
+          echo "Resuming partial Sentinel registration."
+          get_default_initialize_primary_node
+        else
+          echo "Confirmed $decision primary $primary port $primary_port epoch $max_epoch."
+        fi
+        return 0
+      fi
+    fi
+
+    (( attempt < sentinel_max_attempts )) || break
+    if [[ $ut_mode != true ]] && (( SECONDS + sentinel_poll_interval >= deadline )); then break; fi
+    sleep_when_ut_mode_false "$sentinel_poll_interval"
   done
-
-  # if there is no primary node found, use the default primary node
-  echo "get all primary info from redis sentinel master_count_map: ${master_count_map[*]}"
-  if [ ${#master_count_map[@]} -eq 0 ]; then
-    echo "no primary node found from all redis sentinels, use default primary node."
-    get_default_initialize_primary_node
-    return
-  fi
-
-  # get the primary node with the most counts
-  max_count=0
-  for host_port in "${!master_count_map[@]}"; do
-    if (( ${master_count_map[$host_port]} > max_count )); then
-      max_count=${master_count_map[$host_port]}
-      primary=$(echo $host_port | cut -d: -f1)
-      primary_port=$(echo $host_port | cut -d: -f2)
-    fi
-  done
-}
-
-build_sentinel_get_master_addr_by_name_command() {
-  local sentinel_pod_fqdn="$1"
-  local timeout_value=5
-  sentinel_service_port=${SENTINEL_SERVICE_PORT:-26379}
-  # TODO: replace $SENTINEL_SERVICE_PORT with each sentinel pod's port when sentinel service port is not the same, for example in HostNetwork mode
-  if is_empty "$SENTINEL_PASSWORD"; then
-    echo "timeout $timeout_value redis-cli $REDIS_CLI_TLS_CMD -h $sentinel_pod_fqdn -p $sentinel_service_port sentinel get-master-addr-by-name $REDIS_COMPONENT_NAME"
-  else
-    echo "timeout $timeout_value redis-cli $REDIS_CLI_TLS_CMD -h $sentinel_pod_fqdn -p $sentinel_service_port -a $SENTINEL_PASSWORD sentinel get-master-addr-by-name $REDIS_COMPONENT_NAME"
-  fi
-}
-
-get_master_addr_by_name_from_sentinel() {
-  local master_addr_by_name_command
-  local sentinel_pod_fqdn="$1"
-  unset_xtrace_when_ut_mode_false
-  master_addr_by_name_command=$(build_sentinel_get_master_addr_by_name_command "$sentinel_pod_fqdn")
-  logging_mask_password_command="${master_addr_by_name_command/$SENTINEL_PASSWORD/********}"
-  echo "execute get-master-addr-by-name command: $logging_mask_password_command"
-  output=$(eval "$master_addr_by_name_command")
-  exit_code=$?
-  set_xtrace_when_ut_mode_false
-
-  if [ $exit_code -eq 0 ]; then
-    read -r -d '' -a REDIS_SENTINEL_PRIMARY_INFO <<< "$output"
-    if [ "${#REDIS_SENTINEL_PRIMARY_INFO[@]}" -eq 2 ] && [ -n "${REDIS_SENTINEL_PRIMARY_INFO[0]}" ] && [ -n "${REDIS_SENTINEL_PRIMARY_INFO[1]}" ]; then
-      echo "Successfully retrieved primary info from sentinel"
-      return 0
-    else
-      echo "Empty primary info retrieved from sentinel"
-      return 1
-    fi
-  else
-    if [ $exit_code -eq 124 ]; then
-      echo "Timeout occurred while retrieving primary info from sentinel. Retrying..."
-    else
-      echo "Error occurred while retrieving primary info from sentinel. Retrying..."
-    fi
-    return 1
-  fi
-}
-
-retry_get_master_addr_by_name_from_sentinel() {
-  local max_retry="$1"
-  local retry_delay="$2"
-  local sentinel_pod_fqdn="$3"
-  if call_func_with_retry "$max_retry" "$retry_delay" get_master_addr_by_name_from_sentinel "$sentinel_pod_fqdn"; then
-    return 0
-  else
-    echo "Failed to retrieve primary info from sentinel: $sentinel_pod_fqdn after $max_retry retries."
-    return 1
-  fi
+  echo "Error: Sentinel discovery failed attempts=$attempt quorum=$quorum $summary"
+  exit 1
 }
 
 get_default_initialize_primary_node() {
@@ -265,21 +410,25 @@ get_default_initialize_primary_node() {
 }
 
 check_current_pod_is_primary() {
-  current_pod_fqdn_prefix="$CURRENT_POD_NAME.$REDIS_COMPONENT_NAME"
-  if contains "$primary" "$current_pod_fqdn_prefix"; then
+  local current_pod_fqdn_prefix="${CURRENT_POD_NAME,,}.${REDIS_COMPONENT_NAME,,}"
+  local host
+  host=$(normalize_host "$primary")
+  if ! is_empty "$CURRENT_POD_NAME" && ! is_empty "$REDIS_COMPONENT_NAME" &&
+     [[ ${host,,} == "$current_pod_fqdn_prefix" || ${host,,} == "$current_pod_fqdn_prefix."* ||
+        ${host,,} == "$current_pod_fqdn_prefix-headless" || ${host,,} == "$current_pod_fqdn_prefix-headless."* ]]; then
     echo "current pod is primary with name mapping, primary node: $primary, pod fqdn prefix:$current_pod_fqdn_prefix"
     return 0
   fi
 
   if ! is_empty "$redis_announce_host_value" && ! is_empty "$redis_announce_port_value"; then
-    if equals "$primary" "$redis_announce_host_value" && equals "$primary_port" "$redis_announce_port_value"; then
+    if host_equals "$primary" "$redis_announce_host_value" && equals "$primary_port" "$redis_announce_port_value"; then
       echo "current pod is primary with advertised svc mapping, primary: $primary, primary port: $primary_port, advertised ip:$redis_announce_host_value, advertised port:$redis_announce_port_value"
       return 0
     fi
     echo "redis advertised svc host and port exist but not match, primary: $primary, primary port: $primary_port, advertised ip:$redis_announce_host_value, advertised port:$redis_announce_port_value"
   fi
 
-  if equals "$primary" "$CURRENT_POD_IP" && equals "$primary_port" "$service_port"; then
+  if ! is_empty "$CURRENT_POD_IP" && host_equals "$primary" "$CURRENT_POD_IP" && equals "$primary_port" "$service_port"; then
     echo "current pod is primary with pod ip mapping, primary node: $primary, pod ip:$CURRENT_POD_IP, service port:$service_port"
     return 0
   fi
