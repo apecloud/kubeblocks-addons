@@ -161,6 +161,7 @@ wait 42"
       /^expose_sql_listener_for_primary_role() {$/,/^}$/p
     ' ../scripts/replication-entrypoint.sh)"
     prestop_watchdog_log() { echo "$*"; }
+    open_ha_startup_gate() { :; }
     kill() { :; }
     # The hook fences the pod while stop_mariadbd_process waits for the old PID.
     wait() { echo "wait $1"; touch "$DATA_DIR/.prestop-fence-started"; }
