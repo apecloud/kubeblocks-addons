@@ -35,35 +35,33 @@ run_pd_switchover() {
         action=(transfer "$KB_SWITCHOVER_CANDIDATE_NAME")
     fi
 
-    # Bound retries; kbagent enforces the hard timeout on an in-flight call.
-    local deadline=$((SECONDS + 15)) attempt result rc leader=""
+    # Limit new actions and waits. Always confirm after an ambiguous result or a wait.
+    local deadline=$((SECONDS + 15)) attempt result="" rc="" leader
     for attempt in 1 2 3; do
-        rc=0
-        result=$(pd_ctl member leader "${action[@]}" 2>&1) || rc=$?
-        if [[ $rc == 0 && $result == "Success!" ]]; then
-            return 0
-        fi
-
-        (( SECONDS < deadline )) || break
         leader=$(read_pd_leader) || leader=""
         switchover_complete "$leader" && return 0
-        if [[ ${action[0]} == transfer && $result == *"no valid pd"* ]]; then
-            break
+        (( SECONDS < deadline )) || break
+
+        # Resign acts on the current leader. Never issue it while leadership is unknown.
+        if [[ ${action[0]} == transfer || ( -n $leader && $leader == "$HOSTNAME" ) ]]; then
+            rc=0
+            result=$(pd_ctl member leader "${action[@]}" 2>&1) || rc=$?
+            if [[ $rc == 0 && $result == "Success!" ]]; then
+                return 0
+            fi
+
+            leader=$(read_pd_leader) || leader=""
+            switchover_complete "$leader" && return 0
+            if [[ ${action[0]} == transfer && $result == *"no valid pd"* ]]; then
+                break
+            fi
         fi
 
         (( attempt < 3 && SECONDS < deadline )) || break
         sleep 1
-        # An election may have finished while waiting. Never resign the new leader.
-        (( SECONDS < deadline )) || break
-        leader=$(read_pd_leader) || leader=""
-        switchover_complete "$leader" && return 0
-        (( SECONDS < deadline )) || break
     done
 
-    case "${result,,}" in
-        *password*|*token*|*secret*|*authorization*|*"private key"*|*://*@*) result="[redacted]" ;;
-    esac
-    printf 'PD %s failed: rc=%s result=%s leader=%s\n' "${action[0]}" "$rc" "${result:-<empty>}" "${leader:-unknown}" >&2
+    printf 'PD %s failed: rc=%s result=%s leader=%s\n' "${action[0]}" "${rc:-n/a}" "${result:-<empty>}" "${leader:-unknown}" >&2
     return 1
 }
 
