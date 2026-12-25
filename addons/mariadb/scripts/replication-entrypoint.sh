@@ -579,6 +579,10 @@ open_ha_startup_gate() {
   if [ -z "${HA_STARTUP_GATE_FILE}" ] || [ -f "${HA_STARTUP_GATE_FILE}" ]; then
     return 0
   fi
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    prestop_watchdog_log "skip-ha-startup-gate-open label=$1 reason=prestop-fence-started"
+    return 1
+  fi
   local message="ha-startup-gate-open reason=$1"
   touch "${HA_STARTUP_GATE_FILE}" || return 1
   echo "${message}"
@@ -598,8 +602,9 @@ start_ha_startup_gate_watcher() {
   [ -n "${HA_STARTUP_GATE_FILE}" ] || return 0
   (
     i=0
-    while [ ! -f "${HA_STARTUP_GATE_FILE}" ] && kill -0 $$ 2>/dev/null; do
+    while [ ! -f "${HA_STARTUP_GATE_FILE}" ] && [ ! -f "${DATA_DIR}/.prestop-fence-started" ] && kill -0 $$ 2>/dev/null; do
       ha_startup_gate_watch_once && break
+      [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || break
       i=$((i + 1))
       [ $((i % 30)) -eq 0 ] && echo "ha-startup-gate waiting: local kubeblocks.kb_health_check absent"
       sleep 1

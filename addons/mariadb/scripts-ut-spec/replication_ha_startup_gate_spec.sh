@@ -102,6 +102,7 @@ Describe "MariaDB replication HA startup gate"
       eval "$(entrypoint_function open_ha_startup_gate)"
       eval "$(entrypoint_function local_health_check_schema_present)"
       eval "$(entrypoint_function ha_startup_gate_watch_once)"
+      eval "$(entrypoint_function start_ha_startup_gate_watcher)"
     }
     cleanup() { rm -rf "${DATA_DIR:?}"; }
     BeforeEach "setup"
@@ -164,6 +165,48 @@ EOF
       The status should be success
       The file "$HA_STARTUP_GATE_FILE" should be exist
       The output should equal "ha-startup-gate-open reason=local-health-check-schema-present"
+    End
+
+    check_fenced_gate() {
+      touch "$DATA_DIR/.prestop-fence-started"
+      local_health_check_schema_present() { return 0; }
+      expect_rc 1 open_ha_startup_gate primary-path-test || return 1
+      [ ! -f "$HA_STARTUP_GATE_FILE" ] || return 1
+      expect_rc 1 ha_startup_gate_watch_once
+    }
+
+    It "refuses both primary and schema-based gate opens during preStop"
+      When call check_fenced_gate
+      The status should be success
+      The output should be blank
+      The file "$HA_STARTUP_GATE_FILE" should not be exist
+      The contents of file "$DATA_DIR/watchdog.log" should include "skip-ha-startup-gate-open label=primary-path-test reason=prestop-fence-started"
+      The contents of file "$DATA_DIR/watchdog.log" should include "skip-ha-startup-gate-open label=local-health-check-schema-present reason=prestop-fence-started"
+    End
+
+    run_watcher() {
+      start_ha_startup_gate_watcher
+      wait "$!"
+    }
+
+    It "exits without querying the heartbeat table when preStop already started"
+      touch "$DATA_DIR/.prestop-fence-started"
+      local_health_check_schema_present() { touch "$DATA_DIR/queried"; }
+      When call run_watcher
+      The status should be success
+      The output should be blank
+      The file "$DATA_DIR/queried" should not be exist
+      The file "$HA_STARTUP_GATE_FILE" should not be exist
+      The file "$DATA_DIR/watchdog.log" should not be exist
+    End
+
+    It "exits without opening the gate when preStop starts during the heartbeat table query"
+      local_health_check_schema_present() { touch "$DATA_DIR/.prestop-fence-started"; return 0; }
+      When call run_watcher
+      The status should be success
+      The output should be blank
+      The file "$HA_STARTUP_GATE_FILE" should not be exist
+      The contents of file "$DATA_DIR/watchdog.log" should equal "skip-ha-startup-gate-open label=local-health-check-schema-present reason=prestop-fence-started"
     End
   End
 End
