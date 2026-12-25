@@ -5,7 +5,7 @@ Describe 'OceanBase CE data protection safety'
   sed -n '/^function saveEndTime()/,/^}/p;/^function closeNoArchivedTenants()/,/^}/p;/^function handle_exit()/,/^}/p' \
     ../dataprotection/backup.sh > "$SHELLSPEC_TMPBASE/ob-backup-functions.sh"
   Include "$SHELLSPEC_TMPBASE/ob-backup-functions.sh"
-  sed -n '/^function restoreTenant()/,/^}/p;/^function getRestoreFragment()/,/^}/p' ../dataprotection/restore.sh > "$SHELLSPEC_TMPBASE/ob-restore-functions.sh"
+  sed -n '/^function restoreTenant()/,/^}/p;/^function verifyTenantRestore()/,/^}/p;/^function getRestoreFragment()/,/^}/p' ../dataprotection/restore.sh > "$SHELLSPEC_TMPBASE/ob-restore-functions.sh"
   Include "$SHELLSPEC_TMPBASE/ob-restore-functions.sh"
   # The backup prologue runs up to client detection; the EXIT trap must already be registered there.
   sed -n '1,/^detect_mysql_bin$/p' ../dataprotection/backup.sh > "$SHELLSPEC_TMPBASE/ob-backup-prologue.sh"
@@ -170,36 +170,70 @@ Describe 'OceanBase CE data protection safety'
   End
 
   Describe 'postReady tenant restore'
-    sed -n '/^length=$(json_array_len/,/^done$/p' ../dataprotection/restore.sh > "$SHELLSPEC_TMPBASE/ob-restore-loop.sh"
+    sed -n '/^length=$(json_array_len/,$p' ../dataprotection/restore.sh > "$SHELLSPEC_TMPBASE/ob-restore-loop.sh"
     role_query="SELECT tenant_role FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='tenant_a' AND tenant_type='USER';"
+    progress_query="SELECT count(*) FROM oceanbase.CDB_OB_RESTORE_PROGRESS;"
+    history_query="SELECT STATUS, RESTORE_TENANT_ID FROM oceanbase.CDB_OB_RESTORE_HISTORY WHERE RESTORE_TENANT_NAME='tenant_a' AND TENANT_ID != 1 ORDER BY START_TIMESTAMP DESC, JOB_ID DESC LIMIT 1;"
+    target_query="SELECT tenant_id FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name='tenant_a' AND tenant_type='USER' AND tenant_role IN ('PRIMARY', 'STANDBY') AND status='NORMAL';"
+    tenant_a='{"name":"tenant_a","tenantId":"1002","minRestoreSCN":"300","poolList":"pool_a","archivePath":"/archive"}'
+
+    setup_restore() {
+      extras="[$tenant_a]"
+      progress=0
+      mock_history=$'SUCCESS\t2002'
+      target_id=2002
+      fail_query=''
+    }
+    BeforeEach setup_restore
+
+    restore_mysql() {
+      mock_mysql "$1"
+      case "$1" in
+        "SELECT tenant_role "*) echo "$role" ;;
+        *"ALTER SYSTEM RESTORE "*) : ;;
+        *CDB_OB_RESTORE_PROGRESS*)
+          # Each query runs in a fresh subshell. Only the first poll can be nonzero.
+          if [[ -f polled ]]; then
+            echo 0
+          else
+            touch polled
+            echo "$progress"
+          fi
+          ;;
+        *CDB_OB_RESTORE_HISTORY*)
+          case "$1" in
+            "SELECT TENANT_ID,"*) printf '2002\ttenant_a\tFAIL\tfailed\n' ;;
+            *"RESTORE_TENANT_NAME='tenant_b'"*) printf 'FAIL\t2004\n' ;;
+            *) echo "$mock_history" ;;
+          esac
+          ;;
+        "SELECT tenant_id "*) echo "$target_id" ;;
+        *) return 1 ;;
+      esac
+      # Even apparently valid stdout must be ignored on client failure.
+      if [[ "$1" == *"$fail_query"* && -n "$fail_query" ]]; then
+        echo "private client diagnostic" >&2
+        return 2
+      fi
+    }
 
     run_restore_loop() {
       set -e
       set +o pipefail
-      local role=$1 query_status=${2:-0} TENANT_NAME='' DP_RESTORE_TIME='' tenant_restored_signal=restore.done
-      local extras='[{"name":"tenant_a","tenantId":"1002","minRestoreSCN":"300","poolList":"pool_a","archivePath":"/archive"}]'
+      local role=$1 TENANT_NAME='' DP_RESTORE_TIME='' tenant_restored_signal=restore.done
       getDestURL() { echo "file:///$1"; }
+      sleep() { :; }
       mysql_cmd=restore_mysql
-      restore_mysql() {
-        mock_mysql "$1"
-        if [[ "$1" == "$role_query" ]]; then
-          if [[ "$query_status" != 0 ]]; then
-            return "$query_status"
-          fi
-          echo "$role"
-        fi
-      }
       . "$SHELLSPEC_TMPBASE/ob-restore-loop.sh"
     }
 
-    Describe 'existing tenant'
+    Describe 'completed tenant'
       Parameters
         PRIMARY
         STANDBY
-        RESTORE
       End
 
-      It "skips duplicate RESTORE for $1"
+      It "skips duplicate RESTORE and verification for $1"
         When run run_restore_loop "$1"
         The status should be success
         The output should include 'skipping RESTORE'
@@ -207,8 +241,17 @@ Describe 'OceanBase CE data protection safety'
       End
     End
 
+    It 'skips all queries when the restore signal exists'
+      touch restore.done
+      When run run_restore_loop RESTORE
+      The status should be success
+      The output should include 'primary cluster has been restored'
+      The contents of file "$sql_log" should be blank
+    End
+
     It 'stops before RESTORE when the role query fails without output'
-      When run run_restore_loop '' 2
+      fail_query=$role_query
+      When run run_restore_loop ''
       The status should equal 1
       The output should include 'ERROR: failed to query role for tenant tenant_a'
       The contents of file "$sql_log" should equal "$role_query"
@@ -221,12 +264,115 @@ Describe 'OceanBase CE data protection safety'
       The contents of file "$sql_log" should equal "$role_query"
     End
 
-    It 'restores a missing tenant after checking its role'
-      When run run_restore_loop ''
+    It 'rejects a failed latest job even if an older restore succeeded'
+      mock_history=$'FAIL\t2002'
+      When run run_restore_loop RESTORE
+      The status should equal 1
+      The output should include 'ERROR: restore tenant tenant_a failed'
+      The output should not include 'INFO: restore data completed'
+      The contents of file restore.dp should include 'ERROR: restore tenant tenant_a failed'
+      The contents of file "$sql_log" should equal "$(printf '%s\n' "$role_query" "$progress_query" "$history_query")"
+    End
+
+    It 'waits for the latest job to succeed without resubmitting or checking older failures'
+      progress=1
+      When run run_restore_loop RESTORE
       The status should be success
-      The output should include 'execute restore SQL for tenant tenant_a'
-      The contents of file "$sql_log" should start with "$role_query"
-      The contents of file "$sql_log" should include 'ALTER SYSTEM RESTORE tenant_a FROM'
+      The output should include 'skipping RESTORE command'
+      The output should include 'INFO: restore data completed'
+      The contents of file "$sql_log" should equal "$(printf '%s\n' "$role_query" "$progress_query" "$progress_query" "$history_query" "$target_query")"
+    End
+
+    Describe 'progress query'
+      Parameters
+        'failed' 0
+        'empty' ''
+        'nonnumeric' invalid
+        'multiline' $'0\n1'
+      End
+
+      It "rejects $1 progress without checking history"
+        progress=$2
+        if [[ "$1" == failed ]]; then fail_query=$progress_query; fi
+        When run run_restore_loop RESTORE
+        The status should equal 1
+        The output should include 'ERROR: failed to determine restore progress'
+        The contents of file "$sql_log" should equal "$(printf '%s\n' "$role_query" "$progress_query")"
+      End
+    End
+
+    Describe 'restore history'
+      Parameters
+        'query failure' $'SUCCESS\t2002'
+        'missing row' ''
+        'missing tenant ID' SUCCESS
+        'invalid tenant ID' $'SUCCESS\tinvalid'
+        'multiple rows' $'SUCCESS\t2002\nFAIL\t2002'
+      End
+
+      It "rejects $1 for an in-flight restore"
+        mock_history=$2
+        if [[ "$1" == 'query failure' ]]; then fail_query=$history_query; fi
+        When run run_restore_loop RESTORE
+        The status should equal 1
+        The output should include 'ERROR:'
+        The contents of file "$sql_log" should equal "$(printf '%s\n' "$role_query" "$progress_query" "$history_query")"
+      End
+    End
+
+    Describe 'current USER tenant'
+      Parameters
+        'query failure' 2002
+        'missing or unfinished tenant' ''
+        'different tenant ID' 2004
+      End
+
+      It "rejects successful history with $1"
+        target_id=$2
+        if [[ "$1" == 'query failure' ]]; then fail_query=$target_query; fi
+        When run run_restore_loop RESTORE
+        The status should equal 1
+        The output should include 'ERROR:'
+        The contents of file "$sql_log" should equal "$(printf '%s\n' "$role_query" "$progress_query" "$history_query" "$target_query")"
+      End
+    End
+
+    submission_count() { grep -c 'ALTER SYSTEM RESTORE tenant_a FROM' "$sql_log"; }
+
+    It 'stops on a failed submission without waiting or issuing a duplicate RESTORE'
+      fail_query='ALTER SYSTEM RESTORE'
+      When run run_restore_loop ''
+      The status should equal 1
+      The output should include 'ERROR: failed to submit restore for tenant tenant_a'
+      The contents of file "$sql_log" should not include "$progress_query"
+      The result of function submission_count should equal 1
+    End
+
+    Describe 'new tenant'
+      Parameters
+        SUCCESS 0
+        FAIL 1
+      End
+
+      It "submits once and checks the $1 result"
+        mock_history="$1"$'\t2002'
+        When run run_restore_loop ''
+        The status should equal "$2"
+        The output should include 'execute restore SQL for tenant tenant_a'
+        The contents of file "$sql_log" should start with "$role_query"
+        The contents of file "$sql_log" should include "$history_query"
+        The result of function submission_count should equal 1
+      End
+    End
+
+    It 'fails the whole restore when the second tenant fails'
+      extras="[$tenant_a,${tenant_a//tenant_a/tenant_b}]"
+      When run run_restore_loop RESTORE
+      The status should equal 1
+      The output should include 'ERROR: restore tenant tenant_b failed'
+      The contents of file "$sql_log" should include "$target_query"
+      The contents of file "$sql_log" should include "RESTORE_TENANT_NAME='tenant_b'"
+      The contents of file "$sql_log" should not include 'ALTER SYSTEM RESTORE'
     End
   End
 
