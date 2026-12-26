@@ -42,30 +42,53 @@ if ! [[ "${valkey_param}" =~ ^[a-z0-9-]+$ ]] || [ "${#valkey_param}" -gt 64 ]; t
 fi
 
 if [ "$#" -eq 1 ]; then
-  # Removal: reset known defaults and retain other dynamic settings.
+  # Removal: restore the value an unconfigured server starts with, which is
+  # the config/valkey-config.tpl value or else the engine default.
   # Keep this list in sync with dynamicParameters in paramsdef.yaml.
   case "${valkey_param}" in
-    min-replicas-to-write) param_value="0" ;;
-    notify-keyspace-events) param_value="" ;;
-    activedefrag|lazyfree-lazy-eviction|lazyfree-lazy-expire|lazyfree-lazy-server-del|\
-    lazyfree-lazy-user-del|replica-lazy-flush)
-      param_value="no" ;;
+    activedefrag|rdb-del-sync-files|repl-disable-tcp-nodelay) param_value="no" ;;
+    lazyfree-lazy-eviction|lazyfree-lazy-expire|lazyfree-lazy-server-del|lazyfree-lazy-user-del|\
+    replica-lazy-flush|appendonly|rdbchecksum|rdbcompression|replica-read-only|replica-serve-stale-data|\
+    repl-diskless-sync|stop-writes-on-bgsave-error)
+      param_value="yes" ;;
+    acllog-max-len|hash-max-listpack-entries|set-max-listpack-entries|slowlog-max-len|\
+    zset-max-listpack-entries)
+      param_value="128" ;;
+    hash-max-listpack-value|set-max-listpack-value|zset-max-listpack-value) param_value="64" ;;
+    active-defrag-cycle-max) param_value="25" ;;
+    active-defrag-cycle-min|active-expire-effort|lfu-decay-time) param_value="1" ;;
+    active-defrag-ignore-bytes) param_value="104857600" ;;
+    appendfsync) param_value="everysec" ;;
+    auto-aof-rewrite-min-size) param_value="67108864" ;;
+    auto-aof-rewrite-percentage|replica-priority) param_value="100" ;;
+    hll-sparse-max-bytes) param_value="3000" ;;
+    lfu-log-factor|min-replicas-max-lag) param_value="10" ;;
+    list-compress-depth|min-replicas-to-write|timeout) param_value="0" ;;
+    list-max-listpack-size) param_value="-2" ;;
+    loglevel) param_value="notice" ;;
     maxmemory)
-      # Preserve the running limit when the template sizes it from memory.
-      if [[ "${PHY_MEMORY:-0}" =~ ^[1-9][0-9]*$ ]]; then
-        exit 0
-      fi
-      param_value="0" ;;
-    acllog-max-len|active-defrag-cycle-max|active-defrag-cycle-min|active-defrag-ignore-bytes|\
-    active-expire-effort|appendfsync|appendonly|auto-aof-rewrite-min-size|auto-aof-rewrite-percentage|\
-    hash-max-listpack-entries|hash-max-listpack-value|hll-sparse-max-bytes|lfu-decay-time|lfu-log-factor|\
-    list-compress-depth|list-max-listpack-size|loglevel|maxclients|maxmemory-policy|maxmemory-samples|\
-    min-replicas-max-lag|proto-max-bulk-len|rdb-del-sync-files|rdbchecksum|rdbcompression|\
-    replica-priority|replica-read-only|replica-serve-stale-data|repl-backlog-size|repl-backlog-ttl|\
-    repl-diskless-load|repl-diskless-sync|repl-diskless-sync-delay|repl-disable-tcp-nodelay|repl-timeout|\
-    save|set-max-intset-entries|set-max-listpack-entries|set-max-listpack-value|slowlog-log-slower-than|\
-    slowlog-max-len|stop-writes-on-bgsave-error|tcp-keepalive|timeout|zset-max-listpack-entries|zset-max-listpack-value)
-      exit 0 ;;
+      # The template sets 80% of the memory limit when one is known.
+      if [[ "${PHY_MEMORY:-0}" =~ ^[1-9][0-9]{0,17}$ ]]; then
+        param_value=$((PHY_MEMORY * 8 / 10))
+      else
+        param_value="0"
+      fi ;;
+    maxmemory-policy) param_value="noeviction" ;;
+    maxmemory-samples|repl-diskless-sync-delay) param_value="5" ;;
+    notify-keyspace-events) param_value="" ;;
+    proto-max-bulk-len) param_value="536870912" ;;
+    repl-backlog-size) param_value="10485760" ;;
+    repl-backlog-ttl) param_value="3600" ;;
+    repl-diskless-load) param_value="disabled" ;;
+    repl-timeout) param_value="60" ;;
+    save) param_value="3600 1 300 100 60 10000" ;;
+    set-max-intset-entries) param_value="512" ;;
+    slowlog-log-slower-than) param_value="10000" ;;
+    tcp-keepalive) param_value="300" ;;
+    maxclients)
+      # Startup lowers maxclients to fit the open file limit.
+      emit_key_err "online removal unsupported: startup value is not known"
+      exit 112 ;;
     *)
       emit_key_err "online removal unsupported for non-dynamic parameter"
       exit 112 ;;
@@ -151,11 +174,17 @@ timeout 10 "${cli_base[@]}" --raw CONFIG GET "${valkey_param}" |
     }
     return result
   }
-  function schedule(value) {
-    gsub(/[[:space:]]+/, " ", value)
-    sub(/^ /, "", value)
-    sub(/ $/, "", value)
-    return value
+  function digits(value) {
+    if (value !~ /^[0-9]+$/) return value
+    sub(/^0+/, "", value)
+    return value == "" ? "0" : value
+  }
+  function schedule(value,    field, n, i, result) {
+    n = split(value, field, /[[:space:]]+/)
+    for (i = 1; i <= n; i++) {
+      if (field[i] != "") result = result (result == "" ? "" : " ") digits(field[i])
+    }
+    return result
   }
   function matches(actual, expected) {
     if ("" actual == "" expected) return 1

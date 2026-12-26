@@ -12,7 +12,7 @@ Describe "Valkey reload-parameter.sh"
     export PATH="$fakebin:$PATH" CALLS="$fakebin/calls"
     : > "$CALLS"
     unset VALKEY_DEFAULT_PASSWORD VALKEY_CLI_TLS_ARGS SERVICE_PORT PHY_MEMORY
-    unset SET_REPLY SET_STATUS GET_STATUS GET_FRAME READBACK
+    unset SET_REPLY SET_STATUS GET_STATUS GET_FRAME READBACK STATE
     export VALKEY_SERVER_VERSION="Valkey server v=8.1.0"
     cat > "$fakebin/timeout" <<'SH'
 #!/bin/sh
@@ -26,12 +26,15 @@ while [ "$1" != CONFIG ] && [ "$#" -gt 0 ]; do shift; done
 case "$2" in
   SET)
     [ "$#" -eq 4 ] || exit 1
+    [ -z "${STATE:-}" ] || printf '%s' "$4" > "$STATE/$3"
     printf '%s\n' "${SET_REPLY-OK}"
     exit "${SET_STATUS:-0}" ;;
   GET)
     echo 'secret-value secret-password /private/client' >&2
     if [ "${GET_FRAME+x}" ]; then
       printf '%s' "$GET_FRAME"
+    elif [ -n "${STATE:-}" ]; then
+      printf '%s\n%s\n' "$3" "$(cat "$STATE/$3")"
     else
       printf '%s\n%s\n' "$3" "$READBACK"
     fi
@@ -90,17 +93,19 @@ SH
       min-replicas-to-write 0
       notify-keyspace-events ''
       activedefrag no
-      lazyfree-lazy-eviction no
-      lazyfree-lazy-expire no
-      lazyfree-lazy-server-del no
-      lazyfree-lazy-user-del no
-      replica-lazy-flush no
+      lazyfree-lazy-eviction yes
+      lazyfree-lazy-expire yes
+      lazyfree-lazy-server-del yes
+      lazyfree-lazy-user-del yes
+      replica-lazy-flush yes
+      maxmemory-samples 5
+      maxmemory 858993459 1073741824
       maxmemory 0 0
       maxmemory 0 -1
       maxmemory 0 invalid
       maxmemory 0
     End
-    It "resets $1 and verifies its default"
+    It "resets $1 to its startup value and verifies it"
       export READBACK="$2" PHY_MEMORY="${3-}"
       When run bash ../scripts/reload-parameter.sh "$1"
       The status should equal 0
@@ -111,31 +116,52 @@ SH
     End
   End
 
-  It "keeps maxmemory when the template computes a positive memory limit"
-    export PHY_MEMORY=1073741824
-    When run bash ../scripts/reload-parameter.sh MAXMEMORY
-    The status should equal 0
-    The stderr should be blank
+  It "rejects maxclients removal because startup adjusts it"
+    When run bash ../scripts/reload-parameter.sh maxclients
+    The status should equal 112
+    The stderr should equal "maxclients: online removal unsupported: startup value is not known"
     The file "$CALLS" should be empty file
   End
 
-  check_retained_parameters() {
-    local key count=0
+  # Engine defaults for dynamic parameters missing from valkey-config.tpl,
+  # identical in src/config.c and src/server.c from Valkey 8.0.0 to 9.2.2.
+  declare -A engine_default=(
+    [acllog-max-len]=128 [activedefrag]=no [active-defrag-cycle-max]=25
+    [active-defrag-cycle-min]=1 [active-defrag-ignore-bytes]=104857600
+    [active-expire-effort]=1 [hll-sparse-max-bytes]=3000
+    [lazyfree-lazy-eviction]=yes [lazyfree-lazy-expire]=yes
+    [lazyfree-lazy-server-del]=yes [lazyfree-lazy-user-del]=yes
+    [lfu-decay-time]=1 [lfu-log-factor]=10 [list-compress-depth]=0
+    [maxmemory-samples]=5 [min-replicas-max-lag]=10 [min-replicas-to-write]=0
+    [notify-keyspace-events]='' [proto-max-bulk-len]=536870912
+    [replica-lazy-flush]=yes [repl-backlog-size]=10485760
+    [repl-backlog-ttl]=3600 [repl-timeout]=60 [save]='3600 1 300 100 60 10000'
+    [set-max-listpack-entries]=128 [set-max-listpack-value]=64
+  )
+  check_startup_restore() {
+    local key expected count=0
+    STATE="$fakebin/state"
+    mkdir "$STATE"
+    export STATE
     while read -r key; do
-      case "$key" in
-        activedefrag|lazyfree-lazy-*|replica-lazy-flush|maxmemory|min-replicas-to-write|notify-keyspace-events) continue ;;
-      esac
-      bash ../scripts/reload-parameter.sh "$key" || return 1
+      case "$key" in maxclients|maxmemory) continue ;; esac
+      if ! expected=$(awk -v k="$key" '$1 == k && !/[{]/ { sub(/^[^ ]+ /, ""); print; f = 1 } END { exit !f }' ../config/valkey-config.tpl); then
+        [ "${engine_default[$key]+x}" ] || { echo "no startup value for $key"; return 1; }
+        expected=${engine_default[$key]}
+      fi
+      bash ../scripts/reload-parameter.sh "$key" "changed-$key" &&
+        [ "$(cat "$STATE/$key")" = "changed-$key" ] || { echo "set $key"; return 1; }
+      bash ../scripts/reload-parameter.sh "$key" &&
+        [ "$(cat "$STATE/$key")" = "$expected" ] || { echo "remove $key"; return 1; }
       ((count += 1))
     done < <(awk '/^  dynamicParameters:/{p=1;next} /^  parametersSchema:/{exit} p && $1=="-"{print $2}' ../templates/paramsdef.yaml)
-    [ "$count" -eq 46 ]
+    echo "$count"
   }
-  It "retains all 46 other dynamic parameters without contacting the server"
-    When run check_retained_parameters
+  It "restores every other dynamic parameter to its unconfigured startup value"
+    When run check_startup_restore
     The status should equal 0
-    The stdout should be blank
+    The stdout should equal 53
     The stderr should be blank
-    The file "$CALLS" should be empty file
   End
 
   Describe "non-dynamic removal"
@@ -269,6 +295,8 @@ SH
       maxmemory 123456789012B 123456789012
       maxmemory 1099511627776 1099511627776
       save $' 900  1\t300 10 ' '900 1 300 10'
+      save '0900 01' '900 1'
+      save '0 0' '0 0'
       test-key 'a\tb' 'a\tb'
     End
     It "matches $1 $2 with $3"
