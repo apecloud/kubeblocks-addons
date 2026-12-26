@@ -8,6 +8,11 @@
             "type": "string",
             "default": "4.3.0"
         },
+        "componentDef": {
+            "type": "string",
+            "default": "",
+            "description": "Exact ComponentDefinition name to pin on existing clusters"
+        },
         "zoneCount": {
             "title": "ZontCount",
             "description": "OceanBase Zones.",
