@@ -8,16 +8,19 @@ spec:
   env:
     - name: DATA_DIR
       value: /var/lib/mysql
+    - name: IMAGE_TAG
+      value: {{ .Values.image.tag | quote }}
   backupType: Full
   backup:
     backupData:
-      image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:{{ .Values.image.tag }}
+      image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:$(IMAGE_TAG)
       runOnTargetPodNode: true
       command:
         - bash
         - -c
         - |
           set -eo pipefail;
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then touch "${DP_BACKUP_INFO_FILE}.exit"; fi; exit "$rc"' EXIT
           export PATH="$PATH:$DP_DATASAFED_BIN_PATH";
           export DATASAFED_BACKEND_BASE_PATH="$DP_BACKUP_BASE_PATH";
           BACKUP_DB_USER="${DP_DB_USER}";
@@ -72,7 +75,7 @@ spec:
           echo "{\"totalSize\":\"${TOTAL_SIZE}\"}" > "${DP_BACKUP_INFO_FILE}"
   restore:
     prepareData:
-      image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:{{ .Values.image.tag }}
+      image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:$(IMAGE_TAG)
       command:
         - bash
         - -c

@@ -102,6 +102,7 @@ if [ $# -lt 2 ]; then
   exit 1
 fi
 
+. /scripts/redis-cli-tls.sh
 init_reconfigure_env
 apply_parameter "$1" "$2"
 exit $?

@@ -51,9 +51,9 @@ max.connections.per.ip=2147483647
 # max.connections.per.ip.overrides=
 
 # according to the content of server.properties, changes were made based on the source code
-offsets.topic.replication.factor=1
-transaction.state.log.replication.factor=1
-transaction.state.log.min.isr=1
+offsets.topic.replication.factor={{ min 3 .COMPONENT_REPLICAS }}
+transaction.state.log.replication.factor={{ min 3 .COMPONENT_REPLICAS }}
+transaction.state.log.min.isr={{ min 2 .COMPONENT_REPLICAS }}
 delete.topic.enable=false
 
 auto.create.topics.enable=true
@@ -104,7 +104,7 @@ log.message.timestamp.difference.max.ms=9223372036854775807
 # alter.config.policy.class.name=
 log.message.downconversion.enable=true
 controller.socket.timeout.ms=30000
-default.replication.factor=1
+default.replication.factor={{ min 2 .COMPONENT_REPLICAS }}
 replica.lag.time.max.ms=30000
 replica.socket.timeout.ms=30000
 replica.socket.receive.buffer.bytes=65536

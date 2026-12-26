@@ -6,7 +6,13 @@
             "title": "Version",
             "description": "Version.",
             "type": "string",
-            "default": "4.3.0"
+            "default": "4.3.5"
+        },
+        "componentDef": {
+            "title": "ComponentDefinition",
+            "description": "Optional exact ComponentDefinition name to pin an existing cluster across addon upgrades.",
+            "type": "string",
+            "default": ""
         },
         "zoneCount": {
             "title": "ZontCount",

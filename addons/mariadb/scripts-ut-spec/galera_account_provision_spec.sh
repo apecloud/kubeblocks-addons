@@ -1,6 +1,6 @@
 # shellcheck shell=sh
-# Execution-level test of the galera accountProvision SQL escaping. It extracts
-# the ACTUAL accountProvision command from cmpd-galera.yaml (that block is plain
+# Execution-level test of accountProvision SQL escaping for Galera and standalone.
+# It extracts the shared command from _helpers.tpl (that block is plain
 # shell with no Go-template interpolation, so raw extraction is faithful), runs
 # it with a mocked `mariadb` that captures the final statement passed via -e,
 # and asserts the account value lands inside a properly-closed single-quoted
@@ -10,9 +10,9 @@
 Describe "galera accountProvision SQL escaping (shipped implementation)"
   setup() {
     AP_DIR="$(mktemp -d)"
-    CMPD="$(printf '%s/addons/mariadb/templates/cmpd-galera.yaml' "${SHELLSPEC_CWD:?}")"
+    HELPERS_TPL="${SHELLSPEC_CWD:?}/addons/mariadb/templates/_helpers.tpl"
     # Extract the accountProvision command block (plain shell, no templating).
-    python3 - "${CMPD}" > "${AP_DIR}/account-provision.sh" <<'PYEOF'
+    python3 - "${HELPERS_TPL}" > "${AP_DIR}/account-provision.sh" <<'PYEOF'
 import sys, re
 lines = open(sys.argv[1]).read().splitlines()
 out, in_ap, in_block, bi = [], False, False, None

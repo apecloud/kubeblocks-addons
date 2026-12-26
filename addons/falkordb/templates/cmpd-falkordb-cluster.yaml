@@ -62,11 +62,12 @@ spec:
   roles:
     - name: primary
       updatePriority: 2
-      participatesInQuorum: false
-      isExclusive: true
+      participatesInQuorum: true
     - name: secondary
       updatePriority: 1
-      participatesInQuorum: false
+      participatesInQuorum: true
+  available:
+    withRole: primary
   logConfigs:
     {{- range $name,$pattern := $.Values.logConfigs }}
     - name: {{ $name }}
@@ -439,12 +440,15 @@ spec:
           - redis
           - getrole
     postProvision:
+      timeoutSeconds: 60
       exec:
         container: falkordb-cluster
         command:
           - /bin/bash
           - -c
-          - /scripts/{{ $falkordbClusterManageScripts }} --post-provision  > /tmp/post-provision.log 2>&1
+          - |
+            echo "=== post-provision $(date -u +%Y-%m-%dT%H:%M:%SZ) ===" >> /tmp/post-provision.log
+            /scripts/{{ $falkordbClusterManageScripts }} --post-provision >> /tmp/post-provision.log 2>&1
         ## all lifecycle actions share the same env
         env:
           - name: CURRENT_POD_NAME
@@ -466,15 +470,18 @@ spec:
       retryPolicy:
         maxRetries: 10
     memberLeave:
+      timeoutSeconds: 60
       exec:
         container: falkordb-cluster
         command:
           - /bin/bash
           - -c
           - /scripts/falkordb-cluster-replica-member-leave.sh > /tmp/member-leave.log 2>&1
+        targetPodSelector: Any
       retryPolicy:
         maxRetries: 10
     switchover:
+      timeoutSeconds: 60
       exec:
         container: falkordb-cluster
         command:

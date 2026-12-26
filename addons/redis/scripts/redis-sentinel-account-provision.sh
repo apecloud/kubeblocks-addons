@@ -32,4 +32,5 @@ provision_sentinel_account() {
 
 ${__SOURCED__:+false} : || return 0
 
+. /scripts/redis-cli-tls.sh
 provision_sentinel_account

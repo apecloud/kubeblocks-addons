@@ -189,6 +189,8 @@ Generate scripts configmap
 {{ $path | base }}: |-
 {{- $.Files.Get $path | nindent 2 }}
 {{- end }}
+redis-cli-tls.sh: |-
+{{- $.Files.Get "scripts/redis-cli-tls.sh" | nindent 2 }}
 {{- if $.Files.Get "scripts/redis-account.sh" }}
 redis-account.sh: |-
 {{- $.Files.Get "scripts/redis-account.sh" | nindent 2 }}

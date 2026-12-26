@@ -89,6 +89,17 @@ parse_redis_primary_announce_addr() {
   fi
 }
 
+# redis-cli can exit zero on a server error, including a concurrent MONITOR.
+sentinel_expect_ok() {
+  local reply
+  reply=$("$@") || return 1
+  if [[ $reply != OK ]]; then
+    echo "Sentinel command failed: $reply" >&2
+    return 1
+  fi
+  echo "$reply"
+}
+
 # Register the master to the local sentinel with dynamic commands.
 # Sentinel does not reload the configuration file at runtime and CONFIG REWRITE
 # would overwrite manual file changes, so the master must be registered via
@@ -102,30 +113,46 @@ register_master_to_sentinel() {
   local master_failover_timeout="$6"
   local master_parallel_syncs="$7"
 
-  local redis_cli_cmd="redis-cli $REDIS_CLI_TLS_CMD -h $KB_JOIN_MEMBER_POD_FQDN -p ${SENTINEL_SERVICE_PORT:-26379}"
+  local redis_cli_cmd=(redis-cli $REDIS_CLI_TLS_CMD -h "$KB_JOIN_MEMBER_POD_FQDN" -p "${SENTINEL_SERVICE_PORT:-26379}")
   if ! is_empty "$SENTINEL_PASSWORD"; then
-    redis_cli_cmd="$redis_cli_cmd -a $SENTINEL_PASSWORD"
+    redis_cli_cmd+=(-a "$SENTINEL_PASSWORD")
   fi
 
   unset_xtrace_when_ut_mode_false
-  local master_addr
-  master_addr=$($redis_cli_cmd SENTINEL get-master-addr-by-name "$master_name" 2>/dev/null)
+  local master_addr reset_after_auth=false
+  local write_cmd=("${redis_cli_cmd[@]}")
+  master_addr=$("${redis_cli_cmd[@]}" SENTINEL get-master-addr-by-name "$master_name" 2>/dev/null)
   if is_empty "$master_addr"; then
-    if ! $redis_cli_cmd SENTINEL MONITOR "$master_name" "$master_ip" "$master_port" "$master_quorum"; then
+    if [[ $SERVICE_VERSION == [56].* ]]; then
+      reset_after_auth=true
+      write_cmd=(sentinel_expect_ok "${redis_cli_cmd[@]}")
+    fi
+    if ! "${write_cmd[@]}" SENTINEL MONITOR "$master_name" "$master_ip" "$master_port" "$master_quorum"; then
       echo "failed to register master $master_name to local sentinel" >&2
       return 1
     fi
   else
     echo "master $master_name is already monitored, skip SENTINEL MONITOR"
   fi
-  $redis_cli_cmd SENTINEL SET "$master_name" down-after-milliseconds "$master_down_after_milliseconds" || return 1
-  $redis_cli_cmd SENTINEL SET "$master_name" failover-timeout "$master_failover_timeout" || return 1
-  $redis_cli_cmd SENTINEL SET "$master_name" parallel-syncs "$master_parallel_syncs" || return 1
+  "${write_cmd[@]}" SENTINEL SET "$master_name" down-after-milliseconds "$master_down_after_milliseconds" || return 1
+  "${write_cmd[@]}" SENTINEL SET "$master_name" failover-timeout "$master_failover_timeout" || return 1
+  "${write_cmd[@]}" SENTINEL SET "$master_name" parallel-syncs "$master_parallel_syncs" || return 1
   if [[ "$SERVICE_VERSION" != 5.* ]]; then
-    $redis_cli_cmd SENTINEL SET "$master_name" auth-user "$REDIS_SENTINEL_USER" || return 1
+    "${write_cmd[@]}" SENTINEL SET "$master_name" auth-user "$REDIS_SENTINEL_USER" || return 1
   fi
   if ! is_empty "$REDIS_SENTINEL_PASSWORD"; then
-    $redis_cli_cmd SENTINEL SET "$master_name" auth-pass "$REDIS_SENTINEL_PASSWORD" || return 1
+    "${write_cmd[@]}" SENTINEL SET "$master_name" auth-pass "$REDIS_SENTINEL_PASSWORD" || return 1
+  fi
+  # Before Redis 7, SET auth-* leaves the original command connection open.
+  if [[ $reset_after_auth == true ]]; then
+    local pattern count
+    # RESET takes a glob. Match only this master, including custom names.
+    pattern=$(printf '%s' "$master_name" | sed 's/[][\\*?]/\\&/g')
+    count=$("${redis_cli_cmd[@]}" SENTINEL RESET "$pattern") || return 1
+    if [[ ! $count =~ ^[1-9][0-9]*$ ]]; then
+      echo "SENTINEL RESET did not reset master $master_name: $count" >&2
+      return 1
+    fi
   fi
   set_xtrace_when_ut_mode_false
   echo "register master $master_name to local sentinel succeeded!"

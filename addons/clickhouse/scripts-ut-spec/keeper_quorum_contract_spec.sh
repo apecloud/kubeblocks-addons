@@ -17,9 +17,9 @@ rendered_metadata_name() {
 }
 
 rendered_role_quorum_value() {
-  local role="$1"
+  local role="$2"
   local rendered
-  rendered=$(render_clickhouse_template templates/cmpd-keeper.yaml) || return
+  rendered=$(render_clickhouse_template "$1") || return
 
   printf '%s\n' "$rendered" | awk -v role="$role" '
     !seen_role && $0 ~ "^[[:space:]]*- name: " role "$" { in_role = 1; seen_role = 1; next }
@@ -62,22 +62,20 @@ rendered_old_version_reference_count() {
 }
 
 Describe "ClickHouse Keeper quorum role contract"
-  It "marks the leader as a quorum participant"
-    When call rendered_role_quorum_value leader
-    The status should be success
-    The output should eq "true"
-  End
-
-  It "marks followers as quorum participants"
-    When call rendered_role_quorum_value follower
-    The status should be success
-    The output should eq "true"
-  End
-
-  It "keeps observers outside the voting quorum"
-    When call rendered_role_quorum_value observer
-    The status should be success
-    The output should eq "false"
+  Context "voting membership"
+    Parameters
+      templates/cmpd-keeper.yaml leader true
+      templates/cmpd-keeper.yaml follower true
+      templates/cmpd-keeper.yaml observer false
+      templates/cmpd-keeper-22.yaml leader true
+      templates/cmpd-keeper-22.yaml follower true
+      templates/cmpd-keeper-22.yaml observer false
+    End
+    It "sets quorum participation for $2 in $1 to $3"
+      When call rendered_role_quorum_value "$1" "$2"
+      The status should be success
+      The output should eq "$3"
+    End
   End
 
   It "publishes a new versioned Keeper ComponentDefinition"
@@ -146,7 +144,7 @@ Describe "ClickHouse Keeper quorum role contract"
     End
 
     It "does not accept the value from a duplicate later role"
-      When call rendered_role_quorum_value leader
+      When call rendered_role_quorum_value ignored.yaml leader
       The status should be success
       The output should eq ""
     End

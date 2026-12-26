@@ -1,7 +1,5 @@
 #!/bin/bash
 
-# shellcheck disable=SC2207
-
 # This is magic for shellspec ut framework. "test" is a `test [expression]` well known as a shell command.
 # Normally test without [expression] returns false. It means that __() { :; }
 # function is defined if this script runs directly.
@@ -15,9 +13,7 @@
 #
 # shellcheck disable=SC2034
 ut_mode="false"
-test || __() {
-  set -ex;
-}
+test || __() { :; }
 
 load_common_library() {
   # the common.sh scripts is mounted to the same path which is defined in the cmpd.spec.scripts
@@ -26,245 +22,215 @@ load_common_library() {
   source "${common_library_file}"
 }
 
-declare -g redis_default_service_port=${SENTINEL_SERVICE_PORT:-26379}
-declare -A master_slave_counts
-declare -g sentinel_leave_member_name
-declare -g sentinel_leave_member_fqdn
-declare -a sentinel_pod_list
+# Leave ten seconds of the 60s action for process startup and cleanup.
+action_budget=50
+cli_timeout=${cli_timeout:-3}
 
-redis_sentinel_member_get() {
-  if [ -z "$KB_LEAVE_MEMBER_POD_FQDN" ]; then
-    echo "Error: Required environment variable KB_LEAVE_MEMBER_POD_FQDN is not set."
-    exit 1
-  fi
-
-  if [ -z "$KB_LEAVE_MEMBER_POD_NAME" ]; then
-    echo "Error: Required environment variable KB_LEAVE_MEMBER_POD_NAME is not set."
-    exit 1
-  fi
-
-  if [ -z "$SENTINEL_POD_FQDN_LIST" ]; then
-    echo "Error: Required environment variable SENTINEL_POD_FQDN_LIST is not set."
-    exit 1
-  fi
-
-  sentinel_leave_member_name=$KB_LEAVE_MEMBER_POD_NAME
-  sentinel_leave_member_fqdn=$KB_LEAVE_MEMBER_POD_FQDN
-  sentinel_pod_list=($(split "$SENTINEL_POD_FQDN_LIST" ","))
+budget_now() {
+  echo "$SECONDS"
 }
 
-temp_output=""
-redis_sentinel_get_masters() {
-  local host="$1"
-  local port="$2"
-  if [ -n "$SENTINEL_PASSWORD" ]; then
-    temp_output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" -a "$SENTINEL_PASSWORD" SENTINEL MASTERS 2>/dev/null || true)
+# Only transport failures (rc=1) may be treated as an unreachable node.
+check_budget() {
+  local cost=${1:-$cli_timeout}
+  if [[ -n ${action_deadline:-} ]] && (( $(budget_now) + cost > action_deadline )); then
+    echo "action budget exhausted" >&2
+    return 3
+  fi
+}
+
+budget_sleep() {
+  check_budget "$1" || return 3
+  sleep_when_ut_mode_false "$1"
+}
+
+# Keep stderr separate. redis-cli can exit successfully on a RESP error.
+sent_cli() {
+  local host=$1 port=$2 reply first
+  local -a tls_args
+  check_budget || return 3
+  shift 2
+  read -r -a tls_args <<< "${REDIS_CLI_TLS_CMD:-}"
+  set -- redis-cli "${tls_args[@]}" --raw --no-auth-warning -h "$host" -p "$port" "$@"
+  if [[ -n ${SENTINEL_PASSWORD:-} ]]; then
+    reply=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout "$cli_timeout" "$@") || return 1
   else
-    temp_output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" SENTINEL MASTERS 2>/dev/null || true)
+    reply=$(unset REDISCLI_AUTH; timeout "$cli_timeout" "$@") || return 1
   fi
+  reply=${reply//$'\r'/}
+  [[ -z $reply ]] || printf '%s\n' "$reply"
+  first=${reply%%$'\n'*}
+  if [[ $first != OK && $first =~ ^[A-Z][A-Z_]+(\ |$) ]]; then
+    return 2
+  fi
+  return 0
 }
 
-redis_sentinel_remove_monitor() {
-  local max_retries=3
-  local retry_count=0
-  local success=false
-  local output=""
-  while [ $retry_count -lt $max_retries ]; do
-    redis_sentinel_get_masters "$sentinel_leave_member_fqdn" "$redis_default_service_port"
-    if [ $? -eq 0 ]; then
-      if [[ -z "$temp_output" ]]; then
-        echo "no master nodes found."
-        success=true
-        break
-      fi
-      disconnected=false
-      while read -r line; do
-        case "$line" in
-          flags)
-            read -r master_flags
-            if [[ "$master_flags" == *"disconnected"* ]]; then
-              disconnected=true
-            fi
-            ;;
-        esac
-        master_flags=""
-      done <<< "$temp_output"
-      if [ "$disconnected" = true ]; then
-        retry_count=$((retry_count + 1))
-        echo "one or more masters are disconnected. $retry_count/$max_retries failed. retrying..."
-      else
-        echo "all masters are reachable."
-        success=true
-        output="$temp_output"
-        break
-      fi
+parse_sentinel_env() {
+  local var entry host port default_port=${SENTINEL_SERVICE_PORT:-26379}
+  local -a entries
+  for var in KB_LEAVE_MEMBER_POD_NAME KB_LEAVE_MEMBER_POD_FQDN SENTINEL_POD_FQDN_LIST; do
+    if [[ -z ${!var} ]]; then
+      echo "Missing required variable $var" >&2
+      return 1
+    fi
+  done
+
+  leave_name=$KB_LEAVE_MEMBER_POD_NAME
+  leave_fqdn=${KB_LEAVE_MEMBER_POD_FQDN%%:*}
+  sentinel_port=$default_port
+  if [[ $KB_LEAVE_MEMBER_POD_FQDN == *:* ]]; then
+    sentinel_port=${KB_LEAVE_MEMBER_POD_FQDN##*:}
+  fi
+  survivor_hosts=()
+  survivor_ports=()
+  IFS=, read -r -a entries <<< "$SENTINEL_POD_FQDN_LIST"
+  for entry in "${entries[@]}"; do
+    host=${entry%%:*}
+    port=$default_port
+    if [[ $entry == *:* ]]; then port=${entry##*:}; fi
+    if [[ -z $host || ! $port =~ ^[0-9]+$ ]]; then
+      echo "Invalid SENTINEL_POD_FQDN_LIST entry" >&2
+      return 1
+    fi
+    if [[ ${host%%.*} == "$leave_name" ]]; then
+      sentinel_port=$port
     else
-      retry_count=$((retry_count + 1))
-      echo "timeout waiting for $host to become available $retry_count/$max_retries failed. retrying..."
+      survivor_hosts+=("$host")
+      survivor_ports+=("$port")
     fi
-   sleep_when_ut_mode_false 1
   done
-  if [ "$success" = true ]; then
-    echo "connected to the sentinel successfully after $retry_count retries"
-  else
-    echo "sentinel connect failed after $max_retries retries."
-  fi
-  if [[ -n "$output" ]]; then
-    local master_name
-    while read -r line; do
-      case "$line" in
-        name)
-          read -r master_name
-          ;;
-      esac
-      if [[ -n "$master_name" ]]; then
-        echo "master name: $master_name"
-        if [ -z "$SENTINEL_PASSWORD" ]; then
-          redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_leave_member_fqdn" -p "$redis_default_service_port" SENTINEL REMOVE "$master_name"
-        else
-          redis-cli $REDIS_CLI_TLS_CMD -h "$sentinel_leave_member_fqdn" -p "$redis_default_service_port" -a "$SENTINEL_PASSWORD" SENTINEL REMOVE "$master_name"
-        fi
-        echo "sentinel no longer monitors $master_name"
-        master_name=""
-      fi
-    done <<< "$output"
-  else
-    echo "unable to connect to redis sentinel, or no master nodes found."
-  fi
+  [[ -n $leave_fqdn && $sentinel_port =~ ^[0-9]+$ ]]
 }
 
-redis_sentinel_reset_all() {
-  for sentinel_pod in "${sentinel_pod_list[@]}"; do
-    host=$(echo "$sentinel_pod" | cut -d ':' -f 1)
-    sentinel_name="${host%%.*}"
-    # TODO: check if there is an ongoing HA switchover Before executing the reset command
-    if [ "$sentinel_name" != "$sentinel_leave_member_name" ]; then
-      retry_count=0
-      max_retries=3
-      success=false
-      while [ $retry_count -lt $max_retries ]; do
-        if [ -n "$SENTINEL_PASSWORD" ]; then
-          if redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$redis_default_service_port" -a "$SENTINEL_PASSWORD" SENTINEL RESET "*"; then
-            echo "sentinel is resetting at $host on port $redis_default_service_port."
-            success=true
-            break
-          fi
-        else
-          if redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$redis_default_service_port" SENTINEL RESET "*" ; then
-            echo "sentinel is resetting at $host on port $redis_default_service_port."
-            success=true
-            break
-          fi
-        fi
+# --raw flattens each record to alternating key and value lines. A nonempty
+# reply without the requested field is not an empty collection.
+kv_values() {
+  local output=$1 field=$2 key value count=0 records=0
+  [[ -n $output ]] || return 0
+  while IFS= read -r key; do
+    [[ -n $key ]] && IFS= read -r value || return 1
+    if [[ $key == name ]]; then ((records+=1)); fi
+    [[ $key == "$field" ]] || continue
+    [[ -n $value ]] || return 1
+    if [[ $field == runid && ! $value =~ ^[[:xdigit:]]{40}$ ]]; then return 1; fi
+    printf '%s\n' "$value"
+    ((count+=1))
+  done <<< "$output"
+  ((count > 0 && (records == 0 || records == count)))
+}
 
-        retry_count=$((retry_count + 1))
-        echo "retry $retry_count/$max_retries for sentinel reset at $host failed. retrying..."
-        sleep_when_ut_mode_false 1
+leave_on_leaving_sentinel() {
+  local attempt output names master reply rc
+  for ((attempt=1; attempt<=3; attempt++)); do
+    rc=0
+    output=$(sent_cli "$leave_fqdn" "$sentinel_port" SENTINEL MASTERS) || rc=$?
+    if ((rc == 0)); then break; fi
+    ((rc == 1)) || return 1
+    if ((attempt == 3)); then
+      echo "Warning: leaving Sentinel $leave_name not reachable, checking survivors" >&2
+      return 0
+    fi
+    budget_sleep 1 || return 1
+  done
+
+  [[ -n $output ]] || return 0
+  names=$(kv_values "$output" name) || return 1
+  while IFS= read -r master; do
+    rc=0
+    reply=$(sent_cli "$leave_fqdn" "$sentinel_port" SENTINEL REMOVE "$master") || rc=$?
+    if ((rc == 2)) && [[ $reply == "ERR No such master" || $reply == "ERR No such master "* ]]; then
+      continue
+    fi
+    [[ $rc == 0 && $reply == OK ]] || return 1
+  done <<< "$names"
+  output=$(sent_cli "$leave_fqdn" "$sentinel_port" SENTINEL MASTERS) || return 1
+  [[ -z $output ]]
+}
+
+collect_survivor_state() {
+  local i host port runid output
+  for i in "${!survivor_hosts[@]}"; do
+    host=${survivor_hosts[i]}
+    port=${survivor_ports[i]}
+    runid=$(sent_cli "$host" "$port" SENTINEL MYID) || return 1
+    [[ $runid =~ ^[[:xdigit:]]{40}$ ]] || return 1
+    survivor_runids[i]=$runid
+    output=$(sent_cli "$host" "$port" SENTINEL MASTERS) || return 1
+    survivor_masters[$host]=$(kv_values "$output" name) || return 1
+  done
+}
+
+# Use the same sets for the reset decision and for both convergence checks.
+compare_sentinels() {
+  local index=$1 master=$2 j output ids id
+  local -A expected=() known=()
+  for j in "${!survivor_hosts[@]}"; do
+    ((j != index)) || continue
+    if [[ $'\n'${survivor_masters[${survivor_hosts[j]}]}$'\n' == *$'\n'"$master"$'\n'* ]]; then
+      expected[${survivor_runids[j]}]=1
+    fi
+  done
+  output=$(sent_cli "${survivor_hosts[index]}" "${survivor_ports[index]}" SENTINEL SENTINELS "$master") || return 1
+  ids=$(kv_values "$output" runid) || return 1
+  stale=false
+  while IFS= read -r id; do
+    [[ -n $id ]] || continue
+    known[$id]=1
+    if [[ -z ${expected[$id]} ]]; then stale=true; fi
+  done <<< "$ids"
+  converged=false
+  if [[ $stale == false && ${#known[@]} == "${#expected[@]}" ]]; then converged=true; fi
+}
+
+reset_stale_survivors() {
+  local i master reply stale converged
+  for i in "${!survivor_hosts[@]}"; do
+    while IFS= read -r master; do
+      [[ -n $master ]] || continue
+      compare_sentinels "$i" "$master" || return 1
+      [[ $stale == true ]] || continue
+      reply=$(sent_cli "${survivor_hosts[i]}" "${survivor_ports[i]}" SENTINEL RESET "$master") || return 1
+      [[ $reply =~ ^[0-9]+$ ]] || return 1
+      while [[ $converged != true ]]; do
+        budget_sleep 1 || return 1
+        compare_sentinels "$i" "$master" || return 1
       done
-
-      if [ "$success" = true ]; then
-        echo "connected to the sentinel successfully after $retry_count retries"
-        sleep_when_ut_mode_false 3
-      else
-        echo "sentinel connect failed after $max_retries retries."
-        exit 1
-      fi
-    fi
+    done <<< "${survivor_masters[${survivor_hosts[i]}]}"
   done
-  echo "all sentinels have been successfully reset."
 }
 
-#Check that all the Sentinels agree about the number of Sentinels currently active
-check_all_sentinel_agreement() {
-  for sentinel_pod in "${sentinel_pod_list[@]}"; do
-    host=$(echo "$sentinel_pod" | cut -d ':' -f 1)
-    port=$(echo "$sentinel_pod" | cut -d ':' -f 2)
-    sentinel_name="${host%%.*}"
-    echo "sentinel_pod $sentinel_pod"
-    if [ -n "$port" ]; then
-      redis_default_service_port="$port"
-    fi
-
-    if [ "$sentinel_name" != "$sentinel_leave_member_name" ]; then
-      max_retries=3
-      retry_count=0
-      success=false
-      output=""
-      while [ $retry_count -lt $max_retries ]; do
-        redis_sentinel_get_masters "$host" "$port"
-        if [ -n "$temp_output" ]; then
-          disconnected=false
-          while read -r line; do
-            case "$line" in
-              flags)
-                read -r master_flags
-                if [[ "$master_flags" == *"disconnected"* ]]; then
-                  disconnected=true
-                fi
-                ;;
-            esac
-            master_flags=""
-          done <<< "$temp_output"
-          if [ "$disconnected" = true ]; then
-            retry_count=$((retry_count + 1))
-            echo "one or more masters are disconnected. $retry_count/$max_retries failed. retrying..."
-          else
-            echo "all masters are reachable."
-            success=true
-            output="$temp_output"
-            break
-          fi
-        else
-          retry_count=$((retry_count + 1))
-          echo "timeout waiting for $host to become available $retry_count/$max_retries failed. retrying..."
-        fi
-        sleep_when_ut_mode_false 1
-      done
-      if [ "$success" = true ]; then
-        echo "connected to the sentinel successfully after $retry_count retries"
-      else
-        echo "sentinel connect failed after $max_retries retries, it is either faulty or has already been shut down."
-      fi
-      if [[ -n "$output" ]]; then
-        local master_name
-        local num_other_sentinels
-        while read -r line; do
-          case "$line" in
-            name)
-              read -r master_name
-              ;;
-            num-other-sentinels)
-              read -r num_other_sentinels
-              ;;
-          esac
-          if [[ -n "$master_name" && -n "$num_other_sentinels" ]]; then
-            echo "master name: $master_name, num-other-sentinels: $num_other_sentinels"
-            if [[ -z "${master_slave_counts[$master_name]}" ]]; then
-              master_slave_counts[$master_name]=$num_other_sentinels
-            else
-              if [[ "${master_slave_counts[$master_name]}" -ne "$num_other_sentinels" ]]; then
-                echo "The number of slaves does not match the previous count; reset failed."
-                exit 1
-              fi
-            fi
-            master_name=""
-            num_other_sentinels=""
-          fi
-        done <<< "$output"
-      else
-        echo "unable to connect to redis sentinel, or no master nodes found."
-      fi
-    fi
+verify_survivors() {
+  local i master stale converged agreed
+  while true; do
+    agreed=true
+    for i in "${!survivor_hosts[@]}"; do
+      while IFS= read -r master; do
+        [[ -n $master ]] || continue
+        compare_sentinels "$i" "$master" || return 1
+        if [[ $converged != true ]]; then agreed=false; fi
+      done <<< "${survivor_masters[${survivor_hosts[i]}]}"
+    done
+    [[ $agreed == true ]] && return 0
+    budget_sleep 1 || return 1
   done
-  echo "all the sentinels agree about the number of sentinels currently active"
 }
 
-# When included from shellspec, __SOURCED__ variable defined and script
-# end here. The script path is assigned to the __SOURCED__ variable.
+sentinel_member_leave() {
+  local action_deadline=$(( $(budget_now) + action_budget ))
+  local leave_name leave_fqdn sentinel_port
+  local -a survivor_hosts survivor_ports survivor_runids
+  local -A survivor_masters
+  parse_sentinel_env || return 1
+  leave_on_leaving_sentinel || { echo "Failed to clear monitors on $leave_name" >&2; return 1; }
+  collect_survivor_state || { echo "Cannot read Sentinel survivor state" >&2; return 1; }
+  reset_stale_survivors || { echo "Failed to reconcile stale Sentinel peers" >&2; return 1; }
+  verify_survivors || { echo "Sentinel peer views did not converge" >&2; return 1; }
+}
+
+# Stop here when sourced by ShellSpec.
 ${__SOURCED__:+false} : || return 0
 
-load_common_library
-redis_sentinel_member_get
-redis_sentinel_remove_monitor
-redis_sentinel_reset_all
-check_all_sentinel_agreement
+load_common_library || exit 1
+sentinel_member_leave || exit 1
+exit 0

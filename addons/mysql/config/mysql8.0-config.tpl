@@ -139,8 +139,7 @@ key_buffer_size=16777216
 # master_info_repository=TABLE
 # From mysql8.0.23 is deprecated.
 binlog_cache_size={{ $binlog_cache_size }}
-# AWS binlog_format=MIXED, Aliyun is ROW
-binlog_format=MIXED
+binlog_format=ROW
 binlog_row_image=FULL
 # Aliyun AWS binlog_order_commits=ON
 binlog_order_commits=ON
@@ -193,7 +192,6 @@ socket=/var/run/mysqld/mysqld.sock
 default_tmp_storage_engine=innodb
 
 # log_error_verbosity=3
-# binlog_format=ROW
 
 # set utf8 encoding
 collation_server = utf8mb4_unicode_520_ci

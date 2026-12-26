@@ -60,10 +60,12 @@ spec:
   roles:
     - name: master
       updatePriority: 2
-      participatesInQuorum: false
+      participatesInQuorum: true
     - name: slave
       updatePriority: 1
-      participatesInQuorum: false
+      participatesInQuorum: true
+  available:
+    withRole: master
   volumes:
     - name: data
   vars:

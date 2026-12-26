@@ -69,6 +69,13 @@ spec:
             name: client
           - containerPort: 10080
             name: status
+        readinessProbe:
+          tcpSocket:
+            port: 4000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
         command: [ "/scripts/tidb_start.sh" ]
         volumeMounts:
           - name: slowlog

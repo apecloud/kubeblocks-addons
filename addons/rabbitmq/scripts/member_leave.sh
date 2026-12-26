@@ -1,115 +1,189 @@
 #!/bin/bash
 
+LEAVE_BUDGET=${LEAVE_BUDGET:-25}
 
-is_node_deleted() {
-    local disk_nodes_str=$(echo "$1" | awk '/Disk Nodes/{flag=1;next} /^$/{flag++} {if(NF>0 && flag==2){print}}')
-    while read -r line; do
-        if $(echo "$line" | grep -q "$KB_LEAVE_MEMBER_POD_NAME"); then
-            return 1
-        fi
-    done <<< "$disk_nodes_str"
-    return 0
+rmq_ctl() {
+    local secs=$1 remaining=$((DEADLINE - SECONDS))
+    shift
+    (( remaining > 0 )) || return 1
+    if (( remaining < secs )); then
+        secs=$remaining
+    fi
+    # A child that outlives this script must not keep the lock held.
+    timeout "$secs" rabbitmqctl "$@" 9>&-
 }
 
-cleanup() {
-    echo "Cleaning up..."
-    rm -f "$LOCK_FILE"
+acquire_lock() {
+    command -v flock >/dev/null || return 0
+    exec 9>/tmp/member_leave.lock || return 1
+    flock -n 9
 }
 
-get_target_node() {
-    # get the list of running nodes
-    RUNNING_NODES=$(echo "$1" | grep -A 3 "Running Nodes" | tail -n +3 | grep 'rabbit@')
+# RabbitMQ 3.8 uses ANSI-bold headings. Blank lines do not delimit sections.
+# Require the next heading because EOF can hide a node even on CLI success.
+cluster_status_section_nodes() {
+    LC_ALL=C awk -v title="$1" '
+        {
+            gsub(/\033\[[0-?]*[ -\/]*[@-~]/, "")
+            gsub(/\r/, "")
+            sub(/[[:space:]]+$/, "")
+        }
+        !found { if ($0 == title) found = 1; next }
+        /^$/ { next }
+        !/^rabbit@/ { complete = 1; exit }
+        /^rabbit@[^[:space:]:]+$/ { print }
+        END { if (!complete) exit 1 }
+    '
+}
 
-    while read -r line; do
-        if [ ! -z "$line" ]; then
-            NODES+=("$line")
-        fi
-    done <<< "$RUNNING_NODES"
+partitions_ok() {
+    LC_ALL=C awk '
+        {
+            gsub(/\033\[[0-?]*[ -\/]*[@-~]/, "")
+            gsub(/\r/, "")
+            sub(/[[:space:]]+$/, "")
+        }
+        !found { if ($0 == "Network Partitions") found = 1; next }
+        /^$/ { next }
+        { ok = ($0 == "(none)"); exit }
+        END { if (!ok) exit 1 }
+    '
+}
 
-    # found the target node to execute forget_cluster_node
-    TARGET_NODE=""
-    for NODE in "${NODES[@]}"; do
-        if [[ "$NODE" != "$LEAVE_NODE" ]]; then
-            TARGET_NODE=$NODE
-            break
+node_in() {
+    local node
+    while IFS= read -r node; do
+        [[ $node == "$1" ]] && return 0
+    done <<< "$2"
+    return 1
+}
+
+# Keep this exact snapshot for classification. A failed or incomplete read
+# must never count as evidence that the leaving node is absent.
+read_status() {
+    local limit=$1 node=${2:-$RABBITMQ_NODENAME}
+    local target=()
+    if [[ -n ${2:-} ]]; then
+        target=(-n "$node")
+    fi
+    STATUS=$(rmq_ctl "$limit" "${target[@]}" cluster_status --formatter table) || return 1
+    DISK=$(cluster_status_section_nodes 'Disk Nodes' <<< "$STATUS") || return 1
+    RUNNING=$(cluster_status_section_nodes 'Running Nodes' <<< "$STATUS") || return 1
+    [[ -n $DISK && -n $RUNNING ]] || return 1
+    # Only L's discovery snapshot may omit the queried node from Running.
+    [[ $node == "$L" ]] || node_in "$node" "$RUNNING"
+}
+
+probe_peer() {
+    [[ $1 != "$L" && $1 != "$RABBITMQ_NODENAME" ]] || return 1
+    read_status 5 "$1" || return 1
+    Q=$1
+}
+
+choose_query_node() {
+    local peer prefix n i
+    if read_status 8; then
+        if [[ $RABBITMQ_NODENAME != "$L" ]]; then
+            Q=$RABBITMQ_NODENAME
+            return 0
         fi
+        # L may already be isolated. Only use its view to discover peers.
+        while IFS= read -r peer; do
+            probe_peer "$peer" && return 0
+        done <<< "$RUNNING"
+    fi
+
+    # A stopped application cannot serve cluster_status. Try lower ordinals
+    # and then n+1, including when the leaving pod has ordinal zero.
+    [[ $KB_LEAVE_MEMBER_POD_NAME =~ ^(.+)-([0-9]+)$ ]] || return 1
+    prefix=${BASH_REMATCH[1]}
+    n=$((10#${BASH_REMATCH[2]}))
+    for ((i = 0; i <= n + 1 && SECONDS < DEADLINE; i++)); do
+        (( i == n )) && continue
+        probe_peer "rabbit@$prefix-$i$SUF" && return 0
     done
+    return 1
+}
 
-    if [[ -z "$TARGET_NODE" ]]; then
-        echo "no target node found to execute forget_cluster_node."
+classify() {
+    local node D=0 S=0
+    if ! node_in "$L" "$DISK"; then
+        echo Done
+        return
+    fi
+    if [[ -z $RUNNING || $RUNNING == "$L" ]]; then
+        echo NoPeer
+        return
+    fi
+
+    # Count running disk survivors against the full, pre-removal membership.
+    while IFS= read -r node; do
+        (( D += 1 ))
+        if [[ $node != "$L" ]] && node_in "$node" "$RUNNING"; then
+            (( S += 1 ))
+        fi
+    done <<< "$DISK"
+    if ! partitions_ok <<< "$STATUS" || ! (( (D >= 3 && 2*S > D) || (D == 2 && S >= 1) )); then
+        echo Unsafe
+    elif node_in "$L" "$RUNNING"; then
+        echo StopApp
+    else
+        echo Forget
+    fi
+}
+
+log_leave() {
+    printf 'memberLeave L=%s Q=%s %s\n' "$L" "${Q:-unknown}" "$*"
+}
+
+main() {
+    local tmp CUR SUF L Q state
+    local DEADLINE=$((SECONDS + LEAVE_BUDGET))
+    local STATUS DISK RUNNING
+    if [[ -z ${KB_LEAVE_MEMBER_POD_NAME:-} || -z ${RABBITMQ_NODENAME:-} ]]; then
+        echo 'memberLeave requires KB_LEAVE_MEMBER_POD_NAME and RABBITMQ_NODENAME'
         return 1
     fi
-    echo "$TARGET_NODE"
+    tmp=${RABBITMQ_NODENAME#rabbit@}
+    CUR=${tmp%%.*}
+    SUF=${tmp#"$CUR"}
+    L=rabbit@${KB_LEAVE_MEMBER_POD_NAME}${SUF}
+
+    if ! acquire_lock; then
+        log_leave 'cannot acquire lock'
+        return 1
+    fi
+    if ! choose_query_node; then
+        log_leave 'Unknown: no running peer with a readable cluster status'
+        return 1
+    fi
+
+    state=$(classify) || return 1
+    if [[ $state == StopApp ]]; then
+        log_leave stop_app
+        rmq_ctl 8 -n "$L" stop_app || log_leave 'stop_app failed, rechecking'
+        if ! read_status 8 "$Q" || node_in "$L" "$RUNNING"; then
+            log_leave 'Unknown: cannot confirm that the leaving node stopped'
+            return 1
+        fi
+        # Another attempt may have finished, or the majority may have changed.
+        state=$(classify) || return 1
+    fi
+
+    case "$state" in
+        Done) log_leave Done; return 0 ;;
+        Forget) log_leave forget_cluster_node ;;
+        *) log_leave "$state"; return 1 ;;
+    esac
+    rmq_ctl 10 -n "$Q" forget_cluster_node "$L" || log_leave 'forget_cluster_node failed, rechecking'
+    if ! read_status 8 "$Q" || node_in "$L" "$DISK"; then
+        log_leave 'Unknown: removal unconfirmed, check quorum'
+        return 1
+    fi
+    log_leave Done
 }
 
-LOCK_FILE="/tmp/member_leave.lock"
-LOCK_MAX_AGE=55
-
-# if test by shellspec include, just return 0
-if [ "${__SOURCED__:+x}" ]; then
-  return 0
+if [[ -n ${__SOURCED__:-} ]]; then
+    return 0
 fi
-
-set -ex
-if [[ -z "$KB_LEAVE_MEMBER_POD_NAME" ]]; then
-    echo "no leave member name provided"
-    exit 1
-fi
-if [[ -f "$LOCK_FILE" ]]; then
-    lock_mtime=$(stat -c %Y "$LOCK_FILE" 2>/dev/null || stat -f %m "$LOCK_FILE" 2>/dev/null || echo 0)
-    now=$(date +%s)
-    lock_age=$(( now - lock_mtime ))
-    if (( lock_age > LOCK_MAX_AGE )); then
-        echo "stale lock detected (${lock_age}s old), removing"
-        rm -f "$LOCK_FILE"
-    else
-        echo "member_leave.sh is already running (lock age: ${lock_age}s)"
-        exit 1
-    fi
-fi
-
-CURRENT_POD_NAME=$(echo "${RABBITMQ_NODENAME}"|grep -oP '(?<=rabbit@).*?(?=\.)')
-if [[ -f /tmp/${KB_LEAVE_MEMBER_POD_NAME}_leave.success ]]; then
-    echo "member_leave.sh is already leave success"
-    # if the current pod is the leave member pod, exit directly without delete the success file, because the leave member can't execute cluster_status anymore after leave the cluster.
-    if [[ "$CURRENT_POD_NAME" == "$KB_LEAVE_MEMBER_POD_NAME" ]]; then
-        exit 0
-    fi
-    rm -f /tmp/${KB_LEAVE_MEMBER_POD_NAME}_leave.success
-    exit 0
-fi
-
-
-touch "$LOCK_FILE"
-trap cleanup EXIT
-
-# the node to leave the cluster
-LEAVE_NODE="${RABBITMQ_NODENAME/$CURRENT_POD_NAME/$KB_LEAVE_MEMBER_POD_NAME}"
-
-# the output of rabbitmqctl cluster_status
-CLUSTER_STATUS=$(timeout 10 rabbitmqctl cluster_status --formatter table)
-
-if is_node_deleted "$CLUSTER_STATUS"; then
-    echo "Node $KB_LEAVE_MEMBER_POD_NAME has been deleted."
-    touch /tmp/${KB_LEAVE_MEMBER_POD_NAME}_leave.success
-    exit 0
-fi
-
-
-TARGET_NODE=$(get_target_node "$CLUSTER_STATUS")
-if [[ $? -ne 0 ]]; then
-    echo "no target node found to execute forget_cluster_node."
-    exit 1
-fi
-
-timeout 20 rabbitmqctl -n $LEAVE_NODE stop_app || echo "stop_app failed or timed out, proceeding with forget_cluster_node"
-timeout 20 rabbitmqctl -n $TARGET_NODE forget_cluster_node $LEAVE_NODE
-
-touch /tmp/${KB_LEAVE_MEMBER_POD_NAME}_leave.success
-
-if [[ $? -eq 0 ]]; then
-    echo "Leave member success: $LEAVE_NODE."
-else
-    echo "leave member failed: $LEAVE_NODE."
-    exit 1
-fi
+main

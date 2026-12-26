@@ -4,7 +4,8 @@
 Describe "NebulaGraph v1 account generation and credential consumers"
   validate_accounts() {
     helm template kb-addon-nebula .. | ruby -ryaml -e '
-      definitions = YAML.load_stream($stdin.read).compact.select { |d| d["kind"] == "ComponentDefinition" }
+      documents = YAML.load_stream($stdin.read).compact
+      definitions = documents.select { |d| d["kind"] == "ComponentDefinition" }
       graphd = definitions.find { |d| d.dig("metadata", "name").start_with?("nebula-graphd-") }
       storaged = definitions.find { |d| d.dig("metadata", "name").start_with?("nebula-storaged-") }
       abort "missing graphd or storaged ComponentDefinition" unless graphd && storaged
@@ -25,6 +26,7 @@ Describe "NebulaGraph v1 account generation and credential consumers"
       end
       post_provision = graphd.dig("spec", "lifecycleActions", "postProvision", "exec", "command").join(" ")
       abort "graphd must initialize the generated password" unless post_provision.include?("ALTER USER root WITH PASSWORD") && post_provision.include?("${NEBULA_ROOT_PASSWORD}")
+      abort "graphd must use the shared console" unless post_provision.include?("/usr/local/nebula/console/nebula-console")
       puts "account generation and credential consumers passed"
     '
   }
@@ -33,5 +35,32 @@ Describe "NebulaGraph v1 account generation and credential consumers"
     When call validate_accounts
     The status should be success
     The output should include "account generation and credential consumers passed"
+  End
+End
+
+Describe "NebulaGraph kbagent images"
+  validate_kbagent_images() {
+    helm template kb-addon-nebula .. | ruby -ryaml -e '
+      documents = YAML.load_stream($stdin.read).compact
+      definitions = documents.select { |d| d["kind"] == "ComponentDefinition" }
+      images = []
+      %w[graphd metad storaged].each do |component|
+        definition = definitions.find { |d| d.dig("metadata", "name").start_with?("nebula-#{component}-") }
+        spec = definition.fetch("spec")
+        config = spec.fetch("configs").find { |c| c["name"] == "nebula-#{component}-config" }
+        exec = config.fetch("reconfigure").fetch("exec")
+        abort "#{component}: wrong reconfigure container" unless exec["container"] == component
+        abort "#{component}: unexpected reconfigure image" if exec.key?("image")
+        spec.fetch("lifecycleActions", {}).each do |action, settings|
+          images << [component, action] if settings.fetch("exec", {}).key?("image")
+        end
+      end
+      abort "only storaged memberLeave may specify an image" unless images == [["storaged", "memberLeave"]]
+    '
+  }
+
+  It "targets each component for reconfiguration and allows only storaged memberLeave to override the image"
+    When call validate_kbagent_images
+    The status should be success
   End
 End

@@ -68,9 +68,14 @@ Define image
 {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}
 {{- end }}
 
-{{- define "mariadb.image" -}}
-{{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:{{ .Values.image.tag }}
-{{- end }}
+{{/* Lifecycle actions share kb-agent with reconfigure and need the engine's client. */}}
+{{- define "mariadb.cmpv.engineImages" -}}
+{{- $image := printf "%s:%s" (include "mariadb.repository" .ctx) .version -}}
+mariadb: {{ $image }}
+{{- range $action := list "accountProvision" "roleProbe" "memberJoin" "memberLeave" "switchover" }}
+{{ $action }}: {{ $image }}
+{{- end -}}
+{{- end -}}
 
 {{- define "exporter.repository" -}}
 {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.prom.exporter.repository}}
@@ -163,6 +168,43 @@ so that multiple template files do not each stitch the same literal.
 mariadb-galera-scripts
 {{- end -}}
 
+{{- define "mariadb.lifecycleActions.accountProvision" -}}
+accountProvision:
+  exec:
+    container: mariadb
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        ALL_DB='*.*'
+        # Two-stage escaping. sql_escape makes a value safe inside a
+        # single-quoted SQL string literal (backslash first, then quote —
+        # under default sql_mode a trailing backslash would escape the
+        # closing quote; an embedded quote would break out of the literal
+        # and inject SQL). sed_repl_escape then makes the SQL-escaped value
+        # safe as a sed replacement with the '|' delimiter (escape
+        # backslash, ampersand, and the delimiter). The previous version
+        # only did sed-replacement escaping, so a password containing a
+        # quote broke provisioning or injected SQL.
+        sql_escape() {
+          printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/''/g"
+        }
+        sed_repl_escape() {
+          printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+        }
+        account_name="$(sed_repl_escape "$(sql_escape "${KB_ACCOUNT_NAME}")")"
+        account_password="$(sed_repl_escape "$(sql_escape "${KB_ACCOUNT_PASSWORD}")")"
+        all_db="$(sed_repl_escape "${ALL_DB}")"
+        statement="$(
+          printf '%s' "${KB_ACCOUNT_STATEMENT}" | sed \
+            -e "s|\${KB_ACCOUNT_NAME}|${account_name}|g" \
+            -e "s|\${KB_ACCOUNT_PASSWORD}|${account_password}|g" \
+            -e "s|\${ALL_DB}|${all_db}|g"
+        )"
+        mariadb -u"${MARIADB_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 -e "${statement}"
+{{- end -}}
+
 {{/*
 ComponentDefinition reconfigure action for MariaDB
 */}}
@@ -171,7 +213,6 @@ ComponentDefinition reconfigure action for MariaDB
 reconfigure:
   exec:
     container: mariadb
-    image: {{ include "mariadb.image" . }}
     command:
       - /bin/sh
       - -c
@@ -529,7 +570,6 @@ parse smoke REMOVED in alpha.88 after dry-run blocker (Jack msg
 reconfigure:
   exec:
     container: mariadb
-    image: {{ include "mariadb.image" . }}
     command:
       - /bin/sh
       - -c
