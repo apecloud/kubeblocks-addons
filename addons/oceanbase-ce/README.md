@@ -367,6 +367,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.5"
       replicas: 1
       resources:
         requests:
@@ -436,6 +438,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.5"
       stop: true  # set stop `true` to stop the component
       replicas: 1
 ```
@@ -473,6 +477,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.5"
       stop: false  # set to `false` (or remove this field) to start the component
       replicas: 1
 ```
