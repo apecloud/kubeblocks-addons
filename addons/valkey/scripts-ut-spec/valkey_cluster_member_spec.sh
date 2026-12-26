@@ -92,6 +92,9 @@ Describe "Valkey Cluster member changes and switchover"
           esac
         fi
         primary=$(cat "$sandbox/primary")
+        if [ "$host" = "${duplicate_on:-}" ]; then
+          echo "old a-1.h:6379@16379 $duplicate_role,fail $duplicate_parent 0 0 9 disconnected"
+        fi
         if [[ "$host" == "${other:-}" || "$host" == "${foreign:-}" ]]; then echo "foreign query" >> "$writes"; fi
         for fqdn in ${pods:-a-0.h a-1.h a-2.h b-0.h}; do
           id="${fqdn%%.*}"
@@ -269,6 +272,23 @@ new other.h slave a-0 0 1 0 0" a-1.h a-0 new
     When call member_join
     The status should be success
     The contents of file "$writes" should eq ""
+  End
+  Context "promoted joiner replay"
+    Parameters
+      a-0.h master -
+      a-0.h slave a-1
+      a-1.h master -
+    End
+    It "rejects a duplicate hostname on $1 with a stale $2"
+      echo a-1.h > "$sandbox/primary"
+      duplicate_on=$1
+      duplicate_role=$2
+      duplicate_parent=$3
+      When call member_join
+      The status should be failure
+      The stderr should include "phase=join-confirm retry_safe=yes"
+      The contents of file "$writes" should eq ""
+    End
   End
   It "never adopts a joiner from another shard"
     KB_JOIN_MEMBER_POD_FQDN=b-0.h

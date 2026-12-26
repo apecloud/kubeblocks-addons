@@ -46,6 +46,17 @@ action_members() {
   echo "$members"
 }
 
+# A stale hostname or a reused ID must not hide behind the slot owner.
+promoted_joiner() {
+  awk -v host="$2" -v id="$3" -v require_self="$4" '
+    $2==host || $1==id {
+      count++
+      valid=($1==id && $2==host && $3=="master" && $5>0 && $6 && (!require_self || $7))
+    }
+    END {exit !(count==1 && valid)}
+  ' <<< "$1"
+}
+
 member_join() {
   # Used by classify in roster.sh.
   # shellcheck disable=SC2034
@@ -70,7 +81,8 @@ member_join() {
   # A previously successful join can be replayed after a failover.
   if [ "$name" = "$target" ]; then
     if own=$(read_view "$target") &&
-       awk -v id="$id" '$7 && $1==id && $3=="master" && $5>0 && $6 {ok=1} END {exit !ok}' <<< "$own"; then
+       promoted_joiner "$topology" "$target" "$id" 0 &&
+       promoted_joiner "$own" "$target" "$id" 1; then
       return 0
     fi
     classify join-confirm yes "cannot confirm $target as primary $id"
