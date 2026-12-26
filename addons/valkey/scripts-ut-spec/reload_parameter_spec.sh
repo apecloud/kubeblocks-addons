@@ -119,7 +119,7 @@ SH
   It "rejects maxclients removal because startup adjusts it"
     When run bash ../scripts/reload-parameter.sh maxclients
     The status should equal 112
-    The stderr should equal "maxclients: online removal unsupported: startup value is not known"
+    The stderr should equal "maxclients: online removal unsupported: startup value varies"
     The file "$CALLS" should be empty file
   End
 
@@ -160,7 +160,7 @@ SH
   It "restores every other dynamic parameter to its unconfigured startup value"
     When run check_startup_restore
     The status should equal 0
-    The stdout should equal 53
+    The stdout should equal 52
     The stderr should be blank
   End
 
@@ -213,13 +213,15 @@ SH
       'ERR Unknown option' 112 'CONFIG SET rejected: unknown or immutable parameter'
       "ERR can't set" 112 'CONFIG SET rejected: unknown or immutable parameter'
       'ERR not allowed' 112 'CONFIG SET rejected: unknown or immutable parameter'
-      'ERR value out of range' 112 'CONFIG SET rejected: value out of range or bad format'
-      'ERR expected integer' 112 'CONFIG SET rejected: value out of range or bad format'
-      'ERR invalid memory' 112 'CONFIG SET rejected: value out of range or bad format'
-      'ERR Invalid argument' 112 'CONFIG SET rejected: invalid argument'
-      'ERR Invalid save' 112 'CONFIG SET rejected: invalid argument'
-      'ERR invalid policy' 112 'CONFIG SET rejected: invalid argument'
-      'ERR other' 112 'CONFIG SET rejected by engine'
+      "ERR CONFIG SET failed (possibly related to argument 'x') - argument must be 'yes' or 'no'" 112 'CONFIG SET rejected: invalid value'
+      "ERR CONFIG SET failed (possibly related to argument 'x') - argument must be between 1 and 64 inclusive" 112 'CONFIG SET rejected: invalid value'
+      "ERR CONFIG SET failed (possibly related to argument 'x') - argument couldn't be parsed into an integer" 112 'CONFIG SET rejected: invalid value'
+      "ERR CONFIG SET failed (possibly related to argument 'x') - argument(s) must be one of the following: a, b" 112 'CONFIG SET rejected: invalid value'
+      "ERR CONFIG SET failed (possibly related to argument 'x') - percentage argument must be less or equal to 100" 112 'CONFIG SET rejected: invalid value'
+      "ERR CONFIG SET failed (possibly related to argument 'x') - Invalid save parameters" 112 'CONFIG SET rejected: invalid value'
+      "ERR CONFIG SET failed (possibly related to argument 'x') - Invalid event class character. Use 'Ag\$lshzxeKEtmdnp'." 112 'CONFIG SET rejected: invalid value'
+      "ERR CONFIG SET failed (possibly related to argument 'x') - Unable to turn on AOF. Check server logs." 1 'CONFIG SET failed in engine'
+      "ERR CONFIG SET failed (possibly related to argument 'x')" 1 'CONFIG SET failed in engine'
       NOAUTH 1 'valkey authentication or permission check failed'
       WRONGPASS 1 'valkey authentication or permission check failed'
       NOPERM 1 'valkey authentication or permission check failed'
@@ -243,12 +245,11 @@ SH
 
   It "keeps the longest rejection with a 64-byte key within 120 bytes"
     key=1234567890123456789012345678901234567890123456789012345678901234
-    export SET_REPLY='ERR invalid integer secret-value'
-    When run bash ../scripts/reload-parameter.sh "$key" secret-value
+    When run bash ../scripts/reload-parameter.sh "$key"
     The status should equal 112
     The stdout should be blank
-    The stderr should equal "$key: CONFIG SET rejected: value out of range or bad format"
-    The length of stderr should equal 119
+    The stderr should equal "$key: online removal unsupported for non-dynamic parameter"
+    The length of stderr should equal 118
   End
 
   It "emits only the fallback diagnostic when interrupted during SET"

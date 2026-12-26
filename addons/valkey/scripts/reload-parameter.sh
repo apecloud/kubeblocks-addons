@@ -48,7 +48,7 @@ if [ "$#" -eq 1 ]; then
   case "${valkey_param}" in
     activedefrag|rdb-del-sync-files|repl-disable-tcp-nodelay) param_value="no" ;;
     lazyfree-lazy-eviction|lazyfree-lazy-expire|lazyfree-lazy-server-del|lazyfree-lazy-user-del|\
-    replica-lazy-flush|appendonly|rdbchecksum|rdbcompression|replica-read-only|replica-serve-stale-data|\
+    replica-lazy-flush|appendonly|rdbcompression|replica-read-only|replica-serve-stale-data|\
     repl-diskless-sync|stop-writes-on-bgsave-error)
       param_value="yes" ;;
     acllog-max-len|hash-max-listpack-entries|set-max-listpack-entries|slowlog-max-len|\
@@ -87,7 +87,7 @@ if [ "$#" -eq 1 ]; then
     tcp-keepalive) param_value="300" ;;
     maxclients)
       # Startup lowers maxclients to fit the open file limit.
-      emit_key_err "online removal unsupported: startup value is not known"
+      emit_key_err "online removal unsupported: startup value varies"
       exit 112 ;;
     *)
       emit_key_err "online removal unsupported for non-dynamic parameter"
@@ -125,15 +125,14 @@ case "${output}" in
   *"ERR Unknown option"*|*"can't set"*|*"not allowed"*)
     emit_key_err "CONFIG SET rejected: unknown or immutable parameter"
     exit 112 ;;
-  "ERR "*out\ of\ range*|"ERR "*integer*|"ERR "*memory*)
-    emit_key_err "CONFIG SET rejected: value out of range or bad format"
-    exit 112 ;;
-  "ERR "*[Ii]nvalid\ argument*|"ERR "*[Ii]nvalid\ save*|"ERR "*invalid*)
-    emit_key_err "CONFIG SET rejected: invalid argument"
+  # Value validation messages from src/config.c.
+  "ERR "*"must be "*|"ERR "*"couldn't be parsed"*|"ERR "*[Ii]nvalid*|"ERR "*"less or equal"*)
+    emit_key_err "CONFIG SET rejected: invalid value"
     exit 112 ;;
   "ERR "*)
-    emit_key_err "CONFIG SET rejected by engine"
-    exit 112 ;;
+    # Apply failures such as a failed fork can succeed on retry.
+    emit_key_err "CONFIG SET failed in engine"
+    exit 1 ;;
   *)
     emit_key_err "CONFIG SET returned unexpected response"
     exit 1 ;;
