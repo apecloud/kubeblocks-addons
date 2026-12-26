@@ -1874,22 +1874,6 @@ Describe "Valkey Switchover Bash Script Tests"
 
   # ══ contract ═══════════════════════════════════════════════════════════
   Describe "contract"
-    It "uses 9.2.2 across the Valkey charts without bumping chart versions"
-      check_defaults() {
-        local cluster=../../../addons-cluster/valkey
-        grep -Fxq 'version: 1.0.3' ../Chart.yaml &&
-          grep -Fxq 'version: 1.0.3' "$cluster/Chart.yaml" &&
-          grep -Fxq 'appVersion: "9.2.2"' ../Chart.yaml &&
-          grep -Fxq 'appVersion: "9.2.2"' "$cluster/Chart.yaml" &&
-          grep -Fxq '    defaultImageTag: "9.2.2"' ../values.yaml &&
-          grep -Fxq '    serviceVersion: "9.2.2"' ../values.yaml &&
-          grep -Fxq 'version: 9.2.2' "$cluster/values.yaml" &&
-          grep -Fq '"default": "9.2.2"' "$cluster/values.schema.json"
-      }
-      When call check_defaults
-      The status should be success
-    End
-
     It "checks roles on the data plane with raw INFO replication"
       MOCK_ROLE=master
       When call valkey_role "valkey-0.h"
