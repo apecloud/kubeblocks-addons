@@ -110,24 +110,25 @@ RUBY
   }
 
   check_cluster() {
-    local rendered
+    local definition=$1 version=$2 rendered
+    shift 2
     rendered=$(helm template obcluster "$(cluster_chart_path)" "$@") || return
     printf '%s\n' "$rendered" | ruby -ryaml -rrubygems -e '
-      chart, mode = ARGV
+      chart, definition, version = ARGV
       spec = YAML.load(STDIN.read).fetch("spec")
       component = spec.fetch("componentSpecs").first
       abort "unexpected cluster definition" unless spec["clusterDef"] == "oceanbase-ce"
       abort "unexpected topology" unless spec["topology"] == "distribution"
-      abort "unexpected service version" unless component["serviceVersion"] == "4.3.5"
-      if mode == "default"
+      abort "unexpected service version" unless component["serviceVersion"] == version
+      if definition.empty?
         version = YAML.load_file("#{chart}/Chart.yaml").fetch("version")
         abort "expected a newer cluster chart" unless Gem::Version.new(version) > Gem::Version.new("1.2.0-alpha.0")
         abort "unexpected componentDef" if component.key?("componentDef")
       else
-        abort "wrong componentDef" unless component["componentDef"] == "oceanbase-ce-1.2.0-alpha.1"
+        abort "wrong componentDef" unless component["componentDef"] == definition
         abort "expected two replicas" unless component["replicas"] == 2
       end
-    ' "$(cluster_chart_path)" "${1:-default}"
+    ' "$(cluster_chart_path)" "$definition" "$version"
   }
 
   package_contents() (
@@ -158,12 +159,13 @@ RUBY
   End
 
   It "bumps the cluster chart and leaves componentDef unset by default"
-    When call check_cluster
+    When call check_cluster "" 4.3.5
     The status should be success
   End
 
   It "pins the original componentDef when scaling an existing cluster"
-    When call check_cluster --set componentDef=oceanbase-ce-1.2.0-alpha.1 --set replicas=2
+    When call check_cluster oceanbase-ce-1.2.0-alpha.0 4.4.2 \
+      --set componentDef=oceanbase-ce-1.2.0-alpha.0 --set version=4.4.2 --set replicas=2
     The status should be success
   End
 

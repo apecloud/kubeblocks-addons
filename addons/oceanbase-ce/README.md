@@ -71,11 +71,15 @@ kubectl get cluster <name> -n <ns> -o jsonpath='{.spec.componentSpecs[0].compone
 
 Set `spec.componentSpecs[0].componentDef` to that exact name in the manifest.
 For the `oceanbase-ce-cluster` chart (1.2.0-alpha.1 or later), pass
-`--set componentDef=<original-definition>` on each upgrade. In both cases,
-keep the original `serviceVersion` (the chart's `version` value).
+`--set componentDef=<original-definition>` on each upgrade, together with the
+original values (`-f <original-values.yaml>` or `--reuse-values`) so that the
+storage sizes do not fall back to the chart defaults. In both cases, keep the
+original `serviceVersion` (the chart's `version` value).
 
-Once a cluster uses the new definition, **do not run `helm rollback` to
-`1.2.0-alpha.1`**. Its parameter definitions only match the older version.
+Once a cluster uses the new definition, **do not run `helm rollback` on the
+OceanBase CE addon release (the `oceanbase-ce` chart, not the
+`oceanbase-ce-cluster` chart) to `1.2.0-alpha.1`**. Its parameter definitions
+only match the older version.
 Use a newer patch release that preserves both templates and the 1.2.x
 parameter bindings.
 
