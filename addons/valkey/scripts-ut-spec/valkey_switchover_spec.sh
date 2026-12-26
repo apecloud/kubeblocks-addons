@@ -592,6 +592,22 @@ Describe "Valkey Switchover Bash Script Tests"
       The stdout should include "Switchover successful: new primary is valkey-1.h."
     End
 
+    It "succeeds when the only new primary is last in the list"
+      MOCK_ROLE_OVERRIDES="valkey-0.h=slave,valkey-1.h=slave,valkey-2.h=master"
+      When call check_switchover_result "" "valkey-0.h"
+      The status should be success
+      The stdout should include "Switchover successful: new primary is valkey-2.h."
+    End
+
+    It "fails immediately on multiple new primaries when no candidate was requested"
+      MOCK_ROLE_OVERRIDES="valkey-0.h=slave,valkey-1.h=master,valkey-2.h=master"
+      When call check_switchover_result "" "valkey-0.h"
+      The status should eq 1
+      The stdout should not include "Switchover successful"
+      The stderr should include "ERROR: multiple primaries detected: valkey-1.h and valkey-2.h"
+      The variable SECONDS should eq 0
+    End
+
     It "verifies a fresh candidate even when the old list omits it"
       VALKEY_POD_FQDN_LIST=valkey-0.h,valkey-1.h
       MOCK_ROLE_OVERRIDES="valkey-0.h=slave,valkey-1.h=slave,valkey-2.h=master"
@@ -743,6 +759,18 @@ Describe "Valkey Switchover Bash Script Tests"
       The status should be success
       The stdout should include "Old primary valkey-0.h already stepped down; verifying without dispatch"
       The stdout should include "Switchover successful: new primary is valkey-1.h."
+      The contents of file "$CLI_LOG" should not include "PING"
+      The contents of file "$CLI_LOG" should not include "FAILOVER"
+    End
+
+    It "fails immediately on multiple new primaries without dispatch when the old primary is a replica"
+      MOCK_ROLE_OVERRIDES="valkey-0.h=slave,valkey-1.h=master,valkey-2.h=master"
+      When call switchover_without_candidate
+      The status should eq 1
+      The stdout should include "Old primary valkey-0.h already stepped down; verifying without dispatch"
+      The stdout should not include "Switchover successful"
+      The stderr should include "ERROR: multiple primaries detected: valkey-1.h and valkey-2.h"
+      The variable SECONDS should eq 0
       The contents of file "$CLI_LOG" should not include "PING"
       The contents of file "$CLI_LOG" should not include "FAILOVER"
     End
