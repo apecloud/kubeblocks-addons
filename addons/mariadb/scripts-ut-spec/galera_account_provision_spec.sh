@@ -127,6 +127,7 @@ MOCK
 --protocol=tcp --skip-print-query-on-error -h127.0.0.1 -P3306 -uroot"
       expected_sql="SET SESSION wsrep_on=OFF;
 SET SESSION sql_log_bin=0;
+SET SESSION sql_log_off=1;
 CREATE USER IF NOT EXISTS 'kb_sst'@'localhost' IDENTIFIED BY 'testsst';
 ALTER USER 'kb_sst'@'localhost' IDENTIFIED BY 'testsst';
 ALTER USER 'kb_sst'@'localhost' ACCOUNT UNLOCK;

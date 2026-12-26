@@ -615,7 +615,12 @@ prepare_sst_initdb_sql() {
   fi
   _validate_sst_credentials && _ensure_sst_run_dir || return 1
   sql=$(_sst_user_sql) || return 1
-  _write_sst_file "$file" "SET SESSION sql_log_bin=0;" "$sql" "SET SESSION sql_log_bin=1;"
+  _write_sst_file "$file" \
+    "SET SESSION sql_log_bin=0;" \
+    "SET SESSION sql_log_off=1;" \
+    "$sql" \
+    "SET SESSION sql_log_off=0;" \
+    "SET SESSION sql_log_bin=1;"
 }
 
 generate_sst_cnf() {
@@ -699,7 +704,7 @@ ensure_sst_user_once() {
 
   # Budget at most three 2s socket calls, including verification after a conflict.
   sql=$(_sst_user_sql) || return 1
-  printf '%s\n' "$sql" | MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout 2 mariadb \
+  printf '%s\n' "SET SESSION sql_log_off=1;" "$sql" | MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout 2 mariadb \
     --protocol=socket --skip-print-query-on-error -S "$sock" -u"${MARIADB_ROOT_USER:-root}" 2>/dev/null || true
   _sst_user_grants_ok "$sock" && return 0
 

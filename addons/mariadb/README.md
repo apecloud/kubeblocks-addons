@@ -245,8 +245,13 @@ If `kb_sst` uses an external `secretRef`, wait until all members are `Synced`
 before rotating the password. Update the external Secret, then increment
 `secretRefRevision`. KubeBlocks updates `'kb_sst'@'localhost'` on every Pod
 and, in `mariabackup` mode, refreshes `wsrep_sst_auth` in memory without
-restarting `mariadbd`. External passwords must not contain whitespace,
-control characters, `#`, `;`, `\`, `'`, `"`, or a backtick (`` ` ``).
+restarting `mariadbd`. If an unreachable Pod leaves `SystemAccountProvision=False`
+mid-rotation, wait for controller retries to converge or rotate to a new
+password distinct from the previous one before rolling back; do not revert
+directly to the old password while unconverged, or KubeBlocks may match the
+prior password hash and skip rewriting already-updated Pods. External
+passwords must not contain whitespace, control characters, `#`, `;`, `\`,
+`'`, `"`, or a backtick (`` ` ``).
 
 ### Migrate an existing rsync cluster
 

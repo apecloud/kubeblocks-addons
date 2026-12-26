@@ -260,16 +260,18 @@ Describe "Galera state snapshot transfer"
     End
 
     It "grants only the four global privileges locally"
+      expected_sql="SET SESSION sql_log_bin=0;
+SET SESSION sql_log_off=1;
+CREATE USER IF NOT EXISTS 'kb_sst'@'localhost' IDENTIFIED BY 'testonly';
+ALTER USER 'kb_sst'@'localhost' IDENTIFIED BY 'testonly';
+ALTER USER 'kb_sst'@'localhost' ACCOUNT UNLOCK;
+GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.* TO 'kb_sst'@'localhost';
+FLUSH PRIVILEGES;
+SET SESSION sql_log_off=0;
+SET SESSION sql_log_bin=1;"
       When call prepare_sst_initdb_sql
       The status should be success
-      The contents of file "$SST_INIT_SQL" should include "SET SESSION sql_log_bin=0;"
-      The contents of file "$SST_INIT_SQL" should include "CREATE USER IF NOT EXISTS 'kb_sst'@'localhost'"
-      The contents of file "$SST_INIT_SQL" should include "ALTER USER 'kb_sst'@'localhost' IDENTIFIED BY 'testonly';"
-      The contents of file "$SST_INIT_SQL" should include "ALTER USER 'kb_sst'@'localhost' ACCOUNT UNLOCK;"
-      The contents of file "$SST_INIT_SQL" should include "GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.* TO 'kb_sst'@'localhost';"
-      The contents of file "$SST_INIT_SQL" should include "FLUSH PRIVILEGES;"
-      The contents of file "$SST_INIT_SQL" should include "SET SESSION sql_log_bin=1;"
-      The contents of file "$SST_INIT_SQL" should not include "@'%'"
+      The contents of file "$SST_INIT_SQL" should equal "$expected_sql"
     End
 
     It "removes stale SQL when the datadir is already initialized"
@@ -449,12 +451,16 @@ SELECT 1;"
           done
           ensure_sst_user_once /test.sock
         }
+        expected_sql="SET SESSION sql_log_off=1;
+CREATE USER IF NOT EXISTS 'kb_sst'@'localhost' IDENTIFIED BY 'testonly';
+ALTER USER 'kb_sst'@'localhost' IDENTIFIED BY 'testonly';
+ALTER USER 'kb_sst'@'localhost' ACCOUNT UNLOCK;
+GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.* TO 'kb_sst'@'localhost';
+FLUSH PRIVILEGES;"
         When call repair "$2"
         The status should be success
         The path "$TEST_DIR/sleeps" should not be exist
-        The contents of file "$TEST_DIR/ddl" should include "ALTER USER 'kb_sst'@'localhost' IDENTIFIED BY"
-        The contents of file "$TEST_DIR/ddl" should include "GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.*"
-        The contents of file "$TEST_DIR/ddl" should not include "wsrep_on"
+        The contents of file "$TEST_DIR/ddl" should equal "$expected_sql"
       End
     End
 
