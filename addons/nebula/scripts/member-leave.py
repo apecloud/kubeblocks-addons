@@ -117,16 +117,32 @@ def show_job(nebula_client,space, job_id):
         return None
     return status_result.row_values(0)[2].as_string()
 
-def host_has_removed(nebula_client, pod_fqdn):
+def get_host_state(nebula_client, pod_fqdn):
     hosts_result = nebula_client.execute("show hosts")
     if not hosts_result.is_succeeded():
         logging.error("获取hosts失败:" + hosts_result.error_msg())
-        return False
+        return None, 0
+    host_present = False
+    remaining_online = 0
     for row in hosts_result.rows():
         if row.values:  # 检查是否有值
             host = str(row.values[0].get_sVal(), "utf-8")
             if host == pod_fqdn:
-                return False
+                host_present = True
+            elif host != "Total" and row.values[2].get_sVal() == b"ONLINE":
+                remaining_online += 1
+    return host_present, remaining_online
+
+def check_replica_factors(nebula_client, spaces, remaining_online):
+    for space in spaces:
+        result = nebula_client.execute(f"DESCRIBE SPACE {space}")
+        if not result.is_succeeded():
+            logging.error(f"获取space {space} 副本数失败: {result.error_msg()}")
+            return False
+        replica_factor = result.row_values(0)[3].as_int()
+        if remaining_online < replica_factor:
+            logging.error(f"无法缩容: 剩余ONLINE主机数 {remaining_online} 小于space {space} 的副本数 {replica_factor}")
+            return False
     return True
 
 def host_is_none(nebula_client, pod_fqdn):
@@ -165,12 +181,21 @@ def remove_storage_host(graphd_host, graphd_port, user, password, pod_fqdn,host_
         cli = init_k8s_client()
         member_leave, host_member_leave_info = get_member_leave_info(cli,pod_fqdn)
 
-        if host_has_removed(nebula_client, pod_fqdn):
+        host_present, remaining_online = get_host_state(nebula_client, pod_fqdn)
+        if host_present is None:
+            return False
+        if not host_present:
             logging.info(f"Host {pod_fqdn} 已经被删除，跳过处理")
             if pod_fqdn in member_leave:
                 del member_leave[pod_fqdn]
                 update_configmap(cli, member_leave)
             return True
+
+        # 提交首个REMOVE前检查所有待提交的space，已有作业继续轮询。
+        pending = [space for space in spaces
+                   if get_job_info(host_member_leave_info, space).get("status") in (None, "", "REMOVED")]
+        if not check_replica_factors(nebula_client, pending, remaining_online):
+            return False
 
         # 2. 对每个space执行BALANCE DATA REMOVE
         can_remove_host = True
