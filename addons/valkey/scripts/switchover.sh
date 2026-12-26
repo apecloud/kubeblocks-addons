@@ -521,41 +521,55 @@ wait_and_execute_targeted_failover() {
 # ── data-plane verification ──────────────────────────────────────────────────
 
 # check_switchover_result <expected_fqdn> <initial_master_fqdn>
-# Wait for the requested candidate (or any new primary) to report master
+# Wait for the requested candidate (or a unique new primary) to report master
 # and for the old primary to report slave.
 check_switchover_result() {
   local expected_fqdn="${1}" initial_master="${2}"
   local max_wait=300 wait_interval=5 remaining
   local deadline=$((SECONDS + max_wait))
-  local target_deadline=$deadline fqdn role pod_fqdns=()
+  local target_deadline=$deadline fqdn role new_master pod_fqdns=()
   local candidate_pod="${expected_fqdn%%.*}"
   local initial_pod="${initial_master%%.*}"
 
   while (( SECONDS < deadline )); do
+    new_master=""
     IFS=',' read -ra pod_fqdns <<< "$(pod_fqdns_with_candidate "${expected_fqdn}")"
     for fqdn in "${pod_fqdns[@]}"; do
-      (( SECONDS < deadline )) || break
+      (( SECONDS < deadline )) || break 2
       [ -n "${fqdn}" ] || continue
       # Probe the old primary only after finding a new one.
       [ "${fqdn%%.*}" != "$initial_pod" ] || continue
       role=$(valkey_role "${fqdn}") || continue
       [ "${role}" = "master" ] || continue
 
-      if [ -n "$expected_fqdn" ] && [ "${fqdn%%.*}" != "$candidate_pod" ]; then
-        echo "Waiting for ${expected_fqdn} to be promoted (current primary: ${fqdn})..."
+      if [ -n "$expected_fqdn" ]; then
+        if [ "${fqdn%%.*}" != "$candidate_pod" ]; then
+          echo "Waiting for ${expected_fqdn} to be promoted (current primary: ${fqdn})..."
+        else
+          new_master="${fqdn}"
+        fi
         break
       fi
+      if [ -n "$new_master" ]; then
+        echo "ERROR: multiple primaries detected: ${new_master} and ${fqdn}" >&2
+        return 1
+      fi
+      new_master="${fqdn}"
+    done
+
+    if [ -n "$new_master" ]; then
+      (( SECONDS < deadline )) || break
       if [ -n "$initial_master" ] && { ! role=$(valkey_role "$initial_master") || [ "$role" != slave ]; }; then
         echo "Waiting for old primary $initial_master to step down"
-        break
-      fi
-      if [ -n "$expected_fqdn" ]; then
-        echo "Switchover successful: ${fqdn} is now the primary."
       else
-        echo "Switchover successful: new primary is ${fqdn}."
+        if [ -n "$expected_fqdn" ]; then
+          echo "Switchover successful: ${new_master} is now the primary."
+        else
+          echo "Switchover successful: new primary is ${new_master}."
+        fi
+        return 0
       fi
-      return 0
-    done
+    fi
 
     remaining=$((deadline - SECONDS))
     (( remaining > 0 )) || break
