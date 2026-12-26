@@ -7,6 +7,14 @@ Describe "replication-roleprobe.sh"
   setup() {
     TEST_DIR=$(mktemp -d)
     TEST_ORIG_PATH="$PATH"
+    if ! command -v flock >/dev/null 2>&1; then
+      cat > "$TEST_DIR/flock" <<'SH'
+#!/bin/sh
+[ "$1" = -n ] || exit 1
+exec python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$2" 2>/dev/null
+SH
+      chmod +x "$TEST_DIR/flock"
+    fi
     export MARIADB_DATADIR="$TEST_DIR"
     export DATA_DIR="$TEST_DIR"
     export SYNCERCTL_BIN="${TEST_DIR}/syncerctl"
@@ -94,146 +102,18 @@ EOF
   }
 
   Describe "preStop during marker self-heal"
-    It "tries a busy marker lock only once and leaves the main probe time to run"
-      touch "$TEST_DIR/.replication-pending" "$TEST_DIR/master.info"
-      mariadbd_listen_on_all_interfaces() { return 0; }
-      try_flock_replication_op_fd() { echo try >> "$TEST_DIR/attempts"; return 1; }
-      When call attempt_marker_self_heal
-      The status should equal 1
-      The contents of file "$TEST_DIR/attempts" should equal "try"
-      The file "$TEST_DIR/.replication-pending" should be exist
-      The path "$TEST_DIR/.replication-ready" should not be exist
-    End
-
-    It "skips marker publication when only the closing probe budget remains"
-      touch "$TEST_DIR/.replication-pending" "$TEST_DIR/master.info"
-      MARIADB_ROLEPROBE_TIMEOUT_MS=200
-      mariadbd_listen_on_all_interfaces() { return 0; }
-      When call attempt_marker_self_heal
-      The status should equal 1
-      The file "$TEST_DIR/.replication-pending" should be exist
-      The path "$TEST_DIR/.replication-ready" should not be exist
-    End
-
-    It "does not publish or clear pending if the fence appears while acquiring the lock"
+    It "keeps pending if the fence appears during the final listener check"
       unset DATA_DIR
       touch "$TEST_DIR/.replication-pending" "$TEST_DIR/master.info"
       db_ready() { return 0; }
       secondary_replication_ready() { return 0; }
-      mariadbd_listen_on_all_interfaces() { return 0; }
-      try_flock_replication_op_fd() { touch "$TEST_DIR/.prestop-fence-started"; }
+      mariadbd_listen_on_all_interfaces() { touch "$TEST_DIR/.prestop-fence-started"; }
       When call attempt_marker_self_heal
       The status should equal 1
       The file "$TEST_DIR/.prestop-fence-started" should be exist
-      The file "$TEST_DIR/.replication-op.lock" should be exist
       The file "$TEST_DIR/.replication-pending" should be exist
       The path "$TEST_DIR/.replication-ready" should not be exist
       The path "$TEST_DIR/.sql-listener-ready" should not be exist
-    End
-  End
-
-  Describe "two-second roleProbe budget"
-    timed_roleprobe() (
-      unset MARIADB_ROLEPROBE_SKIP_DB_READY
-      export PROBE_SCENARIO="$1"
-      touch "$TEST_DIR/.replication-ready" "$TEST_DIR/master.info"
-      if [ "$1" = busy ]; then
-        acquire_replication_op_lock || exit 98
-      fi
-      # Real outer deadline and file lock. Advance the SQL clock explicitly
-      # so scheduler jitter cannot change the budget at each decision.
-      timeout 2 "$BASH" -s 6<&- <<'SH' &
-__SOURCED__=1
-. ../scripts/replication-roleprobe.sh
-cd "$MARIADB_DATADIR" || exit 1
-roleprobe_now_ms() { read -r now_ms < clock; }
-echo 0 > clock
-db_ready() { return 0; }
-resolve_mariadb_cli() { echo mariadb; }
-query_slave_status() {
-  echo status >> events
-  if [ -f repaired ]; then
-    printf '%s\n' 'Slave_IO_Running: Yes' 'Slave_SQL_Running: Yes' 'Last_IO_Errno: 0' 'Last_SQL_Errno: 0'
-  else
-    case "$PROBE_SCENARIO" in
-      slow) echo 1300 > clock ;;
-      *) echo 570 > clock ;;
-    esac
-    : > queried
-    printf '%s\n' 'Last_SQL_Errno: 1062' 'Last_SQL_Error: kubeblocks.kb_health_check'
-  fi
-}
-timeout() {
-  if [ "$2" = true ]; then
-    [ "$PROBE_SCENARIO" != integer-only ]
-    return
-  fi
-  case "$*" in *"START SLAVE SQL_THREAD;"*) ;; *) return 2 ;; esac
-  echo "repair $1" >> events
-  [ "$PROBE_SCENARIO" != failed ] || return 9
-  [ "$PROBE_SCENARIO" != timed-out ] || return 124
-  read -r started < clock
-  echo $((started + 830)) > clock
-  : > repaired
-}
-check_role
-SH
-      probe=$!
-      if [ "$1" = busy ]; then
-        until [ -f "$TEST_DIR/queried" ]; do
-          kill -0 "$probe" 2>/dev/null || break
-          sleep 0.01 6<&-
-        done
-        sleep 0.90 6<&-
-        release_replication_op_lock
-      fi
-      wait "$probe"
-    )
-
-    It "defers repair when a slow status query is followed by lock contention"
-      When call timed_roleprobe busy
-      The status should equal 1
-      The output should equal initializing
-      The contents of file "$TEST_DIR/events" should equal status
-    End
-
-    It "repairs and verifies the same delayed replica without contention"
-      When call timed_roleprobe free
-      The status should be success
-      The output should equal secondary
-      The stderr should include "rc=0"
-      The contents of file "$TEST_DIR/events" should equal "status
-repair 0.980
-status"
-      The contents of file "$TEST_DIR/clock" should equal 1400
-    End
-
-    It "skips repair if the first status query consumed the repair budget"
-      When call timed_roleprobe slow
-      The status should equal 1
-      The output should equal initializing
-      The contents of file "$TEST_DIR/events" should equal status
-    End
-
-    It "does not round 980 ms up to one second on integer-only timeout"
-      When call timed_roleprobe integer-only
-      The status should equal 1
-      The output should equal initializing
-      The contents of file "$TEST_DIR/events" should equal status
-    End
-
-    Parameters
-      failed 9
-      timed-out 124
-    End
-
-    It "does not re-query after repair returns $2"
-      When call timed_roleprobe "$1"
-      The status should equal 1
-      The output should equal initializing
-      The stderr should include "rc=$2"
-      The contents of file "$TEST_DIR/events" should equal "status
-repair 0.980"
     End
   End
 
@@ -954,6 +834,43 @@ Last_SQL_Error: Could not execute Write_rows event on table kubeblocks.kb_health
         make_mariadb_cli
       }
       Before "setup_repair_kb_health_check_signature"
+
+      probe_with_busy_lock() (
+        acquire_replication_op_lock || exit 98
+        flock() {
+          echo "$*" >> "$TEST_DIR/attempts"
+          command flock "$@"
+        }
+        (check_role) 6<&-
+      )
+
+      It "tries the busy lock once without waiting or running repair SQL"
+        unset MARIADB_ROLEPROBE_SKIP_DB_READY
+        touch "$TEST_DIR/.replication-ready" "$TEST_DIR/master.info"
+        When call probe_with_busy_lock
+        The status should equal 1
+        The output should equal initializing
+        The contents of file "$TEST_DIR/attempts" should equal "-n 6"
+        The contents of file "$TEST_DIR/sql_calls" should equal ""
+      End
+
+      It "repairs without an external timeout and verifies secondary health"
+        unset MARIADB_ROLEPROBE_SKIP_DB_READY
+        touch "$TEST_DIR/.replication-ready" "$TEST_DIR/master.info"
+        timeout() { return 99; }
+        query_slave_status() {
+          if [ -s "$MOCK_MARIADB_CAPTURE_FILE" ]; then
+            printf '%s\n' 'Slave_IO_Running: Yes' 'Slave_SQL_Running: Yes' 'Last_IO_Errno: 0' 'Last_SQL_Errno: 0'
+          else
+            echo "$MOCK_MARIADB_SHOW_SLAVE_STATUS_STDOUT"
+          fi
+        }
+        When call check_role
+        The status should be success
+        The output should equal secondary
+        The stderr should include "rc=0"
+        The contents of file "$TEST_DIR/sql_calls" should include "START SLAVE SQL_THREAD;"
+      End
 
       It "skips repair altogether when preStop is already fencing"
         unset DATA_DIR

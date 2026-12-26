@@ -5,15 +5,9 @@ LOG_DIR="${DATA_DIR}/log"
 LOG_FILE="${LOG_DIR}/prestop-fence.log"
 INTERNAL_ROOT_USER="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}"
 mkdir -p "${LOG_DIR}" 2>/dev/null || true
-# All five replication scripts lock the same PVC inode. Never unlink it.
+# All four replication scripts lock the same PVC inode. Never unlink it.
 try_flock_replication_op_fd() {
-  if command -v flock >/dev/null 2>&1; then
-    flock -n 6
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' 6 2>/dev/null
-  else
-    return 1
-  fi
+  flock -n 6
 }
 
 acquire_replication_op_lock() {
@@ -24,15 +18,11 @@ acquire_replication_op_lock() {
     chmod a+r "$_lock_file" 2>/dev/null || true
   fi
   [ -r "$_lock_file" ] || return 1
-  command -v flock >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || return 1
+  command -v flock >/dev/null 2>&1 || return 1
   case "$_limit" in ''|*[!0-9]*|0*) return 1 ;; esac
-  # Bash 3.2 can hang on exit after command exec in a function.
   # dash/ash need command to make an open error recoverable.
   exec 6<&-
-  case "${BASH_VERSION:-}" in
-    3.*) { exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
-    *) { command exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
-  esac
+  { command exec 6<"$_lock_file"; } 2>/dev/null || return 1
   try_flock_replication_op_fd && return 0
   _start=$(date +%s 2>/dev/null || true)
   while [ "$_polls" -lt $((_limit * 10)) ]; do

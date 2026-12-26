@@ -3,9 +3,23 @@
 Describe "MariaDB replication shutdown"
   setup() {
     dir=$(mktemp -d)
+    TEST_ORIG_PATH="$PATH"
+    if ! command -v flock >/dev/null 2>&1; then
+      cat > "$dir/flock" <<'SH'
+#!/bin/sh
+[ "$1" = -n ] || exit 1
+exec python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$2" 2>/dev/null
+SH
+      chmod +x "$dir/flock"
+      ln -s "$(command -v dash || printf '%s' "$BASH")" "$dir/sh"
+      export PATH="$dir:$PATH"
+    fi
     touch "$dir/.replication-ready"
   }
-  cleanup() { rm -rf "${dir:?}"; }
+  cleanup() {
+    export PATH="$TEST_ORIG_PATH"
+    rm -rf "${dir:?}"
+  }
   BeforeEach setup
   AfterEach cleanup
 

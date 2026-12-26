@@ -6,6 +6,16 @@
 Describe "replication-member-join.sh"
   setup() {
     TEST_DIR=$(mktemp -d)
+    TEST_ORIG_PATH="$PATH"
+    if ! command -v flock >/dev/null 2>&1; then
+      cat > "$TEST_DIR/flock" <<'SH'
+#!/bin/sh
+[ "$1" = -n ] || exit 1
+exec python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$2" 2>/dev/null
+SH
+      chmod +x "$TEST_DIR/flock"
+      export PATH="$TEST_DIR:$PATH"
+    fi
     export MARIADB_DATADIR="$TEST_DIR"
     export DATA_DIR="$TEST_DIR"
     export CLUSTER_NAME="mdb"
@@ -20,6 +30,7 @@ Describe "replication-member-join.sh"
   BeforeEach "setup"
 
   cleanup() {
+    export PATH="$TEST_ORIG_PATH"
     rm -rf "$TEST_DIR"
     unset MARIADB_DATADIR DATA_DIR PRIMARY_HOST
     unset MARIADB_CLI

@@ -43,43 +43,9 @@ replication_op_lock_file() {
   printf "%s/.replication-op.lock" "$(data_dir)"
 }
 
-# Set now_ms in the caller. Linux exposes monotonic seconds and hundredths
-# without a fork. Prefix the fraction so 08 and 09 are decimal in sh.
-roleprobe_now_ms() {
-  local seconds hundredths ns
-  if [ -r /proc/uptime ] && IFS='. ' read -r seconds hundredths _ < /proc/uptime; then
-    now_ms=$((seconds * 1000 + (1${hundredths} - 100) * 10))
-    return 0
-  fi
-  ns=$(date +%s%N 2>/dev/null 6<&-) || ns=
-  case "$ns" in
-    ''|*[!0-9]*)
-      if command -v python3 >/dev/null 2>&1; then
-        now_ms=$(python3 -c 'import time; print(int(time.monotonic() * 1000))' 6<&-) && return 0
-      fi
-      seconds=$(date +%s 6<&-) || return 1
-      now_ms=$((seconds * 1000)) ;;
-    *) now_ms=${ns%??????} ;;
-  esac
-}
-
-# check_role owns the deadline. Direct calls to either helper start a fresh tick.
-start_roleprobe_budget() {
-  local budget_ms="${MARIADB_ROLEPROBE_TIMEOUT_MS:-2000}"
-  case "$budget_ms" in ''|*[!0-9]*|0?*) return 1 ;; esac
-  roleprobe_now_ms || return 1
-  probe_deadline_ms=$((now_ms + budget_ms))
-}
-
-# All five replication scripts lock the same PVC inode. Never unlink it.
+# All four replication scripts lock the same PVC inode. Never unlink it.
 try_flock_replication_op_fd() {
-  if command -v flock >/dev/null 2>&1; then
-    flock -n 6
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' 6 2>/dev/null
-  else
-    return 1
-  fi
+  flock -n 6
 }
 
 acquire_replication_op_lock() {
@@ -90,15 +56,10 @@ acquire_replication_op_lock() {
     chmod a+r "$_lock_file" 2>/dev/null || true
   fi
   [ -r "$_lock_file" ] || return 1
-  command -v flock >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || return 1
-  # Bash 3.2 can hang on exit after command exec in a function.
+  command -v flock >/dev/null 2>&1 || return 1
   # dash/ash need command to make an open error recoverable.
   exec 6<&-
-  case "${BASH_VERSION:-}" in
-    3.*) { exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
-    *) { command exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
-  esac
-  # Both probe operations can defer to the next tick. Never poll a busy lock.
+  { command exec 6<"$_lock_file"; } 2>/dev/null || return 1
   try_flock_replication_op_fd && return 0
   exec 6<&-
   return 1
@@ -212,8 +173,8 @@ reaper_audit_log() {
   local audit_dir audit_file ts
   audit_dir="$(data_dir)/log"
   audit_file="${audit_dir}/reaper-audit.log"
-  mkdir -p "${audit_dir}" 2>/dev/null 6<&- || return 0
-  ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null 6<&-)"
+  mkdir -p "${audit_dir}" 2>/dev/null || return 0
+  ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)"
   printf '%s reaper-audit %s\n' "${ts}" "$*" >> "${audit_file}" 2>/dev/null || true
 }
 
@@ -372,7 +333,7 @@ slave_status_has_kb_health_check_repairable_error() {
 
 # Best-effort repair invoked from the secondary roleProbe path when slave
 # replication is broken specifically by the kb_health_check 1062/1146 signature.
-# Always returns 0. Only a successful repair warrants a second health query.
+# Always return 0 so the probe can re-evaluate replication health.
 #
 # Critical post-Jack-19:45-review invariant: this function MUST NOT open
 # `@@global.read_only` even briefly. The whole point of the secondary fence
@@ -388,46 +349,22 @@ slave_status_has_kb_health_check_repairable_error() {
 # affected); if STOP/START SLAVE has already converged the next probe tick
 # will observe IO/SQL=Yes and skip this branch entirely.
 secondary_kb_health_check_repair_attempt() {
-  local slave_status mariadb_cli rc now_ms repair_deadline_ms remaining_ms
-  local probe_deadline_ms="${1:-}" min_repair_ms=350 sql_timeout=1
-  repair_succeeded=false
-  [ -n "$probe_deadline_ms" ] || start_roleprobe_budget || return 0
+  local slave_status mariadb_cli rc
   [ ! -f "$(prestop_fence_file)" ] || return 0
-  # An empty status is still a snapshot. Query only if none was captured.
-  slave_status=${2-$(query_slave_status)}
+  slave_status=$(query_slave_status)
   slave_status_has_kb_health_check_repairable_error "${slave_status}" || return 0
-
-  # Leave 450 ms for the final replication check and remote root fence.
-  repair_deadline_ms=$((probe_deadline_ms - 450))
-  roleprobe_now_ms || return 0
-  [ $((repair_deadline_ms - now_ms)) -ge "$min_repair_ms" ] || return 0
-  command -v timeout >/dev/null 2>&1 || return 0
   mariadb_cli=$(resolve_mariadb_cli) || {
     echo "secondary_kb_health_check_repair_attempt: rc=1 reason=no_mariadb_cli" >&2
     return 0
   }
   acquire_replication_op_lock || return 0
-  if [ -f "$(prestop_fence_file)" ] || ! roleprobe_now_ms; then
+  if [ -f "$(prestop_fence_file)" ]; then
     release_replication_op_lock
     return 0
-  fi
-  remaining_ms=$((repair_deadline_ms - now_ms))
-  if [ "$remaining_ms" -lt "$min_repair_ms" ]; then
-    release_replication_op_lock
-    return 0
-  fi
-  if [ "$remaining_ms" -lt 1000 ]; then
-    # Some BusyBox builds only accept integer seconds. Never round up.
-    if ! timeout 0.1 true >/dev/null 2>&1 6<&- || ! roleprobe_now_ms ||
-       [ $((repair_deadline_ms - now_ms)) -lt "$min_repair_ms" ]; then
-      release_replication_op_lock
-      return 0
-    fi
-    sql_timeout="0.$((repair_deadline_ms - now_ms))"
   fi
   echo "secondary_kb_health_check_repair_attempt: detected 1062/1146 on kubeblocks.kb_health_check, attempting repair" >&2
   rc=0
-  timeout "$sql_timeout" "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
+  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
     -P3306 -h127.0.0.1 --connect-timeout=1 -N -s -e "
       STOP SLAVE SQL_THREAD;
       SET SESSION sql_log_bin=0;
@@ -438,7 +375,6 @@ secondary_kb_health_check_repair_attempt() {
       START SLAVE SQL_THREAD;
     " >/dev/null 2>&1 6<&- || rc=$?
   release_replication_op_lock
-  [ "$rc" -ne 0 ] || repair_succeeded=true
   echo "secondary_kb_health_check_repair_attempt: rc=${rc}" >&2
   return 0
 }
@@ -467,7 +403,6 @@ secondary_replication_ready() {
     return 0
   fi
   slave_status=$(query_slave_status)
-  if [ "${1:-}" = snapshot ]; then probe_snapshot=$slave_status; fi
   [ -n "${slave_status}" ] || return 1
   case ${slave_status} in
     *"Slave_IO_Running: Yes"*) ;;
@@ -600,8 +535,6 @@ semisync_secondary_shape_ready() {
 }
 
 attempt_marker_self_heal() {
-  local probe_deadline_ms="${1:-}" now_ms
-  [ -n "$probe_deadline_ms" ] || start_roleprobe_budget || return 1
   # alpha.106 v1 (Jack 2026-05-29): defensive marker reaper for the
   # stuck-pending-after-recovery state surfaced by Round 1c-C async T6
   # Stop/Start (task442-full-n1-alpha105-r1c-fullrun-0617). When both pods
@@ -671,7 +604,6 @@ attempt_marker_self_heal() {
   # least one wildcard listen socket (0.0.0.0:3306 or :::3306) before
   # the reaper may set `.sql-listener-ready`. This is the strongest
   # possible direct proof of the marker's contract.
-  [ ! -f "$(prestop_fence_file)" ] || return 1
   reaper_audit_log "tick=enter"
   if [ ! -f "$(pending_file)" ]; then
     reaper_audit_log "cond=1 pending=absent rc=bail"
@@ -708,32 +640,21 @@ attempt_marker_self_heal() {
     return 1
   fi
   reaper_audit_log "cond=7 mariadbd_bind=wildcard rc=continue"
-  roleprobe_now_ms || return 1
-  [ $((probe_deadline_ms - now_ms)) -gt 450 ] || return 1
-  acquire_replication_op_lock || return 1
-  if [ -f "$(prestop_fence_file)" ] || ! roleprobe_now_ms ||
-     [ $((probe_deadline_ms - now_ms)) -le 450 ]; then
-    release_replication_op_lock
-    return 1
-  fi
-  if ! touch "$(ready_file)" 6<&-; then
-    release_replication_op_lock
+  [ ! -f "$(prestop_fence_file)" ] || return 1
+  if ! touch "$(ready_file)"; then
     reaper_audit_log "fire step=touch_ready rc=fail"
     return 1
   fi
   reaper_audit_log "fire step=touch_ready rc=ok"
-  if ! touch "$(sql_listener_ready_file)" 6<&-; then
-    release_replication_op_lock
+  if ! touch "$(sql_listener_ready_file)"; then
     reaper_audit_log "fire step=touch_sql_listener_ready rc=fail"
     return 1
   fi
   reaper_audit_log "fire step=touch_sql_listener_ready rc=ok"
-  if ! rm -f "$(pending_file)" 6<&-; then
-    release_replication_op_lock
+  if ! rm -f "$(pending_file)"; then
     reaper_audit_log "fire step=rm_pending rc=fail"
     return 1
   fi
-  release_replication_op_lock
   reaper_audit_log "fire step=rm_pending rc=ok"
   reaper_audit_log "fire step=complete"
   echo "alpha.107 marker self-heal: replication ready confirmed via Slave_IO/SQL healthy + no divergence + mariadbd bound to 0.0.0.0; cleared .replication-pending and created .replication-ready + .sql-listener-ready" >&2
@@ -741,15 +662,13 @@ attempt_marker_self_heal() {
 }
 
 check_role() {
-  local probe_deadline_ms now_ms probe_snapshot repair_succeeded=false
-  start_roleprobe_budget || { not_ready; return $?; }
   # alpha.106 v1 (Jack 2026-05-29): try to self-heal stuck-pending markers
   # before falling through to the existing pending/ready gate. The reaper
   # returns success only when the strict five-condition pre-check passes
   # (see attempt_marker_self_heal); otherwise it is a no-op and the
   # original logic stands. We swallow any unexpected runtime error so the
   # reaper never propagates a failure into the role-decision path.
-  attempt_marker_self_heal "$probe_deadline_ms" 2>/dev/null || true
+  attempt_marker_self_heal 2>/dev/null || true
 
   # Before the startup command finishes role selection, do not publish a role.
   # Publishing "secondary" here causes secondary -> primary label flips for
@@ -785,14 +704,13 @@ check_role() {
     # MariaDB is unreachable or SHOW SLAVE STATUS cannot prove healthy
     # replication, keep the pod unpublished until rejoin truth closes.
     db_ready || { not_ready; return $?; }
-    if ! secondary_replication_ready snapshot; then
+    if ! secondary_replication_ready; then
       # alpha.59: switchover action no longer waits for old-primary follow
       # convergence (kbagent enforces a 60s action ceiling). When the new
       # primary's replicated kb_health_check writes hit a duplicate-key on
       # this pod's stale row, repair narrowly and re-evaluate. Other SQL
       # errors are NOT swallowed: the next clause still fails not_ready.
-      secondary_kb_health_check_repair_attempt "$probe_deadline_ms" ${probe_snapshot+"$probe_snapshot"}
-      [ "$repair_succeeded" = true ] || { not_ready; return $?; }
+      secondary_kb_health_check_repair_attempt
       secondary_replication_ready || { not_ready; return $?; }
     fi
     apply_remote_root_fence "secondary" || { not_ready; return $?; }
