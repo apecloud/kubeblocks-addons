@@ -281,7 +281,7 @@ EOF
   End
 
   It "uses the projected KB scripts path for all CmpD actions"
-    When call render_count '/kb-scripts/update-parameter.sh "\$1" "\$2"'
+    When call render_count '/kb-scripts/update-parameter.sh "\$@"'
     The status should eq 0
     The output should eq "7"
   End

@@ -231,7 +231,7 @@ reconfigure:
       - |
         set -eu
 
-        /kb-scripts/update-parameter.sh "$1" "$2"
+        /kb-scripts/update-parameter.sh "$@"
       - --
 {{- end -}}
 

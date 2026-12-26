@@ -89,7 +89,16 @@ spec:
             - |
               set -eu
 
-              /pd-ctl config set "$1" "$2"
+              if [ "$#" -ne 2 ] || [ -z "$1" ]; then
+                echo "pd-ctl config set requires key and value; online removal is unsupported" >&2
+                exit 1
+              fi
+              # pd-ctl can print a rejection and still exit zero.
+              result=$(/pd-ctl config set "$1" "$2" 2>&1) || exit 1
+              if [ "$result" != "Success!" ]; then
+                echo "PD config set failed" >&2
+                exit 1
+              fi
             - --
         targetPodSelector: Role
         matchingKey: leader

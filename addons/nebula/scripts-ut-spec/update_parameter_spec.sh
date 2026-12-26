@@ -4,6 +4,7 @@ Describe "update-parameter.sh"
   setup_tools() {
     tools=$(mktemp -d)
     ln -s "$(command -v tr)" "$tools/tr"
+    ln -s "$(command -v sed)" "$tools/sed"
     ln -s /bin/sh "$tools/sh"
     HTTP_PORT=19669
     export HTTP_PORT
@@ -41,7 +42,7 @@ CURL
     It "prefers curl and sends the flag without its leading dashes"
       When call run_curl $'{\n  "errCode": 0\n}'
       The status should be success
-      The output should include '"errCode": 0'
+      The output should be blank
       The contents of file "$tools/curl.args" should include $'-X\nPUT\n'
       The contents of file "$tools/curl.args" should include $'-m\n10\n'
       The contents of file "$tools/curl.args" should include $'-d\n{"max_allowed_query_size":"8388608"}\n'
@@ -51,15 +52,15 @@ CURL
     It "reports failed options on stderr"
       When call run_curl '{"failedOptions":["x"]}'
       The status should eq 1
-      The output should include "failedOptions"
+      The output should be blank
       The stderr should include "failed to update"
     End
 
     It "rejects a bad request response"
       When call run_curl '{"errorMessage":"Bad request"}'
       The status should eq 1
-      The output should include "Bad request"
-      The stderr should include "Bad request"
+      The output should be blank
+      The stderr should include "failed to update"
     End
 
     It "propagates curl connection failures"
@@ -121,21 +122,21 @@ with HTTPServer(("127.0.0.1", 0), FlagsHandler) as server:
     It "updates the flag using urllib"
       When call run_python 200 '{"errCode":0}'
       The status should be success
-      The output should eq '{"errCode":0}'
+      The output should be blank
     End
 
     It "rejects failed options"
       When call run_python 200 '{"failedOptions":["x"]}'
       The status should eq 1
-      The output should include "failedOptions"
-      The stderr should include "failedOptions"
+      The output should be blank
+      The stderr should include "failed to update"
     End
 
-    It "reports the HTTP 400 response body on stderr"
+    It "fails on HTTP 400 without echoing the response"
       When call run_python 400 '{"errorMessage":"Bad request"}'
       The status should eq 1
-      The output should include "Bad request"
-      The stderr should include "Bad request"
+      The output should be blank
+      The stderr should include "failed to update"
     End
 
     It "fails when the server refuses connections"
