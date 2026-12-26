@@ -50,7 +50,7 @@ member_join() {
   # Used by classify in roster.sh.
   # shellcheck disable=SC2034
   local action=memberJoin target="${KB_JOIN_MEMBER_POD_FQDN:-}" via topology master id name
-  local current="${CURRENT_SHARD_POD_FQDN_LIST:-}" roster
+  local current="${CURRENT_SHARD_POD_FQDN_LIST:-}" roster own target_id
   if [[ -z "$target" || -z "$current" ]]; then
     classify env-contract no 'KB_JOIN_MEMBER_POD_FQDN and current shard pods are required'
     return 1
@@ -68,10 +68,19 @@ member_join() {
   read -r id name _ <<< "$master"
   check_replica_shards "$topology" "$target" || return 1
   # A previously successful join can be replayed after a failover.
-  if [ "$name" = "$target" ]; then return 0; fi
+  if [ "$name" = "$target" ]; then
+    if own=$(read_view "$target") &&
+       awk -v id="$id" '$7 && $1==id && $3=="master" && $5>0 && $6 {ok=1} END {exit !ok}' <<< "$own"; then
+      return 0
+    fi
+    classify join-confirm yes "cannot confirm $target as primary $id"
+    return 1
+  fi
   attach_replica "$via" "$target" "$id" || return 1
-  if ! topology=$(read_view "$via") || ! master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST") ||
-     [[ "${master%% *}" != "$id" ]] || ! replica_bound "$topology" "$target" "$id"; then
+  if ! own=$(read_view "$target") || ! target_id=$(awk '$7 {print $1}' <<< "$own") ||
+     ! topology=$(read_view "$via") || ! master=$(shard_master "$topology" "$CURRENT_SHARD_POD_FQDN_LIST") ||
+     [[ "${master%% *}" != "$id" ]] || ! replica_bound "$topology" "$target" "$id" "$target_id" ||
+     ! replica_bound "$own" "$target" "$id" "$target_id"; then
     classify join-confirm yes "primary changed or $target has not joined"
     return 1
   fi

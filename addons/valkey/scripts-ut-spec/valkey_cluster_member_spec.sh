@@ -28,6 +28,42 @@ Describe "Valkey Cluster member changes and switchover"
   After 'cleanup_members'
 
   host_resolves() { [ "$1" != "${gone:-}" ]; }
+  # A replacement PVC has a new ID (a-1). Until MEET only the
+  # surviving peers know the previous occupant of the same address.
+  replacement_view() {
+    local host=$1 id=old flags=master,fail parent=- link=disconnected slots=""
+    if [ "$host" = a-1.h ]; then
+      echo 'a-1 a-1.h:6379@16379 myself,master - 0 0 0 connected'
+      if [ "$replacement" = joined ]; then echo 'a-0 a-0.h:6379@16379 master - 0 0 9 connected 0-4'; fi
+      return 0
+    fi
+    if [[ "$host" == b-0.h && "$replacement" == unreadable ]]; then return 1; fi
+    local me=""
+    if [ "$host" = a-0.h ]; then me=myself,; fi
+    if [ "$replacement" = promoted ]; then
+      echo "a-0 a-0.h:6379@16379 ${me}slave old 0 0 9 connected"
+    else
+      echo "a-0 a-0.h:6379@16379 ${me}master - 0 0 9 connected 0-4"
+    fi
+    me=""
+    if [ "$host" = b-0.h ]; then me=myself,; fi
+    echo "b-0 b-0.h:6379@16379 ${me}master - 0 0 9 connected 5-16383"
+    if [ -f "$sandbox/forgot.$host" ]; then return 0; fi
+    case "$replacement" in
+      replicate) flags=slave,fail; parent=a-0 ;;
+      healthy) flags=slave; parent=a-0; link=connected ;;
+      promoted) flags=master; link=connected; slots=0-4 ;;
+      duplicate) echo 'other a-1.h:6379@16379 master,fail - 0 0 9 disconnected' ;;
+      conflict) if [ "$host" = b-0.h ]; then id=other; fi ;;
+      slots) if [ "$host" = b-0.h ]; then slots=4; fi ;;
+      open) slots='[4-<-a-0]' ;;
+      follower) echo 'child child.h:6379@16379 slave old 0 0 9 connected' ;;
+      noaddr) echo 'unknown :0@0 noaddr - 0 0 9 disconnected' ;;
+      peer-healthy) if [ "$host" = b-0.h ]; then link=connected; flags=master; fi ;;
+      new-id) echo 'a-1 other.h:6379@16379 master - 0 0 9 connected' ;;
+    esac
+    echo "$id a-1.h:6379@16379 $flags $parent 0 0 9 $link $slots"
+  }
   command_on() {
     local host=$1 primary fqdn flags link owner slots id
     shift
@@ -36,6 +72,10 @@ Describe "Valkey Cluster member changes and switchover"
       PING) echo PONG ;;
       "CLUSTER INFO") printf 'cluster_state:ok\ncluster_slots_assigned:16384\ncluster_known_nodes:4\n' ;;
       "CLUSTER NODES")
+        if [ -n "${replacement:-}" ] && [ ! -f "$sandbox/met" ]; then
+          replacement_view "$host"
+          return
+        fi
         if [ "$host" = a-1.h ]; then
           host=${responder:-$host}
           if [ -n "${absent:-}" ] && [ ! -f "$sandbox/met" ]; then
@@ -69,7 +109,9 @@ Describe "Valkey Cluster member changes and switchover"
               if [ -n "${wrong:-}" ] && [ ! -f "$sandbox/repaired" ]; then owner=b-0; fi
               if [ -n "${failed:-}" ]; then flags=slave,fail; link=disconnected; fi
               if [ -n "${split:-}" ]; then flags=master; slots=4; owner=-; fi
-              if [ -n "${empty_master:-}" ] && [ ! -f "$sandbox/repaired" ]; then flags=master; owner=-; fi
+              if [[ -n "${empty_master:-}" && ( ! -f "$sandbox/repaired" || ( "$host" = a-1.h && -n "${local_lag:-}" ) ) ]]; then
+                flags=master; owner=-
+              fi
               if [ -n "${id_only:-}" ] && [ "$host" = b-0.h ]; then id=old; fi ;;
           esac
           if [ "$host" = "$fqdn" ]; then flags="myself,$flags"; fi
@@ -89,6 +131,18 @@ Describe "Valkey Cluster member changes and switchover"
         echo OK ;;
       "CLUSTER FORGET "*)
         echo "forget $host $3" >> "$writes"
+        if [ -n "${replacement:-}" ]; then
+          if [ -f "$sandbox/forgot.$host" ]; then echo 'ERR Unknown node old'; return; fi
+          if [ "$host" = b-0.h ]; then
+            case "$replacement" in
+              rejected) echo 'ERR denied'; return ;;
+              residue) echo OK; return ;;
+            esac
+          fi
+          touch "$sandbox/forgot.$host"
+          printf 'OK\r\n'
+          return
+        fi
         touch "$sandbox/forgot"
         echo OK ;;
       *) return 1 ;;
@@ -130,6 +184,72 @@ Describe "Valkey Cluster member changes and switchover"
     End
   End
 
+  Context "same ordinal after PVC deletion"
+    Parameters
+      meet
+      replicate
+    End
+    It "cleans up interrupted $1 via the observer last and joins the new ID"
+      replacement=$1
+      if [ "$1" = replicate ]; then touch "$sandbox/forgot.b-0.h"; fi
+      When call member_join
+      The status should be success
+      The contents of file "$writes" should eq "forget b-0.h old
+forget a-0.h old
+add-node a-1.h:6379 a-0.h:6379 --cluster-slave --cluster-master-id a-0"
+    End
+  End
+  Context "unsafe same-address replacement"
+    Parameters
+      healthy join-stale
+      promoted join-confirm
+      duplicate join-stale
+      conflict join-stale
+      slots join-stale
+      open join-stale
+      follower join-stale
+      noaddr join-stale
+      peer-healthy join-stale
+      new-id join-stale
+      unreadable join-stale
+      joined join-stale
+    End
+    It "refuses $1 before writing"
+      replacement=$1
+      When call member_join
+      The status should be failure
+      The stderr should include "phase=$2 retry_safe=yes"
+      The contents of file "$writes" should eq ""
+    End
+  End
+  Context "uncertain cleanup"
+    Parameters
+      rejected
+      residue
+    End
+    It "does not add the new node after $1"
+      replacement=$1
+      When call member_join
+      The status should be failure
+      The stderr should include "phase=join-forget retry_safe=yes"
+      The contents of file "$writes" should include "forget b-0.h old"
+      The contents of file "$writes" should not include "add-node"
+    End
+  End
+
+  It "rejects a target ID announced under another hostname alongside a bound replica"
+    When call replica_bound "old a-1.h slave a-0 0 1 0 0
+new other.h slave a-0 0 1 0 0" a-1.h a-0 new
+    The status should be failure
+  End
+  It "does not accept an observer-only binding after REPLICATE"
+    empty_master=1
+    local_lag=1
+    When call member_join
+    The status should be failure
+    The stderr should include "phase=join-confirm retry_safe=yes"
+    The contents of file "$writes" should eq "bind a-1.h a-0"
+  End
   It "replays a join that already succeeded"
     When call member_join
     The status should be success

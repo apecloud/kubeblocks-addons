@@ -119,6 +119,12 @@ Describe "Valkey Cluster formation and shard membership"
             touch "$sandbox/polled"
           fi
         fi
+        if [ -n "${interrupted_join:-}" ] && ! grep -q '^a-1 ' "$db"; then
+          echo 'ghost gone.h:6379@16379 master,fail - 0 0 9 disconnected'
+          if [ ! -f "$sandbox/forgot.$host" ]; then
+            echo "old a-1.h:6379@16379 $interrupted_join,fail $old_parent 0 0 9 disconnected"
+          fi
+        fi
         awk -v me="$host" -v marker="${marker:-}" '
           {
             flags=($2==me ? "myself," : "") ($4=="-" ? "master" : "slave")
@@ -149,6 +155,12 @@ Describe "Valkey Cluster formation and shard membership"
         echo OK ;;
       "CLUSTER FORGET "*)
         echo "forget $host $3" >> "$changes"
+        if [ -n "${interrupted_join:-}" ]; then
+          if [ -f "$sandbox/forgot.$host" ]; then echo 'ERR Unknown node old'; return; fi
+          touch "$sandbox/forgot.$host"
+          echo OK
+          return
+        fi
         awk -v id="$3" '$1!=id' "$db" > "$db.tmp" && mv "$db.tmp" "$db"
         echo OK ;;
       "CLUSTER REPLICATE "*)
@@ -437,6 +449,37 @@ create"
     The stderr should include "holder=d"
     The contents of file "$changes" should not include "replicate"
     The contents of file "$changes" should include "add e-2.h e-0"
+  End
+
+  Context "replacing a replica after PVC deletion"
+    Parameters
+      master -
+      slave a
+    End
+    It "forgets the dead $1 on surviving peers only and joins the new replica"
+      ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h,a-1.h;b=b-0.h"
+      select_shard a
+      interrupted_join=$1
+      old_parent=$2
+      dns_missing=gone.h
+      touch "$sandbox/forgot.c-0.h"
+      When call post_provision
+      The status should be success
+      The contents of file "$changes" should eq "forget b-0.h old
+forget c-0.h old
+forget a-0.h old
+add a-1.h a"
+    End
+  End
+
+  It "detects a foreign parent even when a later row reuses the replica hostname"
+    ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h,a-1.h;b=b-0.h"
+    select_shard a
+    printf 'old a-1.h 0 b\na-1 a-1.h 0 a\n' >> "$db"
+    When call post_provision
+    The status should be failure
+    The stderr should include "phase=cross-shard retry_safe=no"
+    The contents of file "$changes" should eq ""
   End
 
   Context "cross-shard binding before the join queue"

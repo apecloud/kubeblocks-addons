@@ -336,10 +336,11 @@ check_replica_shards() {
       for (i=1;i<=n;i++) shard[pods[i]]=name
     }
     $3=="master" {master[$1]=$2}
-    $3=="slave" && (!only || $2==only) {parent[$2]=$4}
+    $3=="slave" && (!only || $2==only) {replicas[++k]=$2; parents[k]=$4}
     END {
-      for (replica in parent) {
-        host=master[parent[replica]]
+      for (i=1;i<=k;i++) {
+        replica=replicas[i]
+        host=master[parents[i]]
         if ((replica in shard) && (host in shard) && shard[replica]!=shard[host]) {
           print replica " in " shard[replica] " replicates " host " in " shard[host]
           break
@@ -365,32 +366,121 @@ shard_master() {
 }
 
 replica_bound() {
-  awk -v host="$2" -v parent="$3" '
-    $2==host {count++; valid=($3=="slave" && $4==parent && $6)}
+  awk -v host="$2" -v parent="$3" -v id="${4:-}" '
+    $2==host || (id!="" && $1==id) {
+      count++
+      valid=($2==host && (id=="" || $1==id) && $3=="slave" && $4==parent && $6)
+    }
     END {exit !(count==1 && valid)}
   ' <<< "$1"
+}
+
+# Cancellation before memberJoin completes can delete the PVC without a
+# leave. Only an isolated replacement may displace a dead, slotless ID.
+forget_stale_replica() {
+  local via=$1 target=$2 target_id=$3 topology=$4 own=$5 stale_id
+  local raw_map="${ALL_SHARDS_POD_FQDN_MAP:-}"
+  local configured=",$CURRENT_SHARD_POD_FQDN_LIST," entry pod view out
+  local peers=() ghosts=() seen="," id slots healthy
+  if ! awk -v id="$target_id" '
+       {ok=($7 && $1==id && $3=="master" && $5==0 && $6 && !$8)}
+       END {exit !(NR==1 && ok)}' <<< "$own" ||
+     ! stale_id=$(awk -v host="$target" -v id="$target_id" '
+       $1==id {known=1}
+       $2==host {n++; old=$1; dead=($5==0 && !$6 && !$8)}
+       {parents[$4]=1}
+       END {
+         if (known || n!=1 || !dead || (old in parents)) exit 1
+         print old
+       }' <<< "$topology"); then
+    classify join-stale yes "cannot prove safe replacement of $target via $via"
+    return 1
+  fi
+
+  # Only the observed nodes participate. The lists distinguish vanished
+  # shards from configured peers that are temporarily unreachable.
+  while IFS= read -r entry; do
+    configured+="${entry#*=},"
+  done <<< "${raw_map//;/$'\n'}"
+  while read -r id pod _ _ slots healthy _; do
+    [[ "$id" != "$stale_id" && "$pod" != "$via" ]] || continue
+    if [ "$pod" = - ]; then
+      classify join-stale yes "unknown peer address via $via"
+      return 1
+    fi
+    if [[ "$configured" != *",$pod,"* && "$slots" == 0 && "$healthy" == 0 ]] && ! host_resolves "$pod"; then
+      ghosts+=("$pod")
+    elif [[ "$seen" != *",$pod,"* ]]; then
+      peers+=("$pod")
+      seen+="$pod,"
+    fi
+  done <<< "$topology"
+  # Keep the observer's evidence until all other FORGETs have succeeded.
+  peers+=("$via")
+  for pod in "${peers[@]}"; do
+    if ! view=$(read_view "$pod") ||
+       ! awk -v id="$target_id" -v old="$stale_id" -v host="$target" '
+         $1==id || $4==old || ($2==host && $1!=old) {exit 1}
+         $1==old && (($2!=host && $2!="-") || $5 || $6 || $8) {exit 1}
+       ' <<< "$view"; then
+      classify join-stale yes "cannot rule out conflicting state on $pod"
+      return 1
+    fi
+  done
+  for pod in "${peers[@]}"; do
+    out=$(command_on "$pod" CLUSTER FORGET "$stale_id") || out=""
+    case "${out%$'\r'}" in
+      OK|*"Unknown node"*) ;;
+      *) classify join-forget yes "failed to forget $stale_id on $pod"; return 1 ;;
+    esac
+  done
+  for pod in "${peers[@]}"; do
+    if ! view=$(read_view "$pod") ||
+       ! awk -v old="$stale_id" -v host="$target" '$1==old || $2==host {exit 1}' <<< "$view"; then
+      classify join-forget yes "cannot confirm absence of $stale_id and $target on $pod"
+      return 1
+    fi
+  done
+  if [ "${#ghosts[@]}" -gt 0 ]; then
+    for pod in "${ghosts[@]}"; do
+      if host_resolves "$pod"; then
+        classify join-forget yes "$pod is resolvable again"
+        return 1
+      fi
+    done
+  fi
+  printf '%s\n' "$view"
 }
 
 # A failed add-node may have completed MEET. Repair the binding in place
 # after first proving the target is reachable, healthy and slotless.
 attach_replica() {
-  local via=$1 target=$2 master_id=$3 topology own
+  local via=$1 target=$2 master_id=$3 topology own target_id
   topology=$(read_view "$via") || { classify join-view yes "$via is unreadable"; return 1; }
-  if ! awk -v host="$target" '$2==host {seen=1} END{exit !seen}' <<< "$topology"; then
-    read_view "$target" >/dev/null || { classify join-view yes "cannot verify $target"; return 1; }
+  check_replica_shards "$topology" "$target" || return 1
+  own=$(read_view "$target") || { classify join-view yes "$target is unreadable"; return 1; }
+  target_id=$(awk '$7 {print $1}' <<< "$own") || return 1
+  if awk -v host="$target" -v id="$target_id" '$2==host && $1!=id {old=1} END {exit !old}' <<< "$topology"; then
+    topology=$(forget_stale_replica "$via" "$target" "$target_id" "$topology" "$own") || return 1
+  fi
+  if awk -v host="$target" -v id="$target_id" '$2==host || $1==id {exit 1}' <<< "$topology"; then
     cluster_cli add-node "$target:$SERVICE_PORT" "$via:$SERVICE_PORT" \
       --cluster-slave --cluster-master-id "$master_id" >/dev/null 2>&1 || true
     topology=$(read_view "$via") || { classify join-view yes "cannot verify $target"; return 1; }
+    check_replica_shards "$topology" "$target" || return 1
+    own=$(read_view "$target") || { classify join-view yes "$target is unreadable"; return 1; }
+    target_id=$(awk '$7 {print $1}' <<< "$own") || return 1
   fi
-  check_replica_shards "$topology" "$target" || return 1
-  if replica_bound "$topology" "$target" "$master_id"; then return 0; fi
-  own=$(read_view "$target") || { classify join-view yes "$target is unreadable"; return 1; }
   check_replica_shards "$own" "$target" || return 1
-  if ! awk -v host="$target" '$2==host {n++; ok=($5==0 && $6 && !$8)} END{exit !(n==1 && ok)}' <<< "$topology" ||
-     ! awk -v id="$master_id" '
-       $7 {safe=($5==0 && $6 && !$8)}
-       $1==id {found=($3=="master" && $5>0 && $6)}
-       END {exit !(safe && found)}' <<< "$own"; then
+  if replica_bound "$topology" "$target" "$master_id" "$target_id" &&
+     replica_bound "$own" "$target" "$master_id" "$target_id"; then return 0; fi
+  if ! awk -v host="$target" -v id="$target_id" '
+       $2==host || $1==id {n++; ok=($1==id && $2==host && $5==0 && $6 && !$8)}
+       END {exit !(n==1 && ok)}' <<< "$topology" ||
+     ! awk -v host="$target" -v id="$target_id" -v parent="$master_id" '
+       $2==host || $1==id {n++; safe=($7 && $1==id && $2==host && $5==0 && $6 && !$8)}
+       $1==parent {found=($3=="master" && $5>0 && $6)}
+       END {exit !(n==1 && safe && found)}' <<< "$own"; then
     classify join-repair yes "cannot prove safe replica binding of $target to $master_id"
     return 1
   fi
@@ -398,8 +488,10 @@ attach_replica() {
     classify join-replicate yes "REPLICATE rejected by $target"
     return 1
   }
-  if ! topology=$(read_view "$via") || ! replica_bound "$topology" "$target" "$master_id"; then
-    classify join-confirm yes "binding of $target not visible from $via"
+  if ! topology=$(read_view "$via") || ! own=$(read_view "$target") ||
+     ! replica_bound "$topology" "$target" "$master_id" "$target_id" ||
+     ! replica_bound "$own" "$target" "$master_id" "$target_id"; then
+    classify join-confirm yes "cannot confirm binding of $target on both ends"
     return 1
   fi
 }
