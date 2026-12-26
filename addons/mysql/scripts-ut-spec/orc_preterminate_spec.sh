@@ -220,6 +220,21 @@ CLIENT
     The stdout should not include 'successfully removed'
   End
 
+  Describe 'invalid instance search after an acknowledged forget'
+    Parameters
+      'empty object' '{}'
+      'empty body' ''
+    End
+    It 'fails verification even when the cluster list is empty'
+      SEARCH_AFTER=$2
+      When run bash "$fixture/action"
+      The status should equal 1
+      The stderr should include 'Invalid Orchestrator instance search response'
+      The stdout should be blank
+      The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -alias business\n-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
+    End
+  End
+
   Describe 'invalid instance search'
     Parameters
       1 'null'

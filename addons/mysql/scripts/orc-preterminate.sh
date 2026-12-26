@@ -108,7 +108,10 @@ read_cluster_presence() {
       if length == 0 then ""
       elif length == 1 then .[0]
       else error("invalid cluster identity") end
-    ' <<< "$response") || cleanup_unconfirmed
+    ' <<< "$response") || {
+      [[ $1 == lookup || $forget_uncertain == true ]] && cleanup_unconfirmed
+      mysql_error "Invalid Orchestrator instance search response"
+    }
     if [[ -n "$match" ]]; then
       present=true
       if [[ "$1" == lookup ]]; then instance_cluster=$match; fi
