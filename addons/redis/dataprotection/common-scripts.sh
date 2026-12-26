@@ -67,9 +67,18 @@ function DP_purge_expired_files() {
     return
   fi
   expiredUnix=$((${currentUnix} - ${DP_TTL_SECONDS}))
-  files=$(datasafed list -f --recursive --older-than ${expiredUnix} ${root_path})
-  for file in ${files}; do
-    datasafed rm ${file}
-    echo ${file}
+  # A backup is named <base timestamp>.<sequence>.dir/ or .tar.zst and is only restorable as a whole.
+  # It is still needed until the next backup also starts before the retention period.
+  local backup previous=""
+  for backup in $(datasafed list ${root_path} | grep -E '^[0-9]+\.[0-9]+\.' | sort -V); do
+    if [[ ${backup%%.*} -gt ${expiredUnix} ]]; then
+      break
+    fi
+    case "${previous}" in
+    "") ;;
+    */) datasafed rm -r "${previous}" && echo "${previous}" ;;
+    *) datasafed rm "${previous}" && echo "${previous}" ;;
+    esac
+    previous=${backup}
   done
 }
