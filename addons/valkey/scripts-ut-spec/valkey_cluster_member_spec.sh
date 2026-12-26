@@ -38,7 +38,7 @@ Describe "Valkey Cluster member changes and switchover"
       return 0
     fi
     if [[ "$host" == b-0.h && "$replacement" == unreadable ]]; then return 1; fi
-    local me=""
+    local me="" addr=a-1.h:6379@16379
     if [ "$host" = a-0.h ]; then me=myself,; fi
     if [ "$replacement" = promoted ]; then
       echo "a-0 a-0.h:6379@16379 ${me}slave old 0 0 9 connected"
@@ -46,7 +46,11 @@ Describe "Valkey Cluster member changes and switchover"
       echo "a-0 a-0.h:6379@16379 ${me}master - 0 0 9 connected 0-4"
     fi
     me=""
-    if [ "$host" = b-0.h ]; then me=myself,; fi
+    if [ "$host" = b-0.h ]; then
+      me=myself,
+      addr=${peer_addr:-$addr}
+      if [[ "$addr" == *:0@0 ]]; then flags+=,noaddr; fi
+    fi
     echo "b-0 b-0.h:6379@16379 ${me}master - 0 0 9 connected 5-16383"
     if [ -f "$sandbox/forgot.$host" ]; then return 0; fi
     case "$replacement" in
@@ -62,7 +66,7 @@ Describe "Valkey Cluster member changes and switchover"
       peer-healthy) if [ "$host" = b-0.h ]; then link=connected; flags=master; fi ;;
       new-id) echo 'a-1 other.h:6379@16379 master - 0 0 9 connected' ;;
     esac
-    echo "$id a-1.h:6379@16379 $flags $parent 0 0 9 $link $slots"
+    echo "$id $addr $flags $parent 0 0 9 $link $slots"
   }
   command_on() {
     local host=$1 primary fqdn flags link owner slots id
@@ -140,6 +144,7 @@ Describe "Valkey Cluster member changes and switchover"
             case "$replacement" in
               rejected) echo 'ERR denied'; return ;;
               residue) echo OK; return ;;
+              forgotten-node) touch "$sandbox/forgot.a-0.h" ;;
             esac
           fi
           touch "$sandbox/forgot.$host"
@@ -187,13 +192,30 @@ Describe "Valkey Cluster member changes and switchover"
     End
   End
 
+  It "normalizes IPv6 noaddr without discarding announced or hex-only hostnames"
+    raw="b b-0.h:6379@16379 myself,master - 0 0 9 connected
+old fd00::18:0@0 master,fail,noaddr - 0 0 9 disconnected
+named fd00::18:0@0,other.h master,fail,noaddr - 0 0 9 disconnected
+hex dead.beef:0@0 master,fail,noaddr - 0 0 9 disconnected"
+    When call parse_view "$raw"
+    The status should be success
+    The line 2 of stdout should eq "old - master - 0 0 0 0"
+    The line 3 of stdout should eq "named other.h master - 0 0 0 0"
+    The line 4 of stdout should eq "hex dead.beef master - 0 0 0 0"
+  End
+
   Context "same ordinal after PVC deletion"
     Parameters
       meet
       replicate
+      gossip-ipv4 10.244.1.18:6379@16379
+      gossip-ipv6 fd00::18:6379@16379
+      gossip-noaddr fd00::18:0@0
+      forgotten-node
     End
-    It "cleans up interrupted $1 via the observer last and joins the new ID"
+    It "forgets the old ID on the observer last and joins the new ID ($1)"
       replacement=$1
+      peer_addr=${2:-}
       if [ "$1" = replicate ]; then touch "$sandbox/forgot.b-0.h"; fi
       When call member_join
       The status should be success
@@ -213,12 +235,17 @@ add-node a-1.h:6379 a-0.h:6379 --cluster-slave --cluster-master-id a-0"
       follower join-stale
       noaddr join-stale
       peer-healthy join-stale
+      other-host join-stale 10.244.1.18:6379@16379,other.h
+      invalid-ipv4 join-stale 999.1.1.1:6379@16379
+      ip-prefix join-stale 10.0.0.1.h:6379@16379
+      hex-host join-stale dead.beef:6379@16379
       new-id join-stale
       unreadable join-stale
       joined join-stale
     End
     It "refuses $1 before writing"
       replacement=$1
+      peer_addr=${3:-}
       When call member_join
       The status should be failure
       The stderr should include "phase=$2 retry_safe=yes"

@@ -122,7 +122,12 @@ Describe "Valkey Cluster formation and shard membership"
         if [ -n "${interrupted_join:-}" ] && ! grep -q '^a-1 ' "$db"; then
           echo 'ghost gone.h:6379@16379 master,fail - 0 0 9 disconnected'
           if [ ! -f "$sandbox/forgot.$host" ]; then
-            echo "old a-1.h:6379@16379 $interrupted_join,fail $old_parent 0 0 9 disconnected"
+            local addr=a-1.h:6379@16379 flags=$interrupted_join,fail
+            if [ "$host" != a-0.h ]; then
+              addr=${peer_addr:-$addr}
+              if [[ "$addr" == *:0@0 ]]; then flags+=,noaddr; fi
+            fi
+            echo "old $addr $flags $old_parent 0 0 9 disconnected"
           fi
         fi
         awk -v me="$host" -v marker="${marker:-}" '
@@ -455,14 +460,18 @@ create"
     Parameters
       master -
       slave a
+      master - 10.244.1.18:6379@16379
+      slave a fd00::18:6379@16379
+      master - fd00::18:0@0
     End
-    It "forgets the dead $1 on surviving peers only and joins the new replica"
+    It "forgets the dead $1 on surviving peers and joins the new replica (peer address ${3:-a-1.h})"
       ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h,a-1.h;b=b-0.h"
       select_shard a
       interrupted_join=$1
       old_parent=$2
       dns_missing=gone.h
-      touch "$sandbox/forgot.c-0.h"
+      peer_addr=${3:-}
+      if [ -z "$peer_addr" ]; then touch "$sandbox/forgot.c-0.h"; fi
       When call post_provision
       The status should be success
       The contents of file "$changes" should eq "forget b-0.h old

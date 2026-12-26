@@ -123,7 +123,8 @@ command_on() {
 cluster_cli() {
   set +x
   [ -n "${VALKEY_DEFAULT_PASSWORD:-}" ] || return 1
-  VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" valkey-cli --no-auth-warning --cluster "$@" 2>/dev/null
+  # Bound each connection so an unreachable peer cannot stall add-node before MEET.
+  VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" valkey-cli --no-auth-warning -t 2 --cluster "$@" 2>/dev/null
 }
 
 command_ok() {
@@ -173,7 +174,8 @@ parse_view() {
       split($2, addr, ",")
       host=addr[2]
       if (!host) { host=addr[1]; sub(/:[0-9]+@.*/, "", host) }
-      if (!host || (flag("noaddr") && !addr[2] && host ~ /^[0-9.:]+$/)) host="-"
+      if (!host || (flag("noaddr") && !addr[2] &&
+          (host ~ /^[0-9.]+$/ || (host ~ /:/ && host ~ /^[0-9A-Fa-f:.]+$/)))) host="-"
       me=flag("myself")
       if (me && expected != "" && host != expected) exit 1
       selves+=me
@@ -415,13 +417,22 @@ forget_stale_replica() {
       seen+="$pod,"
     fi
   done <<< "$topology"
-  # Keep the observer's evidence until all other FORGETs have succeeded.
+  # Send the last explicit FORGET to the observer. Gossip may reach it first.
   peers+=("$via")
+  # Peers may know only the IP for the old ID the observer matched by hostname.
   for pod in "${peers[@]}"; do
     if ! view=$(read_view "$pod") ||
-       ! awk -v id="$target_id" -v old="$stale_id" -v host="$target" '
+       ! LC_ALL=C awk -v id="$target_id" -v old="$stale_id" -v host="$target" '
+         function is_ip(h,    n, i, o) {
+           if (h ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+             n=split(h, o, ".")
+             for (i=1; i<=n; i++) if (o[i]+0 > 255) return 0
+             return 1
+           }
+           return (h ~ /:/ && h ~ /^[0-9A-Fa-f:.]+$/ && split(h, o, ":") >= 3)
+         }
          $1==id || $4==old || ($2==host && $1!=old) {exit 1}
-         $1==old && (($2!=host && $2!="-") || $5 || $6 || $8) {exit 1}
+         $1==old && (($2!=host && $2!="-" && !is_ip($2)) || $5 || $6 || $8) {exit 1}
        ' <<< "$view"; then
       classify join-stale yes "cannot rule out conflicting state on $pod"
       return 1

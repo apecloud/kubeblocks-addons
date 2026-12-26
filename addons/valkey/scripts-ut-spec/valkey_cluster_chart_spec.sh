@@ -177,7 +177,7 @@ Describe "Valkey Cluster chart contract"
       /requireAllComponentObjects: true/ { required++ }
       /^    [a-zA-Z]+:$/ { action=$1 }
       /targetPodSelector: Any/ { print action, "Any" }
-      /^      timeoutSeconds:/ && (action=="postProvision:" || action=="memberLeave:") { print action, "timeout", $2 }
+      /^      timeoutSeconds:/ && (action=="postProvision:" || action=="memberJoin:" || action=="memberLeave:") { print action, "timeout", $2 }
       /maxRetries:/ { retries=$2 }
       /retryIntervalSeconds:/ { print action, retries, $2 }
       /name: CURRENT_POD_NAME/ && action=="postProvision:" { identity++ }
@@ -207,7 +207,8 @@ valkey-cluster:"
   It "has one postProvision writer per shard and explicit action identity"
     When call lifecycle_contract
     The status should be success
-    The stdout should eq "memberJoin: Any
+    The stdout should eq "memberJoin: timeout 50
+memberJoin: Any
 memberJoin: 10 3
 memberLeave: timeout 50
 memberLeave: Any

@@ -177,6 +177,7 @@ spec:
           - -c
           - /scripts/switchover.sh
     memberJoin:
+      timeoutSeconds: 50
       exec:
         container: valkey-cluster
         targetPodSelector: Any

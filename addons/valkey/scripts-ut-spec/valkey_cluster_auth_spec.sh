@@ -38,7 +38,7 @@ if [ -n "$FAIL_CLI" ]; then
   exit 1
 fi
 case " $* " in
-  *" --cluster add-node "*) echo cluster >> "$AUTH_LOG"; echo OK ;;
+  *" -t 2 --cluster add-node "*) echo cluster >> "$AUTH_LOG"; echo OK ;;
   *" CLUSTER MIGRATESLOTS "*)
     echo migrate >> "$AUTH_LOG"
     case "$REPLY_MODE" in
