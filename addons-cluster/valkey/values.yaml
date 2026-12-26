@@ -3,7 +3,7 @@
 ## @param version Valkey service version.
 version: 9.0.0
 
-## @param mode Valkey topology mode: standalone or replication.
+## @param mode Valkey topology mode: standalone, replication or cluster.
 ## standalone: a single Valkey data pod.
 ## replication: Valkey data pods monitored by Valkey Sentinel.
 mode: replication
@@ -64,3 +64,10 @@ prometheus:
 extra:
   disableExporter: true
   terminationPolicy: Delete
+
+## @param cluster Valkey Cluster (sharding) mode settings; required when mode=cluster.
+cluster:
+  ## @param cluster.shards number of shards (3..32; each shard = 1 primary + (replicas-1) replicas)
+  shards: 3
+  ## @param cluster.replicas pods per shard (1..5)
+  replicas: 2

@@ -1,0 +1,270 @@
+{{- range .Values.valkeyVersions }}
+{{- if eq .major "9" }}
+---
+apiVersion: apps.kubeblocks.io/v1
+kind: ComponentDefinition
+metadata:
+  name: {{ printf "valkey-cluster-%s" .major }}
+  labels:
+    {{- include "valkey.labels" $ | nindent 4 }}
+  annotations:
+    {{- include "valkey.annotations" $ | nindent 4 }}
+spec:
+  provider: community
+  description: Valkey {{ .major }} Cluster (sharding) component definition — one shard of a Valkey Cluster.
+  serviceKind: valkey-cluster
+  serviceVersion: {{ .serviceVersion }}
+  updateStrategy: BestEffortParallel
+  podManagementPolicy: Parallel
+
+  replicasLimit:
+    minReplicas: 1
+    maxReplicas: 5
+
+  volumes:
+    - name: data
+
+  roles:
+    - name: primary
+      updatePriority: 2
+      participatesInQuorum: true
+      isExclusive: true
+    - name: secondary
+      updatePriority: 1
+      participatesInQuorum: true
+
+  available:
+    withRole: primary
+
+  services:
+    # Per-shard ClusterIP service. Cluster-mode clients are expected to be
+    # cluster-aware (MOVED/ASK redirects) and discover topology themselves;
+    # this service is a stable per-shard entry point, not a router.
+    - name: valkey-cluster
+      serviceName: valkey-cluster
+      spec:
+        ports:
+          - name: valkey-cluster
+            port: 6379
+            targetPort: valkey-cluster
+
+  configs:
+    - name: valkey-cluster-config
+      template: {{ include "valkey.clusterConfigTemplate" $ }}
+      namespace: {{ $.Release.Namespace }}
+      volumeName: valkey-config
+
+  scripts:
+    - name: valkey-cluster-scripts
+      template: {{ include "valkey.clusterScriptsTemplate" $ }}
+      namespace: {{ $.Release.Namespace }}
+      volumeName: scripts
+      defaultMode: 0555
+
+  systemAccounts:
+    - name: default
+      initAccount: true
+      passwordConfig:
+        length: 16
+        numDigits: 8
+        numSymbols: 0
+        letterCase: MixedCases
+
+  vars:
+    - name: CLUSTER_NAME
+      valueFrom:
+        clusterVarRef:
+          clusterName: Required
+    - name: CLUSTER_NAMESPACE
+      valueFrom:
+        clusterVarRef:
+          namespace: Required
+    # Data port and cluster bus port: single source for scripts and probes.
+    - name: SERVICE_PORT
+      value: "6379"
+    - name: CLUSTER_BUS_PORT
+      value: "16379"
+    - name: VALKEY_DATA_DIR
+      value: {{ $.Values.dataMountPath | quote }}
+    - name: VALKEY_DEFAULT_USER
+      valueFrom:
+        credentialVarRef:
+          name: default
+          optional: false
+          username: Required
+    - name: VALKEY_DEFAULT_PASSWORD
+      valueFrom:
+        credentialVarRef:
+          name: default
+          optional: false
+          password: Required
+    ## current shard identity + membership (KB-provided; scripts must not
+    ## derive these by string arithmetic)
+    - name: CURRENT_SHARD_COMPONENT_NAME
+      valueFrom:
+        componentVarRef:
+          optional: false
+          componentName: Required
+    - name: CURRENT_SHARD_COMPONENT_SHORT_NAME
+      valueFrom:
+        componentVarRef:
+          optional: false
+          shortName: Required
+    - name: CURRENT_SHARD_POD_NAME_LIST
+      valueFrom:
+        componentVarRef:
+          optional: false
+          podNames: Required
+    - name: CURRENT_SHARD_POD_FQDN_LIST
+      valueFrom:
+        componentVarRef:
+          optional: false
+          podFQDNs: Required
+    ## all-shards discovery for formation/scale. Both variables use the
+    ## public combined contract; scripts never depend on individual-variable
+    ## suffix normalization.
+    - name: ALL_SHARDS_COMPONENT_SHORT_NAMES
+      valueFrom:
+        componentVarRef:
+          compDef: {{ printf "valkey-cluster-%s" .major }}
+          optional: false
+          shortName: Required
+          multipleClusterObjectOption:
+            requireAllComponentObjects: true
+            strategy: combined
+    - name: ALL_SHARDS_POD_FQDN_MAP
+      valueFrom:
+        componentVarRef:
+          compDef: {{ printf "valkey-cluster-%s" .major }}
+          optional: false
+          podFQDNs: Required
+          multipleClusterObjectOption:
+            requireAllComponentObjects: true
+            strategy: combined
+            combinedOption:
+              flattenFormat:
+                delimiter: ";"
+                keyValueDelimiter: "="
+    # Optional resource hints for static configuration.
+    - name: PHY_MEMORY
+      valueFrom:
+        resourceVarRef:
+          optional: true
+          memoryLimit: Required
+    - name: PHY_CPU
+      valueFrom:
+        resourceVarRef:
+          optional: true
+          cpuLimit: Required
+
+  lifecycleActions:
+    roleProbe:
+      periodSeconds: 2
+      timeoutSeconds: 2
+      exec:
+        container: valkey-cluster
+        command:
+          - /scripts/check-role.sh
+        env:
+          - name: KB_SERVICE_PORT
+            value: "$(SERVICE_PORT)"
+    switchover:
+      timeoutSeconds: 50
+      exec:
+        container: valkey-cluster
+        command:
+          - /bin/bash
+          - -c
+          - /scripts/switchover.sh
+    memberJoin:
+      timeoutSeconds: 50
+      exec:
+        container: valkey-cluster
+        targetPodSelector: Any
+        command:
+          - /bin/bash
+          - -c
+          - /scripts/member.sh --join
+      retryPolicy:
+        maxRetries: 10
+        retryIntervalSeconds: 3
+    memberLeave:
+      timeoutSeconds: 50
+      exec:
+        container: valkey-cluster
+        targetPodSelector: Any
+        command:
+          - /bin/bash
+          - -c
+          - /scripts/member.sh --leave
+      retryPolicy:
+        maxRetries: 10
+        retryIntervalSeconds: 3
+    # Any selects a single driver per shard, even before pods are Ready.
+    postProvision:
+      timeoutSeconds: 30
+      exec:
+        container: valkey-cluster
+        targetPodSelector: Any
+        command:
+          - /bin/bash
+          - -c
+          - /scripts/manage.sh --post-provision
+        env:
+          - name: CURRENT_POD_NAME
+            valueFrom:
+              fieldRef:
+                apiVersion: v1
+                fieldPath: metadata.name
+      retryPolicy:
+        maxRetries: 20
+        retryIntervalSeconds: 5
+
+  runtime:
+    containers:
+      - name: valkey-cluster
+        imagePullPolicy: IfNotPresent
+        command: ["/scripts/server-start.sh"]
+        ports:
+          - name: valkey-cluster
+            containerPort: 6379
+          - name: cluster-bus
+            containerPort: 16379
+        volumeMounts:
+          - name: data
+            mountPath: {{ $.Values.dataMountPath }}
+          - name: valkey-config    # mounted config template (read-only)
+            mountPath: /etc/conf
+          - name: scripts
+            mountPath: /scripts
+          - name: valkey-conf      # writable dir for the final rendered conf
+            mountPath: /etc/valkey
+        env:
+          - name: CURRENT_POD_NAME
+            valueFrom:
+              fieldRef:
+                apiVersion: v1
+                fieldPath: metadata.name
+          - name: CURRENT_POD_IP
+            valueFrom:
+              fieldRef:
+                apiVersion: v1
+                fieldPath: status.podIP
+        # valkey-server is PID 1, so kubelet already restarts an exited process.
+        # Keep channel failures in readiness to avoid restart cascades.
+        readinessProbe:
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 5
+          successThreshold: 1
+          failureThreshold: 5
+          exec:
+            command:
+              - /scripts/ready.sh
+    volumes:
+      - name: valkey-conf
+        emptyDir: {}
+{{- end }}
+{{- end }}
+---
+{{ include "valkey.clusterComponentVersion" . }}

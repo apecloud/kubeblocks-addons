@@ -9,3 +9,18 @@ metadata:
 data:
   valkey.conf: |-
     {{- .Files.Get "config/valkey-config.tpl" | nindent 4 }}
+{{/* Render from the Cluster template so Helm's document splitter does
+not trim trailing whitespace from the existing manifest above. */}}
+{{- define "valkey.clusterConfigMap" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "valkey.clusterConfigTemplate" . }}
+  labels:
+    {{- include "valkey.labels" . | nindent 4 }}
+  annotations:
+    {{- include "valkey.annotations" . | nindent 4 }}
+data:
+  valkey.conf: |-
+    {{- .Files.Get "config/valkey-cluster-config.tpl" | nindent 4 }}
+{{- end -}}
