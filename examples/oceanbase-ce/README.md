@@ -109,7 +109,8 @@ kubectl apply -f examples/oceanbase-ce/scale-in.yaml
 Alternatively, you can update the `replicas` field in the `spec.componentSpecs.replicas` section to your desired non-zero number.
 For an existing cluster, prefer the OpsRequest above. If you edit and reapply
 `cluster.yaml`, keep the existing `componentDef` and `serviceVersion` in this
-and all subsequent Cluster API examples that change `componentSpecs`.
+and all subsequent Cluster API examples, and whenever you reapply a complete
+Cluster manifest.
 Otherwise `kubectl apply` drops the definition that KubeBlocks wrote back, and
 a cluster created before addon 1.2.0-alpha.2 can switch to a definition that
 shrinks `datafile_size`, which OceanBase rejects. Look up the current name with:
@@ -317,7 +318,12 @@ kubectl apply -f examples/oceanbase-ce/expose-disable.yaml
 
 #### Expose SVC using Cluster API
 
-Alternatively, you may expose service by updating `spec.services`
+Alternatively, you may expose service by updating `spec.services`.
+
+Prefer the Expose OpsRequest above for an existing cluster. Reapplying the
+complete `cluster.yaml` replaces `componentSpecs` even if you only add a
+service, so keep the existing `componentDef` and `serviceVersion` in the
+manifest.
 
 ```yaml
 # snippet of cluster.yaml
