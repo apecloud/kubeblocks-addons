@@ -42,17 +42,15 @@ if ! [[ "${valkey_param}" =~ ^[a-z0-9-]+$ ]] || [ "${#valkey_param}" -gt 64 ]; t
 fi
 
 if [ "$#" -eq 1 ]; then
-  # Removal: restore the value an unconfigured server starts with, which is
-  # the config/valkey-config.tpl value or else the engine default.
+  # Removal: restore the engine default when this key is absent from valkey.conf.
   # Keep this list in sync with dynamicParameters in paramsdef.yaml.
   case "${valkey_param}" in
-    activedefrag|rdb-del-sync-files|repl-disable-tcp-nodelay) param_value="no" ;;
+    activedefrag|appendonly|rdb-del-sync-files|repl-disable-tcp-nodelay) param_value="no" ;;
     lazyfree-lazy-eviction|lazyfree-lazy-expire|lazyfree-lazy-server-del|lazyfree-lazy-user-del|\
-    replica-lazy-flush|appendonly|rdbcompression|replica-read-only|replica-serve-stale-data|\
+    replica-lazy-flush|rdbcompression|replica-read-only|replica-serve-stale-data|\
     repl-diskless-sync|stop-writes-on-bgsave-error)
       param_value="yes" ;;
-    acllog-max-len|hash-max-listpack-entries|set-max-listpack-entries|slowlog-max-len|\
-    zset-max-listpack-entries)
+    acllog-max-len|set-max-listpack-entries|slowlog-max-len|zset-max-listpack-entries)
       param_value="128" ;;
     hash-max-listpack-value|set-max-listpack-value|zset-max-listpack-value) param_value="64" ;;
     active-defrag-cycle-max) param_value="25" ;;
@@ -63,16 +61,9 @@ if [ "$#" -eq 1 ]; then
     auto-aof-rewrite-percentage|replica-priority) param_value="100" ;;
     hll-sparse-max-bytes) param_value="3000" ;;
     lfu-log-factor|min-replicas-max-lag) param_value="10" ;;
-    list-compress-depth|min-replicas-to-write|timeout) param_value="0" ;;
+    list-compress-depth|maxmemory|min-replicas-to-write|timeout) param_value="0" ;;
     list-max-listpack-size) param_value="-2" ;;
     loglevel) param_value="notice" ;;
-    maxmemory)
-      # The template sets 80% of the memory limit when one is known.
-      if [[ "${PHY_MEMORY:-0}" =~ ^[1-9][0-9]{0,17}$ ]]; then
-        param_value=$((PHY_MEMORY * 8 / 10))
-      else
-        param_value="0"
-      fi ;;
     maxmemory-policy) param_value="noeviction" ;;
     maxmemory-samples|repl-diskless-sync-delay) param_value="5" ;;
     notify-keyspace-events) param_value="" ;;
@@ -82,7 +73,7 @@ if [ "$#" -eq 1 ]; then
     repl-diskless-load) param_value="disabled" ;;
     repl-timeout) param_value="60" ;;
     save) param_value="3600 1 300 100 60 10000" ;;
-    set-max-intset-entries) param_value="512" ;;
+    hash-max-listpack-entries|set-max-intset-entries) param_value="512" ;;
     slowlog-log-slower-than) param_value="10000" ;;
     tcp-keepalive) param_value="300" ;;
     maxclients)

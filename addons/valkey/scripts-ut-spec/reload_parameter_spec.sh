@@ -99,13 +99,15 @@ SH
       lazyfree-lazy-user-del yes
       replica-lazy-flush yes
       maxmemory-samples 5
-      maxmemory 858993459 1073741824
+      appendonly no
+      hash-max-listpack-entries 512
+      maxmemory 0 1073741824
       maxmemory 0 0
       maxmemory 0 -1
       maxmemory 0 invalid
       maxmemory 0
     End
-    It "resets $1 to its startup value and verifies it"
+    It "restores the engine default for $1 and verifies it"
       export READBACK="$2" PHY_MEMORY="${3-}"
       When run bash ../scripts/reload-parameter.sh "$1"
       The status should equal 0
@@ -123,20 +125,31 @@ SH
     The file "$CALLS" should be empty file
   End
 
-  # Engine defaults for dynamic parameters missing from valkey-config.tpl,
-  # identical in src/config.c and src/server.c from Valkey 8.0.0 to 9.2.2.
+  # Startup values when the key is absent from valkey.conf.
   declare -A engine_default=(
     [acllog-max-len]=128 [activedefrag]=no [active-defrag-cycle-max]=25
     [active-defrag-cycle-min]=1 [active-defrag-ignore-bytes]=104857600
-    [active-expire-effort]=1 [hll-sparse-max-bytes]=3000
+    [active-expire-effort]=1 [appendfsync]=everysec [appendonly]=no
+    [auto-aof-rewrite-min-size]=67108864 [auto-aof-rewrite-percentage]=100
+    [hash-max-listpack-entries]=512 [hash-max-listpack-value]=64
+    [hll-sparse-max-bytes]=3000
     [lazyfree-lazy-eviction]=yes [lazyfree-lazy-expire]=yes
     [lazyfree-lazy-server-del]=yes [lazyfree-lazy-user-del]=yes
     [lfu-decay-time]=1 [lfu-log-factor]=10 [list-compress-depth]=0
-    [maxmemory-samples]=5 [min-replicas-max-lag]=10 [min-replicas-to-write]=0
+    [list-max-listpack-size]=-2 [loglevel]=notice [maxmemory]=0
+    [maxmemory-policy]=noeviction [maxmemory-samples]=5
+    [min-replicas-max-lag]=10 [min-replicas-to-write]=0
     [notify-keyspace-events]='' [proto-max-bulk-len]=536870912
-    [replica-lazy-flush]=yes [repl-backlog-size]=10485760
-    [repl-backlog-ttl]=3600 [repl-timeout]=60 [save]='3600 1 300 100 60 10000'
-    [set-max-listpack-entries]=128 [set-max-listpack-value]=64
+    [rdb-del-sync-files]=no [rdbcompression]=yes
+    [replica-lazy-flush]=yes [replica-priority]=100 [replica-read-only]=yes
+    [replica-serve-stale-data]=yes [repl-backlog-size]=10485760
+    [repl-backlog-ttl]=3600 [repl-disable-tcp-nodelay]=no
+    [repl-diskless-load]=disabled [repl-diskless-sync]=yes
+    [repl-diskless-sync-delay]=5 [repl-timeout]=60 [save]='3600 1 300 100 60 10000'
+    [set-max-intset-entries]=512 [set-max-listpack-entries]=128 [set-max-listpack-value]=64
+    [slowlog-log-slower-than]=10000 [slowlog-max-len]=128
+    [stop-writes-on-bgsave-error]=yes [tcp-keepalive]=300 [timeout]=0
+    [zset-max-listpack-entries]=128 [zset-max-listpack-value]=64
   )
   check_startup_restore() {
     local key expected count=0
@@ -144,11 +157,9 @@ SH
     mkdir "$STATE"
     export STATE
     while read -r key; do
-      case "$key" in maxclients|maxmemory) continue ;; esac
-      if ! expected=$(awk -v k="$key" '$1 == k && !/[{]/ { sub(/^[^ ]+ /, ""); print; f = 1 } END { exit !f }' ../config/valkey-config.tpl); then
-        [ "${engine_default[$key]+x}" ] || { echo "no startup value for $key"; return 1; }
-        expected=${engine_default[$key]}
-      fi
+      [ "$key" = maxclients ] && continue
+      [ "${engine_default[$key]+x}" ] || { echo "no engine default for $key"; return 1; }
+      expected=${engine_default[$key]}
       bash ../scripts/reload-parameter.sh "$key" "changed-$key" &&
         [ "$(cat "$STATE/$key")" = "changed-$key" ] || { echo "set $key"; return 1; }
       bash ../scripts/reload-parameter.sh "$key" &&
@@ -157,10 +168,10 @@ SH
     done < <(awk '/^  dynamicParameters:/{p=1;next} /^  parametersSchema:/{exit} p && $1=="-"{print $2}' ../templates/paramsdef.yaml)
     echo "$count"
   }
-  It "restores every other dynamic parameter to its unconfigured startup value"
+  It "restores every removable dynamic parameter to its engine default"
     When run check_startup_restore
     The status should equal 0
-    The stdout should equal 52
+    The stdout should equal 53
     The stderr should be blank
   End
 
@@ -188,6 +199,23 @@ SH
     The stderr should be blank
     The contents of file "$CALLS" should equal "15 $base CONFIG SET maxmemory-policy allkeys-lru
 10 $base --raw CONFIG GET maxmemory-policy"
+  End
+
+  Describe "reset with a template value"
+    Parameters
+      appendonly yes
+      hash-max-listpack-entries 128
+      maxmemory 858993459
+    End
+    It "applies and verifies the supplied $1 value"
+      export READBACK="$2"
+      When run bash ../scripts/reload-parameter.sh "$1" "$2"
+      The status should equal 0
+      The stdout should be blank
+      The stderr should be blank
+      The contents of file "$CALLS" should equal "15 $base CONFIG SET $1 $2
+10 $base --raw CONFIG GET $1"
+    End
   End
 
   Describe "explicit values"
@@ -358,6 +386,65 @@ SH
       else
         The stderr should equal "notify-keyspace-events: CONFIG GET readback value mismatch"
       fi
+    End
+  End
+
+  Describe "reload-config.sh forwarding"
+    mount_scripts() {
+      mkdir "$fakebin/scripts"
+      cp ../scripts/reload-config.sh ../scripts/reload-parameter.sh "$fakebin/scripts/"
+      chmod 0555 "$fakebin/scripts/"*.sh
+    }
+    BeforeEach mount_scripts
+
+    It "forwards a removal without adding a value"
+      export READBACK=no
+      When run sh "$fakebin/scripts/reload-config.sh" appendonly
+      The status should equal 0
+      The stdout should be blank
+      The stderr should be blank
+      The contents of file "$CALLS" should equal "15 $base CONFIG SET appendonly no
+10 $base --raw CONFIG GET appendonly"
+    End
+
+    It "propagates the maxclients removal rejection"
+      When run sh "$fakebin/scripts/reload-config.sh" maxclients
+      The status should equal 112
+      The stdout should be blank
+      The stderr should equal "maxclients: online removal unsupported: startup value varies"
+      The file "$CALLS" should be empty file
+    End
+
+    Describe "explicit values"
+      Parameters
+        appendonly yes
+        save ''
+      End
+      It "preserves the second argument for $1"
+        export READBACK="$2"
+        When run sh "$fakebin/scripts/reload-config.sh" "$1" "$2"
+        The status should equal 0
+        The stdout should be blank
+        The stderr should be blank
+        The contents of file "$CALLS" should equal "15 $base CONFIG SET $1 $2
+10 $base --raw CONFIG GET $1"
+      End
+    End
+
+    It "propagates a sanitized rejection"
+      export SET_REPLY="ERR Invalid save parameters secret-value"
+      When run sh "$fakebin/scripts/reload-config.sh" save secret-value
+      The status should equal 112
+      The stdout should be blank
+      The stderr should equal "save: CONFIG SET rejected: invalid value"
+    End
+
+    It "propagates a sanitized readback mismatch"
+      export READBACK=secret-readback
+      When run sh "$fakebin/scripts/reload-config.sh" save secret-value
+      The status should equal 1
+      The stdout should be blank
+      The stderr should equal "save: CONFIG GET readback value mismatch"
     End
   End
 End
