@@ -2055,122 +2055,6 @@ prestop_fence_watchdog() {
   fi
 }
 
-# A TERM interrupted after binlog close can leave InnoDB prepared even
-# though the FDE no longer tells the server to run binlog crash recovery.
-verify_clean_binlog_close_for_xa_commit_o1() {
-  local binlog_prefix="${1:-}" raw last_binlog file_size flags_byte binlog_cli
-  [ -n "${binlog_prefix}" ] && [ -f "${binlog_prefix}.index" ] && [ -f "${binlog_prefix}.state" ] || return 1
-  raw="$(awk '{ sub(/\r$/, "") } NF { last = $0 } END { print last }' "${binlog_prefix}.index")" || return 1
-  [ -n "${raw}" ] || return 1
-  case "${raw}" in
-    /*) last_binlog="${raw}" ;;
-    *)
-      last_binlog="${binlog_prefix%/*}/${raw#./}"
-      [ -f "${last_binlog}" ] || last_binlog="${DATA_DIR}/${raw#./}"
-      ;;
-  esac
-  [ -f "${last_binlog}" ] || return 1
-  file_size="$(stat -c %s "${last_binlog}" 2>/dev/null || stat -f %z "${last_binlog}" 2>/dev/null)" || return 1
-  [[ "${file_size}" =~ ^[0-9]+$ ]] && [ "${file_size}" -gt 27 ] || return 1
-  # Four magic bytes + 17 bytes to the FDE flags. IN_USE_F is bit zero.
-  flags_byte="$(od -An -tu1 -j 21 -N 1 "${last_binlog}" 2>/dev/null)" || return 1
-  flags_byte="${flags_byte//[[:space:]]/}"
-  [[ "${flags_byte}" =~ ^[0-9]+$ ]] && (( (flags_byte & 1) == 0 )) || return 1
-
-  binlog_cli=mariadb-binlog
-  if ! command -v "${binlog_cli}" >/dev/null 2>&1; then
-    binlog_cli=mysqlbinlog
-    command -v "${binlog_cli}" >/dev/null 2>&1 || return 1
-  fi
-  local bytes out rc line last_event stop_re checksum
-  local event_header='^#.* server id [0-9]+  end_log_pos '
-  # The client verifies the FDE, then seeks directly to the fixed-size Stop.
-  # Never retry a failed CRC32 check as a checksum-free event.
-  for bytes in 23 19; do
-    rc=0
-    out="$("${binlog_cli}" --no-defaults --verify-binlog-checksum \
-      --start-position="$((file_size - bytes))" "${last_binlog}" 2>&1)" || rc=$?
-    [[ "${out}" != *"is either in use"* ]] || return 1
-    if [ "${bytes}" -eq 23 ]; then
-      [[ "${out}" == *"CRC32 0x"* ]] || continue
-      checksum='CRC32 0x[0-9a-fA-F]{8} '
-    else
-      [[ "${out}" != *"CRC32 0x"* ]] || return 1
-      checksum=""
-    fi
-    [ "${rc}" -eq 0 ] || return 1
-    last_event=""
-    while IFS= read -r line; do
-      if [[ "${line}" =~ ${event_header} ]]; then last_event="${line}"; fi
-    done <<< "${out}"
-    stop_re="${event_header}${file_size} ${checksum}[[:space:]]*Stop$"
-    [[ "${last_event}" =~ ${stop_re} ]] || return 1
-    return 0
-  done
-  return 1
-}
-
-recover_prepared_xa_on_startup_exit_once() {
-  local initial_rc="${1:-0}"
-  local attempted_marker="${XA_HEURISTIC_ATTEMPTED_MARKER:-${DATA_DIR}/.mariadb-xa-heuristic-attempted}"
-  local probe_out="${XA_PROBE_OUT_FILE:-/tmp/mariadbd-xa-probe.out}"
-  local recover_out="${XA_RECOVER_OUT_FILE:-/tmp/mariadbd-xa-recover.out}"
-  local probe_timeout="${XA_PROBE_TIMEOUT_SECONDS:-30}"
-  local recover_timeout="${XA_RECOVER_TIMEOUT_SECONDS:-60}"
-  local fence="${DATA_DIR}/.prestop-fence-started" binlog_prefix="${DATA_DIR}/binlog/${POD_NAME}-bin"
-  [ "${initial_rc}" -ne 0 ] && [ ! -f "${fence}" ] && [ ! -f "${attempted_marker}" ] || return 1
-  [ -d "${DATA_DIR}/mysql" ] || return 1
-  # timeout 0 disables the limit.
-  [[ "${probe_timeout}" =~ ^[1-9][0-9]*$ && "${recover_timeout}" =~ ^[1-9][0-9]*$ ]] || return 1
-  verify_clean_binlog_close_for_xa_commit_o1 "${binlog_prefix}" || return 1
-
-  # Keep the original binlog as transaction coordinator. Both short-lived
-  # invocations run offline, without upgrading or starting replica threads.
-  local offline_args=(
-    --defaults-extra-file="${DATA_DIR}/runtime-overrides.cnf"
-    --datadir="${DATA_DIR}"
-    --tmpdir="${DATA_DIR}/tmp"
-    --server-id="${SERVICE_ID}"
-    --gtid-domain-id="${SERVICE_ID}"
-    --log-bin="${binlog_prefix}"
-    --skip-log-error
-    --skip-networking
-    --skip-slave-start=ON
-    --read-only=ON
-    --thread-cache-size=100
-    --rpl-semi-sync-master-wait-point=AFTER_SYNC
-  )
-  local rc=0
-  {
-    MARIADB_AUTO_UPGRADE=0 timeout --kill-after=5 "${probe_timeout}" docker-entrypoint.sh mariadbd \
-      "${offline_args[@]}" || rc=$?
-  } >"${probe_out}" 2>&1 || return 1
-  cat "${probe_out}" >&2 || return 1
-  [ "${rc}" -le 1 ] || return 1
-  grep -Eq 'Found [1-9][0-9]* prepared transactions!.*--tc-heuristic-recover' "${probe_out}" || return 1
-  if grep -Eq "Crash recovery failed|Can't init tc log" "${probe_out}"; then return 1; fi
-
-  # The probe cannot prove individual XIDs. Consume the attempt before
-  # committing so a failed recovery cannot loop across container restarts.
-  [ ! -f "${fence}" ] || return 1
-  touch "${attempted_marker}" || return 1
-  local decision="decision=xa-heuristic-commit-recovery pod_name=${POD_NAME} initial_rc=${initial_rc}"
-  echo "${decision}" >&2
-  echo "${decision}" >> "${DATA_DIR}/log/startup-fence.log" || return 1
-  rc=0
-  {
-    MARIADB_AUTO_UPGRADE=0 timeout --kill-after=10 "${recover_timeout}" docker-entrypoint.sh mariadbd \
-      "${offline_args[@]}" --tc-heuristic-recover=COMMIT || rc=$?
-  } >"${recover_out}" 2>&1 || return 1
-  cat "${recover_out}" >&2 || return 1
-  # Successful heuristic recovery also exits with 1 and "Can't init tc log".
-  [ "${rc}" -le 1 ] || return 1
-  grep -Fq 'Heuristic crash recovery mode' "${recover_out}" || return 1
-  grep -Fq 'Please restart without --tc-heuristic-recover' "${recover_out}" || return 1
-  if grep -Fq 'Heuristic crash recovery failed' "${recover_out}"; then return 1; fi
-  [ ! -f "${fence}" ]
-}
-
 # Reconcile runtime override files with ConfigMap before starting
 # mariadbd. A disrupted reconfigureAction (pod killed mid-apply)
 # can leave stale values in runtime-overrides.d/ that would
@@ -2203,25 +2087,8 @@ if ! wait_for_mariadb_local; then
     kill "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
     wait "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
   fi
-  if ! recover_prepared_xa_on_startup_exit_once "${bootstrap_rc}"; then
-    exit "${bootstrap_rc}"
-  fi
-  start_mariadbd_process "127.0.0.1" "bootstrap-local-only-after-xa-recover"
-  if ! wait_for_mariadb_local; then
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-      mark_replication_pending
-      stop_mariadbd_process "bootstrap-local-only-after-xa-recover-prestop"
-      if [ -n "${PRESTOP_WATCHDOG_PID:-}" ]; then
-        kill "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
-        wait "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
-      fi
-      exit 1
-    fi
-    wait "${MARIADB_PID}"
-    exit $?
-  fi
+  exit "${bootstrap_rc}"
 fi
-rm -f "${XA_HEURISTIC_ATTEMPTED_MARKER:-${DATA_DIR}/.mariadb-xa-heuristic-attempted}"
 wait_for_internal_local_admin "startup-before-role-decision"
 # tier=startup-defensive: pre-role-decision defensive locks. Role
 # has not been determined yet; subsequent role-decision branches
