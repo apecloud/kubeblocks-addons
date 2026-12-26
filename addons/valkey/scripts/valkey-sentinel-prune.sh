@@ -1,10 +1,15 @@
 #!/bin/bash
-# One best-effort pass per data pod start (VALK-23). RESET discards the
-# entire replica and peer view, so even one unaccounted-for replica vetoes
-# cleanup. Never run this from memberLeave or a probe.
+# Check once at startup, then patrol on the primary only. RESET discards
+# the entire replica and peer view, so every entry must be accounted for.
+# Never run this from memberLeave or a probe.
 
-# shellcheck disable=SC2034
 ut_mode="false"
+PRUNE_DEAD_SDOWN_MS=${PRUNE_DEAD_SDOWN_MS:-60000}
+PRUNE_INTERVAL_SEC=${PRUNE_INTERVAL_SEC:-60}
+PRUNE_COOLDOWN_SEC=${PRUNE_COOLDOWN_SEC:-120}
+PRUNE_BASE_BACKOFF_SEC=${PRUNE_BASE_BACKOFF_SEC:-120}
+PRUNE_MAX_BACKOFF_SEC=${PRUNE_MAX_BACKOFF_SEC:-900}
+PRUNE_RESOLV_CONF=${PRUNE_RESOLV_CONF:-/etc/resolv.conf}
 
 log_prune() {
   printf 'valkey-sentinel-prune: %s\n' "$1"
@@ -29,14 +34,27 @@ pause_for() {
   now && (( clock < deadline ))
 }
 
+format_duration() {
+  local limit=$1
+  if (( limit % 100 == 0 )); then
+    duration=$((limit / 100))
+  else
+    printf -v duration '%d.%02d' "$((limit / 100))" "$((limit % 100))"
+  fi
+}
+
 # The lease reader is the only long-lived connection. Its stdin stays open
-# until the task exits, bounded by the entrypoint's timeout 300.
+# until the pass exits, bounded by the daemon's timeout 300.
 prune_cli() {
   local mode=$1 host=$2 port=$3 password=${VALKEY_DEFAULT_PASSWORD:-} limit=300 duration
   shift 3
   local -a cmd=(valkey-cli --no-auth-warning --raw -h "$host" -p "$port") tls=()
   if [[ $mode == sentinel ]]; then password=${SENTINEL_PASSWORD:-}; fi
-  if [[ -n $password ]]; then cmd+=(-a "$password"); fi
+  # Older clients read REDISCLI_AUTH. An empty value still requests AUTH.
+  unset VALKEYCLI_AUTH REDISCLI_AUTH
+  if [[ -n $password ]]; then
+    export VALKEYCLI_AUTH="$password" REDISCLI_AUTH="$password"
+  fi
   read -ra tls <<< "${VALKEY_CLI_TLS_ARGS:-}"
   cmd+=("${tls[@]}")
   if [[ $mode == lease ]]; then
@@ -46,12 +64,10 @@ prune_cli() {
     limit=$((deadline - clock))
   fi
   (( limit > 0 )) || return 1
-  if (( limit % 100 == 0 )); then
-    duration=$((limit / 100))
-  else
-    printf -v duration '%d.%02d' "$((limit / 100))" "$((limit % 100))"
-  fi
-  timeout "$duration" "${cmd[@]}" "$@"
+  format_duration "$limit"
+  # Replace the command substitution shell. Otherwise TERM can orphan
+  # timeout before it reaps the CLI, even within the same process group.
+  exec timeout --foreground "$duration" "${cmd[@]}" "$@"
 }
 
 query() {
@@ -172,10 +188,7 @@ acquire_lease() {
   lease_pid=$!
   printf 'CLIENT SETNAME %s\n' "$lease_name" >&"$lease_fd" || return 1
   pause_for 2 || return 1
-  until verify_lease; do
-    pause_for 10 || return 1
-  done
-  log_prune "lease: acquired id=$lease_id"
+  verify_lease || { pause_for 10 && verify_lease; }
 }
 
 # L is the primary's online membership, keyed by advertised address. Query
@@ -228,10 +241,103 @@ check_peers() {
   (( ${#seen[@]} == ${#sentinels[@]} - 1 ))
 }
 
+# Only trust NXDOMAIN from a resolver that can resolve the live primary
+# in the same address family. No search domains, resolver cache or dig.
+probe_dns_nxdomain() {
+  local duration
+  local -a timer=()
+  command -v perl >/dev/null && [[ -r $PRUNE_RESOLV_CONF ]] || return 1
+  if [[ -n ${deadline:-} ]]; then
+    now && (( clock < deadline )) || return 1
+    format_duration "$((deadline - clock))"
+    timer=(timeout --foreground "$duration")
+  fi
+  "${timer[@]}" perl - "$PRUNE_RESOLV_CONF" "$1" "$2" 2>/dev/null <<'PERL' || return 1
+use strict;
+use IO::Socket::IP;
+my ($path, $primary, $target) = @ARGV;
+open my $conf, "<", $path or exit 1;
+
+sub qname {
+    my ($name) = @_;
+    my $wire = "";
+    for my $label (split /\./, $name, -1) {
+        exit 1 unless length($label) >= 1 && length($label) <= 63;
+        $wire .= pack("C/a", $label);
+    }
+    exit 1 unless length($wire) && length($wire) < 255;
+    return $wire . "\0";
+}
+
+sub lookup {
+    my ($host, $port, $name, $type) = @_;
+    my $question = qname($name) . pack("nn", $type, 1);
+    for (1..3) {
+        # A fresh connected UDP socket and ID isolate late replies on retries.
+        my $sock = IO::Socket::IP->new(PeerHost => $host, PeerPort => $port, Proto => "udp") or return;
+        my $id = int rand 65536;
+        $sock->send(pack("n6", $id, 0x0100, 1, 0, 0, 0) . $question) or return;
+        my $ready = "";
+        vec($ready, fileno($sock), 1) = 1;
+        next unless select($ready, undef, undef, 0.8) > 0;
+        defined $sock->recv(my $reply, 65535) or return;
+        return if length($reply) < 12;
+        my ($rid, $flags, $qd, $answers) = unpack("n4", $reply);
+        # QR=1, OPCODE=0, TC=0, and the entire original question echoed.
+        return unless $rid == $id && ($flags & 0xfa00) == 0x8000 && $qd == 1;
+        return unless lc(substr($reply, 12, length $question)) eq lc($question);
+        return ($flags & 15, $answers);
+    }
+    return;
+}
+
+my $servers = 0;
+while (<$conf>) {
+    next unless /^\s*nameserver\s+(\S+)/;
+    last if ++$servers > 3;
+    my ($host, $port) = ($1, 53);
+    if ($host =~ /^\[([^\]]+)\]:(\d+)$/ || $host =~ /^([\d.]+):(\d+)$/) {
+        ($host, $port) = ($1, $2);
+    }
+    my $type = 1;
+    my ($rc, $answers) = lookup($host, $port, $primary, $type);
+    if (defined $rc && $rc == 0 && !$answers) {
+        $type = 28;
+        ($rc, $answers) = lookup($host, $port, $primary, $type);
+    }
+    next unless defined $rc && $rc == 0 && $answers;
+    ($rc, $answers) = lookup($host, $port, $target, $type);
+    next unless defined $rc;
+    exit 1 if $rc == 0;
+    exit 0 if $rc == 3 && !$answers;
+}
+exit 1;
+PERL
+  [[ -z ${deadline:-} ]] || { now && (( clock <= deadline )); }
+}
+
+confirmed_dead() {
+  local mode=$1 primary_fqdn=${primary_host%.} entry_host=${fields[ip]%.}
+  local primary_label=${primary_fqdn%%.*} headless_domain=${primary_fqdn#*.} label=${entry_host%%.*}
+  local pod_label='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+  [[ ${fields[s-down-time]} =~ ^[0-9]+$ ]] && (( 10#${fields[s-down-time]} >= dead_sdown_ms )) || return 1
+  # Compare suffixes literally, including custom cluster domains. Numeric
+  # NodePort/LB addresses must never be submitted for a deletion check.
+  [[ $primary_label =~ $pod_label && $headless_domain == "$master_name-headless."* &&
+     ${headless_domain#"$master_name-headless."} =~ ^[a-zA-Z0-9.-]+$ &&
+     $label =~ $pod_label && $label != "$primary_label" && ${entry_host#*.} == "$headless_domain" &&
+     ${fields[port]} =~ ^[1-9][0-9]*$ && ${fields[name]} == "${fields[ip]}:${fields[port]}" ]] || return 1
+
+  if [[ $mode != fast && -z ${dns_confirmed[$entry_host]} ]]; then
+    probe_dns_nxdomain "$primary_fqdn" "$entry_host" || return 1
+    dns_confirmed[$entry_host]=1
+  fi
+}
+
 # RESET forgets every entry. Reject the whole view if any replica is
 # unaccounted for. Retry during discovery, but stop on a failed pre-RESET check.
 read_replicas() {
-  local s=$1 name id flags key
+  local s=$1 mode=${2:-full} name id flags key
   local -A seen=()
   records "$s" REPLICAS || return 1
   while (( cursor < ${#rows[@]} )); do
@@ -241,19 +347,22 @@ read_replicas() {
     id=${fields[runid]}
     [[ -z ${seen[$name]} && -n $flags ]] || return 1
     seen[$name]=1
-    [[ ,$flags, =~ ,(s_down|disconnected), ]] && return 1
-    [[ ,$flags, =~ ,(reconf_[^,]*|promoted), ]] && return 1
-    if [[ -n ${live[$name]} ]]; then
-      [[ -n $id ]] || return 1
-      [[ ${live[$name]} == "$id" ]] && continue
+    key="$s/$name"
+    if [[ $flags == s_down,slave || $flags == s_down,slave,disconnected ]]; then
+      [[ -z ${live[$name]} ]] && confirmed_dead "$mode" || return 1
+      candidates[$key]=dead
+      continue
+    fi
+    if [[ -n $id && ${live[$name]} == "$id" ]]; then
+      [[ ,$flags, =~ ,(s_down|o_down|disconnected|reconf_[^,]*|promoted), ]] && return 1
+      continue
     fi
 
     # An alias outside L or a name bound to a different live replica.
     [[ $flags == slave && ${fields[role-reported]} == slave &&
        ${fields[master-link-status]} == ok && -n $id && -n ${live_ids[$id]} ]] || return 1
     [[ ${fields[info-refresh]} =~ ^[0-9]+$ ]] || return 1
-    key="$s/$name"
-    candidates[$key]=$id
+    candidates[$key]="imposter:$id"
     ages[$key]=${fields[info-refresh]}
   done
   # num-slaves also counts hidden replicas omitted from REPLICAS.
@@ -262,8 +371,14 @@ read_replicas() {
   return 0
 }
 
+# Fast checks must match the previously confirmed set or be completely clean.
+read_replicas_fast() {
+  read_replicas "$1" fast
+}
+
 observe() {
   local s
+  local -A dns_confirmed=()
   candidates=()
   ages=()
   verify_master && read_live_replicas && read_sentinel_ids || return 1
@@ -287,43 +402,25 @@ same_candidates() {
   for key in "${!expected[@]}"; do
     [[ -z $target || $key == "$target/"* ]] || continue
     [[ ${candidates[$key]} == "${expected[$key]}" ]] || return 1
-    if (( max_age > 0 && ages[$key] >= max_age )); then return 1; fi
+    if [[ ${expected[$key]} == imposter:* ]] && (( max_age > 0 && ages[$key] >= max_age )); then return 1; fi
     count=$((count + 1))
   done
   (( count == ${#candidates[@]} ))
 }
 
-wait_stable() {
-  local first=0 sampled key
-  while now && (( clock < deadline )); do
-    sampled=$clock
-    if observe; then
-      if (( ${#candidates[@]} == 0 )); then
-        log_prune "skip: all replicas match"
-        return 1
-      fi
-      if (( first == 0 )); then
-        initial_live=()
-        expected=()
-        for key in "${!live[@]}"; do initial_live[$key]=${live[$key]}; done
-        for key in "${!candidates[@]}"; do expected[$key]=${candidates[$key]}; done
-        now || return 1
-        first=$clock
-        pause_for 11 || break
-        continue
-      fi
-      # Use the end of the first sample and start of the second. A fresh
-      # INFO must have arrived across this gap, even with slow queries.
-      if (( sampled - first >= 1100 )) && same_live_set &&
-         same_candidates "$(((sampled - first) * 10))" ""; then
-        return 0
-      fi
-    fi
-    first=0
-    pause_for 5 || break
-  done
-  log_prune "skip: no stable view before deadline"
-  return 1
+confirm_candidates() {
+  local first sampled key
+  observe && (( ${#candidates[@]} > 0 )) || return 1
+  for key in "${!live[@]}"; do initial_live[$key]=${live[$key]}; done
+  for key in "${!candidates[@]}"; do expected[$key]=${candidates[$key]}; done
+  # Measure from the end of the first sample to the start of the second.
+  # Never wait for discovery or retry a changing view while holding the lease.
+  now || return 1
+  first=$clock
+  pause_for 11 || return 1
+  sampled=$clock
+  observe && (( sampled - first >= 1100 )) && same_live_set &&
+    same_candidates "$(((sampled - first) * 10))" ""
 }
 
 # Never advance to another Sentinel until this one has rediscovered every
@@ -333,7 +430,7 @@ wait_converged() {
   while pause_for 1; do
     candidates=()
     if read_master "$s" && read_sentinel_ids && check_peers "$s" &&
-       read_replicas "$s" && (( ${#candidates[@]} == 0 )); then
+       read_replicas_fast "$s" && (( ${#candidates[@]} == 0 )); then
       return 0
     fi
   done
@@ -342,7 +439,7 @@ wait_converged() {
 
 reset_target() {
   local s=$1 attempt sampled peer
-  for attempt in 1 2 3; do
+  for ((attempt=1; attempt<=3; attempt++)); do
     # query uses an exclusive start bound. Allow reads at exactly 260.00s.
     deadline=$((started + 26001))
     verify_lease || { log_prune "stop: lease lost or deadline reached"; return 1; }
@@ -363,7 +460,7 @@ reset_target() {
       log_prune "stop: $s primary ping outside safety margin"
       return 1
     fi
-    if ! read_replicas "$s" || ! same_candidates 11000 "$s"; then
+    if ! read_replicas_fast "$s" || ! same_candidates 11000 "$s"; then
       log_prune "stop: $s replicas changed or stale"
       return 1
     fi
@@ -411,39 +508,122 @@ prune_targets() {
   done
 }
 
-# Keep the trap and all per-pass state private, including when sourced by
-# ShellSpec. The startup path is best effort and always returns success.
-prune_main() (
-  local master_name=${VALKEY_COMPONENT_NAME:-} primary_host="" primary_port primary_id epoch
+read_configuration() {
+  master_name=${VALKEY_COMPONENT_NAME:-}
+  IFS=, read -ra sentinels <<< "${SENTINEL_POD_FQDN_LIST:-}"
+  if (( ${#sentinels[@]} < 3 )) || [[ -z ${SENTINEL_COMPONENT_NAME:-} ||
+      ! $master_name =~ ^[a-zA-Z0-9._-]+$ || ! ${HOSTNAME:-} =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    log_prune "skip: arguments or missing configuration"
+    return 1
+  fi
+}
+
+skip_pass() {
+  if [[ $mode == startup ]]; then log_prune "skip: $1"; fi
+  exit 0
+}
+
+# Run in the Bash monitored by timeout so it can reap the lease on exit.
+prune_pass_run() {
+  local mode=$1 master_name primary_host="" primary_port primary_id epoch
   local lease_name="valkey-sentinel-prune-$HOSTNAME" lease_fd lease_pid="" lease_id=""
-  local clock started deadline reply cursor
+  local clock started deadline reply cursor dead_sdown_ms=$PRUNE_DEAD_SDOWN_MS
   local -a sentinels rows
   local -A fields replica_count owners live live_ids candidates ages initial_live expected
+  read_configuration || exit 0
+  if (( dead_sdown_ms < 30000 )); then dead_sdown_ms=30000; fi
   trap release_lease EXIT
   trap 'exit 0' TERM INT PIPE
 
-  if (( $# )) || [[ -z ${SENTINEL_COMPONENT_NAME:-} || -z ${SENTINEL_POD_FQDN_LIST:-} ||
-      ! $master_name =~ ^[a-zA-Z0-9._-]+$ || ! $HOSTNAME =~ ^[a-zA-Z0-9._-]+$ ]]; then
-    log_prune "skip: arguments or missing configuration"
-    exit 0
-  fi
-  IFS=, read -ra sentinels <<< "$SENTINEL_POD_FQDN_LIST"
-  now || { log_prune "skip: no monotonic clock"; exit 0; }
+  now || skip_pass "no monotonic clock"
   started=$clock
-  wait_local_ready || { log_prune "skip: local instance not ready"; exit 0; }
-  deadline=$((started + 20000))
-  verify_master || { log_prune "skip: primary not confirmed"; exit 0; }
-  acquire_lease || { log_prune "skip: no lease"; exit 0; }
-  if wait_stable; then prune_targets || exit 0; fi
-  exit 0
-)
+  case "$mode" in
+    startup)
+      wait_local_ready || skip_pass "local instance not ready"
+      deadline=$((clock + 3000))
+      until observe; do
+        pause_for 3 || skip_pass "no stable view before deadline"
+        # A failed discovery may have seen only part of an epoch change.
+        primary_host=""
+      done ;;
+    patrol)
+      deadline=$((clock + 1500))
+      query data 127.0.0.1 "${SERVICE_PORT:-6379}" INFO replication &&
+        [[ $reply =~ (^|$'\n')role:master($|$'\n') ]] || exit 0
+      observe || exit 0 ;;
+    *) exit 0 ;;
+  esac
+  (( ${#candidates[@]} > 0 )) || skip_pass "all replicas match"
+  if ! now || (( clock >= deadline )); then skip_pass "observation deadline reached"; fi
+  deadline=$((clock + 3500))
+  acquire_lease || skip_pass "no lease"
+  confirm_candidates || skip_pass "no stable view under lease"
+  log_prune "lease: acquired id=$lease_id"
+  prune_targets || exit 20
+  exit 10
+}
+
+# Direct unit-test calls need their own process for the pass's traps and exit.
+prune_pass() ( prune_pass_run "$@" )
+
+prune_daemon() {
+  local mode=startup child="" rc fail_streak=0 next_sleep i
+  read_configuration || return 0
+  # Use interruptible waits for both the pass and the (potentially long)
+  # backoff. The timeout process forwards TERM to the pass's process group.
+  trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 0' TERM INT
+  while :; do
+    _VALKEY_PRUNE_PASS_MODE=$mode timeout 300 "$0" &
+    child=$!
+    rc=0
+    wait "$child" || rc=$?
+    case "$rc" in
+      0) next_sleep=$PRUNE_INTERVAL_SEC ;;
+      10) fail_streak=0; next_sleep=$PRUNE_COOLDOWN_SEC ;;
+      *)
+        fail_streak=$((fail_streak + 1))
+        next_sleep=$PRUNE_BASE_BACKOFF_SEC
+        for ((i=1; i<fail_streak && next_sleep<PRUNE_MAX_BACKOFF_SEC; i++)); do
+          next_sleep=$((next_sleep * 2))
+        done
+        if (( next_sleep > PRUNE_MAX_BACKOFF_SEC )); then next_sleep=$PRUNE_MAX_BACKOFF_SEC; fi
+        log_prune "stop: $mode rc=$rc failures=$fail_streak backoff=${next_sleep}s" ;;
+    esac
+    mode=patrol
+    sleep "$next_sleep" &
+    child=$!
+    wait "$child" || return 0
+  done
+}
+
+prune_main() {
+  if (( $# > 0 )); then
+    log_prune "skip: arguments or missing configuration"
+    return 0
+  fi
+  if [[ -n ${_VALKEY_PRUNE_PASS_MODE:-} ]]; then
+    prune_pass_run "$_VALKEY_PRUNE_PASS_MODE"
+  elif [[ $ut_mode == true ]]; then
+    prune_pass startup
+  else
+    prune_daemon
+  fi
+}
 
 # This is magic for shellspec ut framework, do not modify!
 ${__SOURCED__:+false} : || return 0
+
+# A non-interactive '&' starts Bash with INT ignored, which trap cannot
+# undo. Restore the default before re-entering the daemon with the same PID.
+if (( $# == 0 )) && [[ -z ${_VALKEY_PRUNE_PASS_MODE:-} && -z ${_VALKEY_PRUNE_SIGINT_READY:-} ]] &&
+   command -v perl >/dev/null; then
+  export _VALKEY_PRUNE_SIGINT_READY=1
+  exec perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or exit 127' "${BASH:-/bin/bash}" "$0"
+fi
+unset _VALKEY_PRUNE_SIGINT_READY
 
 if (( $# == 0 )); then
   # shellcheck source=/dev/null
   source /scripts/common.sh || exit 0
 fi
 prune_main "$@"
-exit 0
