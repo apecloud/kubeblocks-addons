@@ -3,6 +3,7 @@
 Describe 'Orchestrator preTerminate'
   setup() {
     fixture=$(mktemp -d)
+    unset ORC_CLIENT_REQUEST_TIMEOUT
     export CALLS="$fixture/calls" PATH="$fixture:$PATH" CLUSTER_NAME=business KB_AGENT_POD_NAME=business-mysql-0
     export CLUSTER_COMPONENT_NAME=business-mysql CLUSTER_NAMESPACE=dev
     export MEMBER='[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":"business-mysql-1:3306"}]'
@@ -10,10 +11,8 @@ Describe 'Orchestrator preTerminate'
     export BEFORE='[{"ClusterName":"mysql-0:3306","ClusterAlias":"business"}]' AFTER='[]'
     export FAULT='' STAGE='' ORC_PRETERMINATE_CLIENT_TIMEOUT_SECONDS=8
     : > "$CALLS"
-    sed -e 's|/scripts/orchestrator-client|chart-client|g' \
-        -e 's|/kubeblocks/orchestrator-client|bundled-client|g' ../scripts/orc-preterminate.sh > "$fixture/action"
+    sed 's|/scripts/orchestrator-client|chart-client|g' ../scripts/orc-preterminate.sh > "$fixture/action"
     ln -s client "$fixture/chart-client"
-    ln -s client "$fixture/bundled-client"
     printf '#!/bin/sh\nexit 0\n' > "$fixture/sleep"
     cat > "$fixture/client" <<'CLIENT'
 #!/bin/bash
@@ -25,7 +24,6 @@ case "$2" in
       *) exit 99 ;;
     esac ;;
   forget-cluster) step=forget ;;
-  which-cluster) step=resolve ;;
   *) exit 99 ;;
 esac
 echo "$*" >> "$CALLS"
@@ -35,21 +33,15 @@ if [[ "$STAGE" == "$step" ]]; then
     denied) echo 'permission denied' >&2; exit 1 ;;
     rejected-after-retry) printf '%s\n' 'curl: (7) Connection refused' 'permission denied' >&2; exit 1 ;;
     api-error) echo '{"Code":"ERROR","Message":"denied"}'; exit 1 ;;
+    lost-response) exit 75 ;;
     hang) /bin/sleep 15 & echo "$!" > "$CALLS.child"; wait ;;
   esac
 fi
 case "$step" in
   before) printf '%s' "$BEFORE" ;;
   after) printf '%s' "$AFTER" ;;
-  search|resolve)
-    matches=$SEARCH_BEFORE
-    if grep -q '^-c forget-cluster ' "$CALLS"; then matches=$SEARCH_AFTER; fi
-    if [[ "$step" == search ]]; then
-      echo "$matches"
-    else
-      # The old which-cluster lookup accepted a substring match.
-      jq -r '.[0].ClusterName' <<< "$matches"
-    fi ;;
+  search)
+    if grep -q '^-c forget-cluster ' "$CALLS"; then echo "$SEARCH_AFTER"; else echo "$SEARCH_BEFORE"; fi ;;
 esac
 CLIENT
     chmod +x "$fixture/client" "$fixture/sleep"
@@ -97,11 +89,13 @@ CLIENT
     The stdout should include 'absent'
   End
 
-  It 'forgets the local primary by short replica hostname and ignores the foreign primary on readback'
+  It 'searches for the local primary when all matching aliases are foreign'
     CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0 CLUSTER_COMPONENT_NAME=db-mysql
     BEFORE='[{"ClusterName":"db-mysql-1.db-mysql-headless.dev.svc.cluster.local:3306","ClusterAlias":""},
+             {"ClusterName":"db-mysql-1.db-mysql-headless.staging.svc.cluster.local:3306","ClusterAlias":"db"},
              {"ClusterName":"db-mysql-1.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"}]'
-    AFTER='[{"ClusterName":"db-mysql-1.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"}]'
+    AFTER='[{"ClusterName":"db-mysql-1.db-mysql-headless.staging.svc.cluster.local:3306","ClusterAlias":"db"},
+            {"ClusterName":"db-mysql-1.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"}]'
     SEARCH_BEFORE='[{"Key":{"Hostname":"db-mysql-0.db-mysql-headless","Port":3306},"ClusterName":"db-mysql-1.db-mysql-headless.dev.svc.cluster.local:3306"}]'
     SEARCH_AFTER='[{"Key":{"Hostname":"db-mysql-0.db-mysql-headless","Port":3306},"ClusterName":"db-mysql-1.db-mysql-headless.prod.svc.cluster.local:3306"}]'
     When run bash "$fixture/action"
@@ -120,15 +114,16 @@ CLIENT
     The stdout should include 'absent'
   End
 
-  It 'forgets only the local cluster when aliases collide and ignores the remaining foreign alias'
+  It 'does not infer a local target from a shared alias even if search could find one'
     CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0 CLUSTER_COMPONENT_NAME=db-mysql
     BEFORE='[{"ClusterName":"db-mysql-0.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"},
              {"ClusterName":"db-mysql-1.db-mysql-headless.dev.svc.cluster.local:3306","ClusterAlias":"db"}]'
-    AFTER='[{"ClusterName":"db-mysql-0.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"}]'
+    SEARCH_BEFORE='[{"Key":{"Hostname":"db-mysql-0","Port":3306},"ClusterName":"db-mysql-1.db-mysql-headless.dev.svc.cluster.local:3306"}]'
     When run bash "$fixture/action"
     The status should be success
-    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -i db-mysql-1.db-mysql-headless.dev.svc.cluster.local:3306\n-c api -path clusters-info\n-c api -path search?s=db-mysql-0'
-    The stdout should include 'successfully removed'
+    The stderr should include 'Warning'
+    The stdout should be blank
+    The contents of file "$CALLS" should equal '-c api -path clusters-info'
   End
 
   It 'ignores a matching alias for another headless service in the same namespace'
@@ -139,23 +134,22 @@ CLIENT
     The stdout should include 'absent'
   End
 
-  It 'does not guess between multiple local identities when a foreign alias conflicts'
-    BEFORE='[{"ClusterName":"business-mysql-0.business-mysql-headless.prod.svc:3306","ClusterAlias":"business"},
-             {"ClusterName":"business-mysql-0.business-mysql-headless.dev.svc:3306","ClusterAlias":"business"},
-             {"ClusterName":"business-mysql-1.business-mysql-headless.dev.svc:3306","ClusterAlias":"business"}]'
-    When run bash "$fixture/action"
-    The status should be failure
-    The stderr should include 'ambiguous'
-    The contents of file "$CALLS" should equal '-c api -path clusters-info'
-  End
-
-  It 'refuses a cluster identity identical to the conflicting alias'
-    BEFORE='[{"ClusterName":"business-mysql-0.business-mysql-headless.prod.svc:3306","ClusterAlias":"business"},
-             {"ClusterName":"business","ClusterAlias":"business"}]'
-    When run bash "$fixture/action"
-    The status should be failure
-    The stderr should include 'ambiguous'
-    The contents of file "$CALLS" should equal '-c api -path clusters-info'
+  Describe 'unverified aliases'
+    Parameters
+      'empty identity' '[""]'
+      'invalid identity' '["bad name"]'
+      'two local' '["business-mysql-0.business-mysql-headless.dev.svc:3306","business-mysql-1.business-mysql-headless.dev.svc:3306"]'
+      'two local and one foreign' '["business-mysql-0.business-mysql-headless.dev.svc:3306","business-mysql-1.business-mysql-headless.dev.svc:3306","business-mysql-0.business-mysql-headless.prod.svc:3306"]'
+      'alias is also a name' '["business-mysql-0.business-mysql-headless.prod.svc:3306","business"]'
+    End
+    It 'warns without searching or forgetting when the alias has no unique valid target'
+      BEFORE=$(jq 'map({ClusterName:.,ClusterAlias:"business"})' <<< "$2")
+      When run bash "$fixture/action"
+      The status should be success
+      The stderr should include 'Warning'
+      The stdout should be blank
+      The contents of file "$CALLS" should equal '-c api -path clusters-info'
+    End
   End
 
   Describe 'uncontested aliases'
@@ -234,20 +228,91 @@ CLIENT
       4 '[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":"bad name"}]'
       5 '[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":"one"},{"Key":{"Hostname":"business-mysql-0.business-mysql-headless","Port":3306},"ClusterName":"two"}]'
     End
-    It 'fails without forgetting an unverified target'
+    It 'warns and skips an unverified target'
       BEFORE='[]' SEARCH_BEFORE=$2
       When run bash "$fixture/action"
-      The status should be failure
-      The stderr should include 'Invalid'
+      The status should be success
+      The stderr should include 'Warning'
+      The stdout should be blank
       The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
     End
   End
 
-  It 'propagates an HTTP 403 from the chart client after exactly one forget request'
+  It 'fails after a lost response if the resolved target remains alongside a foreign alias'
+    STAGE=forget FAULT=lost-response
+    BEFORE='[{"ClusterName":"business-mysql-0.business-mysql-headless.prod.svc:3306","ClusterAlias":"business"},
+             {"ClusterName":"business-mysql-1:3306","ClusterAlias":""}]'
+    AFTER=$BEFORE SEARCH_BEFORE=$MEMBER
+    When run bash "$fixture/action"
+    The status should be failure
+    The stderr should include 'still exists'
+    The stdout should not include 'successfully removed'
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=business-mysql-0\n-c forget-cluster -i business-mysql-1:3306\n-c api -path clusters-info'
+  End
+
+  It 'warns after a lost response if the readback cannot establish the cluster identity'
+    STAGE=forget FAULT=lost-response
+    SEARCH_AFTER='[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":""}]'
+    When run bash "$fixture/action"
+    The status should be success
+    The stderr should include 'Warning'
+    The stdout should not include 'successfully removed'
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -alias business\n-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
+  End
+
+  use_chart_client() {
     export ORCHESTRATOR_API=http://fixture/api CHART_CLIENT_SCRIPT="$PWD/../scripts/orchestrator-client.sh"
     rm "$fixture/chart-client"
     printf '#!/bin/bash\nexec bash "$CHART_CLIENT_SCRIPT" "$@"\n' > "$fixture/chart-client"
+    chmod +x "$fixture/chart-client"
     [[ $(uname) != Darwin ]] || ln -s "$(command -v sed)" "$fixture/gsed"
+  }
+
+  Describe 'lost forget response'
+    Parameters
+      db 52
+      db-mysql-0:3306 56
+    End
+    It 'reads back without replaying a write that could forget a similarly named cluster'
+      use_chart_client
+      CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0 CLUSTER_COMPONENT_NAME=db-mysql
+      export DISCONNECT=$2
+      AFTER='[{"ClusterName":"prod-db-mysql-0:3306","ClusterAlias":"prod-db"}]'
+      jq --arg alias "$1" '. + [{"ClusterName":"db-mysql-0:3306","ClusterAlias":$alias}]' <<< "$AFTER" > "$CALLS.clusters"
+      lookup=clusters-info
+      if [[ $1 != db ]]; then lookup+=$'\nsearch?s=db-mysql-0'; fi
+      cat > "$fixture/curl" <<'CURL'
+#!/bin/bash
+[[ " $* " == *' --head '* ]] && exit 0
+url=${!#}
+path=${url#"$ORCHESTRATOR_API/"}
+echo "$path" >> "$CALLS"
+case "$path" in
+  clusters-info) cat "$CALLS.clusters" ;;
+  search\?s=db-mysql-0)
+    jq '[.[] | {Key:{Hostname:(.ClusterName | split(":")[0]),Port:3306},ClusterName}]' "$CALLS.clusters" ;;
+  forget-cluster/*)
+    if grep -q '"db-mysql-0:3306"' "$CALLS.clusters"; then
+      echo "$AFTER" > "$CALLS.clusters"
+      exit "$DISCONNECT"
+    fi
+    # A replay can resolve the same hint to the only remaining fuzzy match.
+    echo '[]' > "$CALLS.clusters"
+    echo '{"Code":"OK"}' ;;
+  *) exit 99 ;;
+esac
+CURL
+      chmod +x "$fixture/curl"
+      When run bash "$fixture/action"
+      The status should be success
+      The contents of file "$CALLS" should equal "$lookup"$'\nforget-cluster/'"$1"$'\nclusters-info\nsearch?s=db-mysql-0'
+      The contents of file "$CALLS.clusters" should equal "$AFTER"
+      The stdout should include 'successfully removed'
+    End
+  End
+
+  It 'propagates an HTTP 403 from the chart client after exactly one forget request'
+    use_chart_client
     cat > "$fixture/curl" <<'CURL'
 #!/bin/bash
 [[ " $* " == *' --head '* ]] && exit 0
@@ -260,7 +325,7 @@ case "${!#}" in
   *) exit 99 ;;
 esac
 CURL
-    chmod +x "$fixture/curl" "$fixture/chart-client"
+    chmod +x "$fixture/curl"
     When run bash "$fixture/action"
     The status should be failure
     The stderr should include 'failed'

@@ -24,6 +24,10 @@ cleanup_unconfirmed() {
 run_orchestrator_client() {
   local remaining=$((deadline - SECONDS)) rc last_error
   (( remaining > 0 )) || cleanup_unconfirmed
+  # A replay can resolve the same hint to a different cluster after deletion.
+  if [[ $2 == forget-cluster ]]; then
+    local -x ORC_CLIENT_REQUEST_TIMEOUT=$remaining
+  fi
   if response=$(/scripts/orchestrator-client "$@" 2>"$client_err"); then
     return 0
   else
@@ -34,6 +38,10 @@ run_orchestrator_client() {
   # Raw API commands preserve a business error object on stdout.
   if jq -e 'objects | .Code == "ERROR"' <<< "$response" >/dev/null 2>&1; then
     mysql_error "Orchestrator rejected $* for ${CLUSTER_NAME}"
+  fi
+  # A lost write response leaves the outcome to the normal readback.
+  if [[ $2 == forget-cluster && $rc == 75 ]]; then
+    return 0
   fi
   # Earlier curl retries can precede a final business rejection.
   last_error=$(tail -n 1 "$client_err")
@@ -46,7 +54,8 @@ run_orchestrator_client() {
 
 read_cluster_presence() {
   run_orchestrator_client -c api -path clusters-info
-  local listed local_cluster_jq='
+  local local_cluster_jq='
+    def valid_cluster: type == "string" and length > 0 and (test("[[:space:]]") | not);
     # A replica with a short hostname can inherit the ClusterName of a remote primary.
     def local_cluster:
       sub(":[0-9]+$"; "") | split(".") |
@@ -55,27 +64,23 @@ read_cluster_presence() {
         ($ns == "" or length < 3 or (.[2] == $ns and (length < 4 or .[3] == "svc")))
       else true end;
   '
-  listed=$(jq -sr --arg name "$CLUSTER_NAME" --arg target "${instance_cluster:-$CLUSTER_NAME}" \
+  present=$(jq -sr --arg target "${instance_cluster:-$CLUSTER_NAME}" \
       --arg component "${CLUSTER_COMPONENT_NAME:-}" --arg ns "${CLUSTER_NAMESPACE:-}" "$local_cluster_jq"'
     if length == 1 and (.[0] | type == "array" and all(.[];
-        type == "object" and (.ClusterName | type == "string" and length > 0) and
-        (.ClusterAlias | type == "string")))
-    then .[0] | map(select(.ClusterName == $name or .ClusterAlias == $name or
-                          .ClusterName == $target or .ClusterAlias == $target) | .ClusterName) | unique
+        type == "object" and (.ClusterName | valid_cluster) and (.ClusterAlias | type == "string")))
+    then .[0] | map(select(.ClusterName == $target or .ClusterAlias == $target) | .ClusterName) | unique
     else error("invalid cluster list") end |
     . as $matches | map(select(local_cluster)) |
-    if length == 0 then ""
-    elif length == ($matches | length) then $name
-    # A foreign cluster shares the alias. Address the local cluster by its identity.
-    elif length == 1 and .[0] != $name and (.[0] | test("[[:space:]]") | not) then .[0]
-    else error("ambiguous cluster alias") end
-  ' <<< "$response") || mysql_error "Invalid Orchestrator cluster list"
-  if [[ -n "$listed" ]]; then
-    present=true
-    if [[ "$1" == lookup && "$listed" != "$CLUSTER_NAME" ]]; then instance_cluster=$listed; fi
-    return 0
-  fi
-  present=false
+    if length == 0 then false
+    elif ($matches | length) == 1 then true
+    else null end
+  ' <<< "$response") || {
+    [[ $1 == lookup ]] && cleanup_unconfirmed
+    mysql_error "Invalid Orchestrator cluster list"
+  }
+  # A shared alias cannot safely identify a target, even with one local match.
+  [[ "$present" != null ]] || cleanup_unconfirmed
+  [[ "$present" == true ]] && return 0
   # which-cluster can resolve a missing Pod to a similarly named cluster.
   if [[ -n "${KB_AGENT_POD_NAME:-}" ]]; then
     local query match
@@ -96,13 +101,13 @@ read_cluster_presence() {
           (.Key.Hostname | type == "string" and length > 0) and (.Key.Port | type == "number")))
       then .[0] | map(select((.Key.Hostname | local_host) and .Key.Port == 3306) | .ClusterName)
       else error("invalid search response") end |
-      if all(.[]; type == "string" and length > 0 and (test("[[:space:]]") | not))
+      if all(.[]; valid_cluster)
       then map(select(local_cluster)) | unique
       else error("invalid cluster identity") end |
       if length == 0 then ""
       elif length == 1 then .[0]
       else error("invalid cluster identity") end
-    ' <<< "$response") || mysql_error "Invalid Orchestrator instance search"
+    ' <<< "$response") || cleanup_unconfirmed
     if [[ -n "$match" ]]; then
       present=true
       if [[ "$1" == lookup ]]; then instance_cluster=$match; fi
