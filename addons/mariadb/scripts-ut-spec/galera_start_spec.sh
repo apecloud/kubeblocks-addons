@@ -12,6 +12,14 @@ Describe "galera-start.sh"
     export MARIADB_ROOT_USER="root"
     export MARIADB_ROOT_PASSWORD="secret"
     export PEER_FQDNS="mdb-galera-mariadb-0.headless.demo.svc.cluster.local,mdb-galera-mariadb-1.headless.demo.svc.cluster.local"
+    export COMPONENT_REPLICAS=2
+    pending="$DATA_DIR/.galera-bootstrap-pending"
+    shutdown="$DATA_DIR/.galera-shutting-down"
+    uuid=631a68d0-7697-11f1-923e-42be04dfa95f
+    other=aaaaaaaa-7697-11f1-923e-42be04dfa95f
+    zero=00000000-0000-0000-0000-000000000000
+    _fsync_path() { :; }
+    sleep() { :; }
     mkdir -p "${DATA_DIR}"
   }
   BeforeEach "setup"
@@ -20,7 +28,8 @@ Describe "galera-start.sh"
     rm -rf "${TEST_DIR}"
     unset DATA_DIR POD_NAME MARIADB_ROOT_USER MARIADB_ROOT_PASSWORD PEER_FQDNS
     unset GALERA_PRIMARY_PEER_WAIT_SECONDS GALERA_BOOTSTRAP_DEFER_REASON GALERA_PEER_OBSERVATION
-    unset GALERA_PRIOR_GRACEFUL_SHUTDOWN GALERA_STOP_FLAG GALERA_PROC_ROOT SOCK GALERA_SELF_HEAL_TERM_GRACE_SECONDS
+    unset GALERA_PRIOR_GRACEFUL_SHUTDOWN GALERA_BOOTSTRAP_CATEGORY COMPONENT_REPLICAS
+    unset GALERA_STOP_FLAG GALERA_PROC_ROOT SOCK GALERA_SELF_HEAL_TERM_GRACE_SECONDS
   }
   AfterEach "cleanup"
 
@@ -36,11 +45,65 @@ Describe "galera-start.sh"
 
   write_grastate() {
     cat > "${DATA_DIR}/grastate.dat" <<EOF
-uuid:    631a68d0-7697-11f1-923e-42be04dfa95f
+uuid:    $uuid
 seqno:   ${1}
 safe_to_bootstrap: ${2}
 EOF
   }
+
+  record() {
+    printf 'version=1\nuuid=%s\nbase=%s\nverify=%s\nrevoked=%s\n' "${4:-$uuid}" "$1" "$2" "$3"
+  }
+
+  initial() {
+    printf 'version=1\ninit=1\nrevoked=%s\n' "$1"
+  }
+
+  # Model a full restart without relying on shell variables from the old pod.
+  restart() {
+    unset GALERA_BOOTSTRAP_CATEGORY GALERA_BOOTSTRAP_DEFER_REASON GALERA_PRIOR_GRACEFUL_SHUTDOWN
+    _capture_prior_graceful_shutdown_evidence && should_bootstrap
+  }
+
+  # The client receives the -e query last. Return only quoted names in
+  # SHOW STATUS LIKE / IN, even if the fixture has a complete view.
+  filter_status() {
+    awk -v sql="$1" -v omit="${2:-}" '
+      $1 != omit && index(sql, "\047" $1 "\047") { print }
+    '
+  }
+
+  It "does not supply a view ID or UUID omitted from the SQL query"
+    filtered() {
+      printf 'wsrep_cluster_status\tPrimary\nwsrep_cluster_conf_id\t5\nwsrep_cluster_state_uuid\t%s\n' "$uuid" |
+        filter_status "SHOW STATUS WHERE Variable_name IN ('wsrep_cluster_status');"
+    }
+    When call filtered
+    The status should be success
+    The output should equal "$(printf 'wsrep_cluster_status\tPrimary')"
+  End
+
+  # Both probes use the real membership logic. Only the client calls are faked.
+  fake_timeout() {
+    case "$*" in
+      "-s KILL 60 mariadbd --user=mysql --datadir=$DATA_DIR --wsrep-recover")
+        echo recovery >> "$TEST_DIR/calls"
+        printf '%s\n' "${recovery-WSREP: Recovered position: $uuid:9}" >&2
+        return "${recover_rc:-0}" ;;
+      "3 bash -c "*) [ "${first_status:-non-Primary}" != uncertain ] ;;
+      "5 mariadb "*"-P3306 --ssl=0"*"WHERE Variable_name IN ("*)
+        echo recheck >> "$TEST_DIR/calls"
+        [ "${last_status:-non-Primary}" != uncertain ] || return 124
+        printf 'wsrep_cluster_status\t%s\nwsrep_cluster_state_uuid\t%s\nwsrep_last_committed\t%s\n' \
+          "${last_status:-non-Primary}" "${peer_uuid-$uuid}" "${committed-9}" |
+          filter_status "${!#}" "${omit_recheck:-}" ;;
+      "5 mariadb "*"SHOW STATUS LIKE "*)
+        echo probe >> "$TEST_DIR/calls"
+        printf 'wsrep_cluster_status\t%s\n' "${first_status:-non-Primary}" | filter_status "${!#}" ;;
+      *) return 1 ;;
+    esac
+  }
+  timeout() { fake_timeout "$@"; }
 
   socketless_self_heal_kills_mariadbd() {
     awk '
@@ -315,6 +378,111 @@ EOF
     End
   End
 
+  Describe "peer enumeration"
+    Parameters
+      3 'pod-0, pod-1'
+      3 'pod-0, POD-1, pod-1 ,,'
+      invalid 'pod-0,pod-1,pod-2'
+      missing 'pod-1'
+      1 'pod-1'
+    End
+    It "treats incomplete or invalid membership as uncertain ($1, $2)"
+      POD_NAME=pod-0
+      COMPONENT_REPLICAS=$1
+      [ "$1" != missing ] || unset COMPONENT_REPLICAS
+      PEER_FQDNS=$2
+      When call _any_peer_alive
+      The status should be success
+      The variable GALERA_PEER_OBSERVATION should equal uncertain
+      The output should include "uncertain"
+    End
+  End
+
+  It "probes each remote only once and does not confuse pod-1 with pod-10"
+    POD_NAME=pod-1
+    PEER_FQDNS=' POD-1.svc , pod-10.svc, ,POD-10.SVC,pod-1'
+    When call _any_peer_alive quiet
+    The status should be failure
+    The variable GALERA_PEER_OBSERVATION should equal non-primary
+    The contents of file "$TEST_DIR/calls" should equal probe
+  End
+
+  It "counts a short name and FQDN just once in a three-replica cluster"
+    COMPONENT_REPLICAS=3
+    POD_NAME=pod-0
+    PEER_FQDNS='pod-1, POD-1.headless.ns.svc.cluster.local, .invalid'
+    When call _any_peer_alive quiet
+    The status should be success
+    The variable GALERA_PEER_OBSERVATION should equal uncertain
+    The contents of file "$TEST_DIR/calls" should equal probe
+  End
+
+  Describe "single-replica membership"
+    Parameters
+      non-Primary pod-0 ' POD-0.headless.ns.svc.cluster.local ' non-primary 1
+      non-Primary pod-0 '' uncertain 0
+      non-Primary pod-0 pod-1 uncertain 0
+      non-Primary pod-0 pod-0,pod-1 uncertain 0
+      non-Primary '' pod-0 uncertain 0
+      Primary pod-0 pod-0,pod-1 primary 0
+    End
+    It "classifies $2 in [$3] with $1 as $4"
+      COMPONENT_REPLICAS=1
+      first_status=$1
+      POD_NAME=$2
+      PEER_FQDNS=$3
+      When call _any_peer_alive quiet
+      The status should eq "$5"
+      The variable GALERA_PEER_OBSERVATION should equal "$4"
+      if [ "$4" = primary ]; then
+        The output should include "wsrep_cluster_status=Primary"
+      elif [ "$4" = non-primary ]; then
+        The path "$TEST_DIR/calls" should not be exist
+      fi
+    End
+  End
+
+  Describe "position recheck membership"
+    Parameters
+      3 pod-1
+      3 pod-1,pod-1.svc
+      1 ''
+      1 pod-0,pod-1
+      1 pod-0.svc
+    End
+    It "checks $1 replicas against [$2] before any SQL"
+      COMPONENT_REPLICAS=$1
+      POD_NAME=pod-0
+      PEER_FQDNS=$2
+      When call _verify_peers_non_primary_and_not_ahead "$uuid" 9
+      if [ "$2" = pod-0.svc ]; then
+        The status should be success
+        The variable GALERA_PEER_OBSERVATION should equal non-primary
+      else
+        The status should eq 1
+        The variable GALERA_PEER_OBSERVATION should equal uncertain
+        The output should include "membership uncertain"
+      fi
+      The path "$TEST_DIR/calls" should not be exist
+    End
+  End
+
+  Describe "diagnostic recovery"
+    Parameters:value 1 124 137
+    It "discards partial output on exit $1 and refuses unsafe bootstrap"
+      POD_NAME=pod-0
+      write_grastate 7 0
+      recover_rc=$1
+      recovery="WSREP: Recovered position: $uuid:7"
+      When call should_bootstrap
+      The status should eq 1
+      The output should include "wsrep-recover: seqno=unknown"
+      The output should include "Galera bootstrap refused:"
+      The contents of file "$TEST_DIR/calls" should include recovery
+      The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
+    End
+  End
+
   Describe "should_bootstrap()"
     It "refuses pod-0 crash recovery bootstrap when local grastate is not safe"
       POD_NAME="mdb-galera-mariadb-0"
@@ -322,28 +490,14 @@ EOF
       _any_peer_alive() {
         return 1
       }
-      mariadbd() {
-        printf "WSREP: Recovered position: 631a68d0-7697-11f1-923e-42be04dfa95f:7\n"
-      }
+      recovery="WSREP: Recovered position: $uuid:7,0-1-42"
 
       When call should_bootstrap
       The status should be failure
-      The output should include "Refusing automatic Galera crash recovery bootstrap"
+      The output should include "Galera bootstrap refused:"
       The output should include "wsrep-recover: seqno=7"
       The contents of file "${DATA_DIR}/grastate.dat" should include "safe_to_bootstrap: 0"
       The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
-    End
-
-    It "allows pod-0 bootstrap when grastate is already safe"
-      POD_NAME="mdb-galera-mariadb-0"
-      write_grastate 9 1
-      _any_peer_alive() {
-        return 1
-      }
-
-      When call should_bootstrap
-      The status should be success
-      The output should include "grastate.dat: safe_to_bootstrap=1"
     End
 
     It "defers a safe-marked node when peer reachability is uncertain"
@@ -358,7 +512,7 @@ EOF
 
       When call should_bootstrap
       The status should be failure
-      The output should include "Peer state is uncertain"
+      The output should include "Galera bootstrap refused:"
       The variable GALERA_BOOTSTRAP_DEFER_REASON should include "peer reachability uncertain"
     End
 
@@ -375,7 +529,7 @@ EOF
 
       When call should_bootstrap
       The status should be success
-      The output should include "safe_to_bootstrap=1 and prior graceful-shutdown marker present"
+      The output should include "will bootstrap"
       The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
     End
 
@@ -395,43 +549,6 @@ EOF
       The output should not include "will bootstrap"
     End
 
-    It "allows non-pod-0 bootstrap when Galera marks it safe after clean shutdown"
-      POD_NAME="mdb-galera-mariadb-1"
-      write_grastate 9 1
-      _any_peer_alive() {
-        return 1
-      }
-
-      When call should_bootstrap
-      The status should be success
-      The output should include "grastate.dat: safe_to_bootstrap=1"
-    End
-
-    It "keeps fresh (seqno=-1, safe_to_bootstrap=1) bootstrap single-owner on pod-0"
-      POD_NAME="mdb-galera-mariadb-0"
-      write_grastate -1 1
-      _any_peer_alive() {
-        return 1
-      }
-
-      When call should_bootstrap
-      The status should be success
-      The output should include "Fresh grastate.dat seqno=-1 safe_to_bootstrap=1, pod-0 will bootstrap"
-    End
-
-    It "prevents non-pod-0 fresh (seqno=-1, safe_to_bootstrap=1) bootstrap"
-      POD_NAME="mdb-galera-mariadb-1"
-      write_grastate -1 1
-      _any_peer_alive() {
-        return 1
-      }
-
-      When call should_bootstrap
-      The status should be failure
-      The output should include "Fresh grastate.dat seqno=-1 safe_to_bootstrap=1"
-      The output should include "will wait for pod-0 bootstrap"
-    End
-
     It "refuses pod-0 bootstrap on a hard-crash grastate (seqno=-1, safe_to_bootstrap=0)"
       # A running node killed by OOM/power-loss/SIGKILL leaves seqno=-1 but
       # safe_to_bootstrap=0 — indistinguishable from a fresh PVC by seqno
@@ -442,13 +559,11 @@ EOF
       _any_peer_alive() {
         return 1
       }
-      mariadbd() {
-        printf "WSREP: Recovered position: 631a68d0-7697-11f1-923e-42be04dfa95f:44\n"
-      }
+      recovery="WSREP: Recovered position: $uuid:44"
 
       When call should_bootstrap
       The status should be failure
-      The output should include "Refusing automatic Galera crash recovery bootstrap"
+      The output should include "Galera bootstrap refused:"
       The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
     End
 
@@ -472,13 +587,11 @@ EOF
       _any_peer_alive() {
         return 1
       }
-      mariadbd() {
-        printf "WSREP: Recovered position: 631a68d0-7697-11f1-923e-42be04dfa95f:7\n"
-      }
+      recovery="WSREP: Recovered position: $uuid:7"
 
       When call should_bootstrap
       The status should be failure
-      The output should include "Refusing automatic Galera crash recovery bootstrap"
+      The output should include "Galera bootstrap refused:"
     End
   End
 
@@ -527,6 +640,7 @@ EOF
     prepare_report() {
       report_file="$DATA_DIR/.galera-prestop-outcome"
       line="galera-prestop at=2026-01-01T00:00:00Z outcome=tail waited=0 size=3 index=2 status=Primary state=4"
+      write_grastate 9 1
       touch "$DATA_DIR/.galera-shutting-down"
     }
     BeforeEach prepare_report
@@ -602,6 +716,7 @@ EOF
     # Run the fixture in a separate bash so $$ and $PPID are the actual child
     # and supervisor, including on macOS where /proc is unavailable.
     setup_child() {
+      unset -f sleep
       : > "$GALERA_STOP_FLAG"
       cat > "$TEST_DIR/child" <<'CHILD'
 [ "$1" = mariadbd ] && [ ! -e "$GALERA_STOP_FLAG" ] || exit 90
@@ -901,11 +1016,6 @@ CHILD
       The contents of file "$KILL_COUNT_FILE" should equal ""
     End
 
-    # The watcher may clear stale role/liveness state, but it must preserve the
-    # retry-pending bootstrap authority until this process has positively
-    # observed itself Synced in a Primary component. Otherwise an entrypoint or
-    # MariaDB failure after exec consumes the only retryable proof of the
-    # orderly shutdown and recreates the full-stop deadlock.
     It "clears stale role/synced markers without consuming shutdown evidence"
       touch "${DATA_DIR}/.galera-synced"
       touch "${DATA_DIR}/.galera-role"
@@ -918,137 +1028,1142 @@ CHILD
       The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
     End
 
-    It "atomically promotes the prior shutdown marker into retry-pending bootstrap authority"
-      touch "${DATA_DIR}/.galera-shutting-down"
+  End
 
-      When call _capture_prior_graceful_shutdown_evidence
-      The status should be success
-      The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "1"
-      The path "${DATA_DIR}/.galera-shutting-down" should not be exist
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
+  Describe "capture on a clean disk"
+    Parameters
+      yes absent direct fresh
+      yes direct direct same
+      yes advanced verify checked
+      yes checked verify same
+      yes revoked verify checked
+      yes other verify current
+      yes ahead verify current
+      yes initial verify current
+      yes empty verify current
+      yes link verify current
+      no absent none same
+      no empty revoked same
+      no link revoked same
+      no duplicate revoked same
+      no delimiter revoked same
+      no unknown revoked same
+      no missing revoked same
+      no zero revoked same
+      no other revoked same
+      no ahead revoked same
+      no revoked revoked same
+      no initial-revoked revoked same
+      no direct direct same
+      no advanced verify same
+      no checked verify same
+      no initial verify same
     End
-
-    It "recaptures retry-pending bootstrap authority after an earlier launch failure"
-      touch "${DATA_DIR}/.galera-bootstrap-pending"
-
-      When call _capture_prior_graceful_shutdown_evidence
-      The status should be success
-      The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "1"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
-    End
-
-    It "collapses a retried preStop marker while preserving retry-pending authority"
-      touch "${DATA_DIR}/.galera-bootstrap-pending"
-      touch "${DATA_DIR}/.galera-shutting-down"
-
-      When call _capture_prior_graceful_shutdown_evidence
-      The status should be success
-      The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "1"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
-      The path "${DATA_DIR}/.galera-shutting-down" should not be exist
-    End
-
-    It "fails closed when a retried preStop marker cannot be collapsed"
-      touch "${DATA_DIR}/.galera-bootstrap-pending"
-      touch "${DATA_DIR}/.galera-shutting-down"
-      rm() { return 1; }
-
-      When call _capture_prior_graceful_shutdown_evidence
-      The status should be failure
-      The stderr should include "could not collapse duplicate graceful-shutdown marker"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
-      The path "${DATA_DIR}/.galera-shutting-down" should be exist
-    End
-
-    It "records no prior graceful shutdown when the marker is absent"
-      When call _capture_prior_graceful_shutdown_evidence
-      The status should be success
-      The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "0"
-    End
-
-    It "preserves retry-pending authority across a failed launch and re-elects on the next container attempt"
-      POD_NAME="mdb-galera-mariadb-0"
+    It "classifies shutdown=$1 pending=$2 as $3 and persists $4"
       write_grastate 9 1
-      touch "${DATA_DIR}/.galera-shutting-down"
-      timeout() {
-        case "$*" in
-          *" bash -c "*) return 124 ;;
+      [ "$1" != yes ] || touch "$shutdown"
+      case "$2" in
+        direct) record 9 0 0 > "$pending" ;;
+        advanced) record 8 0 0 > "$pending" ;;
+        checked) record 8 1 0 > "$pending" ;;
+        revoked) record 8 0 1 > "$pending" ;;
+        other) record 9 0 0 "$other" > "$pending" ;;
+        ahead) record 10 0 0 > "$pending" ;;
+        initial) initial 0 > "$pending" ;;
+        initial-revoked) initial 1 > "$pending" ;;
+        empty) touch "$pending" ;;
+        link) record 9 0 0 > "$TEST_DIR/target"; ln -s "$TEST_DIR/target" "$pending" ;;
+        delimiter) record 9 0 0 | sed 's/version=1/version=1=/' > "$pending" ;;
+        duplicate) { record 9 0 0; echo version=1; } > "$pending" ;;
+        unknown) { record 9 0 0; echo bogus=1; } > "$pending" ;;
+        missing) echo version=1 > "$pending" ;;
+        zero) record 9 0 0 "$zero" > "$pending" ;;
+      esac
+      case "$4" in
+        fresh) expected=$(record 9 0 0) ;;
+        checked) expected=$(record 8 1 0) ;;
+        current) expected=$(record 9 1 0) ;;
+        same) expected=$(cat "$pending" 2>/dev/null || :) ;;
+      esac
+      legacy=0
+      [ "$3" != direct ] || legacy=1
+      When call _capture_prior_graceful_shutdown_evidence
+      The status should be success
+      The variable GALERA_BOOTSTRAP_CATEGORY should equal "$3"
+      The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "$legacy"
+      The path "$shutdown" should not be exist
+      if [ "$3" = none ]; then
+        The path "$pending" should not be exist
+      else
+        The contents of file "$pending" should equal "$expected"
+      fi
+      if [ "$2" = link ]; then
+        The contents of file "$TEST_DIR/target" should equal "$(record 9 0 0)"
+      fi
+    End
+  End
+
+  Describe "initialized but unclean"
+    Parameters:value unsafe crash missing broken zero malformed leading duplicate
+    It "retains and revokes the previous record ($1)"
+      case "$1" in
+        unsafe) write_grastate 9 0 ;;
+        crash) write_grastate -1 1 ;;
+        missing) mkdir "$DATA_DIR/mysql" ;;
+        broken) ln -s missing "$DATA_DIR/grastate.dat" ;;
+        zero) uuid=$zero; write_grastate 9 1 ;;
+        malformed) write_grastate 9 10 ;;
+        leading) write_grastate 9 1; sed 's/^safe/ safe/' "$DATA_DIR/grastate.dat" > "$TEST_DIR/bad"; mv "$TEST_DIR/bad" "$DATA_DIR/grastate.dat" ;;
+        duplicate) write_grastate -1 1; echo "seqno: 9" >> "$DATA_DIR/grastate.dat" ;;
+      esac
+      initial 0 > "$pending"
+      touch "$shutdown"
+      When call _capture_prior_graceful_shutdown_evidence
+      The status should be success
+      The variable GALERA_BOOTSTRAP_CATEGORY should equal none
+      The contents of file "$pending" should equal "$(initial 1)"
+      The path "$shutdown" should not be exist
+    End
+  End
+
+  Describe "interrupted capture"
+    Parameters
+      new direct
+      duplicate direct
+      previous verify
+    End
+    It "can repeat capture after shutdown removal failed ($1)"
+      write_grastate 9 1
+      touch "$shutdown"
+      case "$1" in
+        duplicate) record 9 0 0 > "$pending" ;;
+        previous) record 8 0 1 > "$pending" ;;
+      esac
+      replay() {
+        ( rm() { return 1; }; _capture_prior_graceful_shutdown_evidence ) && return 1
+        [ -f "$shutdown" ] && [ -s "$pending" ] || return 1
+        _capture_prior_graceful_shutdown_evidence
+      }
+      When call replay
+      The status should be success
+      The stderr should include "could not durably remove $shutdown"
+      The variable GALERA_BOOTSTRAP_CATEGORY should equal "$2"
+      The path "$shutdown" should not be exist
+    End
+    It "does not consume shutdown evidence on a failed replacement ($1)"
+      write_grastate 9 1
+      touch "$shutdown"
+      [ "$1" = new ] || record 8 0 1 > "$pending"
+      mv() { return 1; }
+      When call _capture_prior_graceful_shutdown_evidence
+      The status should be failure
+      The stderr should include "could not persist bootstrap authority"
+      The path "$shutdown" should be exist
+    End
+  End
+
+  It "preserves protection across demotion, rejoin and another partial shutdown"
+    COMPONENT_REPLICAS=3
+    PEER_FQDNS=pod-1,pod-2
+    POD_NAME=pod-0
+    write_grastate 8 1
+    touch "$shutdown"
+    mariadb() { printf 'wsrep_cluster_size\t2\n'; }
+    partial_restart() {
+      first_status=uncertain
+      restart || return 1
+      _advance_bootstrap_pending_in_watcher 2 Primary || return 1
+      grep -qx revoked=1 "$pending" || return 1
+      write_grastate 9 0
+      touch "$shutdown"
+      first_status=Primary
+      restart && return 1
+      [ -z "${GALERA_BOOTSTRAP_DEFER_REASON:-}" ] && grep -qx revoked=1 "$pending" || return 1
+      write_grastate 9 1
+      touch "$shutdown"
+      first_status=uncertain
+      restart && return 1
+      [ "$GALERA_BOOTSTRAP_CATEGORY" = verify ] && [ -n "$GALERA_BOOTSTRAP_DEFER_REASON" ] || return 1
+      first_status=non-Primary
+      restart
+    }
+    When call partial_restart
+    The status should be success
+    The output should include "Galera bootstrap refused:"
+    The contents of file "$pending" should equal "$(record 8 1 0)"
+    The contents of file "$TEST_DIR/calls" should include recovery
+  End
+
+  Describe "crash fencing"
+    Parameters:matrix
+      pod-0 pod-1
+      uncertain non-Primary
+      absent shutdown pending
+    End
+    It "blocks -1/1 on $1 with $2 peers and $3 evidence"
+      POD_NAME=$1
+      PEER_FQDNS=pod-0,pod-1
+      first_status=$2
+      write_grastate -1 1
+      case "$3" in
+        shutdown) touch "$shutdown" ;;
+        pending) record 9 0 0 > "$pending" ;;
+      esac
+      When call should_bootstrap
+      The status should be failure
+      The output should include "Galera bootstrap refused: reason=sole Primary crashed; durable position unproven uuid=$uuid seqno=-1 stb=1"
+      The variable GALERA_BOOTSTRAP_DEFER_REASON should include "sole Primary crashed"
+    End
+  End
+
+  Describe "clean first election"
+    Parameters:value pod-0 pod-1
+    It "allows $1 to retry before becoming Primary despite stopped peers"
+      POD_NAME=$1
+      PEER_FQDNS=pod-0,pod-1
+      write_grastate 9 1
+      touch "$shutdown"
+      first_status=uncertain
+      retries() { restart && restart && restart && restart; }
+      When call retries
+      The status should be success
+      The output should include "will bootstrap"
+      The contents of file "$pending" should equal "$(record 9 0 0)"
+      The path "$TEST_DIR/calls" should not be exist
+    End
+  End
+
+  Describe "direct bootstrap membership"
+    Parameters
+      1 pod-0 ''                uncertain   refuse
+      1 pod-0 pod-1             uncertain   refuse
+      1 pod-0 pod-0,pod-1       uncertain   refuse
+      1 pod-0 pod-0,pod-1       non-Primary refuse
+      1 ''    pod-0             non-Primary refuse
+      1 pod-0 pod-0,pod-1       Primary     join
+      3 pod-0 ''                uncertain   refuse
+      3 pod-0 pod-0,pod-1       uncertain   refuse
+      3 pod-0 pod-0,pod-1,pod-2 uncertain   bootstrap
+      1 pod-0 pod-0.svc         uncertain   bootstrap
+    End
+    It "chooses $5 for $1 replicas, self [$2], peers [$3] and $4 status"
+      COMPONENT_REPLICAS=$1
+      POD_NAME=$2
+      PEER_FQDNS=$3
+      first_status=$4
+      write_grastate 9 1
+      touch "$shutdown"
+      When call restart
+      The variable GALERA_BOOTSTRAP_CATEGORY should equal direct
+      case "$5" in
+        refuse)
+          The status should eq 1
+          The output should include "Galera bootstrap refused:"
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should include "peer membership uncertain"
+          The contents of file "$pending" should equal "$(record 9 0 0)" ;;
+        join)
+          The status should eq 1
+          The output should include "will join existing cluster"
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
+          The contents of file "$pending" should equal "$(record 9 0 1)" ;;
+        bootstrap)
+          The status should be success
+          The output should include "will bootstrap"
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
+          The contents of file "$pending" should equal "$(record 9 0 0)" ;;
+      esac
+    End
+  End
+
+  It "retries failed initialization only while the disk remains uninitialized"
+    POD_NAME=pod-0
+    mkdir -p "$DATA_DIR/log" "$DATA_DIR/binlog" "$DATA_DIR/tmp"
+    empty_retry() {
+      restart && [ "$(cat "$pending")" = "$(initial 0)" ] || return 1
+      touch "$shutdown"
+      _capture_prior_graceful_shutdown_evidence || return 1
+      [ "$GALERA_BOOTSTRAP_CATEGORY" = none ] && [ ! -e "$pending" ] && [ ! -e "$shutdown" ] && should_bootstrap
+    }
+    When call empty_retry
+    The status should be success
+    The output should include "will bootstrap"
+    The contents of file "$pending" should equal "$(initial 0)"
+    The path "$TEST_DIR/calls" should not be exist
+  End
+
+  It "refuses initialization when the initial record cannot be persisted"
+    POD_NAME=pod-0
+    mv() { return 1; }
+    When call should_bootstrap
+    The status should be failure
+    The stderr should include "could not persist bootstrap authority"
+    The output should include "Galera bootstrap refused:"
+    The variable GALERA_BOOTSTRAP_DEFER_REASON should not be blank
+  End
+
+  Describe "suspend before probing"
+    Parameters:matrix
+      pod-0 pod-1
+      interrupted joined
+    End
+    It "fences $1 before the first probe even if the process exits ($2)"
+      POD_NAME=$1
+      PEER_FQDNS=pod-0,pod-1
+      write_grastate 9 1
+      record 9 0 0 > "$pending"
+      _fsync_path() {
+        case "$1" in
+          "$pending") [ ! -s "$1" ] && echo empty ;;
+          "$pending.tmp.$$") grep -qx revoked=1 "$1" && echo temp ;;
+          "$DATA_DIR") grep -qx revoked=1 "$pending" && echo dir ;;
+        esac >> "$TEST_DIR/order"
+      }
+      transition() {
+        (
+          _any_peer_alive() {
+            echo probe >> "$TEST_DIR/order"
+            [ "$mode" != interrupted ] || exit 42
+            GALERA_PEER_OBSERVATION=primary
+          }
+          restart && exit 2
+          [ -z "${GALERA_BOOTSTRAP_DEFER_REASON:-}" ] || exit 3
+        )
+        rc=$?
+        [ "$mode:$rc" = interrupted:42 ] || [ "$mode:$rc" = joined:0 ] || return 1
+        first_status=uncertain
+        restart && return 1
+        [ -n "$GALERA_BOOTSTRAP_DEFER_REASON" ] || return 1
+        first_status=non-Primary
+        restart && return 1
+        [ -n "$GALERA_BOOTSTRAP_DEFER_REASON" ]
+      }
+      mode=$2
+      When call transition
+      The status should be success
+      The output should include "Galera bootstrap refused:"
+      The contents of file "$TEST_DIR/order" should equal "$(printf 'empty\ntemp\ndir\nprobe')"
+      The contents of file "$pending" should equal "$(record 9 0 1)"
+    End
+  End
+
+  Describe "preStop during a markerless restart"
+    Parameters
+      interrupted 1 'peer reachability uncertain'
+      joined      1 'peer reachability uncertain'
+      uncertain   0 'peer reachability uncertain'
+      mismatch    0 'local recovered position unproven or mismatched'
+      recheck     0 'remote position or membership uncertain'
+      ahead       1 'remote position ahead or UUID differs'
+      different   1 'remote position ahead or UUID differs'
+    End
+    It "requires verification on the next restart after $1"
+      write_grastate 9 1
+      scenario=$1
+      case "$scenario" in
+        joined) first_status=Primary ;;
+        uncertain) first_status=uncertain ;;
+        mismatch) recovery="WSREP: Recovered position: $uuid:8" ;;
+        recheck) last_status=uncertain ;;
+        ahead) committed=10 ;;
+        different) peer_uuid=$other ;;
+      esac
+      two_generations() {
+        # Inject preStop only in the first container, at the failing operation.
+        (
+          timeout() {
+            case "$scenario:$1:${!#}" in
+              interrupted:3:*) touch "$shutdown"; exit 42 ;;
+              joined:3:*|uncertain:3:*|mismatch:-s:*|*:5:*wsrep_last_committed*) touch "$shutdown" ;;
+            esac
+            fake_timeout "$@"
+          }
+          restart
+          rc=$?
+          [ "$GALERA_BOOTSTRAP_CATEGORY" = none ] || exit 3
+          if [ "$scenario" = joined ]; then
+            [ -z "${GALERA_BOOTSTRAP_DEFER_REASON+x}" ] || exit 4
+          else
+            [ "$GALERA_BOOTSTRAP_DEFER_REASON" = "$expected_reason" ] || exit 5
+          fi
+          exit "$rc"
+        )
+        first_rc=$?
+        [ -f "$shutdown" ] || return 2
+        first_record=$(cat "$pending" 2>/dev/null || :)
+        case "$scenario" in
+          interrupted|joined) first_status=uncertain ;;
         esac
-        return 1
+        restart
       }
-      capture_elect_fail_and_retry() {
-        _capture_prior_graceful_shutdown_evidence && should_bootstrap || return 1
-        [ -e "${DATA_DIR}/.galera-bootstrap-pending" ] || return 1
-        GALERA_PRIOR_GRACEFUL_SHUTDOWN=0
-        _capture_prior_graceful_shutdown_evidence && should_bootstrap
+      expected_reason=$3
+      When call two_generations
+      The status should eq 1
+      The output should include "Galera bootstrap refused: reason=$3"
+      if [ "$scenario" = interrupted ]; then
+        The variable first_rc should eq 42
+      else
+        The variable first_rc should eq 1
+      fi
+      if [ "$scenario" = joined ]; then
+        The output should include "will join existing cluster"
+      fi
+      The variable first_record should equal "$(record 9 1 "$2")"
+      The variable GALERA_BOOTSTRAP_CATEGORY should equal verify
+      The variable GALERA_BOOTSTRAP_DEFER_REASON should equal "$3"
+      The path "$shutdown" should not be exist
+    End
+  End
+
+  It "blocks a markerless restart before probing if suspension cannot be persisted"
+    write_grastate 9 1
+    mv() { return 1; }
+    _any_peer_alive() { echo probe >> "$TEST_DIR/calls"; return 1; }
+    When call restart
+    The status should eq 1
+    The variable GALERA_BOOTSTRAP_CATEGORY should equal none
+    The variable GALERA_BOOTSTRAP_DEFER_REASON should equal "failed to persist suspended bootstrap authority before peer probe"
+    The output should include "Galera bootstrap refused:"
+    The stderr should include "could not persist bootstrap authority"
+    The path "$TEST_DIR/calls" should not be exist
+  End
+
+  Describe "persistence barriers"
+    Parameters:value truncate original tmp-write tmp-sync rename directory restore verify-restore
+    It "fails closed on $1 failure and preserves the expected on-disk fence"
+      write_grastate 9 1
+      record 9 0 0 > "$pending"
+      fault=$1
+      [ "$fault" != verify-restore ] || record 9 1 0 > "$pending"
+      _fsync_path() {
+        case "$fault:$1" in
+          "original:$pending"|"tmp-sync:$pending.tmp.$$"|"directory:$DATA_DIR") return 1 ;;
+          "restore:$pending.tmp.$$"|"verify-restore:$pending.tmp.$$") ! grep -qx revoked=0 "$1" ;;
+          *) return 0 ;;
+        esac
       }
-
-      When call capture_elect_fail_and_retry
+      mv() { [ "$fault" != rename ] && command mv "$@"; }
+      _any_peer_alive() {
+        touch "$TEST_DIR/probed"
+        [ "$fault" != verify-restore ] || return 1
+        GALERA_PEER_OBSERVATION=uncertain
+      }
+      fail_write() {
+        _capture_prior_graceful_shutdown_evidence || return 1
+        case "$fault" in
+          truncate) set -C ;; # Reject truncating an existing regular file.
+          tmp-write) mkdir "$pending.tmp.$$" ;;
+        esac
+        should_bootstrap && return 1
+        set +C
+        [ -n "$GALERA_BOOTSTRAP_DEFER_REASON" ] || return 1
+        if [[ $fault = *restore ]]; then
+          [ -f "$TEST_DIR/probed" ] && grep -qx revoked=1 "$pending"
+          return
+        fi
+        [ ! -e "$TEST_DIR/probed" ] || return 1
+        [ "$fault" != truncate ] || return 0
+        if [ "$fault" = directory ]; then
+          grep -qx revoked=1 "$pending" || return 1
+        else
+          [ -f "$pending" ] && [ ! -s "$pending" ] || return 1
+        fi
+        restart && return 1
+        [ "$GALERA_BOOTSTRAP_CATEGORY" = revoked ] && [ -n "$GALERA_BOOTSTRAP_DEFER_REASON" ]
+      }
+      When call fail_write
       The status should be success
-      The output should include "safe_to_bootstrap=1 and prior graceful-shutdown marker present"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
+      The output should include "Galera bootstrap refused:"
+      case "$fault" in
+        truncate|original)
+          The stderr should include "could not suspend bootstrap authority"
+          ;;
+        directory)
+          The stderr should include "could not sync bootstrap authority directory"
+          ;;
+        *)
+          The stderr should include "could not persist bootstrap authority"
+          ;;
+      esac
     End
+  End
 
-    It "completes retry-pending authority after positive Primary convergence"
-      touch "${DATA_DIR}/.galera-bootstrap-pending"
-      GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
-
-      When call _complete_prior_graceful_shutdown_evidence
+  Describe "directory sync after publishing a grant"
+    Parameters:value direct uncertain recovery recheck verify none rollback-failure
+    It "fences $1 across a restart if the renamed grant cannot be synced"
+      write_grastate 9 1
+      scenario=$1
+      case "$scenario" in
+        direct) record 9 0 0 > "$pending" ;;
+        none) ;;
+        *) record 9 1 0 > "$pending" ;;
+      esac
+      case "$scenario" in
+        uncertain) first_status=uncertain ;;
+        recovery) recover_rc=124 ;;
+        recheck) last_status=uncertain ;;
+      esac
+      sync_failed=0
+      _fsync_path() {
+        if [ "$1" = "$DATA_DIR" ] && grep -qx revoked=0 "$pending"; then
+          sync_failed=1
+          return 1
+        fi
+        if [ "$scenario" = rollback-failure ] && [ "$sync_failed" = 1 ] && [ "$1" = "$pending.tmp.$$" ]; then
+          return 1
+        fi
+        return 0
+      }
+      failed_grant() {
+        restart && return 1
+        [ "$sync_failed" = 1 ] && [ -n "$GALERA_BOOTSTRAP_DEFER_REASON" ] || return 1
+        if [ "$scenario" = rollback-failure ]; then
+          [ -f "$pending" ] && [ ! -s "$pending" ] || return 1
+        else
+          grep -qx revoked=1 "$pending" || return 1
+        fi
+        # The next container has working storage and all peers are non-Primary.
+        _fsync_path() { :; }
+        unset first_status last_status recover_rc
+        restart && return 1
+        [ "$GALERA_BOOTSTRAP_CATEGORY" = revoked ] && [ -n "$GALERA_BOOTSTRAP_DEFER_REASON" ]
+      }
+      When call failed_grant
       The status should be success
-      The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "0"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should not be exist
+      The output should include "Galera bootstrap refused:"
+      The stderr should include "could not sync bootstrap authority directory"
+      if [ "$scenario" = rollback-failure ]; then
+        The stderr should include "could not persist bootstrap authority"
+      fi
     End
+  End
 
-    It "fails closed when retry-pending authority disappears before convergence"
-      GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
+  It "replays a first election when capture fails before consuming the shutdown marker"
+    write_grastate 9 1
+    touch "$shutdown"
+    replay_capture() {
+      ( _fsync_path() { [ "$1" != "$DATA_DIR" ]; }; _capture_prior_graceful_shutdown_evidence ) && return 1
+      [ -f "$shutdown" ] && _capture_prior_graceful_shutdown_evidence
+    }
+    When call replay_capture
+    The status should be success
+    The stderr should include "could not sync bootstrap authority directory"
+    The variable GALERA_BOOTSTRAP_CATEGORY should equal direct
+    The contents of file "$pending" should equal "$(record 9 0 0)"
+    The path "$shutdown" should not be exist
+  End
 
-      When call _complete_prior_graceful_shutdown_evidence
+  Describe "verification required by prior bootstrap"
+    Parameters:matrix
+      pod-0 pod-1
+      advanced checked initial initial-shutdown
+    End
+    It "defers $1 with $2 on uncertain peers, then verifies when they answer"
+      POD_NAME=$1
+      PEER_FQDNS=pod-0,pod-1
+      write_grastate 9 1
+      case "$2" in
+        advanced) record 8 0 0 > "$pending" ;;
+        checked) record 9 1 0 > "$pending" ;;
+        initial) initial 0 > "$pending" ;;
+        initial-shutdown) initial 0 > "$pending"; touch "$shutdown" ;;
+      esac
+      retry_verified() {
+        first_status=uncertain
+        restart && return 1
+        [ "$GALERA_BOOTSTRAP_CATEGORY" = verify ] && [ -n "$GALERA_BOOTSTRAP_DEFER_REASON" ] &&
+          [ ! -f "$TEST_DIR/calls" ] && grep -qx revoked=0 "$pending" || return 1
+        first_status=non-Primary
+        restart
+      }
+      When call retry_verified
+      The status should be success
+      The output should include "Galera bootstrap refused:"
+      The contents of file "$pending" should include revoked=0
+      The contents of file "$TEST_DIR/calls" should include recovery
+      The contents of file "$TEST_DIR/calls" should include recheck
+    End
+  End
+
+  Describe "verified election"
+    Parameters:matrix
+      pod-0 pod-1
+      verify none
+      8 9
+    End
+    It "allows $1 with $2 and peer position $3, leaving verification evidence"
+      POD_NAME=$1
+      PEER_FQDNS=pod-0,pod-1
+      write_grastate 9 1
+      committed=$3
+      recovery=$(printf 'Recovered position: %s:1\nWSREP: Recovered position: %s:9,0-1-42\n' "$other" "$uuid")
+      [ "$2" = none ] || record 9 1 0 > "$pending"
+      When call should_bootstrap
+      The status should be success
+      The output should include "will bootstrap"
+      The contents of file "$pending" should equal "$(record 9 1 0)"
+      The contents of file "$TEST_DIR/calls" should equal "$(printf 'probe\nrecovery\nrecheck')"
+    End
+  End
+
+  Describe "recheck immediately after recovery"
+    Parameters:matrix
+      verify none
+      primary uncertain ahead different zero missing negative omitted-uuid omitted-position initial-incomplete
+    End
+    It "blocks $1 on $2 and distinguishes permanent revocation from retry"
+      write_grastate 9 1
+      [ "$1" = none ] || record 9 1 0 > "$pending"
+      case "$2" in
+        primary) last_status=Primary ;;
+        uncertain) last_status=uncertain ;;
+        ahead) committed=10 ;;
+        different) peer_uuid=$other ;;
+        zero) peer_uuid=$zero ;;
+        missing) committed="" ;;
+        negative) committed=-1 ;;
+        omitted-uuid) omit_recheck=wsrep_cluster_state_uuid ;;
+        omitted-position) omit_recheck=wsrep_last_committed ;;
+        initial-incomplete) COMPONENT_REPLICAS=3 ;;
+      esac
+      When call should_bootstrap
       The status should be failure
-      The stderr should include "disappeared before Primary convergence"
+      if [ "$2" = initial-incomplete ]; then
+        The contents of file "$TEST_DIR/calls" should equal probe
+      else
+        The contents of file "$TEST_DIR/calls" should include recheck
+      fi
+      if [ "$2" = primary ]; then
+        The output should include "join"
+        The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
+      else
+        The output should include "Galera bootstrap refused:"
+        The variable GALERA_BOOTSTRAP_DEFER_REASON should not be blank
+      fi
+      case "$2" in
+        primary|ahead|different)
+          The contents of file "$pending" should equal "$(record 9 1 1)" ;;
+        *)
+          The contents of file "$pending" should equal "$(record 9 1 0)" ;;
+      esac
+    End
+  End
+
+  Describe "recovery failure"
+    Parameters:matrix
+      pod-0 pod-1
+      uuid lower higher blank failed 124 137
+    End
+    It "refuses $1 when recovery reports $2 and keeps the retry record"
+      POD_NAME=$1
+      PEER_FQDNS=pod-0,pod-1
+      write_grastate 9 1
+      record 9 1 0 > "$pending"
+      case "$2" in
+        uuid) recovery="Recovered position: $other:9" ;;
+        lower) recovery="Recovered position: $uuid:8" ;;
+        higher) recovery="Recovered position: $uuid:10" ;;
+        blank) recovery="" ;;
+        failed) recover_rc=1 ;;
+        *) recover_rc=$2 ;;
+      esac
+      When call should_bootstrap
+      The status should be failure
+      The output should include "Galera bootstrap refused:"
+      The variable GALERA_BOOTSTRAP_DEFER_REASON should not be blank
+      The contents of file "$pending" should equal "$(record 9 1 0)"
+      The contents of file "$TEST_DIR/calls" should not include recheck
+    End
+  End
+
+  It "checks recovery again after a markerless election and partial shutdown"
+    write_grastate 9 1
+    second_shutdown() {
+      restart && [ "$(cat "$pending")" = "$(record 9 1 0)" ] || return 2
+      touch "$shutdown"
+      recovery="Recovered position: $uuid:8"
+      restart
+    }
+    When call second_shutdown
+    The status should eq 1
+    The output should include "Galera bootstrap refused:"
+    The variable GALERA_BOOTSTRAP_CATEGORY should equal verify
+    The variable GALERA_BOOTSTRAP_DEFER_REASON should not be blank
+  End
+
+  Describe "non-retryable evidence"
+    Parameters:matrix
+      pod-0 pod-1
+      uncertain non-Primary
+      empty revoked
+    End
+    It "refuses $1 with $2 and $3 evidence"
+      POD_NAME=$1
+      PEER_FQDNS=pod-0,pod-1
+      first_status=$2
+      write_grastate 9 1
+      touch "$pending"
+      [ "$3" = empty ] || record 9 0 1 > "$pending"
+      When call should_bootstrap
+      The status should be failure
+      The output should include "Galera bootstrap refused:"
+      The variable GALERA_BOOTSTRAP_DEFER_REASON should not be blank
+    End
+  End
+
+  Describe "main startup order"
+    Parameters
+      pod-0 direct    'capture clear watcher bootstrap' 0
+      pod-1 direct    'capture clear watcher bootstrap' 0
+      pod-0 verify    'capture clear recovery watcher bootstrap' 0
+      pod-1 verify    'capture clear recovery watcher bootstrap' 0
+      pod-0 join      'capture clear watcher join' 0
+      pod-1 wait      'capture clear wait watcher join' 0
+      pod-1 wait-fail 'capture clear wait' 1
+      pod-0 clear-fail 'capture clear' 1
+      pod-0 crash     'capture clear' 1
+      pod-1 crash     'capture clear' 1
+      pod-0 uncertain 'capture clear' 1
+      pod-1 uncertain 'capture clear' 1
+      pod-1 revoked   'capture clear' 1
+      pod-1 mismatch  'capture clear recovery' 1
+    End
+    It "runs $3 for $1 on $2"
+      POD_NAME=$1
+      PEER_FQDNS=pod-0,pod-1
+      scenario=$2
+      order="$TEST_DIR/order"
+      write_grastate 9 1
+      touch "$DATA_DIR/.galera-role" "$DATA_DIR/.galera-synced"
+      case "$scenario" in
+        crash) write_grastate -1 1 ;;
+        wait|wait-fail|join) write_grastate 9 0 ;;
+        mismatch) recovery="" ;;
+      esac
+      setup_data_dir() { echo setup >> "$order"; }
+      _report_previous_prestop_outcome() { echo report >> "$order"; }
+      _capture_prior_graceful_shutdown_evidence() {
+        echo capture >> "$order"
+        case "$scenario" in
+          direct|clear-fail) GALERA_BOOTSTRAP_CATEGORY=direct; record 9 0 0 > "$pending" ;;
+          verify|uncertain|mismatch) GALERA_BOOTSTRAP_CATEGORY=verify; record 9 1 0 > "$pending" ;;
+          revoked) GALERA_BOOTSTRAP_CATEGORY=revoked; record 9 1 1 > "$pending" ;;
+          *) GALERA_BOOTSTRAP_CATEGORY=none ;;
+        esac
+      }
+      rm() {
+        if [[ $* = *".galera-synced"* ]]; then
+          echo clear >> "$order"
+          [ "$scenario" != clear-fail ] || return 1
+        fi
+        command rm "$@"
+      }
+      _any_peer_alive() {
+        if [ -e "$DATA_DIR/.galera-role" ] || [ -e "$DATA_DIR/.galera-synced" ]; then
+          echo stale >> "$order"
+        fi
+        case "$scenario" in
+          join) GALERA_PEER_OBSERVATION=primary ;;
+          uncertain) GALERA_PEER_OBSERVATION=uncertain ;;
+          *) return 1 ;;
+        esac
+      }
+      timeout() {
+        if [ "$1" = -s ]; then echo recovery >> "$order"; fi
+        fake_timeout "$@"
+      }
+      _wait_for_primary_peer() { echo wait >> "$order"; [ "$scenario" != wait-fail ]; }
+      _start_galera_watcher() { echo watcher >> "$order"; }
+      _run_mariadbd() {
+        [[ $1 = --wsrep-cluster-address=* ]] || return 2
+        if [[ $* = *--wsrep-new-cluster* ]]; then echo bootstrap; else echo join; fi >> "$order"
+      }
+      run_main() { main >/dev/null || return 1; }
+      When run run_main
+      The status should eq "$4"
+      The contents of file "$order" should equal "$(printf '%s\n' setup report $3)"
+      if [ "$scenario" != clear-fail ]; then
+        The path "$DATA_DIR/.galera-role" should not be exist
+        The path "$DATA_DIR/.galera-synced" should not be exist
+      fi
+    End
+  End
+
+  Describe "wsrep query credentials"
+    setup_credentials() {
+      unset MYSQL_PWD
+      MARIADB_ROOT_PASSWORD='-test $* !&?'
+    }
+    BeforeEach setup_credentials
+
+    check_credentials() {
+      local arg
+      for arg in "$@"; do
+        case "$arg" in
+          -p*|--password*|*"$MARIADB_ROOT_PASSWORD"*) return 1 ;;
+        esac
+      done
+      [ "${MYSQL_PWD:-}" = "$MARIADB_ROOT_PASSWORD" ]
+    }
+
+    It "passes the password only in the environment of the position recheck"
+      timeout() {
+        [ "$1 $2" = "5 mariadb" ] && check_credentials "$@" || return 1
+        fake_timeout "$@"
+      }
+      When call _verify_peers_non_primary_and_not_ahead "$uuid" 9
+      The status should be success
+      The contents of file "$TEST_DIR/calls" should equal recheck
+      The variable MYSQL_PWD should be undefined
     End
 
-    It "retries later when converged authority cannot yet be removed"
-      touch "${DATA_DIR}/.galera-bootstrap-pending"
-      GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
+    It "scopes the password to local and remote watcher queries"
+      record 9 0 0 > "$pending"
+      view() {
+        printf 'wsrep_cluster_size\t2\nwsrep_cluster_conf_id\t5\nwsrep_cluster_state_uuid\t%s\nwsrep_local_state\t4\nwsrep_cluster_status\tPrimary\n' "$uuid" |
+          filter_status "${!#}"
+      }
+      mariadb() {
+        [ "$1 $2" = "-S $SOCK" ] && check_credentials "$@" || return 1
+        echo local >> "$TEST_DIR/calls"
+        view "$@"
+      }
+      timeout() {
+        [ "$1 $2" = "3 mariadb" ] && check_credentials "$@" || return 1
+        echo peer >> "$TEST_DIR/calls"
+        view "$@"
+      }
+      When call _advance_bootstrap_pending_in_watcher 4 Primary
+      The status should be success
+      The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer\nlocal')"
+      The path "$pending" should not be exist
+      The variable MYSQL_PWD should be undefined
+    End
+  End
+
+  Describe "watcher convergence"
+    watcher_setup() {
+      COMPONENT_REPLICAS=3
+      PEER_FQDNS=pod-1,pod-2
+      SOCK="$TEST_DIR/socket"
+      size=3
+      state=4
+      status=Primary
+      record 9 0 0 > "$pending"
+    }
+    BeforeEach watcher_setup
+
+    mariadb() {
+      echo local >> "$TEST_DIR/calls"
+      local conf=5 current=$size view_uuid=$uuid omit="" local_state=4 local_status=Primary
+      case "$scenario" in
+        zero-uuid) view_uuid=$zero ;;
+        missing-local-conf) omit=wsrep_cluster_conf_id ;;
+        missing-local-uuid) omit=wsrep_cluster_state_uuid ;;
+        unset-view) conf=18446744073709551615 ;;
+        invalid-view) conf=0 ;;
+        sql-error) return 1 ;;
+      esac
+      if [[ ${!#} = *wsrep_local_state* ]]; then
+        case "$scenario" in
+          changed-view) conf=6 ;;
+          shrunk|grew) current=2 ;;
+          grew-new-view) current=2; conf=6 ;;
+          grew-donor) current=2; conf=6; local_state=2 ;;
+          grew-non-primary) current=2; local_status=non-Primary ;;
+          grew-to-three) current=3 ;;
+          grew-to-three-new-view) current=3; conf=6 ;;
+        esac
+      fi
+      printf 'wsrep_cluster_size\t%s\nwsrep_cluster_conf_id\t%s\nwsrep_cluster_state_uuid\t%s\nwsrep_local_state\t%s\nwsrep_cluster_status\t%s\n' \
+        "$current" "$conf" "$view_uuid" "$local_state" "$local_status" | filter_status "${!#}" "$omit"
+    }
+    timeout() {
+      if [ "$1" != 3 ] || [ "$2" != mariadb ]; then fake_timeout "$@"; return; fi
+      echo peer >> "$TEST_DIR/calls"
+      local remote_state=4 remote_status=Primary remote_uuid=$uuid conf=5 omit=""
+      case "$scenario" in
+        joining) remote_state=2 ;;
+        pod-2-joining) if [ "$4" = pod-2 ]; then remote_state=2; fi ;;
+        partition) remote_status=non-Primary ;;
+        different) remote_uuid=$other ;;
+        alternate) conf=6 ;;
+        stalled) return 124 ;;
+        missing-peer-conf) omit=wsrep_cluster_conf_id ;;
+        missing-peer-uuid) omit=wsrep_cluster_state_uuid ;;
+      esac
+      printf 'wsrep_cluster_conf_id\t%s\nwsrep_cluster_state_uuid\t%s\nwsrep_local_state\t%s\nwsrep_cluster_status\t%s\n' \
+        "$conf" "$remote_uuid" "$remote_state" "$remote_status" | filter_status "${!#}" "$omit"
+    }
+    tick() {
+      _advance_bootstrap_pending_in_watcher "$state" "$status" || return 1
+    }
+
+    Context "single replica"
+      single_setup() {
+        COMPONENT_REPLICAS=1
+        POD_NAME=pod-0
+        PEER_FQDNS=pod-0.headless.ns.svc.cluster.local
+        size=1
+        scenario=regular
+      }
+      BeforeEach single_setup
+
+      It "initializes and completes two consecutive clean restarts without remote SQL"
+        rm "$pending"
+        lifecycle() {
+          restart && [ "$(cat "$pending")" = "$(initial 0)" ] || return 1
+          tick && [ ! -e "$pending" ] || return 1
+          local seqno
+          for seqno in 9 10; do
+            touch "$shutdown"
+            write_grastate "$seqno" 1
+            restart && [ "$GALERA_BOOTSTRAP_CATEGORY" = direct ] || return 1
+            [ "$(cat "$pending")" = "$(record "$seqno" 0 0)" ] || return 1
+            tick && [ ! -e "$pending" ] || return 1
+          done
+        }
+        When call lifecycle
+        The status should be success
+        The output should include "will bootstrap"
+        The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\n%.0s' {1..9})"
+      End
+
+      It "cleans a legacy empty record after confirming the single-member view"
+        : > "$pending"
+        When call tick
+        The status should be success
+        The path "$pending" should not be exist
+        The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\nlocal')"
+      End
+
+      Context "restart before full convergence"
+        Parameters:matrix
+          early-stop initial-no-stop markerless scaled-down
+          matched mismatch failed timeout
+        End
+        It "checks local recovery for $1 with $2 position"
+          write_grastate 9 1
+          case "$1" in
+            early-stop) initial 0 > "$pending"; touch "$shutdown" ;;
+            initial-no-stop) initial 0 > "$pending" ;;
+            markerless) rm "$pending" ;;
+            scaled-down) record 8 0 1 > "$pending"; touch "$shutdown" ;;
+          esac
+          case "$2" in
+            mismatch) recovery="Recovered position: $uuid:8" ;;
+            failed) recover_rc=1 ;;
+            timeout) recover_rc=137 ;;
+          esac
+          When call restart
+          if [ "$1" = markerless ]; then
+            The variable GALERA_BOOTSTRAP_CATEGORY should equal none
+          else
+            The variable GALERA_BOOTSTRAP_CATEGORY should equal verify
+          fi
+          if [ "$2" = matched ]; then
+            The status should be success
+            The output should include "will bootstrap"
+            The contents of file "$pending" should include revoked=0
+          else
+            The status should eq 1
+            The output should include "Galera bootstrap refused:"
+            The variable GALERA_BOOTSTRAP_DEFER_REASON should include "local recovered position"
+          fi
+          The contents of file "$TEST_DIR/calls" should equal recovery
+        End
+      End
+
+      Context "unsafe restart"
+        Parameters:value crash revoked
+        It "refuses $1 even without remote peers"
+          case "$1" in
+            crash) write_grastate -1 1; touch "$shutdown" ;;
+            revoked) write_grastate 9 1; record 9 1 1 > "$pending" ;;
+          esac
+          When call restart
+          The status should eq 1
+          The output should include "Galera bootstrap refused:"
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should not be blank
+          The path "$TEST_DIR/calls" should not be exist
+        End
+      End
+
+      Context "incomplete local view"
+        Parameters:value donor refresh-failed zero-uuid invalid-view unset-view changed-view growing grew-non-primary
+        It "keeps the pending record on $1"
+          scenario=$1
+          case "$scenario" in
+            donor) state=2 ;;
+            refresh-failed) state="" ;;
+            growing) size=2 ;;
+          esac
+          When call tick
+          The status should be success
+          if [ "$scenario" = growing ]; then
+            The contents of file "$pending" should equal "$(record 9 0 1)"
+          else
+            The contents of file "$pending" should equal "$(record 9 0 0)"
+          fi
+          The contents of file "$TEST_DIR/calls" should not include peer
+        End
+      End
+
+      Context "scale-out during the final local check"
+        Parameters:value grew grew-new-view grew-donor
+        It "revokes immediately on $1 and refuses the next clean restart without preStop"
+          scenario=$1
+          check_restart() {
+            tick || return 2
+            after_tick=$(cat "$pending") || return 2
+            write_grastate 10 1
+            recovery="WSREP: Recovered position: $uuid:10"
+            restart
+          }
+          When call check_restart
+          The variable after_tick should equal "$(record 9 0 1)"
+          The status should eq 1
+          The output should include "Galera bootstrap refused:"
+          The variable GALERA_BOOTSTRAP_CATEGORY should equal revoked
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should not be blank
+          The contents of file "$pending" should equal "$(record 9 0 1)"
+          The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\nlocal')"
+        End
+      End
+
+      It "reports a failed revocation barrier during the final local check"
+        scenario=grew
+        _fsync_path() { [ "$1" != "$pending" ]; }
+        When call tick
+        The status should eq 1
+        The stderr should include "could not suspend bootstrap authority"
+        The contents of file "$pending" should equal ""
+      End
+    End
+
+    Context "two-replica watcher membership"
+      Parameters:value stale duplicate no-name grew-to-three grew-to-three-new-view pod-2-joining all-synced
+      It "checks coverage of the actual view on $1"
+        scenario=$1
+        COMPONENT_REPLICAS=2
+        POD_NAME=pod-0
+        PEER_FQDNS=pod-0,pod-1
+        case "$scenario" in
+          duplicate) PEER_FQDNS=pod-0,pod-1,POD-1.headless.svc ;;
+          no-name) POD_NAME=""; size=2 ;;
+          grew-to-three*) size=2 ;;
+          pod-2-joining|all-synced) PEER_FQDNS=pod-0,pod-1,pod-2 ;;
+        esac
+        When call tick
+        The status should be success
+        if [ "$scenario" = all-synced ]; then
+          The path "$pending" should not be exist
+        else
+          The contents of file "$pending" should equal "$(record 9 0 1)"
+        fi
+        case "$scenario" in
+          stale|duplicate|no-name)
+            The contents of file "$TEST_DIR/calls" should not include peer ;;
+          grew-to-three*)
+            The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer\nlocal')" ;;
+          pod-2-joining)
+            The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer\npeer')" ;;
+          all-synced)
+            The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer\npeer\nlocal')" ;;
+        esac
+      End
+    End
+
+    Context "no evidence of a join"
+      Parameters:value absent secondary single contradictory-membership sql-error
+      It "does not revoke on $1"
+        scenario=$1
+        case "$1" in
+          absent) rm "$pending" ;;
+          secondary) status=non-Primary ;;
+          single) size=1 ;;
+          contradictory-membership) size=1; COMPONENT_REPLICAS=1 ;;
+        esac
+        When call tick
+        The status should be success
+        if [ "$1" = absent ] || [ "$1" = secondary ]; then
+          The path "$TEST_DIR/calls" should not be exist
+        fi
+        if [ "$1" != absent ]; then
+          The contents of file "$pending" should equal "$(record 9 0 0)"
+        fi
+      End
+    End
+
+    Context "no proof of full convergence"
+      Parameters:value donor partial initial joining partition different alternate changed-view shrunk stalled incomplete unset-view zero-uuid missing-local-conf missing-local-uuid missing-peer-conf missing-peer-uuid
+      It "revokes but never cleans on $1"
+        scenario=$1
+        case "$1" in
+          donor) size=2; state=2 ;;
+          partial) size=2 ;;
+          initial) size=2; initial 0 > "$pending" ;;
+          incomplete) PEER_FQDNS=pod-1,POD-1 ;;
+        esac
+        When call tick
+        The status should be success
+        The contents of file "$pending" should include revoked=1
+        case "$1" in
+          donor|partial|initial|incomplete|unset-view|zero-uuid|missing-local-*)
+            The contents of file "$TEST_DIR/calls" should not include peer
+            ;;
+          stalled|missing-peer-*)
+            The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer')"
+            ;;
+        esac
+      End
+    End
+
+    Context "same-view convergence"
+      Parameters:value regular initial legacy
+      It "cleans $1 only after a final local recheck and syncs the directory"
+        scenario=$1
+        case "$1" in
+          initial) initial 0 > "$pending" ;;
+          legacy) : > "$pending" ;;
+        esac
+        _fsync_path() {
+          if [ "$1" = "$DATA_DIR" ] && [ ! -e "$pending" ]; then echo synced >> "$TEST_DIR/calls"; fi
+        }
+        When call tick
+        The status should be success
+        The path "$pending" should not be exist
+        The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer\npeer\nlocal\nsynced')"
+      End
+    End
+
+    It "leaves the marker absent and stops querying after unlink even if directory sync keeps failing"
+      scenario=regular
+      record 9 0 1 > "$pending"
+      _fsync_path() {
+        if [ "$1" = "$DATA_DIR" ]; then
+          echo sync >> "$TEST_DIR/calls"
+          return 1
+        fi
+      }
+      two_ticks() {
+        tick && return 1
+        [ "$?" = 1 ] && [ ! -e "$pending" ] || return 1
+        tick
+      }
+      When call two_ticks
+      The status should be success
+      The stderr should include "could not durably remove $pending"
+      The path "$pending" should not be exist
+      The contents of file "$TEST_DIR/calls" should equal "$(printf 'local\nlocal\npeer\npeer\nlocal\nsync')"
+    End
+
+    It "keeps the fence on cleanup failure for the next tick"
+      scenario=regular
       rm() { return 1; }
-
-      When call _complete_prior_graceful_shutdown_evidence
+      When call tick
       The status should be failure
-      The stderr should include "could not complete"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
-    End
-
-    It "leaves the filesystem untouched when no prior marker was captured"
-      GALERA_PRIOR_GRACEFUL_SHUTDOWN=0
-
-      When call _complete_prior_graceful_shutdown_evidence
-      The status should be success
-      The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "0"
-    End
-
-    It "keeps retry authority through both supervisor call sites and completes it only in the Primary watcher branch"
-      When run sh -c '
-        f="$(printf "%s/addons/mariadb/scripts/galera-start.sh" "'"${SHELLSPEC_CWD:?}"'")"
-        setup=$(grep -n "^  setup_data_dir$" "$f" | tail -1 | cut -d: -f1)
-        report=$(grep -n "^  _report_previous_prestop_outcome$" "$f" | tail -1 | cut -d: -f1)
-        capture=$(grep -n "^  _capture_prior_graceful_shutdown_evidence$" "$f" | tail -1 | cut -d: -f1)
-        election=$(grep -n "^  if should_bootstrap; then$" "$f" | tail -1 | cut -d: -f1)
-        primary=$(grep -n "if \[ \"\${STATE}\" = \"4\" \] && \[ \"\${CLUSTER_STATUS}\" = \"Primary\" \]; then" "$f" | head -1 | cut -d: -f1)
-        complete=$(grep -n "^        _complete_prior_graceful_shutdown_evidence" "$f" | head -1 | cut -d: -f1)
-        run_first=$(grep -n "^[[:space:]]*_run_mariadbd " "$f" | head -1 | cut -d: -f1)
-        run_last=$(grep -n "^[[:space:]]*_run_mariadbd " "$f" | tail -1 | cut -d: -f1)
-        test -n "$setup" && test -n "$report" && test -n "$capture" && test -n "$election" \
-          && test "$setup" -lt "$report" && test "$report" -lt "$capture" \
-          && test -n "$primary" && test -n "$complete" \
-          && test -n "$run_first" && test -n "$run_last" \
-          && test "$capture" -lt "$primary" \
-          && test "$primary" -lt "$complete" \
-          && test "$complete" -lt "$election" \
-          && test "$election" -lt "$run_first" \
-          && test "$run_first" -lt "$run_last" \
-          && ! sed -n "/local bootstrap_mode=0/,\$p" "$f" | grep -q "_complete_prior_graceful_shutdown_evidence"
-      '
-      The status should be success
+      The stderr should include "could not durably remove $pending"
+      The contents of file "$pending" should include revoked=1
     End
   End
 
