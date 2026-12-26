@@ -124,6 +124,76 @@ Start the stopped cluster
 kubectl apply -f examples/nebula/start.yaml
 ```
 
+### Backup and restore
+
+BR takes a full physical backup of the cluster through the graphd backup policy.
+Configure an S3-compatible BackupRepo first. If you specify an endpoint, include
+its scheme, for example `http://minio.minio:9000`. Restore to a **new** cluster
+with the same topology as the source, including the number of storaged replicas
+and the layout of their data directories.
+
+#### Create a backup
+
+Run `kubectl get backuppolicy -n demo` and check that `backupPolicyName` in
+[backup.yaml](backup.yaml) matches the source cluster's graphd policy.
+
+```bash
+kubectl apply -f examples/nebula/backup.yaml
+kubectl get backup -n demo nebula-cluster-br -o yaml
+```
+
+Wait for `Completed` and check that `status.totalSize` is nonzero.
+
+#### Restore on KubeBlocks 1.2 and later
+
+[restore.yaml](restore.yaml) assumes the Backup has a single `status.target`.
+For this form, a nonempty `dataprotection.kubeblocks.io/source-target-name` in
+`spec.restore.parameters` lets all three components prepare their logs volumes.
+Without it, only graphd enters restore mode and the restore fails. If the Backup
+uses `status.targets` instead, KubeBlocks matches the target by name even for a
+one-entry list. The example's `nebula-full-cluster` value does not apply to that form.
+
+```bash
+kubectl apply -f examples/nebula/restore.yaml
+kubectl get opsrequest -n demo nebula-br-restore
+kubectl get cluster -n demo nebula-restored
+```
+
+Once the operation succeeds, connect to `nebula-restored`. Check that all
+storaged hosts are `ONLINE` in `SHOW HOSTS` and compare the restored data with
+the source at backup time.
+
+#### Restore on KubeBlocks 1.0 and 1.1
+
+Use the matching addon release. Copy the source Cluster manifest, keep its
+topology, and set the following metadata **before** creating the new Cluster.
+All three components must reference the same Backup.
+
+```yaml
+metadata:
+  name: nebula-restored
+  namespace: demo
+  annotations:
+    kubeblocks.io/restore-from-backup: |
+      {
+        "graphd":   {"name":"nebula-cluster-br","namespace":"demo","volumeRestorePolicy":"Parallel"},
+        "metad":    {"name":"nebula-cluster-br","namespace":"demo","volumeRestorePolicy":"Parallel"},
+        "storaged": {"name":"nebula-cluster-br","namespace":"demo","volumeRestorePolicy":"Parallel"}
+      }
+```
+
+#### Recover from a failed restore
+
+Inspect the postReady Job Pod logs and termination message. If metad is missing
+from restore mode, check the parameter or annotation above and connectivity to
+port 8999 on every target Pod. A late graphd Job can report this error after
+storaged has already cleared the signals. Check the storaged Job and the
+restored data before discarding the target.
+
+If BR failed after stopping services, the target can remain in restore mode.
+Keep the source cluster and Backup. Fix the reported problem, delete only the
+failed target cluster and repeat the restore with a new request name.
+
 ### Delete
 
 If you want to delete the cluster and all its resource, you can modify the termination policy and then delete the cluster

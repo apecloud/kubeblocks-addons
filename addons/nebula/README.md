@@ -364,6 +364,11 @@ spec:
 kubectl apply -f examples/nebula/start.yaml
 ```
 
+### Backup and restore
+
+See [NebulaGraph BR backup and restore](../../examples/nebula/README.md#backup-and-restore)
+for the full-cluster restore settings, examples and recovery steps.
+
 ### Delete
 
 If you want to delete the cluster and all its resource, you can modify the termination policy and then delete the cluster
