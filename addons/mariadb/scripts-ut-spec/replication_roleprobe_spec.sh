@@ -93,6 +93,24 @@ EOF
     chmod +x "${TEST_DIR}/mariadb"
   }
 
+  Describe "preStop during marker self-heal"
+    It "does not publish or clear pending if the fence appears while acquiring the lock"
+      unset DATA_DIR
+      touch "$TEST_DIR/.replication-pending" "$TEST_DIR/master.info"
+      db_ready() { return 0; }
+      secondary_replication_ready() { return 0; }
+      mariadbd_listen_on_all_interfaces() { return 0; }
+      try_flock_replication_op_fd() { touch "$TEST_DIR/.prestop-fence-started"; }
+      When call attempt_marker_self_heal
+      The status should equal 1
+      The file "$TEST_DIR/.prestop-fence-started" should be exist
+      The file "$TEST_DIR/.replication-op.lock" should be exist
+      The file "$TEST_DIR/.replication-pending" should be exist
+      The path "$TEST_DIR/.replication-ready" should not be exist
+      The path "$TEST_DIR/.sql-listener-ready" should not be exist
+    End
+  End
+
   Describe "check_role()"
     Context "when syncerctl returns stale secondary but local files say primary"
       setup_stale_syncer_secondary() {
@@ -810,6 +828,24 @@ Last_SQL_Error: Could not execute Write_rows event on table kubeblocks.kb_health
         make_mariadb_cli
       }
       Before "setup_repair_kb_health_check_signature"
+
+      It "skips repair altogether when preStop is already fencing"
+        unset DATA_DIR
+        touch "$TEST_DIR/.prestop-fence-started" "$TEST_DIR/.replication-pending"
+        When call secondary_kb_health_check_repair_attempt
+        The status should be success
+        The contents of file "$TEST_DIR/sql_calls" should equal ""
+        The file "$TEST_DIR/.replication-pending" should be exist
+        The path "$TEST_DIR/.replication-ready" should not be exist
+      End
+
+      It "rechecks the fence under lock before STOP, DELETE or START"
+        try_flock_replication_op_fd() { touch "$TEST_DIR/.prestop-fence-started"; }
+        When call secondary_kb_health_check_repair_attempt
+        The status should be success
+        The file "$TEST_DIR/.prestop-fence-started" should be exist
+        The contents of file "$TEST_DIR/sql_calls" should equal ""
+      End
 
       It "fires repair: STOP SLAVE SQL_THREAD, DELETE kb_health_check, START SLAVE SQL_THREAD"
         When call secondary_kb_health_check_repair_attempt

@@ -1,0 +1,425 @@
+# shellcheck shell=bash
+
+Describe "MariaDB replication shutdown"
+  setup() {
+    dir=$(mktemp -d)
+    touch "$dir/.replication-ready"
+  }
+  cleanup() { rm -rf "${dir:?}"; }
+  BeforeEach setup
+  AfterEach cleanup
+
+  # Run the entire hook under sh. Intercept signals, SQL and the clock.
+  prestop() {
+    MARIADB_DATADIR="$dir" MARIADB_PRESTOP_TERM_WAIT_SECONDS="$2" \
+      sh -s -- "$1" "${3:-0}" <<'SH'
+scenario=$1
+sql_delay=$2
+elapsed=0
+exec 3>>"$MARIADB_DATADIR/actions"
+if [ "$scenario" = lock-timeout ]; then
+  MARIADB_REPL_OP_LOCK_POLL_SECONDS=1
+fi
+date() {
+  if [ "$1" = +%s ]; then
+    echo $((1700000000 + elapsed))
+  else
+    command date "$@"
+  fi
+}
+timeout() {
+  [ "$2" = mariadb ] || return 0
+  case "$5" in -S) transport=socket ;; *) transport=tcp ;; esac
+  case "$8" in
+    *"REVOKE ALL"*) [ "$scenario" != lock-failure ]; return ;;
+    "SET GLOBAL read_only = "*)
+      echo "fence $transport" >&3
+      if [ "$scenario" = lock-timeout ]; then elapsed=88; fi
+      [ "$scenario" != fallback ] || [ "$transport" = tcp ]
+      return ;;
+    "STOP SLAVE;") action=stop ;;
+    "SET SESSION sql_log_bin=0; FLUSH ENGINE LOGS; SET SESSION sql_log_bin=1;")
+      elapsed=$((elapsed + sql_delay))
+      action=flush ;;
+    *) return 0 ;;
+  esac
+  echo "$action $transport $1" >&3
+  [ "$scenario" != fallback ] || [ "$transport" = tcp ]
+}
+pidof() {
+  if [ "$scenario" = late ]; then
+    touch "$MARIADB_DATADIR/flushed"
+    i=0
+    until [ -f "$MARIADB_DATADIR/reconciled" ]; do
+      i=$((i + 1))
+      [ "$i" -le 250 ] || { echo "barrier timeout" >&3; break; }
+      command sleep 0.02
+    done
+  fi
+  echo lookup >&3
+  [ "$scenario" = absent ] || echo "41 42"
+}
+sleep() {
+  if [ "$scenario" = in-flight ]; then
+    # A failed nonblocking flock is the signal to finish START.
+    touch "$MARIADB_DATADIR/lock-busy"
+    command sleep "$1"
+  else
+    elapsed=$((elapsed + $1))
+  fi
+}
+kill() {
+  case "$1" in
+    -0)
+      [ "$2" = 42 ] || return 1
+      [ "$scenario" = stuck ] || { [ "$scenario" = slow ] && [ -z "$killed" ]; }
+      ;;
+    *) echo "$elapsed $*" >&3
+       if [ "$1" = -KILL ]; then killed=yes; fi ;;
+  esac
+}
+. ../scripts/replication-prestop.sh
+SH
+  }
+
+  It "drains both threads, flushes redo and then signals the original PIDs"
+    When call prestop normal ""
+    The status should be success
+    The output should include "end status=complete"
+    The contents of file "$dir/actions" should equal "fence socket
+stop socket 10
+flush socket 5
+lookup
+0 -TERM 41 42"
+    The file "$dir/.prestop-fence-complete" should be exist
+  End
+
+  It "uses TCP only if the socket operation failed"
+    When call prestop fallback ""
+    The status should be success
+    The output should include "end status=complete"
+    The contents of file "$dir/actions" should include "fence socket
+fence socket
+fence socket
+fence tcp
+stop socket 10
+stop tcp 10
+flush socket 5
+flush tcp 5"
+  End
+
+  It "keeps the pod fenced and reports failure of both required root locks"
+    When call prestop lock-failure ""
+    The status should be success
+    The output should include "prestop_lock_failed_both fail_closed=true tier=required"
+    The contents of file "$dir/actions" should include "-TERM 41 42"
+    The file "$dir/.prestop-fence-started" should be exist
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+  End
+
+  Context "TERM timeout"
+    Parameters
+      75 ""
+      75 "invalid"
+      75 "-1"
+      75 "0"
+      2 "2"
+    End
+    It "waits $1 seconds with override '$2' and kills only survivors"
+      When call prestop slow "$2"
+      The status should be success
+      The output should include "end status=complete"
+      The contents of file "$dir/actions" should include "lookup
+0 -TERM 41 42
+$1 -KILL 42"
+    End
+  End
+
+  Context "remaining TERM budget"
+    Parameters
+      69 "" 105
+      105 "" 106
+      110 "" 111
+      69 "2" 71
+    End
+    It "limits the TERM wait after $1 seconds of SQL work with override '$2'"
+      When call prestop slow "$2" "$1"
+      The status should be success
+      The output should include "end status=complete"
+      The contents of file "$dir/actions" should include "$1 -TERM 41 42
+$3 -KILL 42"
+    End
+  End
+
+  It "marks failure after the additional five seconds"
+    When call prestop stuck 1
+    The status should be success
+    The output should include "still running after 5s"
+    The file "$dir/.prestop-fence-failed" should be exist
+    The path "$dir/.prestop-fence-complete" should not be exist
+  End
+
+  It "skips signals and waiting when no PID was captured"
+    When call prestop absent ""
+    The status should be success
+    The output should include "pid not found"
+    The output should not include "exited after"
+    The contents of file "$dir/actions" should not include "-TERM"
+    The contents of file "$dir/actions" should not include "-KILL"
+  End
+
+  load_replication_ops() {
+    DATA_DIR=$dir
+    eval "$(sed -n '
+      /^try_flock_replication_op_fd() {$/,/^}$/p
+      /^acquire_replication_op_lock() {$/,/^}$/p
+      /^release_replication_op_lock() {$/,/^}$/p
+      /^check_replication_fence() {$/,/^}$/p
+      /^run_locked_replication_start_sql() {$/,/^}$/p
+      /^mark_replication_pending() {$/,/^}$/p
+      /^mark_replication_ready() {$/,/^}$/p
+      /^keep_replica_pending_until_healthy() {$/,/^}$/p
+      /^publish_replica_after_rejoin_ready() {$/,/^}$/p
+      /^reconcile_sql_listener_for_syncer_secondary_once() {$/,/^}$/p
+    ' ../scripts/replication-entrypoint.sh)"
+  }
+
+  await_file() {
+    local attempts=250
+    until [ -f "$dir/$1" ]; do
+      [ "$attempts" -gt 0 ] || exit 99
+      attempts=$((attempts - 1))
+      command sleep 0.02
+    done
+  }
+
+  reconcile_during_shutdown() (
+    load_replication_ops
+    scenario=$1
+    LOCAL=(local_sql)
+    query_local_syncer_role() { echo secondary; }
+    pod0_dcs_bootstrap_grace_active() { return 1; }
+    set_replica_read_only() {
+      if [ "$scenario" = late ] && [ "$1" = runtime-secondary-reconcile ]; then
+        touch "$dir/entered"
+        await_file flushed
+      fi
+    }
+    query_slave_status_verbose() { echo healthy; }
+    slave_status_is_healthy() { return 0; }
+    replica_lock_abort_if_syncer_primary() { return 0; }
+    lock_remote_root_writes() { :; }
+    set_fail_closed_read_only() { :; }
+    lock_local_root_writes() { :; }
+    prestop_watchdog_log() { :; }
+    wait_for_replication_healthy() { echo "unexpected health wait" >> "$dir/actions"; }
+    expose_sql_listener_for_safe_role() { :; }
+    recover_semisync_slave_health_after_rejoin() { :; }
+    local_sql() {
+      echo "start-slave-enter" >> "$dir/actions"
+      if [ "$scenario" = in-flight ]; then
+        touch "$dir/entered"
+        await_file lock-busy
+        [ -f "$dir/.prestop-fence-started" ] || exit 98
+      fi
+      echo "start-slave-exit" >> "$dir/actions"
+    }
+    (
+      rc=0
+      reconcile_sql_listener_for_syncer_secondary_once || rc=$?
+      touch "$dir/reconciled"
+      exit "$rc"
+    ) &
+    replica=$!
+    (await_file entered; prestop "$scenario" "") &
+    hook=$!
+    rc=0
+    wait "$replica" || rc=$?
+    wait "$hook" && [ "$rc" -eq 1 ]
+  )
+
+  It "waits for in-flight START before draining, flushing and sending TERM"
+    When call reconcile_during_shutdown in-flight
+    The status should be success
+    The output should include "replication-op-lock acquired"
+    The contents of file "$dir/actions" should equal "start-slave-enter
+fence socket
+start-slave-exit
+stop socket 10
+flush socket 5
+lookup
+0 -TERM 41 42"
+    The file "$dir/.prestop-fence-complete" should be exist
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+  End
+
+  It "blocks a reconcile that passed its entry check and resumes after FLUSH"
+    When call reconcile_during_shutdown late
+    The status should be success
+    The output should include "replication-op-lock acquired"
+    The contents of file "$dir/actions" should equal "fence socket
+stop socket 10
+flush socket 5
+lookup
+0 -TERM 41 42"
+    The file "$dir/.prestop-fence-complete" should be exist
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+  End
+
+  fence_while_waiting() (
+    load_replication_ops
+    acquire_replication_op_lock 1 || exit 99
+    (
+      LOCAL=(local_sql)
+      local_sql() { touch "$dir/started"; }
+      sleep() { touch "$dir/contended"; command sleep "$1"; }
+      run_locked_replication_start_sql -e "START SLAVE;"
+    ) &
+    replica=$!
+    await_file contended
+    touch "$dir/.prestop-fence-started"
+    release_replication_op_lock
+    wait "$replica"
+  )
+
+  It "rechecks the fence after START waited for the lock"
+    When call fence_while_waiting
+    The status should equal 1
+    The path "$dir/started" should not be exist
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+  End
+
+  lock_timeout() (
+    load_replication_ops
+    acquire_replication_op_lock 1 || exit 99
+    prestop lock-timeout ""
+  )
+
+  It "limits lock wait to the remaining two seconds and still drains on timeout"
+    When call lock_timeout
+    The status should be success
+    The output should include "replication-op-lock timeout"
+    The contents of file "$dir/actions" should equal "fence socket
+stop socket 10
+flush socket 5
+lookup
+90 -TERM 41 42"
+    The file "$dir/.prestop-fence-complete" should be exist
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+  End
+
+  entrypoint_shutdown() (
+    DATA_DIR=$dir
+    MARIADB_PID=42
+    eval "$(sed -n '
+      /^stop_mariadbd_process() {$/,/^}$/p
+      /^prestop_fence_watchdog() {$/,/^}$/p
+    ' ../scripts/replication-entrypoint.sh)"
+    prestop_watchdog_log() { :; }
+    mark_replication_pending() { echo pending; }
+    pause_syncer_for_prestop() { echo pause; }
+    fence_read_only_for_prestop() { echo fence; }
+    kill() { echo "kill $*"; [ "$1" != -0 ] || [ ! -f "$dir/.prestop-fence-started" ]; }
+    wait() { echo "wait $*"; }
+    sleep() { exit 99; }
+    "$@"
+  )
+
+  It "only fences in the watchdog and stops polling when the child exits"
+    touch "$dir/.prestop-fence-started"
+    When call entrypoint_shutdown prestop_fence_watchdog
+    The status should be success
+    The output should equal "pending
+pause
+fence
+kill -0 42"
+  End
+
+  It "waits for the managed child on listener rebind without escalating"
+    When call entrypoint_shutdown stop_mariadbd_process rebind
+    The status should be success
+    The output should equal "kill -0 42
+kill -TERM 42
+wait 42"
+  End
+
+  rebind_during_prestop() (
+    DATA_DIR=$dir
+    MARIADB_PID=42
+    eval "$(sed -n '
+      /^wait_for_mariadb_local() {$/,/^}$/p
+      /^mark_replication_pending() {$/,/^}$/p
+      /^stop_mariadbd_process() {$/,/^}$/p
+      /^expose_sql_listener_for_safe_role() {$/,/^}$/p
+      /^expose_sql_listener_for_primary_role() {$/,/^}$/p
+    ' ../scripts/replication-entrypoint.sh)"
+    prestop_watchdog_log() { echo "$*"; }
+    open_ha_startup_gate() { :; }
+    kill() { [ "$1" = -0 ] || echo "kill $*"; }
+    if [ "${2:-}" = startup ]; then
+      wait() { echo "wait $1"; }
+      start_mariadbd_process() { echo "start $1"; MARIADB_PID=43; }
+      wait_for_mariadb_local() { touch "$DATA_DIR/.prestop-fence-started"; return 1; }
+    elif [ "${2:-}" = ready-after-fence ]; then
+      LOCAL=(local_sql)
+      local_sql() { [ "$1" = -e ] && [ "$2" = "SELECT 1" ] && [ -f "$DATA_DIR/.prestop-fence-started" ]; }
+      sleep() { echo "sleep $1"; touch "$DATA_DIR/.prestop-fence-started"; }
+      wait() { echo "wait $1"; }
+      start_mariadbd_process() { echo "start $1"; MARIADB_PID=43; }
+      set_fail_closed_read_only() { :; }
+      lock_local_root_writes() { :; }
+      reset_semisync_master_ack_receiver_if_enabled() { :; }
+      ensure_semisync_primary_role() { :; }
+      set_primary_read_write() { :; }
+    else
+      wait() { echo "wait $1"; touch "$DATA_DIR/.prestop-fence-started"; }
+      start_mariadbd_process() { echo "unexpected start $*"; exit 99; }
+    fi
+    "$1" rebind
+  )
+
+  Parameters
+    "expose_sql_listener_for_safe_role"
+    "expose_sql_listener_for_primary_role"
+  End
+  It "$1 stays pending when preStop begins during shutdown"
+    When call rebind_during_prestop "$1"
+    The status should equal 1
+    The output should include "stop-mariadbd label="
+    The output should include "wait 42"
+    The output should include "reason=prestop-fence-started"
+    The output should not include "unexpected start"
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+    The path "$dir/.sql-listener-ready" should not be exist
+  End
+
+  It "$1 stops the new child if preStop interrupts listener startup"
+    When call rebind_during_prestop "$1" startup
+    The status should equal 1
+    The output should include "start 0.0.0.0"
+    The output should include "kill -TERM 43
+wait 43"
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+    The path "$dir/.sql-listener-ready" should not be exist
+  End
+
+  It "$1 stops the new child when SQL becomes ready after preStop sets the fence"
+    When call rebind_during_prestop "$1" ready-after-fence
+    The status should equal 1
+    The output should include "start 0.0.0.0"
+    The output should include "sleep 2"
+    The output should include "connection-wait-exit reason=prestop-fence-started"
+    The output should include "kill -TERM 43
+wait 43"
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+    The path "$dir/.sql-listener-ready" should not be exist
+  End
+End

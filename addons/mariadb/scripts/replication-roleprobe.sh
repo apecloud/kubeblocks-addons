@@ -35,6 +35,62 @@ data_dir() {
 MYSQL_CLIENT_DIR="${MYSQL_CLIENT_DIR:-/tools/mysql-client}"
 MARIADB_INTERNAL_ROOT_USER="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}"
 
+prestop_fence_file() {
+  printf "%s/.prestop-fence-started" "$(data_dir)"
+}
+
+replication_op_lock_file() {
+  printf "%s/.replication-op.lock" "$(data_dir)"
+}
+
+# All five replication scripts lock the same PVC inode. Never unlink it.
+try_flock_replication_op_fd() {
+  if command -v flock >/dev/null 2>&1; then
+    flock -n 6
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' 6 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+acquire_replication_op_lock() {
+  local _lock_file _limit="$1" _start _now _polls=0
+  _lock_file="$(replication_op_lock_file)"
+  if [ ! -e "$_lock_file" ]; then
+    (umask 022 && : >> "$_lock_file") 2>/dev/null || true
+    chmod a+r "$_lock_file" 2>/dev/null || true
+  fi
+  [ -r "$_lock_file" ] || return 1
+  command -v flock >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || return 1
+  case "$_limit" in ''|*[!0-9]*|0*) return 1 ;; esac
+  # Bash 3.2 can hang on exit after command exec in a function.
+  # dash/ash need command to make an open error recoverable.
+  exec 6<&-
+  case "${BASH_VERSION:-}" in
+    3.*) { exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
+    *) { command exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
+  esac
+  try_flock_replication_op_fd && return 0
+  _start=$(date +%s 2>/dev/null || true)
+  while [ "$_polls" -lt $((_limit * 10)) ]; do
+    sleep "${MARIADB_REPL_OP_LOCK_POLL_SECONDS:-0.1}" 2>/dev/null || sleep 1
+    _polls=$((_polls + 1))
+    _now=$(date +%s 2>/dev/null || true)
+    case "$_start:$_now" in
+      *[!0-9:]*|:*|*:) ;;
+      *) [ $((_now - _start)) -lt "$_limit" ] || break ;;
+    esac
+    try_flock_replication_op_fd && return 0
+  done
+  exec 6<&-
+  return 1
+}
+
+release_replication_op_lock() {
+  exec 6<&-
+}
+
 ready_file() {
   printf "%s/.replication-ready" "$(data_dir)"
 }
@@ -139,8 +195,8 @@ reaper_audit_log() {
   local audit_dir audit_file ts
   audit_dir="$(data_dir)/log"
   audit_file="${audit_dir}/reaper-audit.log"
-  mkdir -p "${audit_dir}" 2>/dev/null || return 0
-  ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)"
+  mkdir -p "${audit_dir}" 2>/dev/null 6<&- || return 0
+  ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null 6<&-)"
   printf '%s reaper-audit %s\n' "${ts}" "$*" >> "${audit_file}" 2>/dev/null || true
 }
 
@@ -317,32 +373,37 @@ slave_status_has_kb_health_check_repairable_error() {
 # will observe IO/SQL=Yes and skip this branch entirely.
 secondary_kb_health_check_repair_attempt() {
   local slave_status mariadb_cli rc
+  [ ! -f "$(prestop_fence_file)" ] || return 0
   slave_status=$(query_slave_status)
   slave_status_has_kb_health_check_repairable_error "${slave_status}" || return 0
-  echo "secondary_kb_health_check_repair_attempt: detected 1062/1146 on kubeblocks.kb_health_check, attempting repair" >&2
+
   mariadb_cli=$(resolve_mariadb_cli) || {
     echo "secondary_kb_health_check_repair_attempt: rc=1 reason=no_mariadb_cli" >&2
     return 0
   }
-  # Stop SQL thread so the repair DELETE is not racing the failing apply loop.
-  # Uses kb_internal_root only; never user-facing root.
-  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
-    -P3306 -h127.0.0.1 --connect-timeout=5 -N -s -e "STOP SLAVE SQL_THREAD;" >/dev/null 2>&1 || true
-  # Narrow maintenance DELETE: only the kb_health_check rows. kb_internal_root
-  # holds READ_ONLY ADMIN, so this writes through while @@global.read_only=1
-  # stays untouched. sql_log_bin=0 keeps the DELETE from propagating (the new
-  # primary already has the canonical state).
-  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
-    -P3306 -h127.0.0.1 --connect-timeout=5 -N -s -e "
+  acquire_replication_op_lock 1 || return 0
+  if [ -f "$(prestop_fence_file)" ]; then
+    release_replication_op_lock
+    return 0
+  fi
+  echo "secondary_kb_health_check_repair_attempt: detected 1062/1146 on kubeblocks.kb_health_check, attempting repair" >&2
+  # Use one client and a single one-second budget for the whole repair.
+  set -- "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
+    -P3306 -h127.0.0.1 --connect-timeout=1 -N -s -e "
+      STOP SLAVE SQL_THREAD;
       SET SESSION sql_log_bin=0;
       CREATE DATABASE IF NOT EXISTS kubeblocks;
       CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check(type INT, check_ts BIGINT, PRIMARY KEY(type));
       DELETE FROM kubeblocks.kb_health_check;
       SET SESSION sql_log_bin=1;
-    " >/dev/null 2>&1
-  rc=$?
-  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
-    -P3306 -h127.0.0.1 --connect-timeout=5 -N -s -e "START SLAVE SQL_THREAD;" >/dev/null 2>&1 || true
+      START SLAVE SQL_THREAD;
+    "
+  if command -v timeout >/dev/null 2>&1; then
+    set -- timeout 1 "$@"
+  fi
+  rc=0
+  "$@" >/dev/null 2>&1 6<&- || rc=$?
+  release_replication_op_lock
   echo "secondary_kb_health_check_repair_attempt: rc=${rc}" >&2
   return 0
 }
@@ -572,6 +633,7 @@ attempt_marker_self_heal() {
   # least one wildcard listen socket (0.0.0.0:3306 or :::3306) before
   # the reaper may set `.sql-listener-ready`. This is the strongest
   # possible direct proof of the marker's contract.
+  [ ! -f "$(prestop_fence_file)" ] || return 1
   reaper_audit_log "tick=enter"
   if [ ! -f "$(pending_file)" ]; then
     reaper_audit_log "cond=1 pending=absent rc=bail"
@@ -608,20 +670,29 @@ attempt_marker_self_heal() {
     return 1
   fi
   reaper_audit_log "cond=7 mariadbd_bind=wildcard rc=continue"
-  if ! touch "$(ready_file)"; then
+  acquire_replication_op_lock 1 || return 1
+  if [ -f "$(prestop_fence_file)" ]; then
+    release_replication_op_lock
+    return 1
+  fi
+  if ! touch "$(ready_file)" 6<&-; then
+    release_replication_op_lock
     reaper_audit_log "fire step=touch_ready rc=fail"
     return 1
   fi
   reaper_audit_log "fire step=touch_ready rc=ok"
-  if ! touch "$(sql_listener_ready_file)"; then
+  if ! touch "$(sql_listener_ready_file)" 6<&-; then
+    release_replication_op_lock
     reaper_audit_log "fire step=touch_sql_listener_ready rc=fail"
     return 1
   fi
   reaper_audit_log "fire step=touch_sql_listener_ready rc=ok"
-  if ! rm -f "$(pending_file)"; then
+  if ! rm -f "$(pending_file)" 6<&-; then
+    release_replication_op_lock
     reaper_audit_log "fire step=rm_pending rc=fail"
     return 1
   fi
+  release_replication_op_lock
   reaper_audit_log "fire step=rm_pending rc=ok"
   reaper_audit_log "fire step=complete"
   echo "alpha.107 marker self-heal: replication ready confirmed via Slave_IO/SQL healthy + no divergence + mariadbd bound to 0.0.0.0; cleared .replication-pending and created .replication-ready + .sql-listener-ready" >&2

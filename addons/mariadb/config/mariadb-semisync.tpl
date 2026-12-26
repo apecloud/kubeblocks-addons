@@ -5,6 +5,7 @@ binlog_format = ROW
 log_slave_updates = ON
 gtid_strict_mode = OFF
 skip_slave_start = 1
+sync_binlog = 1
 
 # Semi-sync plugins: required for MariaDB 10.6; harmless no-op on 11.4+ where semi-sync is built-in.
 plugin_load_add = semisync_master.so

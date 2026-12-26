@@ -175,15 +175,15 @@ append_switchover_trace() {
   local trace_file
   local trace_dir
   trace_file="${SWITCHOVER_TRACE_FILE:-${DATA_DIR}/log/switchover-action.log}"
-  trace_dir=$(dirname "${trace_file}" 2>/dev/null || echo "")
+  trace_dir=$(dirname "${trace_file}" 2>/dev/null 6<&- || echo "")
   if [ -n "${trace_dir}" ]; then
-    mkdir -p "${trace_dir}" 2>/dev/null || true
+    mkdir -p "${trace_dir}" 2>/dev/null 6<&- || true
   fi
   if ! [ -d "${trace_dir}" ] || ! [ -w "${trace_dir}" ]; then
     trace_file="/tmp/switchover-action.log"
     trace_dir="/tmp"
   fi
-  printf "%s %s\n" "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)" "${message}" >>"${trace_file}" 2>/dev/null || true
+  printf "%s %s\n" "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null 6<&- || date 6<&-)" "${message}" >>"${trace_file}" 2>/dev/null || true
 }
 
 log_switchover_info() {
@@ -280,7 +280,7 @@ run_sql() {
   local sql="$2"
   "${MARIADB_CLIENT_BIN}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
     --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
-    -P3306 -h"${host}" -N -s -e "${sql}" >/dev/null 2>&1
+    -P3306 -h"${host}" -N -s -e "${sql}" >/dev/null 2>&1 6<&-
 }
 
 run_sql_with_connect_timeout() {
@@ -296,7 +296,7 @@ run_local_internal_sql() {
   local sql="$1"
   "${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
     --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
-    -P3306 -h127.0.0.1 -N -s -e "${sql}" >/dev/null 2>&1
+    -P3306 -h127.0.0.1 -N -s -e "${sql}" >/dev/null 2>&1 6<&-
 }
 
 run_local_maintenance_sql() {
@@ -1712,17 +1712,73 @@ clear_local_kb_health_check_table() {
   return 1
 }
 
+# All five replication scripts lock the same PVC inode. Never unlink it.
+try_flock_replication_op_fd() {
+  if command -v flock >/dev/null 2>&1; then
+    flock -n 6
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' 6 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+acquire_replication_op_lock() {
+  local _lock_file _limit="$1" _start _now _polls=0
+  _lock_file="${DATA_DIR}/.replication-op.lock"
+  if [ ! -e "$_lock_file" ]; then
+    (umask 022 && : >> "$_lock_file") 2>/dev/null || true
+    chmod a+r "$_lock_file" 2>/dev/null || true
+  fi
+  [ -r "$_lock_file" ] || return 1
+  command -v flock >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || return 1
+  case "$_limit" in ''|*[!0-9]*|0*) return 1 ;; esac
+  # Bash 3.2 can hang on exit after command exec in a function.
+  # dash/ash need command to make an open error recoverable.
+  exec 6<&-
+  case "${BASH_VERSION:-}" in
+    3.*) { exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
+    *) { command exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
+  esac
+  try_flock_replication_op_fd && return 0
+  _start=$(date +%s 2>/dev/null || true)
+  while [ "$_polls" -lt $((_limit * 10)) ]; do
+    sleep "${MARIADB_REPL_OP_LOCK_POLL_SECONDS:-0.1}" 2>/dev/null || sleep 1
+    _polls=$((_polls + 1))
+    _now=$(date +%s 2>/dev/null || true)
+    case "$_start:$_now" in
+      *[!0-9:]*|:*|*:) ;;
+      *) [ $((_now - _start)) -lt "$_limit" ] || break ;;
+    esac
+    try_flock_replication_op_fd && return 0
+  done
+  exec 6<&-
+  return 1
+}
+
+release_replication_op_lock() {
+  exec 6<&-
+}
+
 repair_kb_health_check_replication_error() {
   local slave_status="$1"
   if ! slave_status_has_kb_health_check_repairable_error "${slave_status}"; then
     return 1
   fi
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+  acquire_replication_op_lock "${MARIADB_REPL_OP_LOCK_WAIT_SECONDS:-15}" || return 1
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    release_replication_op_lock
+    return 1
+  fi
   log_switchover_info "Switchover old-primary follow repair: detected repairable kubeblocks health check replication error"
   run_local_sql_best_effort "STOP SLAVE SQL_THREAD;"
   if ! clear_local_kb_health_check_table "prepared-local-kb-health-check-after-switchover-replication-error"; then
+    release_replication_op_lock
     return 1
   fi
   run_local_sql_best_effort "START SLAVE SQL_THREAD;"
+  release_replication_op_lock
   return 0
 }
 
