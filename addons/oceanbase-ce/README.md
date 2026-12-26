@@ -30,21 +30,36 @@ When you create a cluster without specifying `serviceVersion`, KubeBlocks select
 
 ## KubeBlocks compatibility
 
-Chart `1.2.0-alpha.1` targets KubeBlocks 1.2 and later. The `root` initialization
+Chart `1.2.0-alpha.2` targets KubeBlocks 1.2 and later. The `root` initialization
 account uses `passwordConfig` with the existing generation rules: length 10,
 5 digits, 0 symbols, and mixed-case letters. In the current KubeBlocks API,
 omitting `passwordConfig` means a passwordless account; the removed
 `passwordGenerationPolicy` field does not request password generation.
 
-The chart version bump creates `oceanbase-ce-1.2.0-alpha.1`, so the changed
-immutable account configuration has a new ComponentDefinition identity.
-For an existing installation, retain the old definition while Components still
-reference it and plan their migration before upgrading the addon. The existing
-default `extra.keepResource: true` retains the definition with Helm's `keep`
-annotation; installations that disabled it need their own retention plan.
-This change does not provide an automatic credential migration or password
-rotation procedure.
+Plan account migration before upgrading the addon. The chart does not
+automatically migrate credentials or rotate passwords.
 The release-1.0 and release-1.1 chart branches retain their own API contracts.
+
+### Data file sizing and upgrades
+
+The new ComponentDefinition `oceanbase-ce-1.2.0-alpha.2` uses ConfigMap
+`oceanbase-ce-config-1.2.0-alpha.2`. For a `data-file` PVC of D whole GiB
+(rounded down), it sets `datafile_size` to
+`max(1, min(round(0.85 * D), floor(0.92 * D) - 4))` GiB. This reserves
+8% for filesystem overhead and 4 GiB for slog, subject to a 1 GiB minimum
+data file. A 20 GiB volume yields `14G`, and a 50 GiB volume yields `42G`.
+The separate `data-log` volume still uses the original 85% rule.
+
+Keep the default `extra.keepResource: true` when upgrading. Existing clusters
+must retain their old ComponentDefinition and the `oceanbase-ce-config`
+ConfigMap so that reconfiguration preserves the original size (e.g. `43G`
+for 50 GiB). OceanBase cannot shrink an existing data file. If you previously
+disabled retention, arrange to preserve these resources before upgrading.
+
+Once a cluster uses the new definition, **do not run `helm rollback` to
+`1.2.0-alpha.1`**. Its parameter definitions only match the older version.
+Use a newer patch release that preserves both templates and the 1.2.x
+parameter bindings.
 
 ## Prerequisites
 
