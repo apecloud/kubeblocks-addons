@@ -90,6 +90,12 @@ Describe "MariaDB parameter schema"
     The status should be success
   End
 
+  It "passes generator and flagset/set regex unit tests"
+    When run python3 -m unittest discover -s "$(chart_path)/hack" -p "test_*.py"
+    The status should be success
+    The stderr should include "OK"
+  End
+
   awk_in_dyn_params() {
     awk -v hit_re="$1" '
       /^dynamicParameters:[[:space:]]*$/ { in_dyn=1; next }

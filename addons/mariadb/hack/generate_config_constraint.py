@@ -71,14 +71,19 @@ def constraint(key: str, param: dict, dynamic: bool) -> str:
         values = param["values"]
         names = "|".join(re.escape(name) for name in values)
         if kind == "enum":
-            last = param.get("maxEnumIndex", len(values) - 1)
-            indices = "|".join(str(i) for i in range(last + 1))
+            indices = "|".join(str(i) for i in range(len(values)))
             pattern = f"{indices}|{names}"
         elif kind == "set":
-            pattern = f"$|({names})(,({names}))*|[0-9]+"
+            members = f"({names})(,({names}))*"
+            if key == "log_output":
+                # MariaDB requires a nonempty set or a nonzero three-bit mask.
+                pattern = f"all|{members}|[1-7]"
+            else:
+                pattern = f"$|all|{members}|[0-9]+"
         else:
             flag = f"({names})=(on|off|default)"
-            pattern = f"default|{flag}(,{flag})*|[0-9]+"
+            # A standalone default may appear once, anywhere in the list.
+            pattern = f"default(,{flag})*|{flag}(,{flag})*(,default(,{flag})*)?"
         return "string & =~" + json.dumps(f"^(?i)({pattern})$")
     if kind == "int":
         # MariaDB 10.6 declared UINT_MAX32 for the TCP port.
