@@ -7,6 +7,8 @@ metadata:
   labels:
     {{- include "mariadb.labels" . | nindent 4 }}
 spec:
+  reloadStaticParamsBeforeRestart: false
+  mergeReloadAndRestart: true
   componentDef: {{ include "mariadb.standalone.cmpdRegexpPattern" . | quote }}
   templateName: mariadb-standalone-config
   fileName: my.cnf
@@ -46,6 +48,8 @@ metadata:
   labels:
     {{- include "mariadb.labels" . | nindent 4 }}
 spec:
+  reloadStaticParamsBeforeRestart: false
+  mergeReloadAndRestart: true
   componentDef: {{ include "mariadb.replication.cmpdRegexpPattern" . | quote }}
   templateName: mariadb-replication-config
   fileName: my.cnf
@@ -86,27 +90,8 @@ spec:
   # are reconfigurable; per-parameter type / range validation is
   # deferred to mariadbd's own SET GLOBAL handling).
   #
-  # Class 4 fail-closed for the 4 rpl_semi_sync_* engine vars is
-  # still enforced by the three other layers:
-  #   1. Helm template-time validator (`replication.mode
-  #      .validate` in _helpers.tpl) rejects invalid `replication
-  #      .mode` Helm values at `helm render` time.
-  #   2. Startup seeder (`scripts/seed-replication-mode-overrides
-  #      .sh`) writes the 4 real `rpl_semi_sync_*` engine
-  #      variables to `runtime-overrides.d/` BEFORE mariadbd
-  #      starts.
-  #   3. Reconfigure mapper (`scripts/replication-mode-mapper.sh`)
-  #      strips synthetic `replicationMode` / `replicationmode` from
-  #      the parameter list BEFORE SET GLOBAL.
-  #
-  # Degraded path: a user OpsRequest that directly sets
-  # `rpl_semi_sync_master_enabled=MAYBE` will now reach mariadbd's
-  # SET GLOBAL which rejects unknown enum values, producing a Failed
-  # OpsRequest at the action layer rather than at the validator
-  # layer. Engine-layer fail (loud, with mariadbd-side error
-  # message) is acceptable for this single corner case; the bulk
-  # protection sits in the 3 layers above.
-  #
+  # Helm validates replication.mode. The seeder writes mode-overrides.d/
+  # and the online action and boot reconciler enforce mode and role fences.
   # Re-introducing parametersSchema would require enumerating ALL
   # 239 dynamic+static MariaDB params with their type constraints
   # (similar to mysql8-config-constraint.cue's 426 declarations),
@@ -139,6 +124,8 @@ metadata:
   labels:
     {{- include "mariadb.labels" . | nindent 4 }}
 spec:
+  reloadStaticParamsBeforeRestart: false
+  mergeReloadAndRestart: true
   componentDef: {{ include "mariadb.galera.cmpdRegexpPattern" . | quote }}
   # NOTE: must match galera CmpD configspec name (cmpd-galera.yaml configs[0].name = "mariadb-galera-config"),
   # NOT the ConfigMap name (which is "mariadb-galera-config-template").

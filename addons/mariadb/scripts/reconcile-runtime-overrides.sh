@@ -1,167 +1,131 @@
 #!/bin/sh
-# reconcile-runtime-overrides.sh
-#
-# Runs at container startup AFTER seed-replication-mode-overrides.sh
-# and BEFORE start_mariadbd_process.
-#
-# When a pod is killed during reconfigureAction (e.g. chaos kill
-# mid-reconfigure), the override file in runtime-overrides.d/ may
-# retain a stale value from a previous reconfigure while the
-# controller has already updated the ConfigMap to the new value.
-# Because mariadbd loads --defaults-extra-file (overrides) AFTER the
-# ConfigMap-mounted config at /etc/mysql/conf.d/, stale overrides
-# take precedence and the pod starts with the wrong parameter value.
-#
-# This script reconciles: for each override file whose parameter also
-# appears in the ConfigMap, it updates the override to match the
-# ConfigMap value (the controller's source of truth).
-#
-# Contract
-# --------
-#
-#   1. ConfigMap is source of truth. KB controller always updates the
-#      ConfigMap before invoking reconfigureAction; the ConfigMap
-#      reflects the controller's intended parameter state.
-#   2. Override files for parameters NOT in ConfigMap are left alone.
-#      These may come from seed-replication-mode-overrides.sh or other
-#      non-ConfigMap sources.
-#   3. Matching values are a no-op: mtime is preserved via cmp -s.
-#   4. Atomic temp+mv for updates (same pattern as reconfigureAction).
-#   5. Best-effort: a single file failure logs a warning and continues
-#      to the next file. The script returns 0 unless the overrides dir
-#      is missing (unexpected) — the caller should fail closed.
-#   6. Idempotent across restarts.
-#
-# Exit codes
-# ----------
-#
-#   0 — success (reconciled, no-op, or no files to reconcile)
-#   1 — overrides dir missing (unexpected; init-syncer should create)
-
+# Reconcile the user layer against a single ConfigMap projection, after
+# seeding mode defaults and before the first mariadbd process starts.
 set -u
 
-RECONCILE_OVERRIDES_DIR="${MARIADB_RUNTIME_OVERRIDES_DIR:-/var/lib/mysql/runtime-overrides.d}"
-RECONCILE_CONFIGMAP_PATH="${MARIADB_CONFIGMAP_PATH:-/etc/mysql/conf.d/my.cnf}"
-
-# Parse a parameter's value from a my.cnf-format file.
-# Returns the LAST occurrence in the [mysqld] section (MariaDB
-# last-value-wins semantics). Prints empty string if not found.
+# Return "=value" for a present option (including "=" for an empty value),
+# and nothing for an absent one. Preserve INI quoting on non-empty values.
 reconcile_parse_configmap_value() {
-    param="$1"
-    config="$2"
-
-    awk -v param="$param" '
-        /^[[:space:]]*\[mysqld\]/ { in_mysqld=1; next }
-        /^[[:space:]]*\[/         { in_mysqld=0; next }
-        !in_mysqld                { next }
-        /^[[:space:]]*#/          { next }
-        /^[[:space:]]*;/          { next }
-        /^[[:space:]]*$/          { next }
+    printf '%s\n' "$config_snapshot" | awk -v param="$1" '
+        /^[[:space:]]*\[mysqld\]/ { in_mysqld = 1; next }
+        /^[[:space:]]*\[/         { in_mysqld = 0; next }
+        !in_mysqld || /^[[:space:]]*[#;]/ { next }
         {
             idx = index($0, "=")
-            if (idx == 0) next
-            key = substr($0, 1, idx - 1)
-            val = substr($0, idx + 1)
+            key = idx ? substr($0, 1, idx - 1) : $0
             gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
             gsub(/-/, "_", key)
-            if (key == param) last = val
+            if (tolower(key) != param) next
+            val = idx ? substr($0, idx + 1) : ""
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+            if (val == "\"\"" || val == "\047\047") val = ""
+            last = "=" val
         }
-        END { if (last != "") print last }
-    ' "$config"
+        END { print last }
+    '
 }
 
-# Parse the value from a single-parameter override file.
-reconcile_parse_override_value() {
-    override="$1"
+# Check fences before any write, even when no override files exist yet.
+validate_replication_fences() {
+    read_only=$(reconcile_parse_configmap_value read_only) || return 1
+    if [ -n "$read_only" ]; then
+        echo "read_only: managed by replication role fencing" >&2
+        return 1
+    fi
+    [ -n "$mode" ] || return 0
+    for key in rpl_semi_sync_master_enabled rpl_semi_sync_slave_enabled; do
+        option=$(reconcile_parse_configmap_value "$key") || return 1
+        [ -n "$option" ] || continue
+        case "$mode:${option#=}" in
+            semisync:1|semisync:[Oo][Nn]|semisync:[Tt][Rr][Uu][Ee]) ;;
+            async:0|async:[Oo][Ff][Ff]|async:[Ff][Aa][Ll][Ss][Ee]) ;;
+            *)
+                echo "$key: conflicts with configured replication mode" >&2
+                return 1 ;;
+        esac
+    done
+}
 
-    awk '
-        /^[[:space:]]*#/  { next }
-        /^[[:space:]]*;/  { next }
-        /^[[:space:]]*$/  { next }
-        /^[[:space:]]*\[/ { next }
-        {
-            idx = index($0, "=")
-            if (idx == 0) next
-            val = substr($0, idx + 1)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
-            print val
-            exit
-        }
-    ' "$override"
+reconcile_one_override() {
+    param="$1"
+    target="$overrides_dir/$param.cnf"
+    option=$(reconcile_parse_configmap_value "$param") || return 1
+    if [ -z "$option" ]; then
+        rm -f "$target"
+        return $?
+    fi
+
+    tmp="$target.tmp.$$"
+    if ! printf '[mysqld]\n%s = %s\n' "$param" "${option#=}" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [ -f "$target" ]; then
+        if cmp -s "$tmp" "$target"; then
+            rm -f "$tmp"
+            return $?
+        elif [ "$?" -ne 1 ]; then
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+    if ! mv "$tmp" "$target"; then
+        rm -f "$tmp"
+        return 1
+    fi
 }
 
 reconcile_runtime_overrides() {
-    overrides_dir="${RECONCILE_OVERRIDES_DIR}"
-    configmap="${RECONCILE_CONFIGMAP_PATH}"
+    DATA_DIR="${MARIADB_DATADIR:-/var/lib/mysql}"
+    overrides_dir="${MARIADB_RUNTIME_OVERRIDES_DIR:-${DATA_DIR}/runtime-overrides.d}"
+    mode_dir="${MARIADB_MODE_OVERRIDES_DIR:-${DATA_DIR}/mode-overrides.d}"
+    configmap="${MARIADB_CONFIGMAP_PATH:-/etc/mysql/conf.d/my.cnf}"
+    mode="${MARIADB_REPLICATION_MODE:-}"
+    case "$mode" in
+        ""|async|semisync) ;;
+        *) echo "Invalid configured replication mode" >&2; return 1 ;;
+    esac
 
-    if [ ! -d "${overrides_dir}" ]; then
-        echo "reconcile-runtime-overrides: overrides dir ${overrides_dir} missing" >&2
+    if [ ! -d "$overrides_dir" ] || [ ! -r "$overrides_dir" ] ||
+       [ ! -w "$overrides_dir" ] || [ ! -x "$overrides_dir" ]; then
+        echo "Runtime overrides dir missing or inaccessible" >&2
         return 1
     fi
-
-    if [ ! -f "${configmap}" ]; then
-        return 0
+    if [ -e "$mode_dir" ] && { [ ! -d "$mode_dir" ] || [ ! -r "$mode_dir" ] || [ ! -x "$mode_dir" ]; }; then
+        echo "Mode overrides dir inaccessible" >&2
+        return 1
     fi
+    if [ ! -f "$configmap" ] || [ ! -r "$configmap" ] || ! config_snapshot=$(cat "$configmap" 2>/dev/null); then
+        echo "Cannot read MariaDB configuration" >&2
+        return 1
+    fi
+    validate_replication_fences || return 1
 
-    reconciled=0
-    skipped=0
-
-    for override_file in "${overrides_dir}"/*.cnf; do
-        [ -f "${override_file}" ] || continue
-
-        filename="$(basename "${override_file}")"
-        param_name="${filename%.cnf}"
-
-        case "${param_name}" in
-            *.tmp.*) continue ;;
-        esac
-
-        cm_value="$(reconcile_parse_configmap_value "${param_name}" "${configmap}")"
-
-        if [ -z "${cm_value}" ]; then
-            skipped=$((skipped + 1))
-            continue
+    # Remove legacy user copies of managed switches even when my.cnf
+    # contains the matching mode. Startup will set the role-specific pair.
+    if [ -n "$mode" ]; then
+        rm -f "$overrides_dir/rpl_semi_sync_master_enabled.cnf" \
+              "$overrides_dir/rpl_semi_sync_slave_enabled.cnf" || return 1
+    fi
+    for file in "$overrides_dir"/*.cnf; do
+        [ -e "$file" ] || continue
+        if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+            echo "Invalid runtime override file" >&2
+            return 1
         fi
-
-        override_value="$(reconcile_parse_override_value "${override_file}")"
-
-        if [ "${cm_value}" = "${override_value}" ]; then
-            continue
-        fi
-
-        tmp="${override_file}.tmp.$$"
-        if ! printf '[mysqld]\n%s = %s\n' "${param_name}" "${cm_value}" > "${tmp}" 2>/dev/null; then
-            rm -f "${tmp}" 2>/dev/null || true
-            echo "reconcile-runtime-overrides: failed to write tmp for ${param_name}" >&2
-            continue
-        fi
-
-        if [ -f "${override_file}" ] && cmp -s "${tmp}" "${override_file}"; then
-            rm -f "${tmp}" 2>/dev/null || true
-            continue
-        fi
-
-        if ! mv "${tmp}" "${override_file}"; then
-            rm -f "${tmp}" 2>/dev/null || true
-            echo "reconcile-runtime-overrides: failed to rename tmp for ${param_name}" >&2
-            continue
-        fi
-
-        echo "reconcile-runtime-overrides: ${param_name} override '${override_value}' -> '${cm_value}' (ConfigMap source of truth)"
-        reconciled=$((reconciled + 1))
+        filename=${file##*/}
+        reconcile_one_override "${filename%.cnf}" || return 1
     done
 
-    if [ "${reconciled}" -gt 0 ]; then
-        echo "reconcile-runtime-overrides: reconciled ${reconciled} override(s), ${skipped} not in ConfigMap (left alone)"
-    fi
-
+    # A mixed restart may have bypassed the Exec action. An explicit option
+    # in my.cnf needs a user copy if a later mode include would mask it.
+    for key in rpl_semi_sync_master_timeout rpl_semi_sync_master_enabled rpl_semi_sync_slave_enabled; do
+        [ -z "$mode" ] || [ "$key" = rpl_semi_sync_master_timeout ] || continue
+        [ -f "$mode_dir/$key.cnf" ] && [ ! -f "$overrides_dir/$key.cnf" ] || continue
+        reconcile_one_override "$key" || return 1
+    done
     return 0
 }
 
-# Standalone-invocation entry. When sourced (ShellSpec etc.),
-# __SOURCED__ is set by the caller and we return without executing.
 ${__SOURCED__:+false} : || return 0
-
 reconcile_runtime_overrides "$@"
-exit $?

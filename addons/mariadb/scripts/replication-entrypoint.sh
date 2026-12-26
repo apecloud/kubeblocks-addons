@@ -23,61 +23,41 @@ chmod 0555 "${MYSQL_CLIENT_DIR}/bin/mariadb"
 # Set data dir group to kbagent's GID (1000) and grant group write so that
 # kbagent can write switchover trigger files. Files inside remain mysql-owned.
 chgrp 1000 ${DATA_DIR} && chmod g+w ${DATA_DIR}
-# alpha.86 v1 (Helen 2026-05-19) — re-apply runtime-overrides
-# layer permissions AFTER the `chown -R mysql:mysql` above,
-# which would otherwise reset the gid=1000 + g+rwx set by
-# init-syncer. Idempotent canonical rewrite of the loader
-# file recovers from accidental edits / corruption from
-# prior generations (Jack 07:03 peer review B2 follow-up).
-# mariadbd's --defaults-extra-file silently accepts an
-# empty `runtime-overrides.d/` so this block is also safe
-# on fresh bootstrap.
-mkdir -p ${DATA_DIR}/runtime-overrides.d
-printf '!includedir %s/runtime-overrides.d/\n' "${DATA_DIR}" > ${DATA_DIR}/runtime-overrides.cnf
-chgrp 1000 ${DATA_DIR}/runtime-overrides.d 2>/dev/null || true
-chmod 0770 ${DATA_DIR}/runtime-overrides.d 2>/dev/null || true
-chgrp 1000 ${DATA_DIR}/runtime-overrides.cnf 2>/dev/null || true
-chmod 0660 ${DATA_DIR}/runtime-overrides.cnf 2>/dev/null || true
-# alpha.89 v1 commit 13 v2 (Helen 2026-05-20, Jack
-# post-commit-13-v1 install-time write-site requirement
-# msg `696e7b16`) — seed runtime-overrides.d/ from
-# `MARIADB_REPLICATION_MODE` BEFORE the first mariadbd
-# process exec. Without this seeder the Helm value
-# `replication.mode=semisync` set at install
-# time would have no effect until the first
-# reconfigureAction trigger; the seeder closes that gap
-# so the chart-author-selected semisync/async state
-# takes effect from the very first mariadbd start. The
-# seeder writes byte-identical content to what
-# reconfigureAction.persisted writes for the same env,
-# so the two write-sites converge and a later reconfigure
-# is a byte-equal no-op (mtime preserved by the cmp -s
-# short-circuit). Empty env is a no-op (preserves
-# behavior on clusters whose Helm values do not set the
-# mode). Invalid mode fails the container (fail-closed):
-# mariadbd does not start until the env is corrected.
-# alpha.89 v1 commit 13 v3 (Helen 2026-05-20, Jack B3 fix
-# msg `6e6eab69`) — when MARIADB_REPLICATION_MODE is
-# non-empty the seeder script MUST be readable. The
-# previous form `if [ -r ]; then ...; fi` silently skipped
-# the seeder on a missing / unreadable script while leaving
-# the env value set, so a non-empty mode could degrade to
-# async (Class 1 silent fallback). Empty mode keeps the
-# original lenient form because the seeder is a no-op
-# anyway and a missing-script scenario is a deploy-time
-# config drift that should still let async deployments
-# boot.
-if [ -n "${MARIADB_REPLICATION_MODE:-}" ]; then
-  if [ ! -r /scripts/seed-replication-mode-overrides.sh ]; then
-    echo "MARIADB_REPLICATION_MODE='${MARIADB_REPLICATION_MODE}' set but seeder script /scripts/seed-replication-mode-overrides.sh is missing or unreadable; refusing to start mariadbd (fail-closed) — fix the script mount and restart the pod" >&2
+# Re-apply group access after chown -R and repair the loader on every
+# restart, including upgrades from a single-directory PVC.
+for dir in "$DATA_DIR/mode-overrides.d" "$DATA_DIR/runtime-overrides.d"; do
+  mkdir -p "$dir" && chown mysql:1000 "$dir" && chmod 0770 "$dir" || exit 1
+done
+loader="$DATA_DIR/runtime-overrides.cnf"
+printf '!includedir %s/mode-overrides.d/\n!includedir %s/runtime-overrides.d/\n' "$DATA_DIR" "$DATA_DIR" > "$loader" || exit 1
+chown mysql:1000 "$loader" && chmod 0660 "$loader" || exit 1
+
+if [ -r /scripts/seed-replication-mode-overrides.sh ]; then
+  MARIADB_MODE_OVERRIDES_DIR="$DATA_DIR/mode-overrides.d" \
+    sh /scripts/seed-replication-mode-overrides.sh || {
+      echo "Failed to seed replication mode overrides" >&2
+      exit 1
+    }
+elif [ -n "${MARIADB_REPLICATION_MODE:-}" ]; then
+  echo "Replication mode seeder missing or unreadable" >&2
+  exit 1
+else
+  # An older script mount may lack the seeder. Never boot an empty mode
+  # with the previous installation's semisync settings.
+  mode_dir="$DATA_DIR/mode-overrides.d"
+  if [ ! -d "$mode_dir" ] || [ ! -r "$mode_dir" ] || [ ! -w "$mode_dir" ] || [ ! -x "$mode_dir" ] ||
+     ! rm -f "$mode_dir"/*.cnf; then
+    echo "Failed to clear replication mode overrides" >&2
     exit 1
   fi
-  seed_rc=0
-  sh /scripts/seed-replication-mode-overrides.sh || seed_rc=$?
-  if [ "${seed_rc}" -ne 0 ]; then
-    echo "seed-replication-mode-overrides failed (rc=${seed_rc}); refusing to start mariadbd — correct MARIADB_REPLICATION_MODE and restart the pod" >&2
-    exit 1
-  fi
+fi
+if [ -z "${MARIADB_REPLICATION_MODE:-}" ]; then
+  for file in "$DATA_DIR"/mode-overrides.d/*.cnf; do
+    if [ -e "$file" ] || [ -L "$file" ]; then
+      echo "Unexpected replication mode override remaining" >&2
+      exit 1
+    fi
+  done
 fi
 # Signal to roleProbe that this pod is initializing — prevents spurious "primary"
 # reports that would cause KubeBlocks to auto-trigger a switchover.
@@ -1524,14 +1504,7 @@ start_mariadbd_process() {
   # alpha.86 v1 (Helen) — --defaults-extra-file must be the
   # FIRST mariadbd option (MariaDB requires --defaults-* args
   # to come before any other args). The loader file at
-  # ${DATA_DIR}/runtime-overrides.cnf is
-  # created by init-syncer with the single directive
-  # `!includedir ${DATA_DIR}/runtime-overrides.d/`.
-  # mariadbd silently accepts an empty dir, so fresh-bootstrap
-  # works before any reconfigure has populated the dir.
-  # Each successful reconfigure writes a per-parameter
-  # `.cnf` file into runtime-overrides.d/; mariadbd picks
-  # them up on next restart.
+  # ${DATA_DIR}/runtime-overrides.cnf loads mode defaults then user overrides.
   # alpha.99 (Helen 2026-05-25): REVERT alpha.98's
   # --slave-exec-mode=IDEMPOTENT.
   #
@@ -2069,8 +2042,10 @@ prestop_fence_watchdog() {
 # mariadbd. A disrupted reconfigureAction (pod killed mid-apply)
 # can leave stale values in runtime-overrides.d/ that would
 # override the controller's ConfigMap on next startup.
-if [ -r /scripts/reconcile-runtime-overrides.sh ]; then
-  sh /scripts/reconcile-runtime-overrides.sh || true
+if [ ! -r /scripts/reconcile-runtime-overrides.sh ] ||
+   ! sh /scripts/reconcile-runtime-overrides.sh; then
+  echo "Failed to reconcile runtime overrides before startup" >&2
+  exit 1
 fi
 
 # Start local-only until the pod has a safe role. During replacement

@@ -56,7 +56,7 @@ spec:
       externalManaged: true
       {{- /* Replication CmpD uses the persisted variant of reconfigureAction
              so SET GLOBAL values also land in
-             /var/lib/mysql/runtime-overrides.d/<param>.cnf, which mariadbd
+             <dataMountPath>/runtime-overrides.d/<param>.cnf, which mariadbd
              loads at startup via --defaults-extra-file. */}}
       {{- include "mariadb.config.reconfigureAction.persisted" . | nindent 6 }}
   scripts:
@@ -134,30 +134,15 @@ spec:
           - -c
           - |
             cp -r /bin/syncer /bin/syncerctl /tools/
-            mkdir -p {{ .Values.dataMountPath }}
-            # alpha.86 v1 (Helen) — runtime override persistence layer.
-            # Per-parameter `.cnf` files live under runtime-overrides.d/;
-            # mariadbd loads them via --defaults-extra-file pointing at
-            # the loader file runtime-overrides.cnf (which `!includedir`
-            # the dir). KB's strict INI parser never sees `!includedir`
-            # because it does not parse this file. Group write (gid=1000
-            # matches the kbagent gid the main container chgrp below)
-            # so the reconfigureAction.persisted helper running in the
-            # mariadb container as the kbagent group can write override
-            # files; mariadbd reads via its mysql user.
-            mkdir -p {{ .Values.dataMountPath }}/runtime-overrides.d
-            chgrp 1000 {{ .Values.dataMountPath }}/runtime-overrides.d 2>/dev/null || true
-            chmod 0770 {{ .Values.dataMountPath }}/runtime-overrides.d 2>/dev/null || true
-            # Loader file is created idempotently with the single
-            # `!includedir` directive. mariadbd silently accepts an
-            # empty dir; first reconfigure populates per-param files
-            # under runtime-overrides.d/. Loader file itself is
-            # treated as immutable shape; we always overwrite to the
-            # canonical content so a corrupted prior write cannot
-            # block mariadbd startup on the next restart.
-            printf '!includedir %s/runtime-overrides.d/\n' '{{ .Values.dataMountPath }}' > {{ .Values.dataMountPath }}/runtime-overrides.cnf
-            chgrp 1000 {{ .Values.dataMountPath }}/runtime-overrides.cnf 2>/dev/null || true
-            chmod 0660 {{ .Values.dataMountPath }}/runtime-overrides.cnf 2>/dev/null || true
+            # Load the mode baseline first, then user overrides. Keep both
+            # directives outside the ConfigMap parsed by KubeBlocks.
+            DATA_DIR={{ .Values.dataMountPath | quote }}
+            for dir in "$DATA_DIR/mode-overrides.d" "$DATA_DIR/runtime-overrides.d"; do
+              mkdir -p "$dir" && chgrp 1000 "$dir" && chmod 0770 "$dir" || exit 1
+            done
+            loader="$DATA_DIR/runtime-overrides.cnf"
+            printf '!includedir %s/mode-overrides.d/\n!includedir %s/runtime-overrides.d/\n' "$DATA_DIR" "$DATA_DIR" > "$loader" || exit 1
+            chgrp 1000 "$loader" && chmod 0660 "$loader" || exit 1
             rm -f {{ .Values.dataMountPath }}/.replication-ready {{ .Values.dataMountPath }}/.replication-divergence-pending
             rm -f {{ .Values.dataMountPath }}/.prestop-fence-started \
               {{ .Values.dataMountPath }}/.prestop-fence-complete \
@@ -340,52 +325,7 @@ spec:
             value: /tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           - name: MARIADB_AUTO_UPGRADE
             value: "1"
-          # alpha.89 v1 commit 13 (Helen 2026-05-20, C3 design env
-          # plumbing — Helm value path / Option C of the plumbing
-          # candidate list, per the commit 11+12 / addon-docs guide
-          # discussion).
-          #
-          # `MARIADB_REPLICATION_MODE` is consumed by the addon-side
-          # mapper sourced into `reconfigureAction.persisted` (see
-          # `scripts/replication-mode-mapper.sh` + commit 12
-          # `mariadb.config.reconfigureAction.persisted` helper). The
-          # mapper translates the synthetic `replicationMode` switch
-          # ("async" | "semisync") into the four real engine
-          # variables (rpl_semi_sync_master_enabled / slave_enabled /
-          # master_wait_for_slave_count / master_timeout) BEFORE the
-          # main loop renders any my.cnf or runtime-overrides.d/
-          # file. When the env is empty the mapper is a no-op
-          # (parameter list flows through unchanged), preserving the
-          # "only-4-vars" path on existing clusters.
-          #
-          # Sourcing the value from a Helm value rather than a KB
-          # ParametersDefinition parameter or an annotation is the
-          # conservative path: it sets the topology default at chart
-          # install/upgrade time without requiring speculative KB
-          # behavior (the standard `parameters` reconfigure path is
-          # blocked by the `replicationmode?: _|_` CUE backstop
-          # added in commit 11 v2 specifically to prevent the
-          # synthetic key from landing in my.cnf). Runtime-time mode
-          # flip via OpsRequest reconfigure is deferred to a future
-          # commit / version that wires either a Cluster annotation
-          # + addon-side reader OR a separate non-INI-bound PD; the
-          # mapper interface itself is unchanged in either case
-          # (only the env source differs).
-          #
-          # Empty default = "" means existing clusters whose Helm
-          # values do not set `replication.mode` see no
-          # behavioral change: the mapper short-circuits at the
-          # empty-mode early return, the strip-synthetic pass (B2
-          # fix in commit 12 v2) still runs unconditionally as
-          # defense-in-depth, and the four real engine variables
-          # continue to flow through the existing persisted helper.
-          # alpha.89 v1 commit 13 v2 (Helen 2026-05-20, Jack B2 fix
-          # msg `f9433634`) — value flows through
-          # `replication.mode` validation helper which fails
-          # the helm render with a clear error message when the value
-          # is not in the accepted set ("" / "async" / "semisync"),
-          # so invalid values are caught at install/upgrade time
-          # rather than only at container startup.
+          # The startup seeder and the online action use the same mode.
           - name: MARIADB_REPLICATION_MODE
             value: {{ include "mariadb.replication.mode.validate" . | quote }}
           - name: POD_NAMESPACE
