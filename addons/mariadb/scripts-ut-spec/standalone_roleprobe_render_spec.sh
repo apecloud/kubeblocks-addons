@@ -73,9 +73,31 @@ Describe "MariaDB standalone role probe"
     The status should be success
   End
 
-  It "leaves Kubernetes probes unset"
-    When run awk '/^[[:space:]]*(readinessProbe|livenessProbe|startupProbe):/ { print }' "$cmpd"
+  check_readiness() {
+    awk '
+      /^[[:space:]]*(livenessProbe|startupProbe):/ { forbidden++ }
+      /^[[:space:]]*readinessProbe:/ { total++ }
+      /^  [^ ]/ { runtime = ($1 == "runtime:") }
+      /^    [^ ]/ { containers = ($1 == "containers:") }
+      /^      - / { mariadb = ($2 == "name:" && $3 == "mariadb") }
+      /^        [^ ]/ { probe = ($1 == "readinessProbe:") }
+      !runtime || !containers || !mariadb || !probe { next }
+      index($0, "cat /proc/net/tcp /proc/net/tcp6") { tables = 1 }
+      /^                .*awk .*0A.*:0CEA/ { listener = 1 }
+      /^          initialDelaySeconds: 5$/ { delay++ }
+      /^          periodSeconds: 5$/ { period++ }
+      /^          timeoutSeconds: 2$/ { timeout++ }
+      /^          successThreshold: 1$/ { success++ }
+      /^          failureThreshold: 3$/ { failure++ }
+      END {
+        exit !(total == 1 && !forbidden && tables && listener && delay == 1 &&
+               period == 1 && timeout == 1 && success == 1 && failure == 1)
+      }
+    ' "$cmpd"
+  }
+
+  It "sets only the TCP 3306 readiness probe on mariadb"
+    When call check_readiness
     The status should be success
-    The output should eq ""
   End
 End

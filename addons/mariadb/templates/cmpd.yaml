@@ -95,6 +95,7 @@ spec:
         ports:
           - containerPort: 3306
             name: mariadb
+        {{- include "mariadb.container.readinessProbe" . | nindent 8 }}
         env:
           - name: MARIADB_ROOT_HOST
             value: {{ .Values.auth.rootHost | default "%" | quote }}

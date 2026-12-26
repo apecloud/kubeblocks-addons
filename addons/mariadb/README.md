@@ -221,3 +221,18 @@ kubectl patch cluster -n demo mariadb-cluster -p '{"spec":{"terminationPolicy":"
 
 kubectl delete cluster -n demo mariadb-cluster
 ```
+
+## MariaDB readiness
+
+In `standalone`, `replication`, and `galera`, the `mariadb` container's `readinessProbe`
+checks `/proc/net/tcp` and `/proc/net/tcp6` for a local TCP listener on port 3306.
+This keeps the Pod unready while `mariadb-upgrade`, recovery, or a Galera state
+snapshot transfer (SST) delays startup. The container has no `livenessProbe` or
+`startupProbe`, so probe failures cannot restart it during these operations.
+
+Keep `port=3306`, `skip_networking=OFF`, and `hostNetwork` disabled. A loopback
+listener counts as ready so that `OrderedReady` can start the next replica.
+The probe does not check replication progress.
+
+Existing clusters keep their current `ComponentDefinition`. Explicitly switching
+to a version that includes the probe triggers a rolling recreation of the Pods.
