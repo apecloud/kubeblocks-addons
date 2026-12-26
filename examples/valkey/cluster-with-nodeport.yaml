@@ -9,7 +9,7 @@ spec:
   topology: replication-9
   componentSpecs:
     - name: valkey-sentinel
-      serviceVersion: "9.0.0"
+      serviceVersion: "9.2.2"
       replicas: 3
       services:
         - name: sentinel-advertised
@@ -31,7 +31,7 @@ spec:
               requests:
                 storage: 5Gi
     - name: valkey
-      serviceVersion: "9.0.0"
+      serviceVersion: "9.2.2"
       replicas: 3
       services:
         - name: valkey-advertised

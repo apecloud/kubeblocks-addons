@@ -9,8 +9,8 @@
 #   KB_SWITCHOVER_CANDIDATE_FQDN  - FQDN of the target (empty = "any replica")
 #
 # When Sentinel is present (SENTINEL_COMPONENT_NAME is set):
-#   Request "SENTINEL FAILOVER <master-name> COORDINATED", falling back to
-#   plain FAILOVER for older Sentinels. If a candidate is requested we set its
+#   Choose COORDINATED or plain SENTINEL FAILOVER based on the target
+#   Sentinel valkey_version. If a candidate is requested we set its
 #   replica-priority to 1 (highest) so Sentinel picks it.
 #
 # When Sentinel is absent:
@@ -285,11 +285,53 @@ check_sentinel_priority_ready() {
   ' <<< "${replicas//$'\r'/}" || return 1
 }
 
+# redis_version is a compatibility marker. Only a released valkey_version
+# with the coordinated failover fix (valkey-io/valkey#4068) opts in.
+parse_sentinel_failover_mode() {
+  awk '
+    /^(\(error\) |[-]?(ERR|NOAUTH|NOPERM|LOADING|BUSY|MASTERDOWN)( |$))/ { bad = 1 }
+    /^(# Server$|redis_version:|valkey_version:)/ { server = 1 }
+    /^valkey_version:/ { version = substr($0, length("valkey_version:") + 1); matches++ }
+    END {
+      if (bad || !server || matches > 1) exit 1
+      if (version ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {
+        split(version, parts, "[.]")
+        maj = parts[1] + 0
+        min = parts[2] + 0
+        pat = parts[3] + 0
+        if (maj > 9 || (maj == 9 && (min >= 2 || (min == 1 && pat >= 1) || (min == 0 && pat >= 5)))) {
+          print "coordinated"
+          exit
+        }
+      }
+      print "legacy"
+    }
+  ' <<< "${1//$'\r'/}"
+}
+
+# Cache successful probes in the calling switchover only. An unavailable
+# Sentinel can be probed again on the next pass.
+sentinel_failover_mode() {
+  local s_fqdn="$1" i info
+  for i in "${!_sentinel_ver_fqdns[@]}"; do
+    if [ "${_sentinel_ver_fqdns[i]}" = "$s_fqdn" ]; then
+      _failover_mode="${_sentinel_ver_modes[i]}"
+      return 0
+    fi
+  done
+  sentinel_cli_for "$s_fqdn"
+  info=$(run_with_timeout "${_sentinel_cli[@]}" --raw INFO server 2>/dev/null) || return 1
+  _failover_mode=$(parse_sentinel_failover_mode "$info") || return 1
+  _sentinel_ver_fqdns+=("$s_fqdn")
+  _sentinel_ver_modes+=("$_failover_mode")
+}
+
 # Return 0 if accepted, 1 if rejected or never sent, 2 if unknown or in progress.
 execute_sentinel_failover() {
   # Check the deadline before dispatch and allow the full 5s for the reply.
   local deadline="${target_deadline:-}" target_deadline=""
-  local sentinel_fqdns=() s_fqdn mode now_cs output rc
+  local _sentinel_ver_fqdns=("${_sentinel_ver_fqdns[@]}") _sentinel_ver_modes=("${_sentinel_ver_modes[@]}") _failover_mode=""
+  local sentinel_fqdns=() s_fqdn output rc
   local inprog_re='^(\(error\) )?-?INPROG'
   if [ "$#" -gt 0 ]; then
     sentinel_fqdns=("$1")
@@ -297,53 +339,34 @@ execute_sentinel_failover() {
     IFS=',' read -ra sentinel_fqdns <<< "$SENTINEL_POD_FQDN_LIST"
   fi
   for s_fqdn in "${sentinel_fqdns[@]}"; do
+    target_deadline="$deadline"
+    sentinel_failover_mode "$s_fqdn" || continue
     sentinel_cli_for "$s_fqdn"
-    if [ "$#" -eq 0 ]; then
-      # Without a targeted snapshot, probe reachability before attempting a write.
-      run_with_timeout "${_sentinel_cli[@]}" PING >/dev/null 2>&1 || continue
+    if [ -n "$deadline" ] && (( SECONDS >= deadline )); then return 1; fi
+    target_deadline=""
+    rc=0
+    if [ "$_failover_mode" = coordinated ]; then
+      output=$(run_with_timeout "${_sentinel_cli[@]}" SENTINEL FAILOVER "$VALKEY_COMPONENT_NAME" COORDINATED 2>/dev/null) || rc=$?
+    else
+      output=$(run_with_timeout "${_sentinel_cli[@]}" SENTINEL FAILOVER "$VALKEY_COMPONENT_NAME" 2>/dev/null) || rc=$?
     fi
-
-    for mode in coordinated legacy; do
-      if [ -n "$deadline" ] && (( SECONDS >= deadline )); then return 1; fi
-      if [ "$#" -gt 0 ] && [ "$mode" = legacy ] && [ -n "${snapshot_cs:-}" ]; then
-        now_cs=$(monotonic_cs) || {
-          echo "ERROR: could not read the monotonic clock" >&2
-          clock_failed=1
-          return 1
-        }
-        if (( now_cs - snapshot_cs > ${max_snapshot_age_cs:-150} )); then
-          echo "WARNING: snapshot from $s_fqdn is $(((now_cs - snapshot_cs) * 10))ms old; fetching a new one before FAILOVER" >&2
-          return 1
-        fi
+    if [ "$rc" -ne 0 ]; then
+      echo "WARNING: Sentinel FAILOVER on $s_fqdn returned no reply (exit $rc); outcome unknown, not dispatching to another Sentinel" >&2
+      return 2
+    fi
+    output="${output//$'\r'/}"
+    if [ "$output" = "OK" ]; then
+      if [ "$_failover_mode" = legacy ]; then
+        echo "WARNING: Sentinel FAILOVER mode=legacy: acknowledged writes during switchover are bounded by async replication RPO" >&2
       fi
-
-      rc=0
-      if [ "$mode" = coordinated ]; then
-        output=$(run_with_timeout "${_sentinel_cli[@]}" SENTINEL FAILOVER "$VALKEY_COMPONENT_NAME" COORDINATED 2>/dev/null) || rc=$?
-      else
-        output=$(run_with_timeout "${_sentinel_cli[@]}" SENTINEL FAILOVER "$VALKEY_COMPONENT_NAME" 2>/dev/null) || rc=$?
-      fi
-      if [ "$rc" -ne 0 ]; then
-        echo "WARNING: Sentinel FAILOVER on $s_fqdn returned no reply (exit $rc); outcome unknown, not dispatching to another Sentinel" >&2
-        return 2
-      fi
-      output="${output//$'\r'/}"
-      if [ "$output" = "OK" ]; then
-        if [ "$mode" = legacy ]; then
-          echo "WARNING: Sentinel FAILOVER mode=legacy (Valkey < 9.0 Sentinel): acknowledged writes during switchover are bounded by async replication RPO" >&2
-        fi
-        echo "Sentinel FAILOVER accepted by $s_fqdn (mode=$mode)"
-        return 0
-      fi
-      if [[ $output =~ $inprog_re ]]; then
-        echo "WARNING: failover already in progress on $s_fqdn; not dispatching to another Sentinel" >&2
-        return 2
-      fi
-      # Only an 8.x arity error permits a plain retry on this Sentinel.
-      if [[ $mode = coordinated && $output == *"wrong number of arguments"* ]]; then continue; fi
-      echo "WARNING: Sentinel FAILOVER rejected by $s_fqdn: $output" >&2
-      break
-    done
+      echo "Sentinel FAILOVER accepted by $s_fqdn (mode=$_failover_mode)"
+      return 0
+    fi
+    if [[ $output =~ $inprog_re ]]; then
+      echo "WARNING: failover already in progress on $s_fqdn; not dispatching to another Sentinel" >&2
+      return 2
+    fi
+    echo "WARNING: Sentinel FAILOVER rejected by $s_fqdn: $output" >&2
   done
   if [ "$#" -eq 0 ]; then echo "ERROR: all Sentinel FAILOVER attempts failed" >&2; fi
   return 1
@@ -360,7 +383,8 @@ wait_and_execute_targeted_failover() {
   local candidate="$1" candidate_id="$2" live_id priority sentinel sentinel_fqdns=() rc
   local target_deadline=$((SECONDS + 30))
   # Ping age + snapshot and rechecks + dispatch margin: 3000 + 1500 + 500 = 5000ms.
-  local snapshot_cs now_cs max_snapshot_age_cs=150 clock_failed=0
+  local snapshot_cs now_cs max_snapshot_age_cs=150
+  local _sentinel_ver_fqdns=() _sentinel_ver_modes=() _failover_mode=""
   IFS=',' read -ra sentinel_fqdns <<< "$SENTINEL_POD_FQDN_LIST"
 
   while (( SECONDS < target_deadline )); do
@@ -370,6 +394,7 @@ wait_and_execute_targeted_failover() {
     fi
     for sentinel in "${sentinel_fqdns[@]}"; do
       (( SECONDS < target_deadline )) || break
+      sentinel_failover_mode "$sentinel" || continue
       rc=0
       snapshot_cs=$(monotonic_cs) || {
         echo "ERROR: could not read the monotonic clock" >&2
@@ -402,7 +427,6 @@ wait_and_execute_targeted_failover() {
       rc=0
       execute_sentinel_failover "$sentinel" || rc=$?
       if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then return 0; fi
-      if [ "$clock_failed" -eq 1 ]; then return 1; fi
     done
     (( SECONDS < target_deadline )) || break
     sleep_when_ut_mode_false 1

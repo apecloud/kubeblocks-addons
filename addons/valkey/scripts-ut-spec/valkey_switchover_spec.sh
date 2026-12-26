@@ -33,6 +33,56 @@ Describe "Valkey Switchover Bash Script Tests"
   }
   AfterAll "cleanup"
 
+  sentinel_info() {
+    case "$1" in
+      timeout) return 124 ;;
+      partial) printf 'valkey_version:9.2.2\r\n'; return 1 ;;
+      denied) printf '# Server\r\nNOAUTH Authentication required.\r\n' ;;
+      empty) return 0 ;;
+      duplicate) printf 'valkey_version:9.2.2\r\nvalkey_version:9.2.2\r\n' ;;
+      missing) printf '# Server\r\nredis_version:7.2.4\r\n' ;;
+      redis-only) printf 'redis_version:9.2.2\r\n' ;;
+      *) printf '# Server\r\nredis_version:7.2.4\r\nvalkey_version:%s\r\n' "$1" ;;
+    esac
+  }
+
+  Describe "Valkey chart defaults"
+    It "uses 9.2.2 across the charts and examples without bumping chart versions"
+      check_defaults() {
+        local cluster=../../../addons-cluster/valkey examples=../../../examples/valkey
+        grep -Fxq 'version: 0.1.1' ../Chart.yaml &&
+          grep -Fxq 'version: 0.1.0' "$cluster/Chart.yaml" &&
+          grep -Fxq 'appVersion: "9.2.2"' ../Chart.yaml &&
+          grep -Fxq 'appVersion: "9.2.2"' "$cluster/Chart.yaml" &&
+          grep -Fq '"defaultImageTag": "9.2.2"' ../values.yaml &&
+          grep -Fq '"serviceVersion": "9.2.2"' ../values.yaml &&
+          grep -Fxq 'version: 9.2.2' "$cluster/values.yaml" &&
+          grep -Fq '"default": "9.2.2"' "$cluster/values.schema.json" &&
+          grep -hF 'serviceVersion: "9.2.2"' "$examples"/{cluster,cluster-standalone,cluster-tls,cluster-with-nodeport,custom-secret,restore}.yaml | grep -c .
+      }
+      When call check_defaults
+      The status should be success
+      The stdout should eq 11
+    End
+  End
+
+  Describe "parse_sentinel_failover_mode()"
+    Context "with a protocol error"
+      Parameters:value "(error) unknown" ERR -NOAUTH NOPERM -LOADING BUSY MASTERDOWN
+      It "rejects an error even with a valid version ($1)"
+        When call parse_sentinel_failover_mode $'valkey_version:9.2.2\r\n'"$1"
+        The status should eq 1
+        The stdout should eq ""
+      End
+    End
+
+    It "rejects a response with no server marker"
+      When call parse_sentinel_failover_mode "unexpected reply"
+      The status should eq 1
+      The stdout should eq ""
+    End
+  End
+
   Describe "get_role()"
     Context "when valkey-cli returns master"
       setup() {
@@ -247,7 +297,7 @@ Describe "Valkey Switchover Bash Script Tests"
 
 
   Describe "execute_sentinel_failover()"
-    Context "when negotiating the failover mode"
+    Context "when selecting the failover mode"
       setup_failover() {
         VALKEY_COMPONENT_NAME=vk
         SENTINEL_POD_FQDN_LIST=s0,s1
@@ -255,7 +305,7 @@ Describe "Valkey Switchover Bash Script Tests"
         calls="${SHELLSPEC_TMPBASE}/failover-commands"
         : > "$calls"
         first_reply=OK
-        reply_at=0
+        version=9.2.2
         legacy_reply=OK
         legacy_rc=0
       }
@@ -267,10 +317,10 @@ Describe "Valkey Switchover Bash Script Tests"
         echo "$host $*" >> "$calls"
         echo "TLS diagnostic" >&2
         case "$host $*" in
-          "s0 PING"|"s1 PING") echo PONG ;;
+          "s0 --raw INFO server") sentinel_info "$version" ;;
+          "s1 --raw INFO server") sentinel_info 9.2.2 ;;
           "s0 SENTINEL FAILOVER vk COORDINATED")
             [ "$first_reply" != offline ] || return 1
-            while (( SECONDS < reply_at )); do sleep 0.1; done
             printf '%s\r\n' "$first_reply" ;;
           "s0 SENTINEL FAILOVER vk")
             printf '%s\r\n' "$legacy_reply"
@@ -280,40 +330,67 @@ Describe "Valkey Switchover Bash Script Tests"
         esac
       }
 
-      It "uses only coordinated failover on a 9.x Sentinel"
-        When call execute_sentinel_failover
-        The status should be success
-        The stdout should eq "Sentinel FAILOVER accepted by s0 (mode=coordinated)"
-        The contents of file "$calls" should eq $'s0 PING\ns0 SENTINEL FAILOVER vk COORDINATED'
+      Context "with a fixed Sentinel version"
+        Parameters:value 9.0.5 9.0.9 9.1.1 9.1.5 9.2.2 10.0.0
+        It "dispatches once in coordinated mode for Sentinel $1"
+          version=$1
+          When call execute_sentinel_failover
+          The status should be success
+          The stdout should eq "Sentinel FAILOVER accepted by s0 (mode=coordinated)"
+          The stderr should eq ""
+          The contents of file "$calls" should eq $'s0 --raw INFO server\ns0 SENTINEL FAILOVER vk COORDINATED'
+        End
       End
 
-      It "retries once on the same 8.x Sentinel and warns about asynchronous replication"
-        first_reply="ERR wrong number of arguments for 'sentinel|failover' command"
-        When call execute_sentinel_failover s0
-        The status should be success
-        The stdout should eq "Sentinel FAILOVER accepted by s0 (mode=legacy)"
-        The stderr should include "WARNING:"
-        The stderr should include "mode=legacy (Valkey < 9.0 Sentinel): acknowledged writes during switchover are bounded by async replication RPO"
-        The contents of file "$calls" should eq $'s0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk'
+      Context "with a legacy or unconfirmed Sentinel version"
+        Parameters:value 9.0.0 9.0.1 9.0.4 9.1.0 8.0.9 8.1.3 8.1.8 missing redis-only 9.1.0-rc1 9.0.5-rc1 dev
+        It "dispatches once in legacy mode for Sentinel $1"
+          version=$1
+          When call execute_sentinel_failover
+          The status should be success
+          The stdout should eq "Sentinel FAILOVER accepted by s0 (mode=legacy)"
+          The stderr should eq "WARNING: Sentinel FAILOVER mode=legacy: acknowledged writes during switchover are bounded by async replication RPO"
+          The contents of file "$calls" should eq $'s0 --raw INFO server\ns0 SENTINEL FAILOVER vk'
+        End
+      End
+
+      Context "with a failed Sentinel probe"
+        Parameters:value timeout partial denied empty duplicate
+        It "skips a failed INFO server ($1) without dispatching to s0"
+          version=$1
+          When call execute_sentinel_failover
+          The status should be success
+          The stdout should eq "Sentinel FAILOVER accepted by s1 (mode=coordinated)"
+          The contents of file "$calls" should eq $'s0 --raw INFO server\ns1 --raw INFO server\ns1 SENTINEL FAILOVER vk COORDINATED'
+        End
+      End
+
+      It "fails without dispatch if no Sentinel can be classified"
+        version=denied
+        SENTINEL_POD_FQDN_LIST=s0
+        When call execute_sentinel_failover
+        The status should eq 1
+        The stderr should eq "ERROR: all Sentinel FAILOVER attempts failed"
+        The contents of file "$calls" should eq "s0 --raw INFO server"
       End
 
       It "does not retry a rejected legacy command"
-        first_reply="ERR wrong number of arguments"
+        version=8.1.8
         legacy_reply="ERR wrong number of arguments"
         When call execute_sentinel_failover s0
         The status should eq 1
         The stderr should eq "WARNING: Sentinel FAILOVER rejected by s0: $legacy_reply"
-        The contents of file "$calls" should eq $'s0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk'
+        The contents of file "$calls" should eq $'s0 --raw INFO server\ns0 SENTINEL FAILOVER vk'
       End
 
       It "tries the next Sentinel in coordinated mode after an explicit legacy rejection"
-        first_reply="ERR wrong number of arguments"
+        version=8.1.8
         legacy_reply=-NOGOODSLAVE
         When call execute_sentinel_failover
         The status should be success
         The stderr should eq "WARNING: Sentinel FAILOVER rejected by s0: $legacy_reply"
         The stdout should eq "Sentinel FAILOVER accepted by s1 (mode=coordinated)"
-        The contents of file "$calls" should eq $'s0 PING\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk\ns1 PING\ns1 SENTINEL FAILOVER vk COORDINATED'
+        The contents of file "$calls" should eq $'s0 --raw INFO server\ns0 SENTINEL FAILOVER vk\ns1 --raw INFO server\ns1 SENTINEL FAILOVER vk COORDINATED'
       End
 
       Context "when the legacy outcome is unknown"
@@ -322,36 +399,25 @@ Describe "Valkey Switchover Bash Script Tests"
           INPROG 0 "failover already in progress"
         End
         It "stops after the plain command on the same Sentinel ($1, exit $2)"
-          first_reply="ERR wrong number of arguments"
+          version=8.1.8
           legacy_reply=$1
           legacy_rc=$2
           When call execute_sentinel_failover
           The status should eq 2
           The stderr should include "$3"
           The stderr should not include "mode=legacy"
-          The contents of file "$calls" should eq $'s0 PING\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk'
+          The contents of file "$calls" should eq $'s0 --raw INFO server\ns0 SENTINEL FAILOVER vk'
         End
       End
 
-      It "does not send a plain command if the arity error arrives at the deadline"
-        # Keep the real clock ticking across the CLI command substitution.
-        first_reply="ERR wrong number of arguments"
-        SECONDS=0
-        target_deadline=2
-        reply_at=$target_deadline
-        When call execute_sentinel_failover s0
-        The status should eq 1
-        The contents of file "$calls" should eq "s0 SENTINEL FAILOVER vk COORDINATED"
-      End
-
       Context "when the first Sentinel rejects the command"
-        Parameters:value -NOGOODPRIMARY -NOGOODSLAVE ""
+        Parameters:value "ERR wrong number of arguments" -NOGOODPRIMARY -NOGOODSLAVE ""
         It "fails on the selected Sentinel without falling back for '$1'"
           first_reply=$1
           When call execute_sentinel_failover s0
           The status should eq 1
           The stderr should eq "WARNING: Sentinel FAILOVER rejected by s0: $first_reply"
-          The contents of file "$calls" should eq "s0 SENTINEL FAILOVER vk COORDINATED"
+          The contents of file "$calls" should eq $'s0 --raw INFO server\ns0 SENTINEL FAILOVER vk COORDINATED'
         End
 
         It "tries the next Sentinel in coordinated mode for '$1' without a target"
@@ -360,7 +426,7 @@ Describe "Valkey Switchover Bash Script Tests"
           The status should be success
           The stderr should eq "WARNING: Sentinel FAILOVER rejected by s0: $first_reply"
           The stdout should eq "Sentinel FAILOVER accepted by s1 (mode=coordinated)"
-          The contents of file "$calls" should eq $'s0 PING\ns0 SENTINEL FAILOVER vk COORDINATED\ns1 PING\ns1 SENTINEL FAILOVER vk COORDINATED'
+          The contents of file "$calls" should eq $'s0 --raw INFO server\ns0 SENTINEL FAILOVER vk COORDINATED\ns1 --raw INFO server\ns1 SENTINEL FAILOVER vk COORDINATED'
         End
       End
 
@@ -374,7 +440,7 @@ Describe "Valkey Switchover Bash Script Tests"
           When call execute_sentinel_failover s0
           The status should eq 2
           The stderr should include "$2"
-          The contents of file "$calls" should eq "s0 SENTINEL FAILOVER vk COORDINATED"
+          The contents of file "$calls" should eq $'s0 --raw INFO server\ns0 SENTINEL FAILOVER vk COORDINATED'
         End
 
         It "does not fall back or try another Sentinel for '$1' without a target"
@@ -382,7 +448,7 @@ Describe "Valkey Switchover Bash Script Tests"
           When call execute_sentinel_failover
           The status should eq 2
           The stderr should include "$2"
-          The contents of file "$calls" should eq $'s0 PING\ns0 SENTINEL FAILOVER vk COORDINATED'
+          The contents of file "$calls" should eq $'s0 --raw INFO server\ns0 SENTINEL FAILOVER vk COORDINATED'
         End
       End
     End
@@ -404,7 +470,7 @@ Describe "Valkey Switchover Bash Script Tests"
 
       It "returns success"
         valkey-cli() {
-          echo "OK"
+          if [[ "$*" == *" --raw INFO server" ]]; then sentinel_info 9.2.2; else echo "OK"; fi
         }
         When call execute_sentinel_failover
         The status should be success
@@ -429,7 +495,7 @@ Describe "Valkey Switchover Bash Script Tests"
 
       It "returns failure"
         valkey-cli() {
-          echo "(error) ERR No such master with that name"
+          if [[ "$*" == *" --raw INFO server" ]]; then sentinel_info 9.2.2; else echo "(error) ERR No such master with that name"; fi
         }
         When call execute_sentinel_failover
         The status should be failure
@@ -457,31 +523,31 @@ Describe "Valkey Switchover Bash Script Tests"
       valkey-cli() {
         echo "$*" >> "$calls"
         case "$*" in
-          *"sentinel-0."*" PING") [ "$scenario" != unreachable ] || return 1; echo PONG ;;
+          *"sentinel-0."*" --raw INFO server") [ "$scenario" != unreachable ] || return 1; sentinel_info 9.2.2 ;;
           *"sentinel-0."*" SENTINEL FAILOVER "*)
             [ "$scenario" != timeout ] || return 124
             echo "NOGOODSLAVE No suitable replica to promote" ;;
-          *"sentinel-1."*" PING") echo PONG ;;
+          *"sentinel-1."*" --raw INFO server") sentinel_info 9.2.2 ;;
           *"sentinel-1."*" SENTINEL FAILOVER "*) echo OK ;;
           *) return 1 ;;
         esac
       }
 
-      It "skips a failed PING and returns success from the second Sentinel"
+      It "skips a failed --raw INFO server and returns success from the second Sentinel"
         scenario=unreachable
         When call execute_sentinel_failover
         The status should be success
         The stdout should include "FAILOVER accepted by sentinel-1"
-        The contents of file "$calls" should include "sentinel-0.headless.default.svc.cluster.local -p 26379 PING"
+        The contents of file "$calls" should include "sentinel-0.headless.default.svc.cluster.local -p 26379 --raw INFO server"
         The contents of file "$calls" should not include "sentinel-0.headless.default.svc.cluster.local -p 26379 SENTINEL FAILOVER"
       End
 
-      It "stops after a successful PING and a timed-out FAILOVER"
+      It "stops after a successful --raw INFO server and a timed-out FAILOVER"
         scenario=timeout
         When call execute_sentinel_failover
         The status should eq 2
         The stderr should include "outcome unknown"
-        The contents of file "$calls" should include "sentinel-0.headless.default.svc.cluster.local -p 26379 PING"
+        The contents of file "$calls" should include "sentinel-0.headless.default.svc.cluster.local -p 26379 --raw INFO server"
         The contents of file "$calls" should end with "sentinel-0.headless.default.svc.cluster.local -p 26379 SENTINEL FAILOVER mycluster-valkey COORDINATED"
         The contents of file "$calls" should not include "sentinel-1"
       End
@@ -512,7 +578,7 @@ Describe "Valkey Switchover Bash Script Tests"
 
       It "strips \\r and returns success"
         valkey-cli() {
-          printf "OK\r"
+          if [[ "$*" == *" --raw INFO server" ]]; then sentinel_info 9.2.2; else printf "OK\r"; fi
         }
         When call execute_sentinel_failover
         The status should be success
@@ -780,6 +846,7 @@ Describe "Valkey Switchover Bash Script Tests"
       clock_reads="${SHELLSPEC_TMPBASE}/switchover-clock-reads"
       echo 0 > "$clock_cs"
       echo 0 > "$clock_reads"
+      version=9.2.2
       fail_clock_read=0
       scenario=""
       unset override
@@ -808,7 +875,7 @@ Describe "Valkey Switchover Bash Script Tests"
       if [ -n "$VALKEY_CLI_TLS_ARGS" ]; then
         [[ "$*" == *"--tls --cacert /tls/ca.crt"* ]] || return 1
         case "$*" in
-          *" SENTINEL "*) [[ "$*" == *"-a sentinelpass"* ]] || return 1 ;;
+          *" -p 26379 "*) [[ "$*" == *"-a sentinelpass"* ]] || return 1 ;;
           *) [[ "$*" == *"-a valkeypass"* ]] || return 1 ;;
         esac
       fi
@@ -830,14 +897,14 @@ Describe "Valkey Switchover Bash Script Tests"
             invalid-id) echo 'run_id:not-hex'; return ;;
             failed-id) echo 'run_id:cafe'; return 124 ;;
             protocol-error) printf 'NOAUTH Authentication required.\nrun_id:cafe\n'; return ;;
-            retry-id) if [ "$(grep -c 'INFO server' "$calls")" -lt 3 ]; then return 124; fi ;;
+            retry-id) if [ "$(grep -c '^vk-1.svc --raw INFO server' "$calls")" -lt 3 ]; then return 124; fi ;;
             retry-before-send)
               if grep -q REPLICAS "$calls"; then return 124; fi ;;
             restarted) echo 'run_id:beef'; return ;;
             restart-before-send)
               if grep -q REPLICAS "$calls"; then echo 'run_id:beef'; return; fi ;;
           esac
-          printf '# Server\r\nrun_id:cafe\r\n'
+          printf '# Server\r\nvalkey_version:9.2.2\r\nrun_id:cafe\r\n'
           ;;
         "vk-0.svc --raw CONFIG GET replica-priority")
           [ "$scenario" != missing-current ] || return 1
@@ -870,8 +937,12 @@ Describe "Valkey Switchover Bash Script Tests"
             return 124
           fi
           ;;
-        *" --raw SENTINEL MASTER vk")
+        *" --raw INFO server")
           [ "$host" != dead ] || return 124
+          if [ "$scenario" = at-limit ]; then advance_clock 200; fi
+          if [ "$host" = s0 ]; then sentinel_info "$version"; else sentinel_info 9.2.2; fi
+          ;;
+        *" --raw SENTINEL MASTER vk")
           case "$host" in
             s-down) reply="${master_reply/master/s_down,master,disconnected}" ;;
             o-down) reply="${master_reply/master/o_down,master}" ;;
@@ -894,14 +965,6 @@ Describe "Valkey Switchover Bash Script Tests"
           ;;
         *" SENTINEL FAILOVER vk COORDINATED")
           echo "$host" >> "$sends"
-          if [[ $scenario = legacy* ]]; then
-            case "$scenario" in
-              legacy-limit) advance_clock 150 ;;
-              legacy-slow) advance_clock 151 ;;
-            esac
-            echo "ERR wrong number of arguments for 'sentinel|failover' command"
-            return
-          fi
           [ "$host" != reject ] || { echo "ERR failover in progress"; return; }
           [ "$host" != inprog ] || { printf '%s Failover already in progress\r\n' "$inprog"; return; }
           printf 'OK\r\n'
@@ -921,7 +984,7 @@ Describe "Valkey Switchover Bash Script Tests"
       case "$scenario" in
         converge) peer="${peer%$'\n'1}"$'\n100'; scenario="" ;;
         slow-first) scenario="" ;;
-        legacy-slow) scenario=legacy ;;
+        recover-probe) version=9.2.2; scenario="" ;;
         slow-always) SECONDS=$((SECONDS + 15)) ;;
         restart) scenario=restarted ;;
         retry-before-send) scenario=changed-priority ;;
@@ -937,6 +1000,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The status should be success
         The stdout should include "FAILOVER accepted"
         The stderr should include "WARNING: snapshot from s0 is 1510ms old; fetching a new one before FAILOVER"
+        The value "$(grep -c '^s0 --raw INFO server$' "$calls")" should eq 1
         The value "$(grep -c REPLICAS "$calls")" should eq 2
         The contents of file "$sends" should eq "s0"
       End
@@ -962,7 +1026,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The contents of file "$calls" should end with $'vk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
       End
 
-      It "dispatches with the first snapshot at exactly 1500ms"
+      It "excludes a 2s version probe from the 1500ms snapshot limit"
         scenario=at-limit
         When call switchover_with_sentinel vk-1.svc
         The status should be success
@@ -983,38 +1047,63 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
-    Context "targeted 8.x fallback"
-      It "retries on the same Sentinel at exactly 1500ms"
-        scenario=legacy-limit
-        When call switchover_with_sentinel vk-1.svc
-        The status should be success
-        The stdout should include "FAILOVER accepted by s0 (mode=legacy)"
-        The stderr should include "WARNING: Sentinel FAILOVER mode=legacy"
-        The stderr should include "async replication RPO"
-        The value "$(grep ' SENTINEL FAILOVER ' "$calls")" should eq $'s0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk'
-        The contents of file "$calls" should not include "sleep"
+    Context "targeted failover with a 9.2.2 data node"
+      Context "with a fixed Sentinel version"
+        Parameters:value 9.0.5 9.0.9 9.1.1 9.1.5 9.2.2 10.0.0
+        It "dispatches once in coordinated mode for Sentinel $1"
+          version=$1
+          When call switchover_with_sentinel vk-1.svc
+          The status should be success
+          The stdout should include "Sentinel FAILOVER accepted by s0 (mode=coordinated)"
+          The stderr should eq ""
+          The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED'
+        End
       End
 
-      It "refreshes the snapshot before a plain retry if COORDINATED took 1510ms"
-        scenario=legacy-slow
-        When call switchover_with_sentinel vk-1.svc
-        The status should be success
-        The stdout should include "FAILOVER accepted by s0 (mode=legacy)"
-        The stderr should include "WARNING: snapshot from s0 is 1510ms old; fetching a new one before FAILOVER"
-        The value "$(grep -E ' SENTINEL (REPLICAS|FAILOVER) ' "$calls")" should eq $'s0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\ns0 SENTINEL FAILOVER vk'
+      Context "with a legacy or unconfirmed Sentinel version"
+        Parameters:value 9.0.0 9.0.1 9.0.4 9.1.0 8.0.9 8.1.3 8.1.8 missing redis-only 9.1.0-rc1 9.0.5-rc1 dev
+        It "dispatches once in legacy mode for Sentinel $1"
+          version=$1
+          When call switchover_with_sentinel vk-1.svc
+          The status should be success
+          The stdout should include "Sentinel FAILOVER accepted by s0 (mode=legacy)"
+          The stderr should eq "WARNING: Sentinel FAILOVER mode=legacy: acknowledged writes during switchover are bounded by async replication RPO"
+          The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk'
+        End
       End
 
-      It "aborts and restores priorities if the clock fails before the plain retry"
-        scenario=legacy
-        fail_clock_read=3
+      Context "with a failed Sentinel probe"
+        Parameters:value timeout partial denied empty duplicate
+        It "skips s0 before taking a snapshot on INFO failure ($1)"
+          version=$1
+          SENTINEL_POD_FQDN_LIST=s0,s1
+          When call switchover_with_sentinel vk-1.svc
+          The status should be success
+          The stdout should include "FAILOVER accepted by s1 (mode=coordinated)"
+          The value "$(grep '^s0 ' "$calls")" should eq "s0 --raw INFO server"
+          The contents of file "$sends" should eq "s1"
+        End
+      End
+
+      It "probes again after a transient failure and caches only the successful reply"
+        scenario=recover-probe
+        version=timeout
         When call switchover_with_sentinel vk-1.svc
-        The status should be failure
+        The status should be success
+        The stdout should include "FAILOVER accepted by s0 (mode=coordinated)"
+        The value "$(grep -c '^s0 --raw INFO server$' "$calls")" should eq 2
+        The contents of file "$sends" should eq "s0"
+      End
+
+      It "restores priorities when all version probes fail"
+        version=denied
+        SENTINEL_POD_FQDN_LIST=s0,dead
+        When call switchover_with_sentinel vk-1.svc
+        The status should eq 1
         The stdout should include "Biasing"
-        The stderr should include "ERROR: could not read the monotonic clock"
-        The value "$(grep ' SENTINEL FAILOVER ' "$calls")" should eq "s0 SENTINEL FAILOVER vk COORDINATED"
-        The value "$(grep -c REPLICAS "$calls")" should eq 1
-        The contents of file "$calls" should not include "sleep"
-        The contents of file "$calls" should not include "verify"
+        The stderr should include "30s"
+        The contents of file "$sends" should eq ""
+        The contents of file "$calls" should not include "SENTINEL MASTER"
         The contents of file "$calls" should end with $'vk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
       End
     End
@@ -1029,7 +1118,7 @@ Describe "Valkey Switchover Bash Script Tests"
       The stdout should include "FAILOVER accepted by ready (mode=coordinated)"
       The value "$(grep ' SENTINEL FAILOVER ' "$calls")" should eq "ready SENTINEL FAILOVER vk COORDINATED"
       The contents of file "$sends" should eq "ready"
-      The contents of file "$calls" should include "dead --raw SENTINEL MASTER vk"
+      The value "$(grep '^dead ' "$calls")" should eq "dead --raw INFO server"
       The contents of file "$calls" should include "stale --raw SENTINEL REPLICAS vk"
       The contents of file "$calls" should include "verify vk-1.svc vk-0.svc"
       The contents of file "$calls" should not include "sleep"
@@ -1440,6 +1529,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stdout should include "Biasing"
         The stderr should include "30s"
         The contents of file "$calls" should include "timeout 5 valkey-cli -h s0 probe"
+        The contents of file "$calls" should include "timeout 3 valkey-cli --no-auth-warning -h s5 -p 26379 --raw INFO server"
         The contents of file "$calls" should include "timeout 3 valkey-cli -h s5 probe"
         The contents of file "$calls" should not include "s6 probe"
         The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
@@ -1464,10 +1554,14 @@ Describe "Valkey Switchover Bash Script Tests"
         check_sentinel_priority_ready() { return 0; }
         sentinel_cli_for() {
           _sentinel_cli=(valkey-cli -h "$1")
-          SECONDS=$((SECONDS + 30))
+          if grep -q '^s0 --raw INFO server' "$calls"; then
+            echo "dispatch guard" >> "$calls"
+            SECONDS=$((SECONDS + 30))
+          fi
         }
         When call switchover_with_sentinel vk-1.svc
         The status should be failure
+        The contents of file "$calls" should include "dispatch guard"
         The stdout should include "Biasing"
         The stderr should include "30s"
         The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
@@ -1862,17 +1956,17 @@ Describe "Valkey Switchover Bash Script Tests"
       valkey-cli() {
         shift 5 # --no-auth-warning -h HOST -p PORT
         echo "$*" >> "$calls"
-        echo OK
+        if [ "$*" = "--raw INFO server" ]; then sentinel_info 9.2.2; else echo OK; fi
       }
 
-      It "confirms another master without PING or FAILOVER after the old primary steps down"
+      It "confirms another master without --raw INFO server or FAILOVER after the old primary steps down"
         When call switchover_with_sentinel ""
         The status should be success
         The stdout should eq $'Old primary vk-0.svc already stepped down; verifying without dispatch\nNew primary confirmed: vk-1.svc'
         The contents of file "$calls" should eq $'role vk-0.svc\nrole vk-1.svc\nrole vk-0.svc'
       End
 
-      It "times out without PING or FAILOVER if the old primary stepped down but no master appears"
+      It "times out without --raw INFO server or FAILOVER if the old primary stepped down but no master appears"
         other_role=slave
         When call switchover_with_sentinel ""
         The status should eq 1
@@ -1880,7 +1974,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stderr should include "could not confirm new primary within 300s"
         The stderr should include "ERROR: no new primary confirmed after Sentinel failover request"
         The variable SECONDS should eq 300
-        The contents of file "$calls" should not include "PING"
+        The contents of file "$calls" should not include "INFO server"
         The contents of file "$calls" should not include "FAILOVER"
         The value "$(grep -c '^role vk-1.svc$' "$calls")" should eq 100
       End
@@ -1898,7 +1992,7 @@ Describe "Valkey Switchover Bash Script Tests"
           When call switchover_with_sentinel ""
           The status should be success
           The stdout should eq "Sentinel FAILOVER accepted by s0 (mode=coordinated)"
-          The contents of file "$calls" should eq "$expected_probe"$'PING\nSENTINEL FAILOVER vk COORDINATED\nverify'
+          The contents of file "$calls" should eq "$expected_probe"$'--raw INFO server\nSENTINEL FAILOVER vk COORDINATED\nverify'
         End
       End
     End

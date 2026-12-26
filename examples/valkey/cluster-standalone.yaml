@@ -9,7 +9,7 @@ spec:
   topology: standalone
   componentSpecs:
     - name: valkey
-      serviceVersion: "9.0.0"
+      serviceVersion: "9.2.2"
       disableExporter: false
       replicas: 1
       resources:

@@ -48,6 +48,30 @@ build_data_cli() {
   fi
 }
 
+# redis_version is a compatibility marker. Only a released valkey_version
+# with the coordinated failover fix (valkey-io/valkey#4068) opts in.
+parse_sentinel_failover_mode() {
+  awk '
+    /^(\(error\) |[-]?(ERR|NOAUTH|NOPERM|LOADING|BUSY|MASTERDOWN)( |$))/ { bad = 1 }
+    /^(# Server$|redis_version:|valkey_version:)/ { server = 1 }
+    /^valkey_version:/ { version = substr($0, length("valkey_version:") + 1); matches++ }
+    END {
+      if (bad || !server || matches > 1) exit 1
+      if (version ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {
+        split(version, parts, "[.]")
+        maj = parts[1] + 0
+        min = parts[2] + 0
+        pat = parts[3] + 0
+        if (maj > 9 || (maj == 9 && (min >= 2 || (min == 1 && pat >= 1) || (min == 0 && pat >= 5)))) {
+          print "coordinated"
+          exit
+        }
+      }
+      print "legacy"
+    }
+  ' <<< "${1//$'\r'/}"
+}
+
 build_sentinel_cli() {
   local host="${1}"
   _sentinel_cli_cmd=(valkey-cli --no-auth-warning -h "${host}" -p "${sentinel_port}")
@@ -249,27 +273,28 @@ member_leave_main() {
       return 1 ;;
   esac
 
-  local failover_out attempt legacy=false
-  if ! failover_out=$("${s_cli[@]}" SENTINEL FAILOVER "$master_name" COORDINATED 2>/dev/null); then
+  local info failover_mode failover_out attempt
+  local probe=("${s_cli[@]}" --raw INFO server)
+  if [ "$ut_mode" != true ]; then probe=(timeout 5 "${probe[@]}"); fi
+  if ! info=$("${probe[@]}" 2>/dev/null) || ! failover_mode=$(parse_sentinel_failover_mode "$info"); then
+    echo "ERROR: SENTINEL INFO server failed on $sentinel_fqdn — refusing SENTINEL FAILOVER." >&2
+    return 1
+  fi
+
+  local failover=(SENTINEL FAILOVER "$master_name")
+  if [ "$failover_mode" = coordinated ]; then failover+=(COORDINATED); fi
+  if ! failover_out=$("${s_cli[@]}" "${failover[@]}" 2>/dev/null); then
     echo "ERROR: SENTINEL FAILOVER command failed." >&2
     return 1
   fi
   failover_out="${failover_out//$'\r'/}"
-  if [[ "$failover_out" == *"wrong number of arguments"* ]]; then
-    legacy=true
-    if ! failover_out=$("${s_cli[@]}" SENTINEL FAILOVER "$master_name" 2>/dev/null); then
-      echo "ERROR: SENTINEL FAILOVER command failed." >&2
-      return 1
-    fi
-    failover_out="${failover_out//$'\r'/}"
-  fi
   # valkey-cli may exit successfully for protocol errors.
   if [ "$failover_out" != "OK" ]; then
     echo "ERROR: SENTINEL FAILOVER rejected — $failover_out" >&2
     return 1
   fi
-  if [ "$legacy" = true ]; then
-    echo "WARNING: Sentinel FAILOVER mode=legacy (Valkey < 9.0 Sentinel): acknowledged writes during switchover are bounded by async replication RPO" >&2
+  if [ "$failover_mode" = legacy ]; then
+    echo "WARNING: Sentinel FAILOVER mode=legacy: acknowledged writes during switchover are bounded by async replication RPO" >&2
   fi
 
   for ((attempt = 0; attempt < 10; attempt++)); do
