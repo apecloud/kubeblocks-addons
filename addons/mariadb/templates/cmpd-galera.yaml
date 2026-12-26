@@ -38,13 +38,13 @@ spec:
       participatesInQuorum: false
   configs:
     - name: mariadb-galera-config
-      template: mariadb-galera-config-template
+      template: {{ include "mariadb.galera.configTemplateName" . }}
       volumeName: mariadb-config
       namespace: {{ .Release.Namespace }}
       externalManaged: true
       {{- include "mariadb.config.reconfigureAction" . | nindent 6 }}
   scripts:
-    - name: {{ include "mariadb.galera.scriptConfigMapName" . }}
+    - name: mariadb-galera-scripts
       template: {{ include "mariadb.galera.scriptConfigMapName" . }}
       namespace: {{ .Release.Namespace }}
       volumeName: scripts
@@ -65,6 +65,18 @@ spec:
         credentialVarRef:
           name: root
           optional: false
+          password: Required
+    - name: MARIADB_SST_USER
+      valueFrom:
+        credentialVarRef:
+          name: kb_sst
+          optional: true
+          username: Required
+    - name: MARIADB_SST_PASSWORD
+      valueFrom:
+        credentialVarRef:
+          name: kb_sst
+          optional: true
           password: Required
     - name: CLUSTER_NAME
       valueFrom:
@@ -90,7 +102,13 @@ spec:
         componentVarRef:
           replicas: Required
   lifecycleActions:
-    {{- include "mariadb.lifecycleActions.accountProvision" . | nindent 4 }}
+    accountProvision:
+      exec:
+        container: mariadb
+        command:
+          - /bin/sh
+          - /scripts/galera-account-provision.sh
+        targetPodSelector: All
     roleProbe:
       periodSeconds: {{ .Values.roleProbe.periodSeconds }}
       timeoutSeconds: 5
@@ -126,21 +144,16 @@ spec:
     # preStop hook below triggers graceful shutdown; this grace period gives
     # it time to complete before SIGKILL.
     terminationGracePeriodSeconds: 120
+    volumes:
+      - name: sst-run
+        emptyDir:
+          medium: Memory
+          sizeLimit: 1Mi
     containers:
       - name: mariadb
         imagePullPolicy: {{ default "IfNotPresent" .Values.image.pullPolicy }}
-        # NOTE: SST joiner uses `wsrep_sst_method = rsync` (set in
-        # config/mariadb-galera.tpl) instead of mariabackup. rsync SST does
-        # not invoke chown(2) on extracted files, which avoided the EPERM
-        # signal-11 crash that affected the mariabackup `--move-back` path
-        # under the default mysql-uid-999 / CapEff=0 runtime.
-        #
-        # We tried adding CAP_CHOWN/CAP_FOWNER to keep mariabackup as the SST
-        # method (least disruptive change), but the caps only land in the
-        # bounding set; setuid-to-mysql clears the effective set, and k8s
-        # does not currently expose ambient caps. The cap-add was therefore
-        # ineffective and intentionally NOT carried in the final chart so we
-        # preserve least-privilege.
+        # Default mariabackup SST uses a least-privilege kb_sst@localhost
+        # account and a 1Mi memory volume. No privileged mode or extra CAP_CHOWN.
         lifecycle:
           preStop:
             exec:
@@ -156,6 +169,12 @@ spec:
             name: mariadb-config
           - name: scripts
             mountPath: /scripts
+          - name: sst-run
+            mountPath: /run/mariadb-sst
+          - name: scripts
+            mountPath: /docker-entrypoint-initdb.d/10-galera-sst-user.sh
+            subPath: galera-init-sst-user.sh
+            readOnly: true
         ports:
           - containerPort: 3306
             name: mariadb
@@ -166,6 +185,10 @@ spec:
           - containerPort: 4444
             name: sst
         env:
+          - name: GALERA_SST_USE_MEMORY
+            value: {{ include "mariadb.galera.sst.useMemory.validate" . | quote }}
+          - name: GALERA_SST_BACKUP_THREADS
+            value: {{ include "mariadb.galera.sst.backupThreads.validate" . | quote }}
           - name: MARIADB_ROOT_HOST
             value: {{ .Values.auth.rootHost | default "%" | quote }}
           - name: POD_NAME

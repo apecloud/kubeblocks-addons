@@ -221,3 +221,83 @@ kubectl patch cluster -n demo mariadb-cluster -p '{"spec":{"terminationPolicy":"
 
 kubectl delete cluster -n demo mariadb-cluster
 ```
+
+## Galera SST (mariabackup)
+
+New Galera clusters use `galera.sst.method=mariabackup` so the donor can
+continue serving writes during a state snapshot transfer (SST). Keep **at
+least 50% of the PVC free**. The joiner stages a full backup in `.sst` while
+the old data is still present. Use [VolumeExpansion](#expand-volume) before
+rebuilding or scaling if needed.
+
+| Helm value | Default | When to change it |
+| --- | --- | --- |
+| `galera.sst.method` | `mariabackup` | Select `rsync` for rollback or a cross-major upgrade. The donor blocks writes during rsync SST. |
+| `galera.sst.useMemory` | Empty | Set a positive size such as `256M` to override the prepare budget. The default is 15% of the container limit, rounded down to 8M and bounded to 64M–512M (72M for 512Mi, 128M without a limit). |
+| `galera.sst.backupThreads` | Empty | Set a positive integer such as `2` if the donor has spare CPU. Empty keeps the upstream single thread. |
+
+On MariaDB `11.4.5`, the upstream memory regression [MDEV-36213](https://jira.mariadb.org/browse/MDEV-36213)
+can cause a donor with a 512Mi limit to run out of memory during consecutive
+physical SSTs. Use MariaDB `11.4.6` or later (default `11.4.10`) or set the
+container memory limit to at least 1Gi.
+
+If `kb_sst` uses an external `secretRef`, wait until all members are `Synced`
+before rotating the password. Update the external Secret, then increment
+`secretRefRevision` (updating the external Secret alone does not refresh
+`apps.kubeblocks.io/secret-revision` or trigger rotation). KubeBlocks updates
+`'kb_sst'@'localhost'` on every Pod and, in `mariabackup` mode, refreshes
+`wsrep_sst_auth` in memory without restarting `mariadbd`. If an unreachable
+Pod leaves `SystemAccountProvision=False` mid-rotation, wait for controller
+retries to converge or rotate to a new password distinct from the previous one
+before rolling back; do not revert directly to the old password while
+unconverged, or KubeBlocks may match the prior password hash and skip
+rewriting already-updated Pods. Session logging controls suppress built-in
+replication and query logs (`galera.cache`, binlog, `general_log`, and
+`slow_query_log`), not optional audit plugins such as `server_audit` or
+`sql_errlog` or `performance_schema` statement consumers. External passwords
+must not contain whitespace, control characters, `#`, `;`, `\`, `'`, `"`, or a
+backtick (`` ` ``).
+
+### Migrate an existing rsync cluster
+
+1. Verify that all members are `Synced` in the `Primary` component, run the
+   same major version and have enough `gcache.size` for incremental state
+   transfers (IST) throughout the rolling restart. Confirm before switching
+   that no user tables exist in databases named `log`, `binlog` or `tmp`,
+   which `mariabackup` mode excludes via `--ignore-db-dirs`.
+2. Run `helm upgrade`. The old ComponentDefinition still uses the fixed-name
+   templates pinned to `rsync`, and `mariadb-galera-pd` now lists
+   `wsrep_sst_method` as a static parameter. **Before changing `componentDef`**,
+   submit a Reconfigure OpsRequest to set `wsrep_sst_method=rsync`, even if
+   the running nodes already use `rsync`. Wait for the request to succeed and
+   confirm `wsrep_sst_method: rsync` in the Galera component's
+   `ComponentParameter.spec.desired.assignments`. Changing `componentDef`
+   re-renders `my.cnf` from a new template that defaults to `mariabackup`.
+   The saved assignment keeps `rsync` in effect until the SST account is ready.
+3. Set the Galera component's `Cluster.spec.componentSpecs[*].componentDef`
+   to `mariadb-galera-<chart-version>`. KubeBlocks creates the
+   `<cluster>-<comp>-account-kb-sst` Secret and rolls the pods serially
+   (`Serial`). Each pod starts with the saved `rsync` override.
+4. Wait for the rollout to finish and confirm the Secret exists. On each node,
+   run `SHOW GRANTS FOR 'kb_sst'@'localhost';` and check for `RELOAD`, `PROCESS`,
+   `LOCK TABLES` and `BINLOG MONITOR` on `*.*`. If any pod started before the
+   optional Secret was available and the grants are missing, restart that pod
+   after the Secret is ready so its watcher provisions the account locally.
+   Recheck the grants on every node before proceeding.
+5. Submit a Reconfigure OpsRequest to set `wsrep_sst_method=mariabackup`.
+   Wait for the serial restart to finish without scaling or forcing a pod down.
+   Before rebuilding any node, verify that `SELECT @@wsrep_sst_method;` returns
+   `mariabackup` on every member and all members are `Synced` in the `Primary`
+   component.
+
+### Upgrade or roll back
+
+Keep mariabackup within one major version. In a low-traffic window **before
+each major version change** (11.4 → 11.8 → 12.0), use Reconfigure to set
+`wsrep_sst_method=rsync` and wait for all nodes to converge. Redo formats
+can differ across these versions. Roll the upgrade, complete `mariadb-upgrade`
+on all nodes, then switch back to `mariabackup` in a low-traffic window.
+
+For emergency rollback, use the same Reconfigure switch to `rsync`. Each
+restarted member removes `/run/mariadb-sst/sst.cnf` and starts without the
+extra file. To change the default for new clusters, set `galera.sst.method=rsync`.

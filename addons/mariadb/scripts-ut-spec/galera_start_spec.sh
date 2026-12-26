@@ -1052,26 +1052,51 @@ CHILD
     End
   End
 
-  Describe "wsrep_sst_auth is not persisted (H11)"
-    # rsync SST does not use wsrep_sst_auth; writing it to DATA_DIR (a
-    # needSnapshot volume) leaked the plaintext root password into snapshots.
-
-    It "does not write wsrep_sst_auth to any file"
-      When run sh -c "grep -nE 'wsrep_sst_auth=.*>|> +\"?\\\$?\\{?sst_conf' \"$(script_file)\" || true"
+  Describe "SST credentials stay off the snapshot volume (H11)"
+    It "writes wsrep_sst_auth only outside DATA_DIR"
+      SST_RUN_DIR="${TEST_DIR}/run"
+      GALERA_CONF_FILE="${TEST_DIR}/missing.cnf"
+      MARIADB_SST_USER=kb_sst
+      MARIADB_SST_PASSWORD=testonly
+      chown() { :; }
+      check_auth_location() {
+        generate_sst_cnf || return 1
+        grep -q '^wsrep_sst_auth =' "${SST_RUN_DIR}/sst.cnf" || return 1
+        find "${DATA_DIR}" -type f -exec grep -l wsrep_sst_auth {} +
+      }
+      When call check_auth_location
       The status should be success
       The output should equal ""
     End
 
-    It "does not load a defaults-extra-file for SST auth"
-      When run sh -c "grep -F 'defaults-extra-file=' \"$(script_file)\" | grep -F 'sst' || true"
+    It "removes legacy credentials and passes only the memory-backed file to mariadbd"
+      POD_NAME=mdb-galera-mariadb-0
+      PEER_FQDNS=""
+      SST_RUN_DIR="$TEST_DIR/run"
+      GALERA_CONF_FILE="$TEST_DIR/my.cnf"
+      MARIADB_SST_USER=kb_sst
+      MARIADB_SST_PASSWORD=testonly
+      id() { echo 999; }
+      chown() { :; }
+      _clear_stale_markers_on_start() { exit 0; }
+      my_print_defaults() { echo "--wsrep_sst_method=mariabackup"; }
+      start_with_legacy_file() {
+        touch "$GALERA_CONF_FILE"
+        echo "wsrep_sst_auth=stale" > "$DATA_DIR/.galera-sst-auth.cnf"
+        export PATH="$TEST_DIR:$PATH" TEST_DIR
+        printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$@" > "$TEST_DIR/args"' > "$TEST_DIR/docker-entrypoint.sh"
+        chmod +x "$TEST_DIR/docker-entrypoint.sh"
+        ( main ) >/dev/null || return 1
+        [ "$(sed -n '1p' "$TEST_DIR/args")" = mariadbd ] || return 1
+        [ "$(sed -n '2p' "$TEST_DIR/args")" = "--defaults-extra-file=$SST_RUN_DIR/sst.cnf" ] || return 1
+        find "$DATA_DIR" -type f -exec grep -l wsrep_sst_auth {} +
+      }
+      When call start_with_legacy_file
       The status should be success
       The output should equal ""
-    End
-
-    It "removes any stale .galera-sst-auth.cnf left by a previous chart version"
-      When call script_contains "rm -f \"\${DATA_DIR}/.galera-sst-auth.cnf\""
-      The status should be success
-      The output should include ".galera-sst-auth.cnf"
+      The path "$DATA_DIR/.galera-sst-auth.cnf" should not be exist
+      The contents of file "$TEST_DIR/args" should not include "--defaults-extra-file=$DATA_DIR"
+      The contents of file "$SST_RUN_DIR/sst.cnf" should include "wsrep_sst_auth ="
     End
 
     It "deletes an existing stale credential and verifies absence"
