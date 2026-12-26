@@ -1034,19 +1034,21 @@ EOF
       export POD_NAME=mdb-mariadb-1 PRIMARY_SAMPLE_RETRIES=1
       export SYNCERCTL_BIN="$TEST_DIR/syncerctl" MARIADB_CLI="$TEST_DIR/mariadb"
       export PATH="$TEST_DIR:$PATH"
-      export JOIN_ROLE=secondary JOIN_RC=0 JOIN_SCENARIO=normal JOIN_COUNT=1 JOIN_COUNT_RC=0
+      export JOIN_ROLE=secondary JOIN_RC=0 JOIN_SCENARIO=normal JOIN_COUNT=1 JOIN_COUNT_RC=0 JOIN_CHANGE_RC=0
       mkdir "$TEST_DIR/mysql"
       : > "$TEST_DIR/actions"
       cat > "$SYNCERCTL_BIN" <<'EOF'
 #!/bin/sh
 [ "$*" = "--host 127.0.0.1 --port 3601 getrole" ] || exit 99
-if [ "$JOIN_SCENARIO" = fence ] || [ "$JOIN_SCENARIO" = change ]; then
-  if [ ! -f "$MARIADB_DATADIR/first" ]; then
-    touch "$MARIADB_DATADIR/first"
-    echo secondary
-    exit 0
-  fi
-fi
+case "$JOIN_SCENARIO" in
+  fence|change|transient)
+    echo probe >> "$MARIADB_DATADIR/roles"
+    n=$(wc -l < "$MARIADB_DATADIR/roles")
+    if [ "$n" -eq 1 ] || { [ "$JOIN_SCENARIO" = transient ] && [ "$n" -gt 2 ]; }; then
+      echo secondary
+      exit 0
+    fi ;;
+esac
 printf '%s\r\n' "$JOIN_ROLE" >&2
 exit "$JOIN_RC"
 EOF
@@ -1059,13 +1061,24 @@ case "$*" in
   *"SELECT @@global.read_only;"*) exit 1 ;;
   *"SELECT @@server_id, @@hostname,"*CONCAT_WS*gtid_binlog_state*gtid_slave_pos*)
     echo sample >> "$actions"
-    printf '1\tmdb-mariadb-0\t0\t1-2-10,4294967294-1-1493\n' ;;
+    sid=1 endpoint=mdb-mariadb-0 ro=0
+    case "$JOIN_SCENARIO" in
+      ON|1) ro="$JOIN_SCENARIO" ;;
+      self-sid) sid=2 ;;
+      self-endpoint) endpoint="$POD_NAME" ;;
+      empty-peer-gtid) printf '1\tmdb-mariadb-0\t0\t\n'; exit 0 ;;
+    esac
+    printf '%s\t%s\t%s\t1-2-10,4294967294-1-1493\n' "$sid" "$endpoint" "$ro" ;;
   *"SELECT @@server_id;"*)
     case "$*" in *-h127.0.0.1* ) echo 2 ;; *) if [ "$JOIN_SCENARIO" = self ]; then echo 2; else echo 1; fi ;; esac ;;
   *gtid_strict_mode*) echo ON ;;
   *CONCAT_WS*gtid_binlog_state*gtid_slave_pos*)
     echo merged >> "$actions"
-    if [ "$JOIN_SCENARIO" = fence ]; then echo 1-2-11; else echo 1-2-10,4294967294-1-2041; fi ;;
+    case "$JOIN_SCENARIO" in
+      fence|transient) echo 1-2-11 ;;
+      local-gtid-error) echo 1-2-10; exit 1 ;;
+      *) echo 1-2-10,4294967294-1-2041 ;;
+    esac ;;
   *gtid_binlog_pos*|*gtid_slave_pos*) echo 1-2-10 ;;
   *"SHOW SLAVE STATUS"*"G"*)
     if [ "$JOIN_SCENARIO" = race1950 ]; then
@@ -1075,7 +1088,7 @@ case "$*" in
       printf 'Slave_IO_Running: Yes\nSlave_SQL_Running: Yes\nLast_IO_Errno: 0\nLast_SQL_Errno: 0\n'
     fi ;;
   *"SHOW SLAVE STATUS"*) if grep -q change "$actions"; then echo configured; fi ;;
-  *"CHANGE MASTER TO"*) echo change >> "$actions" ;;
+  *"CHANGE MASTER TO"*) echo change >> "$actions"; exit "$JOIN_CHANGE_RC" ;;
   *"STOP SLAVE"*) echo fence >> "$actions" ;;
   *"SET GLOBAL read_only = 0"*) echo unlock >> "$actions" ;;
 esac
@@ -1151,6 +1164,51 @@ EOF
         The contents of file "$TEST_DIR/err" should include "next-retry-safe: yes"
         The file "$TEST_DIR/.replication-pending" should be exist
         The path "$TEST_DIR/.replication-divergence-pending" should not be exist
+      End
+    End
+
+    Context "one failed role probe before fencing a divergent replica"
+      Parameters
+        255 "promotion in progress"
+        124 "timeout"
+      End
+      It "ends the join on rc $1 even if the next probe would return secondary"
+        JOIN_SCENARIO=transient JOIN_RC="$1" JOIN_ROLE="$2"
+        echo evidence > "$TEST_DIR/.replication-divergence-pending"
+        When call run_join
+        The status should equal 1
+        The contents of file "$TEST_DIR/roles" should equal "probe
+probe"
+        The contents of file "$TEST_DIR/err" should include "phase: local-syncer-role-uncertain"
+        The contents of file "$TEST_DIR/err" should include "syncer_rc: $1"
+        The contents of file "$TEST_DIR/err" should include "next-retry-safe: yes"
+        The contents of file "$TEST_DIR/actions" should include sample
+        The contents of file "$TEST_DIR/actions" should not include change
+        The contents of file "$TEST_DIR/actions" should not include fence
+        The contents of file "$TEST_DIR/.replication-divergence-pending" should equal evidence
+      End
+    End
+
+    Context "invalid GTID comparison after the initial Service probe"
+      Parameters
+        ON
+        1
+        self-sid
+        self-endpoint
+        empty-peer-gtid
+        local-gtid-error
+      End
+      It "preserves divergence evidence and defers CHANGE MASTER on $1"
+        JOIN_SCENARIO="$1" JOIN_CHANGE_RC=1
+        echo evidence > "$TEST_DIR/.replication-divergence-pending"
+        When call run_join
+        The status should equal 1
+        The contents of file "$TEST_DIR/err" should include "phase: primary-sample-unstable-or-invalid"
+        The contents of file "$TEST_DIR/err" should include "next-retry-safe: yes"
+        The contents of file "$TEST_DIR/actions" should not include change
+        The contents of file "$TEST_DIR/actions" should not include fence
+        The file "$TEST_DIR/.replication-pending" should be exist
+        The contents of file "$TEST_DIR/.replication-divergence-pending" should equal evidence
       End
     End
 

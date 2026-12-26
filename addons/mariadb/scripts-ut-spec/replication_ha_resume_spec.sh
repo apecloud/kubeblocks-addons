@@ -248,22 +248,29 @@ resume-ready"
     The contents of file "$trace" should include resume
   End
 
-  It "allows a cold pod-0 to rebind while the syncer control port is starting"
-    HAS_EXISTING_DATA=false POD_INDEX=0 pause_rc=255
-    When call expose_sql_listener_for_primary_role default-pod0-primary
-    The status should be success
-    The contents of file "$trace" should include pause
-    The contents of file "$trace" should include "start 0.0.0.0"
-    The file "$writable" should be exist
-  End
+  Context "syncer control port is not listening"
+    Parameters
+      false
+      true
+    End
+    It "allows first-lease bootstrap to rebind with HAS_EXISTING_DATA=$1"
+      HAS_EXISTING_DATA="$1" POD_INDEX=0 pause_rc=255
+      When call expose_sql_listener_for_primary_role default-pod0-primary
+      The status should be success
+      The contents of file "$trace" should include pause
+      The contents of file "$trace" should include "start 0.0.0.0"
+      The contents of file "$trace" should include resume-ready
+      The file "$writable" should be exist
+    End
 
-  It "does not rebind an elected primary after a failed pause"
-    pause_rc=255
-    When call expose_sql_listener_for_primary_role test fenced-promotion
-    The status should equal 1
-    The contents of file "$trace" should not include stop
-    The file "$pending" should be exist
-    The path "$writable" should not be exist
+    It "refuses a fenced promotion after a failed pause with HAS_EXISTING_DATA=$1"
+      HAS_EXISTING_DATA="$1" pause_rc=255
+      When call expose_sql_listener_for_primary_role test fenced-promotion
+      The status should equal 1
+      The contents of file "$trace" should not include stop
+      The file "$pending" should be exist
+      The path "$writable" should not be exist
+    End
   End
 
   It "does not ignore an explicit pause rejection during cold startup"

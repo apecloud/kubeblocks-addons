@@ -380,25 +380,30 @@ defer_member_join_for_syncer_role() {
   fi
 }
 
+# 0: fenced, 1: safe to reconfigure, 2: invalid sample, 3: local role changed or uncertain.
 fail_closed_for_gtid_divergence() {
-  local primary_state local_state slave_status
+  local primary_state local_state slave_status local_sql_rc=0
   has_existing_datadir || return 1
   is_gtid_strict_mode_enabled || return 1
-  local_state=$(local_sql -e "SELECT CONCAT_WS(',', NULLIF(@@global.gtid_binlog_state, ''), NULLIF(@@global.gtid_slave_pos, ''));" 2>/dev/null) || return 1
+  local_state=$(local_sql -e "SELECT CONCAT_WS(',', NULLIF(@@global.gtid_binlog_state, ''), NULLIF(@@global.gtid_slave_pos, ''));" 2>/dev/null) || local_sql_rc=$?
+  [ "${local_sql_rc}" -eq 0 ] || return 2
   [ -n "${local_state}" ] || return 1
   slave_status=$(local_sql -e "SHOW SLAVE STATUS;" 2>/dev/null || true)
   if ! sample_primary_for_divergence; then
     persist_gtid_sampling_evidence "sample_primary_for_gtid_divergence" "${local_state}" "${slave_status}"
-    return 1
+    return 2
   fi
   primary_state="${PRIMARY_SAMPLE_GTID}"
-  [ -n "${primary_state}" ] || return 1
+  [ -n "${primary_state}" ] || return 2
   if gtid_state_is_covered_by "${local_state}" "${primary_state}" "${MARIADB_HEARTBEAT_GTID_DOMAIN:-4294967294}"; then
     return 1
   fi
   local syncer_check_rc=0
   member_join_check_local_syncer_role || syncer_check_rc=$?
-  [ "${syncer_check_rc}" -eq 0 ] || return 1
+  if [ "${syncer_check_rc}" -ne 0 ]; then
+    LAST_DIVERGENCE_SYNCER_CHECK_RC="${syncer_check_rc}"
+    return 3
+  fi
   local_sql -e "STOP SLAVE; SET GLOBAL read_only = 1;" 2>/dev/null || true
   mark_replication_divergence_pending
   persist_gtid_divergence_evidence "fail_closed_for_gtid_divergence" "${local_state}" "${primary_state}" "${slave_status}"
@@ -571,7 +576,9 @@ setup_replication() {
   # Fresh pod: gtid_slave_pos stays empty → MariaDB replicates from earliest available binlog.
   # Rejoining pod: preserve local gtid_slave_pos and catch up from the local replay point.
 
-  if fail_closed_for_gtid_divergence; then
+  local divergence_rc=0
+  fail_closed_for_gtid_divergence || divergence_rc=$?
+  if [ "${divergence_rc}" -eq 0 ]; then
     # fail_closed_for_gtid_divergence already echoes the "GTID divergence
     # detected" line for operator visibility and writes the marker file;
     # add classified stderr for triage.
@@ -581,6 +588,14 @@ setup_replication() {
   primary_gtid_binlog_pos: ${master_gtid:-<empty>}
   marker: .replication-divergence-pending written; rebuild/resync required" \
       "no"
+    return 1
+  elif [ "${divergence_rc}" -eq 3 ]; then
+    defer_member_join_for_syncer_role "${LAST_DIVERGENCE_SYNCER_CHECK_RC:-1}"
+    return 1
+  elif [ "${divergence_rc}" -ne 1 ]; then
+    mark_pending_preserving_divergence
+    replication_member_join_diagnose_not_ready "primary-sample-unstable-or-invalid" \
+      "  reason: could not compare local GTIDs with a stable, writable peer" "yes"
     return 1
   fi
 

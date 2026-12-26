@@ -1592,9 +1592,9 @@ pause_syncer_ha_temporarily() {
   out=$(timeout 30 "${SYNCERCTL_BIN:-/tools/syncerctl}" pause 2>&1) || rc=$?
   prestop_watchdog_log "syncerctl-temporary-pause label=${label} rc=${rc}"
   [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
-  # Only tolerate a transient connection failure before the control port
-  # starts listening on a fresh pod. A timeout still leaves resume pending.
-  if [ "${HAS_EXISTING_DATA:-true}" != true ] && { [ "${rc}" -eq 1 ] || [ "${rc}" -eq 255 ]; }; then
+  # Only first-lease bootstrap can precede the control port, including
+  # when restoring a backup. An elected primary must confirm the pause.
+  if [ "${label}" = "primary-listener-default-pod0-primary" ] && { [ "${rc}" -eq 1 ] || [ "${rc}" -eq 255 ]; }; then
     case "${out}" in
       *"connection refused"*|*"connection reset by peer"*|*"failed to connect"*) return 0 ;;
     esac
@@ -2087,6 +2087,25 @@ publish_default_pod0_primary() {
     mark_replication_pending
     echo "Default pod-0 primary publish failed; entering runtime role reconcile loop"
   fi
+}
+retry_default_pod0_primary_bootstrap() {
+  # InitializeDCS waits for a writable database to create the first lease.
+  # Recheck bootstrap eligibility until syncer or a peer takes over.
+  while kill -0 "${MARIADB_PID}" 2>/dev/null && [ ! -f "${DATA_DIR}/.prestop-fence-started" ]; do
+    sleep 3
+    [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 0
+    PRIMARY_SID="$(query_primary_service_server_id || true)"
+    if { [ -n "${PRIMARY_SID}" ] && [ "${PRIMARY_SID}" != "${SERVICE_ID}" ]; } || [ -f "${DATA_DIR}/master.info" ]; then
+      return 0
+    fi
+    reconcile_sql_listener_for_syncer_primary_once || true
+    local_primary_role_published && return 0
+    if pod0_can_bootstrap_without_dcs_lease; then
+      publish_default_pod0_primary
+      local_primary_role_published && return 0
+    fi
+  done
+  return 0
 }
 pod0_dcs_bootstrap_grace_active() {
   [ "${POD_INDEX}" = 0 ] || return 1
@@ -2784,12 +2803,10 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
   done
 else
   # Pod-0 with no slave config and no leader ConfigMap can create the first lease.
-  # If the primary write gate fails, do not block forever inside the
-  # bootstrap branch. Keep the pod fail-closed and let the runtime
-  # reconcile loop observe the syncer/DCS decision: if another pod is
-  # elected primary, this pod can configure replication and publish
-  # secondary only after replica health is real.
   publish_default_pod0_primary
+  if ! local_primary_role_published; then
+    retry_default_pod0_primary_bootstrap
+  fi
 fi
 
 # Background: clear the semi-sync ACK receiver deadlock when detected.

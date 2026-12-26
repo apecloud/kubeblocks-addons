@@ -13,6 +13,7 @@ Describe "MariaDB replication startup role convergence"
       /^(open_ha_startup_gate|ha_startup_gate_is_closed|reconcile_pod0_ha_startup_gate_without_primary)\(\) \{/ { fn=1 }
       /^(local_syncer_confirmed_secondary_or_gate_closed|wait_primary_can_configure_replication)\(\) \{/ { fn=1 }
       /^(syncer_dcs_leader_configmap_absent|pod0_can_bootstrap_without_dcs_lease|publish_default_pod0_primary)\(\) \{/ { fn=1 }
+      /^(retry_default_pod0_primary_bootstrap|pause_syncer_ha_temporarily)\(\) \{/ { fn=1 }
       /^(reconcile_sql_listener_for_syncer_primary_once|configure_replication_from_primary_service_once|slave_status_is_healthy)\(\) \{/ { fn=1 }
       /^(resume_pending_syncer_ha|hold_divergence_until_promoted_or_exit|reconcile_sql_listener_for_syncer_secondary_once)\(\) \{/ { fn=1 }
       /^(block_existing_datadir_self_election_without_primary|recover_empty_existing_slave_config_once)\(\) \{/ { fn=1 }
@@ -129,6 +130,8 @@ Describe "MariaDB replication startup role convergence"
     [ "$1" = "$SYNCERCTL_BIN" ] || return 1
     shift
     record syncer "$limit" "$@"
+    if [ "$1" = pause ]; then return "$pause_rc"; fi
+    if [ "$1" = resume ]; then return 0; fi
     if [ "$1" = dcs-leader-status ]; then
       case "$dcs" in
         absent) echo "Leader configmap is not found." >&2; return 1 ;;
@@ -1199,5 +1202,80 @@ EOF
       The file "$DATA_DIR/.replication-pending" should be exist
       The path "$DATA_DIR/.replication-ready" should not be exist
     End
+  End
+
+  bootstrap_after_pause_timeout() {
+    local event="$1" pause_rc=124
+    pod0
+    configure_gate
+    alive=yes dcs=absent
+    # Exercise the real pause, recovery record and listener publication.
+    eval "$(awk '/^expose_sql_listener_for_primary_role\(\) \{/ { fn=1 } fn { print } fn && /^}$/ { exit }' "$ENTRYPOINT")"
+    stop_mariadbd_process() { record stop; }
+    start_mariadbd_process() { touch "$DATA_DIR/listening"; }
+    wait_for_mariadb_local() { return 0; }
+    reset_semisync_master_ack_receiver_if_enabled() { :; }
+    ensure_semisync_primary_role() { return 0; }
+    set_primary_read_write() { record writable "$@"; touch "$DATA_DIR/.primary-read-write-ready"; }
+    tick() {
+      [ "$1" = 3 ] || exit 90
+      [ -f "$DATA_DIR/.syncer-ha-resume-pending" ] && [ -f "$DATA_DIR/.replication-pending" ] &&
+        [ ! -f "$DATA_DIR/listening" ] && [ ! -f "$DATA_DIR/.replication-ready" ] || exit 91
+      pause_rc=0
+      record retry "$event"
+      case "$event" in
+        peer) service_sid=2 ;;
+        master-info) touch "$DATA_DIR/master.info" ;;
+        prestop) touch "$DATA_DIR/.prestop-fence-started" ;;
+        promoted) local_role=primary ;;
+      esac
+    }
+    startup_role_dispatch
+  }
+  Context "retrying the first lease after a pause timeout"
+    Parameters
+      false
+      true
+    End
+    It "resumes HA and checks DCS again before publishing pod-0 with HAS_EXISTING_DATA=$1"
+      HAS_EXISTING_DATA="$1"
+      When call run_startup bootstrap_after_pause_timeout bootstrap
+      The status should be success
+      The contents of file "$trace" should include "syncerctl-temporary-pause label=primary-listener-default-pod0-primary rc=124"
+      The contents of file "$trace" should include "retry bootstrap
+syncer 3 resume
+syncerctl-resume label=runtime-reconcile attempt=1 rc=0
+syncer 3 dcs-leader-status"
+      The contents of file "$trace" should include "writable default-pod0-primary no-dcs-check"
+      The file "$DATA_DIR/.replication-ready" should be exist
+      The path "$DATA_DIR/.replication-pending" should not be exist
+      The path "$DATA_DIR/.syncer-ha-resume-pending" should not be exist
+    End
+  End
+
+  Context "giving up first-lease bootstrap"
+    Parameters
+      peer
+      master-info
+      prestop
+    End
+    It "leaves publication pending when $1 appears during backoff"
+      When call run_startup bootstrap_after_pause_timeout "$1"
+      The status should be success
+      The contents of file "$trace" should include "retry $1"
+      The contents of file "$trace" should not include "syncer 3 resume"
+      The contents of file "$trace" should not include "primary-listener-default-pod0-primary rc=0"
+      The path "$DATA_DIR/listening" should not be exist
+      The file "$DATA_DIR/.replication-pending" should be exist
+      The path "$DATA_DIR/.replication-ready" should not be exist
+    End
+  End
+
+  It "accepts a syncer promotion before attempting another default publication"
+    When call run_startup bootstrap_after_pause_timeout promoted
+    The status should be success
+    The contents of file "$trace" should include "writable syncer-promoted-primary require-dcs-lease-rebind"
+    The contents of file "$trace" should not include "writable default-pod0-primary"
+    The file "$DATA_DIR/.replication-ready" should be exist
   End
 End
