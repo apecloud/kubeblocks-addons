@@ -30,21 +30,58 @@ When you create a cluster without specifying `serviceVersion`, KubeBlocks select
 
 ## KubeBlocks compatibility
 
-Chart `1.2.0-alpha.1` targets KubeBlocks 1.2 and later. The `root` initialization
+Chart `1.2.0-alpha.2` targets KubeBlocks 1.2 and later. The `root` initialization
 account uses `passwordConfig` with the existing generation rules: length 10,
 5 digits, 0 symbols, and mixed-case letters. In the current KubeBlocks API,
 omitting `passwordConfig` means a passwordless account; the removed
 `passwordGenerationPolicy` field does not request password generation.
 
-The chart version bump creates `oceanbase-ce-1.2.0-alpha.1`, so the changed
-immutable account configuration has a new ComponentDefinition identity.
-For an existing installation, retain the old definition while Components still
-reference it and plan their migration before upgrading the addon. The existing
-default `extra.keepResource: true` retains the definition with Helm's `keep`
-annotation; installations that disabled it need their own retention plan.
-This change does not provide an automatic credential migration or password
-rotation procedure.
+Plan account migration before upgrading the addon. The chart does not
+automatically migrate credentials or rotate passwords.
 The release-1.0 and release-1.1 chart branches retain their own API contracts.
+
+### Data file sizing and upgrades
+
+The new ComponentDefinition `oceanbase-ce-1.2.0-alpha.2` uses ConfigMap
+`oceanbase-ce-config-1.2.0-alpha.2`. For a `data-file` PVC of D whole GiB
+(rounded down), it sets `datafile_size` to
+`max(1, min(round(0.85 * D), floor(0.92 * D) - 4))` GiB. This reserves
+8% for filesystem overhead and 4 GiB for slog, subject to a 1 GiB minimum
+data file. A 20 GiB volume yields `14G`, and a 50 GiB volume yields `42G`.
+The separate `data-log` volume still uses the original 85% rule.
+
+Use at least **6 GiB** for `data-file`. A volume of 5 GiB or less cannot
+fit a 1 GiB data file, 4 GiB for slog and filesystem overhead. Tests for
+these smaller volumes only verify the formula's 1 GiB lower bound.
+
+Keep the default `extra.keepResource: true` when upgrading. Existing clusters
+must retain their old ComponentDefinition and the `oceanbase-ce-config`
+ConfigMap so that reconfiguration preserves the original size (e.g. `43G`
+for 50 GiB). OceanBase cannot shrink an existing data file. If you previously
+disabled retention, arrange to preserve these resources before upgrading.
+
+Prefer an `OpsRequest` for changes to an existing cluster. Changing replicas
+with `kubectl apply` or `helm upgrade` can replace the entire `componentSpecs`
+list and drop the definition that KubeBlocks wrote back. Before reapplying
+the manifest or upgrading the cluster release, look up the current definition:
+
+```sh
+kubectl get cluster <name> -n <ns> -o jsonpath='{.spec.componentSpecs[0].componentDef}'
+```
+
+Set `spec.componentSpecs[0].componentDef` to that exact name in the manifest.
+For the `oceanbase-ce-cluster` chart (1.2.0-alpha.1 or later), pass
+`--set componentDef=<original-definition>` on each upgrade, together with the
+original values (`-f <original-values.yaml>` or `--reuse-values`) so that the
+storage sizes do not fall back to the chart defaults. In both cases, keep the
+original `serviceVersion` (the chart's `version` value).
+
+Once a cluster uses the new definition, **do not run `helm rollback` on the
+OceanBase CE addon release (the `oceanbase-ce` chart, not the
+`oceanbase-ce-cluster` chart) to `1.2.0-alpha.1`**. Its parameter definitions
+only match the older version.
+Use a newer patch release that preserves both templates and the 1.2.x
+parameter bindings.
 
 ## Prerequisites
 
@@ -268,6 +305,8 @@ kubectl apply -f examples/oceanbase-ce/scale-in.yaml
 #### Scale-in/out using Cluster API
 
 Alternatively, you can update the `replicas` field in the `spec.componentSpecs.replicas` section to your desired non-zero number.
+Keep the existing `componentDef` and `serviceVersion` in this and all subsequent
+Cluster API examples, and whenever you reapply a complete Cluster manifest.
 
 ```yaml
 # snippet of cluster.yaml
@@ -276,6 +315,7 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
       serviceVersion: "4.3.5"
       disableExporter: false
       replicas: 3 # increase `replicas` for scaling in, and decrease for scaling out
@@ -714,7 +754,12 @@ kubectl apply -f examples/oceanbase-ce/expose-disable.yaml
 
 #### Expose SVC using Cluster API
 
-Alternatively, you may expose service by updating `spec.services`
+Alternatively, you may expose service by updating `spec.services`.
+
+Prefer the Expose OpsRequest above for an existing cluster. Reapplying the
+complete `cluster.yaml` replaces `componentSpecs` even if you only add a
+service, so keep the existing `componentDef` and `serviceVersion` in the
+manifest.
 
 ```yaml
 # snippet of cluster.yaml
