@@ -108,6 +108,10 @@ oceanbase-ce-{{ .Chart.Version }}
 ^oceanbase-ce-
 {{- end -}}
 
+{{- define "oceanbase-ce.cmpdRegexpPattern" -}}
+^oceanbase-ce-1\.2\.
+{{- end -}}
+
 {{- define "oceanbase-ce.pdVarName" -}}
 oceanbase-ce-sysvars-cc
 {{- end -}}
@@ -139,6 +143,10 @@ oceanbase-ce-bpt
 
 
 {{- define "oceanbase-ce.cm.config" -}}
+oceanbase-ce-config-{{ .Chart.Version }}
+{{- end -}}
+
+{{- define "oceanbase-ce.cm.legacyConfig" -}}
 oceanbase-ce-config
 {{- end -}}
 
