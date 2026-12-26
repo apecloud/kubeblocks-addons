@@ -12,7 +12,7 @@ source ./utils.sh
 common_library_file="$SHELLSPEC_TMPBASE/prune-common.sh"
 generate_common_library "$common_library_file"
 
-Describe "Valkey Sentinel pruning on data pod startup"
+Describe "Valkey Sentinel pruning on startup and steady-state patrol"
   Include "$common_library_file"
   Include ../scripts/valkey-sentinel-prune.sh
 
@@ -27,8 +27,12 @@ Describe "Valkey Sentinel pruning on data pod startup"
     VALKEY_DEFAULT_PASSWORD=data-secret
     SENTINEL_PASSWORD=sentinel-secret
     scenario="alias"
+    domain=vk-headless.ns.svc.custom.domain
+    primary=primary
     work="$SHELLSPEC_TMPBASE/prune"
     mkdir -p "$work"
+    PRUNE_RESOLV_CONF="$work/resolv.conf"
+    dns_pids=()
     calls="$work/calls"
     : > "$calls"
     elapsed=0
@@ -36,6 +40,11 @@ Describe "Valkey Sentinel pruning on data pod startup"
   Before "setup_cluster"
 
   cleanup_cluster() {
+    local pid
+    for pid in "${dns_pids[@]}"; do
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    done
     rm -rf "$work"
   }
   After "cleanup_cluster"
@@ -114,6 +123,193 @@ Describe "Valkey Sentinel pruning on data pod startup"
     End
   End
 
+  Describe "probe_dns_nxdomain()"
+    # Each server has its own loopback UDP port and scripted reply policy.
+    start_dns() {
+      local mode=$1 port_file="$work/port-$1" i
+      perl - "$mode" "$calls" > "$port_file" <<'DNS' &
+use strict;
+use IO::Socket::IP;
+my ($mode, $calls) = @ARGV;
+my $sock = IO::Socket::IP->new(LocalHost => "127.0.0.1", LocalPort => 0, Proto => "udp") or die $!;
+alarm 20;
+$| = 1;
+print $sock->sockport, "\n";
+while (defined $sock->recv(my $query, 512)) {
+    my ($id, $flags, $qd) = unpack("n3", $query);
+    my ($type, $class) = unpack("n2", substr($query, -4));
+    my $name = substr($query, 12, -4);
+    my $host = $name eq "\3pri\2vk\2ns\0" ? "pri" : $name eq "\3old\2vk\2ns\0" ? "old" : "invalid";
+    next unless $flags == 0x0100 && $qd == 1 && $class == 1 && $host ne "invalid";
+    open my $trace, ">>", $calls or die $!;
+    print $trace "$mode $host $type\n";
+    close $trace;
+    my $question = substr($query, 12);
+    my ($status, $answers) = (0x8180, 1);
+    if ($mode eq "public") {
+        ($status, $answers) = (0x8183, 0);
+    } elsif ($host eq "pri") {
+        $answers = 0 if $mode =~ /^ipv6/ && $type == 1;
+    } else {
+        next if $mode eq "timeout";
+        ($status, $answers) = (0x8183, 0);
+        ($status, $answers) = (0x8180, 1) if $mode eq "present";
+        $status = 0x8180 if $mode eq "ipv6_nodata" || $mode eq "nodata";
+        $status = 0x8182 if $mode eq "servfail";
+        $status = 0x8185 if $mode eq "refused";
+        $status |= 0x0200 if $mode eq "truncated";
+        $status |= 0x0800 if $mode eq "opcode";
+        $status &= 0x7fff if $mode eq "not_reply";
+        $answers = 1 if $mode eq "nx_with_answer";
+        $qd = 0 if $mode eq "no_question";
+        $id ^= 1 if $mode eq "bad_id";
+        $question =~ s/old/bad/ if $mode eq "bad_question";
+        $question = uc $question if $mode eq "uppercase";
+    }
+    my $response = pack("n6", $id, $status, $qd, $answers, 0, 0) . $question;
+    my $address = $type == 1 ? "\x7f\0\0\1" : ("\0" x 15) . "\1";
+    $response .= pack("nnnNn", 0xc00c, $type, 1, 30, length $address) . $address if $answers;
+    $sock->send($mode eq "short" && $host eq "old" ? "short" : $response);
+}
+DNS
+      dns_pids+=("$!")
+      for ((i=0; i<200; i++)); do
+        [[ -s $port_file ]] && break
+        sleep 0.01
+      done
+      [[ -s $port_file ]] || return 1
+      local address=127.0.0.1
+      if [[ -s $PRUNE_RESOLV_CONF ]]; then address="[127.0.0.1]"; fi
+      echo "nameserver $address:$(<"$port_file")" >> "$PRUNE_RESOLV_CONF"
+    }
+
+    probe() {
+      local server
+      for server in "$@"; do start_dns "$server" || return 2; done
+      probe_dns_nxdomain pri.vk.ns old.vk.ns
+    }
+
+    Context "verified responses"
+      Parameters
+        nxdomain 0 'pri 1,old 1'
+        uppercase 0 'pri 1,old 1'
+        ipv6 0 'pri 1,pri 28,old 28'
+        ipv6_nodata 1 'pri 1,pri 28,old 28'
+        present 1 'pri 1,old 1'
+        nodata 1 'pri 1,old 1'
+        public 1 'pri 1'
+        timeout 1 'pri 1,old 1,old 1,old 1'
+      End
+      It "checks the canary and uses the same address family ($1)"
+        When call probe "$1"
+        The status should eq "$2"
+        The value "$(cut -d' ' -f2- "$calls" | paste -sd, -)" should eq "$3"
+      End
+    End
+
+    Context "inconclusive replies"
+      Parameters:value servfail refused truncated bad_id bad_question short opcode not_reply no_question nx_with_answer
+      It "does not accept $1 as evidence of deletion"
+        When call probe "$1"
+        The status should eq 1
+        The contents of file "$calls" should include "$1 old 1"
+      End
+    End
+
+    It "skips public DNS returning NXDOMAIN for the primary and tries another server after SERVFAIL"
+      When call probe public servfail nxdomain
+      The status should be success
+      The contents of file "$calls" should not include "public old"
+      The contents of file "$calls" should include "nxdomain old 1"
+    End
+
+    It "does not consult a fourth nameserver"
+      When call probe public refused servfail nxdomain
+      The status should eq 1
+      The contents of file "$calls" should not include "nxdomain"
+    End
+
+    Context "existing pods"
+      Parameters:value present nodata ipv6_nodata
+      It "stops at NOERROR even when a later server would answer NXDOMAIN ($1)"
+        When call probe "$1" nxdomain
+        The status should eq 1
+        The contents of file "$calls" should not include "nxdomain"
+      End
+    End
+
+    It "fails closed without a readable resolver configuration"
+      When call probe_dns_nxdomain pri.vk.ns old.vk.ns
+      The status should eq 1
+    End
+
+    It "fails closed without Perl"
+      without_perl() {
+        local PATH=$work
+        probe_dns_nxdomain pri.vk.ns old.vk.ns
+      }
+      echo "nameserver 127.0.0.1" > "$PRUNE_RESOLV_CONF"
+      When call without_perl
+      The status should eq 1
+    End
+
+    It "bounds DNS by the remaining observation budget and rejects late results"
+      read_uptime() { uptime=$stamp; }
+      timeout() { echo "$1 $2"; stamp=10.13; }
+      stamp=10.00
+      deadline=1012
+      echo "nameserver 127.0.0.1" > "$PRUNE_RESOLV_CONF"
+      When call probe_dns_nxdomain pri.vk.ns old.vk.ns
+      The status should eq 1
+      The output should eq "0.12 perl"
+    End
+  End
+
+  Describe "prune_daemon()"
+    daemon_run() {
+      local daemon_pid=$BASHPID
+      prune_daemon
+    }
+
+    stop_daemon() {
+      echo "$BASHPID" > "$work/child"
+      kill -TERM "$daemon_pid"
+      exec sleep 5
+    }
+
+    timeout() {
+      local round=0
+      local -a codes=(20 0 124 20 1 20 10 20)
+      if [[ -s $work/round ]]; then read -r round < "$work/round"; fi
+      echo "$_VALKEY_PRUNE_PASS_MODE $1" >> "$calls"
+      if [[ $scenario == stop_pass ]]; then stop_daemon; fi
+      echo "$((round + 1))" > "$work/round"
+      return "${codes[round]}"
+    }
+
+    sleep() {
+      echo "$1" >> "$calls"
+      if [[ $(<"$work/round") == 8 ]]; then stop_daemon; fi
+    }
+
+    It "runs startup once, preserves backoff across NOOP and clears it after a successful cooldown"
+      When run daemon_run
+      The status should eq 0
+      The stdout should include "124"
+      The stdout should include "900"
+      The contents of file "$calls" should eq "$(printf '%s\n' 'startup 300' 120 'patrol 300' 60 'patrol 300' 240 'patrol 300' 480 'patrol 300' 900 'patrol 300' 900 'patrol 300' 120 'patrol 300' 120)"
+      The value "$(kill -0 "$(<"$work/child")" 2>/dev/null && echo alive || echo gone)" should eq gone
+    End
+
+    It "terminates and reaps an active pass on TERM"
+      scenario=stop_pass
+      When run daemon_run
+      The status should eq 0
+      The contents of file "$calls" should eq "startup 300"
+      The value "$(kill -0 "$(<"$work/child")" 2>/dev/null && echo alive || echo gone)" should eq gone
+    End
+  End
+
   Describe "prune_main()"
     # A jump advances the clock when send_query timestamps the reply.
     # A gap advances it on the next read, after the reply was timestamped.
@@ -175,6 +371,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
     primary_info() {
       local role=master id=aa state=online
       case "$scenario" in
+        dead_only) printf 'run_id:aa\r\nrole:master\r\nconnected_slaves:0\r\n'; return ;;
         wrong_role) role=slave ;;
         wrong_id) id=bb ;;
         offline) state=wait_bgsave ;;
@@ -185,7 +382,8 @@ Describe "Valkey Sentinel pruning on data pod startup"
     }
 
     master_reply() {
-      local flags=master role=master host=primary port=6380 epoch=7 runid=aa ping=1999 down=5000 count
+      local flags=master role=master host=$primary port=6380 epoch=7 runid=aa ping=1999 down=5000 count
+      if [[ $scenario == new_epoch ]] && ((round > 1)); then epoch=8; fi
       if [[ $node == s2 ]]; then
         case "$scenario" in
           unreachable) return 1 ;;
@@ -195,6 +393,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
           address) host=elsewhere ;;
           port) port=6381 ;;
           epoch) epoch=8 ;;
+          new_epoch) epoch=8 ;;
           master_id) runid=cc ;;
           hidden) n=4 ;;
           count_mismatch) if ((round == 1)); then n=4; fi ;;
@@ -248,8 +447,41 @@ Describe "Valkey Sentinel pruning on data pod startup"
     }
 
     replica() {
-      printf '%s\r\n' name "$1" runid "$2" flags "${3:-slave}" role-reported "${4:-slave}" \
+      printf '%s\r\n' name "$1" ip "${1%:*}" port "${1##*:}" runid "$2" flags "${3:-slave}" role-reported "${4:-slave}" \
         master-link-status "${5:-ok}" info-refresh "${6:-100}"
+    }
+
+    dead_replica() {
+      local host="$1.$domain" flags=$2 down=60000 name
+      case "$scenario" in
+        dead_short) down=59999 ;;
+        dead_minimum) down=29999 ;;
+        dead_bad_time) down=unknown ;;
+        dead_nodeport) host=10.0.0.1 ;;
+        dead_foreign) host="valkey-1.vk-headless.nsXsvc.custom.domain" ;;
+        dead_nested) host="old.valkey-1.$domain" ;;
+        dead_primary) host="valkey-0.$domain" ;;
+        dead_root) host="$host." ;;
+        dead_extra) flags=s_down,slave,promoted ;;
+        dead_revived) if [[ $node == s0 && -f $work/samples ]]; then flags=slave; fi ;;
+        dead_shrunk) if [[ $node == s0 && -f $work/samples ]]; then down=1; fi ;;
+        dead_changed) if ((round == 3)); then host="valkey-6.$domain"; fi ;;
+      esac
+      name="$host:6379"
+      if [[ $scenario == dead_bad_name ]]; then name=elsewhere:6379; fi
+      printf '%s\r\n' name "$name" ip "$host" port 6379 runid "" flags "$flags" s-down-time "$down" info-refresh 90000
+    }
+
+    probe_dns_nxdomain() {
+      echo "$1 $2" >> "$work/dns"
+      [[ $1 == "valkey-0.$domain" && $2 == "valkey-"*".$domain" ]] || return 1
+      case "$scenario" in
+        dead_exists) return 1 ;;
+        dead_slow) elapsed=$((elapsed + 200)) ;;
+        dead_budget)
+          if [[ -f $work/lists ]]; then elapsed=$((elapsed + 2200)); else elapsed=300; fi ;;
+        dead_recheck) if [[ -f $work/lists ]]; then return 1; fi ;;
+      esac
     }
 
     replicas() {
@@ -257,6 +489,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
       local flags3=slave count
       [[ $ip3 == *:* ]] && name3="[$ip3]:$port3"
       if [[ -f $work/reset-$node ]]; then
+        if [[ $scenario == dead_only ]]; then return 0; fi
         if [[ $scenario == timeout ]]; then return 0; fi
         if [[ $scenario == boundary && $elapsed -lt 28400 ]]; then return 0; fi
         if [[ $scenario == still_wrong ]]; then id4=33; fi
@@ -265,6 +498,12 @@ Describe "Valkey Sentinel pruning on data pod startup"
         return
       fi
       case "$scenario" in
+        dead_*)
+          if [[ $scenario != dead_mixed ]]; then dead_replica valkey-1 s_down,slave; fi
+          case "$scenario" in
+            dead_many|dead_only|dead_mixed) dead_replica valkey-2 s_down,slave,disconnected ;;
+          esac
+          if [[ $scenario == dead_only ]]; then return 0; fi ;;
         late|late_01|late_92|boundary)
           # Finish the global check at 260s, then delay the target REPLICAS reply.
           if [[ $node == s2 && $lists == 2 ]]; then
@@ -329,10 +568,16 @@ Describe "Valkey Sentinel pruning on data pod startup"
       fi
       echo "$elapsed $node $port $*" >> "$calls"
       if [[ -s $work/lists ]]; then read -r lists < "$work/lists"; fi
-      if [[ $node == s0 && $* == "SENTINEL MASTER vk" && $lists -gt 0 ]]; then next_count rounds; fi
+      if [[ $node == s0 && $* == "SENTINEL MASTER vk" ]]; then next_count rounds; fi
       if [[ -s $work/rounds ]]; then read -r round < "$work/rounds"; fi
       case "$scenario" in
         nodeport) ip3=10.0.0.3; port3=30003 ;;
+        dead_*)
+          if [[ $scenario != dead_mixed ]]; then alias_present=false; fi
+          case "$scenario" in
+            dead_many|dead_mixed) n=4 ;;
+            dead_only) n=2 ;;
+          esac ;;
         ipv6) ip3=2001:db8::3 ;;
         changing_live) if ((round % 2 == 0)); then ip4=valkey-5; fi ;;
         guard_live) if ((lists > 1)); then ip4=valkey-5; fi ;;
@@ -343,7 +588,10 @@ Describe "Valkey Sentinel pruning on data pod startup"
         first_clean) if [[ $node == s0 ]]; then alias_present=false; fi ;;
       esac
       if [[ $missing == true ]]; then n=2; fi
-      if [[ -f $work/reset-$node || $alias_present == false ]]; then n=2; fi
+      if [[ -f $work/reset-$node || ( $alias_present == false && $scenario != dead_* ) ]]; then
+        n=2
+        if [[ $scenario == dead_only ]]; then n=0; fi
+      fi
       if [[ $scenario == boundary && -f $work/flushed && $node == s2 ]]; then
         echo "$((elapsed + 100))" > "$work/jump"
       elif [[ ( $scenario == slow_flush || $scenario == boundary ) && -f $work/flushed ]]; then
@@ -352,12 +600,13 @@ Describe "Valkey Sentinel pruning on data pod startup"
       case "$node $port $*" in
         "127.0.0.1 6379 INFO replication")
           case "$scenario" in
+            late_patrol) echo 1500 > "$work/jump"; printf 'role:master\r\n' ;;
             unready) printf 'role:slave\r\nmaster_link_status:down\r\n' ;;
-            local_primary) printf 'role:master\r\n' ;;
+            local_primary|dead_*|clean) printf 'role:master\r\n' ;;
             *) printf 'role:slave\r\nmaster_link_status:up\r\n' ;;
           esac ;;
-        "primary 6380 INFO server replication") primary_info ;;
-        "primary 6380 CLIENT LIST TYPE normal") clients ;;
+        "$primary 6380 INFO server replication") primary_info ;;
+        "$primary 6380 CLIENT LIST TYPE normal") clients ;;
         "valkey-3 6379 INFO server"|"10.0.0.3 30003 INFO server"|"2001:db8::3 6379 INFO server")
           if [[ $scenario == missing_runid ]]; then echo "ERR $VALKEY_DEFAULT_PASSWORD"; return; fi
           printf 'run_id:33\r\n' ;;
@@ -385,7 +634,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
 
     writes() {
       # Reject any other command, including additional arguments or a glob.
-      awk '
+      awk -v primary="$primary" '
         $4 == "INFO" && ($5 == "server" || $5 == "replication") && NF == 5 {next}
         $4 " " $5 " " $6 == "INFO server replication" && NF == 6 {next}
         $4 " " $5 " " $6 " " $7 == "CLIENT LIST TYPE normal" && NF == 7 {next}
@@ -393,7 +642,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
         $4 == "SENTINEL" && $5 ~ /^(MASTER|SENTINELS|REPLICAS)$/ && $6 == "vk" && NF == 6 {next}
         $4 == "SENTINEL" && $5 == "RESET" && $6 == "vk" && NF == 6 {print $2, $5; next}
         $4 == "SENTINEL" && $5 == "FLUSHCONFIG" && NF == 5 {print $2, $5; next}
-        $2 " " $3 " " $4 " " $5 " " $6 == "primary 6380 CLIENT SETNAME valkey-sentinel-prune-valkey-3" && NF == 6 {print "lease"; next}
+        $2 == primary && $3 " " $4 " " $5 " " $6 == "6380 CLIENT SETNAME valkey-sentinel-prune-valkey-3" && NF == 6 {print "lease"; next}
         $2 == "sleep" {next}
         {print "unexpected", $0}
       ' "$calls"
@@ -416,7 +665,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
     }
 
     Context "stable views"
-      Parameters:value alias nodeport misbound ipv6 local_primary discovery valk21 joining_disconnected count_mismatch takeover delay_once slow_master_once gap_100 gap_101 gap_179
+      Parameters:value alias nodeport misbound ipv6 local_primary discovery valk21 joining_disconnected count_mismatch new_epoch takeover delay_once slow_master_once gap_100 gap_101 gap_179
       It "resets and persists one Sentinel at a time ($1)"
         scenario=$1
         checks=4
@@ -426,28 +675,131 @@ Describe "Valkey Sentinel pruning on data pod startup"
         case "$scenario" in
           delay_once|slow_master_once|gap_101|gap_179) checks=5 ;;
           discovery|valk21) waits=2 ;;
-          joining_disconnected|count_mismatch) waits=1 ;;
+          joining_disconnected|count_mismatch|new_epoch) waits=1 ;;
+          nodeport) primary=10.0.0.2 ;;
         esac
         When run prune_main
-        The status should be success
+        The status should eq 10
         The stdout should include "valkey-sentinel-prune: reset s2 converged"
         The stdout should not include "secret"
         The value "$(writes)" should eq "$(printf '%s\n' lease 's0 RESET' 's0 FLUSHCONFIG' 's1 RESET' 's1 FLUSHCONFIG' 's2 RESET' 's2 FLUSHCONFIG')"
         The value "$(verify_timing)" should eq ""
         The value "$(grep -c 'CLIENT LIST' "$calls")" should eq "$checks"
         The value "$(grep -c 'sleep 11' "$calls")" should eq 1
-        The value "$(grep -c 'sleep 5' "$calls" || true)" should eq "$waits"
+        The value "$(grep -c 'sleep 3' "$calls" || true)" should eq "$waits"
         The value "$(grep -c 'sleep 10' "$calls" || true)" should eq "$retries"
+        The value "$(awk '/CLIENT SETNAME/ {exit} /s0 26379 SENTINEL MASTER/ {n++} END {print n}' "$calls")" should eq "$((waits + 1))"
         The value "$(lease_state)" should eq closed
+        The path "$work/dns" should not be exist
       End
     End
 
     It "starts at the first Sentinel with a candidate"
       scenario=first_clean
       When run prune_main
-      The status should be success
+      The status should eq 10
       The stdout should include "reset s1 converged"
       The value "$(writes)" should eq "$(printf '%s\n' lease 's1 RESET' 's1 FLUSHCONFIG' 's2 RESET' 's2 FLUSHCONFIG')"
+    End
+
+    Context "retired headless replicas"
+      Parameters
+        dead_single 6
+        dead_many 12
+        dead_only 12
+        dead_mixed 6
+        dead_root 6
+        dead_slow 6
+      End
+      It "uses DNS once per host per full observation and waits for exact convergence ($1)"
+        scenario=$1
+        primary="valkey-0.$domain"
+        if [[ $scenario == dead_root ]]; then primary="$primary."; fi
+        VALKEY_POD_FQDN_LIST="valkey-0.$domain,valkey-1.$domain,valkey-2.$domain"
+        When run prune_pass patrol
+        The status should eq 10
+        The stdout should include "reset s2 converged"
+        The value "$(writes)" should eq "$(printf '%s\n' lease 's0 RESET' 's0 FLUSHCONFIG' 's1 RESET' 's1 FLUSHCONFIG' 's2 RESET' 's2 FLUSHCONFIG')"
+        The value "$(verify_timing)" should eq ""
+        The value "$(awk 'END {print NR}' "$work/dns")" should eq "$2"
+        The value "$(lease_state)" should eq closed
+      End
+    End
+
+    Context "unconfirmed deletion"
+      Parameters:value dead_short dead_minimum dead_bad_time dead_extra dead_bad_name dead_primary dead_nested dead_foreign dead_nodeport dead_lb
+      It "vetoes $1 before DNS or lease acquisition"
+        scenario=$1
+        primary="valkey-0.$domain"
+        case "$scenario" in
+          dead_nodeport) primary=10.0.0.2 ;;
+          dead_lb) primary=loadbalancer.example.com ;;
+          dead_minimum) PRUNE_DEAD_SDOWN_MS=1 ;;
+        esac
+        When run prune_pass patrol
+        The status should eq 0
+        The stdout should eq ""
+        The value "$(writes)" should eq ""
+        The contents of file "$work/rounds" should eq 1
+        The path "$work/dns" should not be exist
+      End
+    End
+
+    It "does not lease when a partitioned pod still resolves"
+      scenario=dead_exists
+      primary="valkey-0.$domain"
+      When run prune_pass patrol
+      The status should eq 0
+      The stdout should eq ""
+      The contents of file "$work/dns" should eq "$primary valkey-1.$domain"
+      The value "$(writes)" should eq ""
+    End
+
+    It "skips the entire patrol on a replica after only a local role check"
+      _VALKEY_PRUNE_PASS_MODE=patrol
+      When run prune_main
+      The status should eq 0
+      The stdout should eq ""
+      The contents of file "$calls" should eq "0 127.0.0.1 6379 INFO replication"
+      The path "$work/dns" should not be exist
+    End
+
+    It "includes local role discovery in the 15 second patrol budget"
+      scenario=late_patrol
+      When run prune_pass patrol
+      The status should eq 0
+      The stdout should eq ""
+      The contents of file "$calls" should eq "0 127.0.0.1 6379 INFO replication"
+      The contents of file "$work/elapsed" should eq 1500
+    End
+
+    It "stops silently at the 35 second confirmation deadline relative to discovery"
+      scenario=dead_budget
+      primary="valkey-0.$domain"
+      When run prune_pass patrol
+      The status should eq 0
+      The stdout should eq ""
+      The contents of file "$work/elapsed" should eq 3800
+      The contents of file "$work/rounds" should eq 2
+      The value "$(writes)" should eq lease
+      The value "$(lease_state)" should eq closed
+    End
+
+    It "quietly finishes a healthy primary patrol without taking a lease"
+      scenario=clean
+      When run prune_pass patrol
+      The status should eq 0
+      The stdout should eq ""
+      The contents of file "$work/rounds" should eq 1
+      The value "$(writes)" should eq ""
+    End
+
+    It "does not start a pass with fewer than three Sentinels"
+      SENTINEL_POD_FQDN_LIST=s0,s1
+      When run prune_main
+      The status should eq 0
+      The stdout should include "skip:"
+      The contents of file "$calls" should eq ""
     End
 
     Context "persistently unsafe replica views"
@@ -460,29 +812,50 @@ Describe "Valkey Sentinel pruning on data pod startup"
         empty_id
         wrong_report
         link_down
-        blocker_later
         hidden
+        dead_short
       End
-      It "keeps observing until the 200s deadline without resetting or flushing ($1)"
+      It "retries for up to 30 seconds without acquiring a lease ($1)"
         scenario=$1
+        primary="valkey-0.$domain"
         When run prune_main
         The status should be success
-        The stdout should include "valkey-sentinel-prune: skip: no stable view before deadline"
+        The stdout should include "valkey-sentinel-prune: skip:"
         The stdout should not include "secret"
+        The value "$(writes)" should eq ""
+        The value "$(awk '$5 == "REPLICAS" {last=$1} END {print last}' "$calls")" should eq 2700
+        The value "$(awk '$1 > 3000' "$work/elapsed")" should eq ""
+      End
+    End
+
+    Context "short lease confirmation"
+      Parameters
+        busy 0
+        duplicate 0
+        blocker_later 0
+        dead_recheck 0
+        dead_changed 1
+        stale 1
+        changing_id 1
+        changing_live 1
+      End
+      It "releases the lease after a single confirmation attempt ($1)"
+        scenario=$1
+        primary="valkey-0.$domain"
+        When run prune_main
+        The status should eq 0
+        The stdout should include "skip:"
         The value "$(writes)" should eq lease
-        The value "$(awk '$5 == "REPLICAS" {last=$1} END {print (last >= 19500 && last < 20000)}' "$calls")" should eq 1
-        The value "$(awk '$1 > 20000' "$work/elapsed")" should eq ""
+        The value "$(grep -c 'sleep 11' "$calls" || true)" should eq "$2"
+        The value "$(awk '$1 > 3500' "$work/elapsed")" should eq ""
+        The value "$(lease_state)" should eq closed
       End
     End
 
     Context "ineligible or unstable views"
       Parameters
         clean
-        stale
-        changing_id
         unready
-        busy
-        duplicate
         unreachable
         bad_reply
         o_down
@@ -503,7 +876,6 @@ Describe "Valkey Sentinel pruning on data pod startup"
         peer_down
         peer_disconnected
         missing
-        changing_live
         reconfig
         promoted
         wrong_role
@@ -520,16 +892,18 @@ Describe "Valkey Sentinel pruning on data pod startup"
         The contents of file "$calls" should not include "RESET"
         The contents of file "$calls" should not include "FLUSHCONFIG"
         The contents of file "$calls" should not include "unexpected"
-        The value "$(awk '$1 > 20000' "$work/elapsed")" should eq ""
+        The value "$(writes)" should eq ""
+        The value "$(awk '$1 > 6000' "$work/elapsed")" should eq ""
       End
     End
 
     Context "rechecks before RESET"
-      Parameters:value lost smaller second_connection replaced guard_dead guard_live guard_epoch final_id final_stale ping down final_flags late late_01 late_92
+      Parameters:value lost smaller second_connection replaced guard_dead guard_live guard_epoch final_id final_stale ping down final_flags late late_01 late_92 dead_revived dead_shrunk
       It "stops before issuing any RESET ($1)"
         scenario=$1
+        primary="valkey-0.$domain"
         When run prune_main
-        The status should be success
+        The status should eq 20
         The stdout should include "valkey-sentinel-prune: stop:"
         The stdout should not include "secret"
         The value "$(writes)" should eq lease
@@ -539,14 +913,14 @@ Describe "Valkey Sentinel pruning on data pod startup"
 
     Context "changes during a slow sample"
       Parameters
-        delay_lost 'lease lost' 3
-        delay_dead 'topology changed' 4
-        delay_id 'topology changed' 4
+        delay_lost 'lease lost' 4
+        delay_dead 'topology changed' 5
+        delay_id 'topology changed' 5
       End
       It "rechecks the lease and all views before sampling again ($1)"
         scenario=$1
         When run prune_main
-        The status should be success
+        The status should eq 20
         The stdout should include "stop: $2"
         The value "$(writes)" should eq lease
         The contents of file "$work/lists" should eq 3
@@ -560,11 +934,11 @@ Describe "Valkey Sentinel pruning on data pod startup"
       It "abandons the target without RESET ($1)"
         scenario=$1
         When run prune_main
-        The status should be success
+        The status should eq 20
         The stdout should include "stop: s0 primary sample too old after three attempts"
         The value "$(writes)" should eq lease
         The contents of file "$work/lists" should eq 4
-        The value "$(grep -c 's2 26379 SENTINEL REPLICAS' "$calls")" should eq 5
+        The value "$(grep -c 's2 26379 SENTINEL REPLICAS' "$calls")" should eq 6
         The contents of file "$work/samples" should eq 3
         The value "$(lease_state)" should eq closed
       End
@@ -575,7 +949,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
       It "does not flush or reset another Sentinel ($1)"
         scenario=$1
         When run prune_main
-        The status should be success
+        The status should eq 20
         The stdout should include "stop:"
         The stdout should not include "secret"
         The value "$(writes)" should eq "$(printf 'lease\ns0 RESET')"
@@ -589,7 +963,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
       It "does not touch the next Sentinel ($1)"
         scenario=$1
         When run prune_main
-        The status should be success
+        The status should eq 20
         The stdout should include "stop:"
         The stdout should not include "secret"
         The value "$(writes)" should eq "$(printf 'lease\ns0 RESET\ns0 FLUSHCONFIG')"
@@ -600,7 +974,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
     It "allows a RESET at 260s, 24s convergence and 10s of flush and verification"
       scenario=boundary
       When run prune_main
-      The status should be success
+      The status should eq 20
       The stdout should include "reset s0 converged"
       The stdout should include "stop:"
       The value "$(writes)" should eq "$(printf 'lease\ns0 RESET\ns0 FLUSHCONFIG')"
@@ -644,18 +1018,19 @@ End
 Describe "valkey-start.sh pruning contract"
   Include ../scripts/valkey-start.sh
   timeout() { echo "$*" >> "$calls"; }
+  /scripts/valkey-sentinel-prune.sh() { echo "prune $#" >> "$calls"; }
   launch() {
     calls="$SHELLSPEC_TMPBASE/prune-start"
     : > "$calls"
-    SENTINEL_COMPONENT_NAME=$1 SENTINEL_POD_FQDN_LIST=$2 start_sentinel_prune_once || return 1
+    SENTINEL_COMPONENT_NAME=$1 SENTINEL_POD_FQDN_LIST=$2 start_sentinel_prune_daemon || return 1
     wait
     cat "$calls"
   }
 
-  It "launches a single bounded background task"
+  It "launches one daemon without arguments or an outer timeout"
     When call launch sentinel s0,s1,s2
     The status should be success
-    The output should eq "300 /scripts/valkey-sentinel-prune.sh"
+    The output should eq "prune 0"
   End
 
   Context "missing Sentinel configuration"
