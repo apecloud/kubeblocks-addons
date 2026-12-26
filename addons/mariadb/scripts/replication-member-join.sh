@@ -35,7 +35,7 @@ resolve_mariadb_cli() {
 
 MARIADB_CLI="${MARIADB_CLI:-$(resolve_mariadb_cli || true)}"
 
-local_sql()   { "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 --connect-timeout=5 -N -s "$@"; }
+local_sql()   { "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 --connect-timeout=5 -N -s "$@" 6<&-; }
 host_sql()    { local host="$1"; shift; "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 "-h${host}" --connect-timeout=5 -N -s "$@"; }
 primary_sql() { host_sql "${ACTIVE_PRIMARY_HOST}" "$@"; }
 
@@ -112,11 +112,85 @@ sample_primary_for_divergence() {
   return 1
 }
 
+# All five replication scripts lock the same PVC inode. Never unlink it.
+try_flock_replication_op_fd() {
+  if command -v flock >/dev/null 2>&1; then
+    flock -n 6
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' 6 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+acquire_replication_op_lock() {
+  local _lock_file _limit="$1" _start _now _polls=0
+  _lock_file="${DATA_DIR}/.replication-op.lock"
+  if [ ! -e "$_lock_file" ]; then
+    (umask 022 && : >> "$_lock_file") 2>/dev/null || true
+    chmod a+r "$_lock_file" 2>/dev/null || true
+  fi
+  [ -r "$_lock_file" ] || return 1
+  command -v flock >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || return 1
+  case "$_limit" in ''|*[!0-9]*|0*) return 1 ;; esac
+  # Bash 3.2 can hang on exit after command exec in a function.
+  # dash/ash need command to make an open error recoverable.
+  exec 6<&-
+  case "${BASH_VERSION:-}" in
+    3.*) { exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
+    *) { command exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
+  esac
+  try_flock_replication_op_fd && return 0
+  _start=$(date +%s 2>/dev/null || true)
+  while [ "$_polls" -lt $((_limit * 10)) ]; do
+    sleep "${MARIADB_REPL_OP_LOCK_POLL_SECONDS:-0.1}" 2>/dev/null || sleep 1
+    _polls=$((_polls + 1))
+    _now=$(date +%s 2>/dev/null || true)
+    case "$_start:$_now" in
+      *[!0-9:]*|:*|*:) ;;
+      *) [ $((_now - _start)) -lt "$_limit" ] || break ;;
+    esac
+    try_flock_replication_op_fd && return 0
+  done
+  exec 6<&-
+  return 1
+}
+
+release_replication_op_lock() {
+  exec 6<&-
+}
+
+check_replication_fence() {
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] && return 0
+  mark_replication_pending
+  return 1
+}
+
+acquire_member_join_lock() {
+  check_replication_fence || return 1
+  acquire_replication_op_lock "${MARIADB_REPL_OP_LOCK_WAIT_SECONDS:-15}" || return 1
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    release_replication_op_lock
+    mark_replication_pending
+    return 1
+  fi
+}
+
+run_locked_member_join_start_sql() {
+  local rc=0
+  acquire_member_join_lock || return 1
+  local_sql "$@" || rc=$?
+  release_replication_op_lock
+  return "$rc"
+}
+
 mark_replication_ready() {
+  check_replication_fence || return 1
   if [ ! -f "${DATA_DIR}/.replication-ready" ]; then
     touch "${DATA_DIR}/.replication-ready"
   fi
   rm -f "${DATA_DIR}/.replication-pending" "${DATA_DIR}/.replication-divergence-pending"
+  check_replication_fence || return 1
 }
 
 mark_replication_pending() {
@@ -332,7 +406,7 @@ CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check(type INT, check_ts BIGINT,
 DELETE FROM kubeblocks.kb_health_check;
 SET SESSION sql_log_bin=1;
 " 2>/dev/null; then
-    mkdir -p "${DATA_DIR}/log" 2>/dev/null || true
+    mkdir -p "${DATA_DIR}/log" 2>/dev/null 6<&- || true
     evidence_file="${DATA_DIR}/log/fresh-replica-health-check-cleanup.log"
     table_count=$(local_sql -e "
 SELECT COUNT(*)
@@ -342,7 +416,7 @@ WHERE TABLE_SCHEMA = 'kubeblocks'
 " 2>/dev/null || echo "unknown")
     row_count=$(local_sql -e "SELECT COUNT(*) FROM kubeblocks.kb_health_check;" 2>/dev/null || echo "unknown")
     {
-      printf 'timestamp=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+      printf 'timestamp=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 6<&-)"
       printf 'decision=%s\n' "${decision}"
       printf 'pod_name=%s\n' "${POD_NAME:-unknown}"
       printf 'active_primary_host=%s\n' "${ACTIVE_PRIMARY_HOST:-unknown}"
@@ -360,10 +434,13 @@ prepare_fresh_replica_for_sql_thread_start() {
   local local_gtid="$1"
   [ -z "${local_gtid}" ] || return 0
 
+  acquire_member_join_lock || { mark_replication_pending; return 1; }
   if clear_local_kb_health_check_table "cleared-local-kb-health-check-before-fresh-sql-thread"; then
+    release_replication_op_lock
     return 0
   fi
 
+  release_replication_op_lock
   mark_replication_pending
   echo "WARNING: failed to clear local kubeblocks health check table before fresh SQL thread starts; keeping roleProbe pending."
   return 1
@@ -404,13 +481,19 @@ repair_kb_health_check_replication_error() {
   if ! slave_status_has_kb_health_check_repairable_error "${slave_status}"; then
     return 1
   fi
+  acquire_member_join_lock || return 1
   local_sql -e "STOP SLAVE SQL_THREAD;" 2>/dev/null || true
-  if ! clear_local_kb_health_check_table "prepared-local-kb-health-check-after-replication-error"; then
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ] || ! clear_local_kb_health_check_table "prepared-local-kb-health-check-after-replication-error"; then
+    release_replication_op_lock
     mark_replication_pending
     echo "WARNING: failed to repair kubeblocks health check replication error; keeping roleProbe pending."
     return 1
   fi
-  local_sql -e "START SLAVE SQL_THREAD;" 2>/dev/null || true
+  if [ ! -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    local_sql -e "START SLAVE SQL_THREAD;" 2>/dev/null || true
+  fi
+  release_replication_op_lock
+  check_replication_fence || return 1
   return 0
 }
 
@@ -500,7 +583,7 @@ setup_replication() {
   fi
 
   if [ -z "${local_gtid}" ]; then
-    if ! local_sql -e "
+    if ! run_locked_member_join_start_sql -e "
 STOP SLAVE;
 CHANGE MASTER TO
   MASTER_HOST='${PRIMARY_HOST}',
@@ -519,6 +602,7 @@ START SLAVE IO_THREAD;
         "no"
       return 1
     fi
+    check_replication_fence || return 1
     if ! prepare_fresh_replica_for_sql_thread_start "${local_gtid}"; then
       replication_member_join_diagnose_not_ready \
         "fresh-replica-prepare-failed" \
@@ -527,7 +611,7 @@ START SLAVE IO_THREAD;
         "no"
       return 1
     fi
-    if ! local_sql -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
+    if ! run_locked_member_join_start_sql -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
       mark_replication_pending
       echo "START SLAVE SQL_THREAD failed. Keeping roleProbe pending."
       replication_member_join_diagnose_not_ready \
@@ -538,7 +622,7 @@ START SLAVE IO_THREAD;
       return 1
     fi
   else
-    if ! local_sql -e "
+    if ! run_locked_member_join_start_sql -e "
 STOP SLAVE;
 CHANGE MASTER TO
   MASTER_HOST='${PRIMARY_HOST}',
@@ -576,14 +660,14 @@ START SLAVE;
   slave_status_verbose=$(query_slave_status_verbose)
   if slave_status_is_ready_for_rejoin "${slave_status_verbose}"; then
     # Clear the initialization flag so roleProbe can correctly report "secondary".
-    mark_replication_ready
+    mark_replication_ready || return 1
     echo "Replication started via ${ACTIVE_PRIMARY_HOST}."
     return 0
   fi
   if repair_kb_health_check_replication_error "${slave_status_verbose}"; then
     slave_status_verbose=$(query_slave_status_verbose)
     if slave_status_is_ready_for_rejoin "${slave_status_verbose}"; then
-      mark_replication_ready
+      mark_replication_ready || return 1
       echo "Replication started via ${ACTIVE_PRIMARY_HOST} after repairing kubeblocks health check replication error."
       return 0
     fi
@@ -620,6 +704,7 @@ ${ready_snapshot}" \
 }
 
 main() {
+  check_replication_fence || return 1
   # Single-shot bootstrap-or-defer per skills/addon-lifecycle-single-shot-bootstrap-or-defer:
   # each invocation either (a) closes positively with rc=0 (replication observably
   # running) or (b) defers with rc=1 + classified diagnose on stderr. No in-process
@@ -653,7 +738,7 @@ main() {
   # service again only keeps the control-plane stuck on MemberJoined=false.
   if is_slave_running; then
     echo "Replication already configured and running. Nothing to do."
-    mark_replication_ready
+    mark_replication_ready || return 1
     return 0
   fi
 
@@ -668,9 +753,10 @@ main() {
   # Guard: if the primary service routes to this pod, this pod IS the primary.
   # Do not configure replication — the startup command already handled it.
   if is_self_primary; then
+    check_replication_fence || return 1
     echo "Primary service routes to this pod. Already primary. Skipping memberJoin."
     local_sql -e "SET GLOBAL read_only = 0;" 2>/dev/null || true
-    mark_replication_ready
+    mark_replication_ready || return 1
     return 0
   fi
 

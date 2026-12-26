@@ -5,8 +5,56 @@ LOG_DIR="${DATA_DIR}/log"
 LOG_FILE="${LOG_DIR}/prestop-fence.log"
 INTERNAL_ROOT_USER="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}"
 mkdir -p "${LOG_DIR}" 2>/dev/null || true
+# All five replication scripts lock the same PVC inode. Never unlink it.
+try_flock_replication_op_fd() {
+  if command -v flock >/dev/null 2>&1; then
+    flock -n 6
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' 6 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+acquire_replication_op_lock() {
+  local _lock_file _limit="$1" _start _now _polls=0
+  _lock_file="${DATA_DIR}/.replication-op.lock"
+  if [ ! -e "$_lock_file" ]; then
+    (umask 022 && : >> "$_lock_file") 2>/dev/null || true
+    chmod a+r "$_lock_file" 2>/dev/null || true
+  fi
+  [ -r "$_lock_file" ] || return 1
+  command -v flock >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || return 1
+  case "$_limit" in ''|*[!0-9]*|0*) return 1 ;; esac
+  # Bash 3.2 can hang on exit after command exec in a function.
+  # dash/ash need command to make an open error recoverable.
+  exec 6<&-
+  case "${BASH_VERSION:-}" in
+    3.*) { exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
+    *) { command exec 6<"$_lock_file"; } 2>/dev/null || return 1 ;;
+  esac
+  try_flock_replication_op_fd && return 0
+  _start=$(date +%s 2>/dev/null || true)
+  while [ "$_polls" -lt $((_limit * 10)) ]; do
+    sleep "${MARIADB_REPL_OP_LOCK_POLL_SECONDS:-0.1}" 2>/dev/null || sleep 1
+    _polls=$((_polls + 1))
+    _now=$(date +%s 2>/dev/null || true)
+    case "$_start:$_now" in
+      *[!0-9:]*|:*|*:) ;;
+      *) [ $((_now - _start)) -lt "$_limit" ] || break ;;
+    esac
+    try_flock_replication_op_fd && return 0
+  done
+  exec 6<&-
+  return 1
+}
+
+release_replication_op_lock() {
+  exec 6<&-
+}
+
 prestop_log() {
-  line="$(date -u +"%Y-%m-%dT%H:%M:%SZ") prestop-fence $*"
+  line="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 6<&-) prestop-fence $*"
   echo "${line}"
   printf '%s\n' "${line}" >> "${LOG_FILE}" 2>/dev/null || true
 }
@@ -17,10 +65,10 @@ run_sql_with_timeout() {
   _sql_statement="$4"
   if [ "${_sql_mode}" = "socket" ]; then
     timeout "${_sql_timeout}" mariadb -u"${INTERNAL_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" \
-      -S /run/mysqld/mysqld.sock -e "${_sql_statement}" >> "${LOG_FILE}" 2>&1
+      -S /run/mysqld/mysqld.sock -e "${_sql_statement}" >> "${LOG_FILE}" 2>&1 6<&-
   else
     timeout "${_sql_timeout}" mariadb -u"${INTERNAL_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" \
-      -h127.0.0.1 -P3306 -e "${_sql_statement}" >> "${LOG_FILE}" 2>&1
+      -h127.0.0.1 -P3306 -e "${_sql_statement}" >> "${LOG_FILE}" 2>&1 6<&-
   fi
   _sql_rc=$?
   prestop_log "${_sql_label} rc=${_sql_rc}"
@@ -135,6 +183,29 @@ run_sql "socket-state-before" "socket" "SELECT NOW(), @@global.read_only, @@glob
 fence_read_only "socket-read-only" "socket" \
   || fence_read_only "tcp-read-only" "tcp" \
   || true
+
+# Block new starts with the fence, then wait for any in-flight start.
+# Reserve the last 15s before the TERM budget for STOP and FLUSH.
+repl_lock_wait="${MARIADB_PRESTOP_REPL_LOCK_WAIT_SECONDS:-15}"
+case "$repl_lock_wait" in ''|*[!0-9]*|0*) repl_lock_wait=15 ;; esac
+now_ts="$(date +%s 2>/dev/null || true)"
+case "$prestop_start_ts:$now_ts" in
+  *[!0-9:]*|:*|*:) ;;
+  *)
+    elapsed=$((now_ts - prestop_start_ts))
+    [ "$elapsed" -ge 0 ] || elapsed=0
+    remaining_lock_budget=$((90 - elapsed))
+    [ "$remaining_lock_budget" -ge 1 ] || remaining_lock_budget=1
+    [ "$repl_lock_wait" -le "$remaining_lock_budget" ] || repl_lock_wait=$remaining_lock_budget
+    ;;
+esac
+if acquire_replication_op_lock "$repl_lock_wait"; then
+  prestop_log "replication-op-lock acquired"
+else
+  prestop_log "replication-op-lock timeout budget=${repl_lock_wait}s continuing shutdown"
+fi
+rm -f "${DATA_DIR}/.replication-ready" 2>/dev/null 6<&- || true
+touch "${DATA_DIR}/.replication-pending" 2>/dev/null 6<&- || true
 # Close replica IO with FIN and drain SQL before flushing commit redo.
 # On TERM, MariaDB can mark the binlog closed before InnoDB shuts down.
 run_sql_with_timeout 10 "socket-stop-slave" "socket" "STOP SLAVE;" \
@@ -144,6 +215,7 @@ flush_sql="SET SESSION sql_log_bin=0; FLUSH ENGINE LOGS; SET SESSION sql_log_bin
 run_sql_with_timeout 5 "socket-flush-engine-logs" "socket" "${flush_sql}" \
   || run_sql_with_timeout 5 "tcp-flush-engine-logs" "tcp" "${flush_sql}" \
   || true
+release_replication_op_lock
 run_sql "socket-state-after-fence" "socket" "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" || true
 
 pids="$(mariadbd_pids)"

@@ -16,7 +16,10 @@ Describe "MariaDB replication shutdown"
 scenario=$1
 sql_delay=$2
 elapsed=0
-exec 3>"$MARIADB_DATADIR/actions"
+exec 3>>"$MARIADB_DATADIR/actions"
+if [ "$scenario" = lock-timeout ]; then
+  MARIADB_REPL_OP_LOCK_POLL_SECONDS=1
+fi
 date() {
   if [ "$1" = +%s ]; then
     echo $((1700000000 + elapsed))
@@ -31,6 +34,7 @@ timeout() {
     *"REVOKE ALL"*) [ "$scenario" != lock-failure ]; return ;;
     "SET GLOBAL read_only = "*)
       echo "fence $transport" >&3
+      if [ "$scenario" = lock-timeout ]; then elapsed=88; fi
       [ "$scenario" != fallback ] || [ "$transport" = tcp ]
       return ;;
     "STOP SLAVE;") action=stop ;;
@@ -43,10 +47,27 @@ timeout() {
   [ "$scenario" != fallback ] || [ "$transport" = tcp ]
 }
 pidof() {
+  if [ "$scenario" = late ]; then
+    touch "$MARIADB_DATADIR/flushed"
+    i=0
+    until [ -f "$MARIADB_DATADIR/reconciled" ]; do
+      i=$((i + 1))
+      [ "$i" -le 250 ] || { echo "barrier timeout" >&3; break; }
+      command sleep 0.02
+    done
+  fi
   echo lookup >&3
   [ "$scenario" = absent ] || echo "41 42"
 }
-sleep() { elapsed=$((elapsed + $1)); }
+sleep() {
+  if [ "$scenario" = in-flight ]; then
+    # A failed nonblocking flock is the signal to finish START.
+    touch "$MARIADB_DATADIR/lock-busy"
+    command sleep "$1"
+  else
+    elapsed=$((elapsed + $1))
+  fi
+}
 kill() {
   case "$1" in
     -0)
@@ -146,6 +167,150 @@ $3 -KILL 42"
     The output should not include "exited after"
     The contents of file "$dir/actions" should not include "-TERM"
     The contents of file "$dir/actions" should not include "-KILL"
+  End
+
+  load_replication_ops() {
+    DATA_DIR=$dir
+    eval "$(sed -n '
+      /^try_flock_replication_op_fd() {$/,/^}$/p
+      /^acquire_replication_op_lock() {$/,/^}$/p
+      /^release_replication_op_lock() {$/,/^}$/p
+      /^check_replication_fence() {$/,/^}$/p
+      /^run_locked_replication_start_sql() {$/,/^}$/p
+      /^mark_replication_pending() {$/,/^}$/p
+      /^mark_replication_ready() {$/,/^}$/p
+      /^keep_replica_pending_until_healthy() {$/,/^}$/p
+      /^publish_replica_after_rejoin_ready() {$/,/^}$/p
+      /^reconcile_sql_listener_for_syncer_secondary_once() {$/,/^}$/p
+    ' ../scripts/replication-entrypoint.sh)"
+  }
+
+  await_file() {
+    local attempts=250
+    until [ -f "$dir/$1" ]; do
+      [ "$attempts" -gt 0 ] || exit 99
+      attempts=$((attempts - 1))
+      command sleep 0.02
+    done
+  }
+
+  reconcile_during_shutdown() (
+    load_replication_ops
+    scenario=$1
+    LOCAL=(local_sql)
+    query_local_syncer_role() { echo secondary; }
+    pod0_dcs_bootstrap_grace_active() { return 1; }
+    set_replica_read_only() {
+      if [ "$scenario" = late ] && [ "$1" = runtime-secondary-reconcile ]; then
+        touch "$dir/entered"
+        await_file flushed
+      fi
+    }
+    query_slave_status_verbose() { echo healthy; }
+    slave_status_is_healthy() { return 0; }
+    replica_lock_abort_if_syncer_primary() { return 0; }
+    lock_remote_root_writes() { :; }
+    set_fail_closed_read_only() { :; }
+    lock_local_root_writes() { :; }
+    prestop_watchdog_log() { :; }
+    wait_for_replication_healthy() { echo "unexpected health wait" >> "$dir/actions"; }
+    expose_sql_listener_for_safe_role() { :; }
+    recover_semisync_slave_health_after_rejoin() { :; }
+    local_sql() {
+      echo "start-slave-enter" >> "$dir/actions"
+      if [ "$scenario" = in-flight ]; then
+        touch "$dir/entered"
+        await_file lock-busy
+        [ -f "$dir/.prestop-fence-started" ] || exit 98
+      fi
+      echo "start-slave-exit" >> "$dir/actions"
+    }
+    (
+      rc=0
+      reconcile_sql_listener_for_syncer_secondary_once || rc=$?
+      touch "$dir/reconciled"
+      exit "$rc"
+    ) &
+    replica=$!
+    (await_file entered; prestop "$scenario" "") &
+    hook=$!
+    rc=0
+    wait "$replica" || rc=$?
+    wait "$hook" && [ "$rc" -eq 1 ]
+  )
+
+  It "waits for in-flight START before draining, flushing and sending TERM"
+    When call reconcile_during_shutdown in-flight
+    The status should be success
+    The output should include "replication-op-lock acquired"
+    The contents of file "$dir/actions" should equal "start-slave-enter
+fence socket
+start-slave-exit
+stop socket 10
+flush socket 5
+lookup
+0 -TERM 41 42"
+    The file "$dir/.prestop-fence-complete" should be exist
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+  End
+
+  It "blocks a reconcile that passed its entry check and resumes after FLUSH"
+    When call reconcile_during_shutdown late
+    The status should be success
+    The output should include "replication-op-lock acquired"
+    The contents of file "$dir/actions" should equal "fence socket
+stop socket 10
+flush socket 5
+lookup
+0 -TERM 41 42"
+    The file "$dir/.prestop-fence-complete" should be exist
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+  End
+
+  fence_while_waiting() (
+    load_replication_ops
+    acquire_replication_op_lock 1 || exit 99
+    (
+      LOCAL=(local_sql)
+      local_sql() { touch "$dir/started"; }
+      sleep() { touch "$dir/contended"; command sleep "$1"; }
+      run_locked_replication_start_sql -e "START SLAVE;"
+    ) &
+    replica=$!
+    await_file contended
+    touch "$dir/.prestop-fence-started"
+    release_replication_op_lock
+    wait "$replica"
+  )
+
+  It "rechecks the fence after START waited for the lock"
+    When call fence_while_waiting
+    The status should equal 1
+    The path "$dir/started" should not be exist
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+  End
+
+  lock_timeout() (
+    load_replication_ops
+    acquire_replication_op_lock 1 || exit 99
+    prestop lock-timeout ""
+  )
+
+  It "limits lock wait to the remaining two seconds and still drains on timeout"
+    When call lock_timeout
+    The status should be success
+    The output should include "replication-op-lock timeout"
+    The contents of file "$dir/actions" should equal "fence socket
+stop socket 10
+flush socket 5
+lookup
+90 -TERM 41 42"
+    The file "$dir/.prestop-fence-complete" should be exist
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
   End
 
   entrypoint_shutdown() (

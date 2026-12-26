@@ -32,6 +32,61 @@ Describe "replication-member-join.sh"
 
   Include ../scripts/replication-member-join.sh
 
+  Describe "preStop fence"
+    It "reports failure if preStop races the already-running publication"
+      is_slave_running() { return 0; }
+      touch() {
+        command touch "$@"
+        if [ "$1" = "$TEST_DIR/.replication-ready" ]; then
+          command touch "$TEST_DIR/.prestop-fence-started"
+        fi
+      }
+      When call main
+      The status should equal 1
+      The output should include "already configured"
+      The file "$TEST_DIR/.replication-pending" should be exist
+      The path "$TEST_DIR/.replication-ready" should not be exist
+    End
+
+    It "keeps a fenced member pending before inspecting or starting replication"
+      touch "$TEST_DIR/.prestop-fence-started"
+      local_sql() { touch "$TEST_DIR/sql"; }
+      When call main
+      The status should equal 1
+      The path "$TEST_DIR/sql" should not be exist
+      The file "$TEST_DIR/.replication-pending" should be exist
+      The path "$TEST_DIR/.replication-ready" should not be exist
+    End
+
+    It "rejects START when the fence appears during lock acquisition"
+      try_flock_replication_op_fd() { touch "$TEST_DIR/.prestop-fence-started"; }
+      local_sql() { touch "$TEST_DIR/started"; }
+      When call run_locked_member_join_start_sql -e "START SLAVE;"
+      The status should equal 1
+      The file "$TEST_DIR/.prestop-fence-started" should be exist
+      The path "$TEST_DIR/started" should not be exist
+      The file "$TEST_DIR/.replication-pending" should be exist
+    End
+
+    It "skips cleanup and SQL thread start when fenced after IO thread start"
+      primary_sql() { echo "0-1-100"; }
+      fail_closed_for_gtid_divergence() { return 1; }
+      local_sql() {
+        case "$*" in
+          *"START SLAVE IO_THREAD"*) touch "$TEST_DIR/.prestop-fence-started" ;;
+          *"DELETE FROM"*|*"START SLAVE SQL_THREAD"*) touch "$TEST_DIR/unexpected" ;;
+        esac
+      }
+      When call setup_replication
+      The status should equal 1
+      The output should include "Primary GTID"
+      The file "$TEST_DIR/.prestop-fence-started" should be exist
+      The path "$TEST_DIR/unexpected" should not be exist
+      The file "$TEST_DIR/.replication-pending" should be exist
+      The path "$TEST_DIR/.replication-ready" should not be exist
+    End
+  End
+
   Describe "is_self_primary()"
     Context "when primary service routes to this pod (same server_id)"
       It "returns success (we are the primary)"
