@@ -1503,6 +1503,28 @@ CLI
       End
     End
 
+    It "kills a recovery that ignores TERM and reports probe failure within the retry budget"
+      write_grastate -1 0
+      unset -f timeout
+      export PATH="$TEST_DIR:$PATH"
+      GALERA_WSREP_RECOVER_TIMEOUT_SECONDS=0.5
+      GALERA_WSREP_RECOVER_KILL_AFTER_SECONDS=0.2
+      cat > "$TEST_DIR/mariadbd" <<'DB'
+#!/bin/sh
+trap '' TERM
+: > "$TEST_DIR/recover.started"
+exec /bin/sleep 8
+DB
+      chmod +x "$TEST_DIR/mariadbd"
+      started=$SECONDS
+      When call start
+      The status should be failure
+      The path "$TEST_DIR/recover.started" should be file
+      Assert [ "$((SECONDS - started))" -lt 5 ]
+      The contents of file "$calls" should equal "elect --probe-failed --override-annotation galera.kubeblocks.io/proceed-without"
+      The path "$TEST_DIR/watcher" should not be exist
+    End
+
     It "retries failed probes while caching a successful recovery across elections"
       write_grastate -1 0
       timeout() {
@@ -1530,7 +1552,7 @@ CLI
         address=$(build_cluster_address)
         When call start
         The status should be success
-        The contents of file "$TEST_DIR/recover" should equal "600 mariadbd --user=mysql --datadir=$DATA_DIR --wsrep-cluster-address=$address --skip-networking --disable-log-error --wsrep-recover"
+        The contents of file "$TEST_DIR/recover" should equal "--kill-after=10 600 mariadbd --user=mysql --datadir=$DATA_DIR --wsrep-cluster-address=$address --skip-networking --disable-log-error --wsrep-recover"
         The contents of file "$calls" should equal "elect --group $UUID --position 66 --override-annotation galera.kubeblocks.io/proceed-without"
         The contents of file "$grastate" should include "seqno: -1"
         The contents of file "$grastate" should include "safe_to_bootstrap: 1"
@@ -1688,6 +1710,7 @@ CLI
     Context "startup signals"
       Parameters
         recover TERM 143
+        elect TERM 143
         elect INT 130
         poll TERM 143
       End
