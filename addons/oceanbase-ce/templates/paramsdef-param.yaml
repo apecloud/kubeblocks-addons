@@ -6,7 +6,8 @@ metadata:
   labels:
     {{- include "oceanbase-ce.labels" . | nindent 4 }}
 spec:
-  componentDef: {{ include "oceanbase-ce.compDefName" . }}
+  componentDef: {{ include "oceanbase-ce.cmpdRegexpPattern" . | quote }}
+  reloadStaticParamsBeforeRestart: true
   templateName: oceanbase-config
   fileName: oceanbase.conf
   fileFormatConfig:
