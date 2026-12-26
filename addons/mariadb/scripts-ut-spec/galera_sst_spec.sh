@@ -622,7 +622,8 @@ Describe "Galera SST Helm values"
     helm template mariadb "$chart" "$@" > "$tmp_dir/rendered.yaml" || return 1
     ruby -ryaml -e '
       chart, manifest, method = ARGV
-      version = YAML.load_file(chart).fetch("version").tr("+._", "---")
+      chart_version = YAML.load_file(chart).fetch("version")
+      version = chart_version.tr("+._", "---")
       docs = YAML.load_stream(File.read(manifest)).compact
       lookup = lambda do |kind, name|
         matches = docs.select { |d| d["kind"] == kind && d.dig("metadata", "name") == name }
@@ -641,8 +642,18 @@ Describe "Galera SST Helm values"
         expected = suffix.empty? ? "rsync" : method
         abort "unexpected SST method" unless data[config + suffix].fetch("my.cnf").scan(/^wsrep_sst_method\s*=\s*(\S+)/).flatten == [expected]
       end
-      abort "scripts differ" unless data[scripts].keys.sort == %w[galera-init-sst-user.sh galera-member-join.sh galera-member-leave.sh galera-prestop.sh galera-roleprobe.sh galera-start.sh] && data[scripts] == data["#{scripts}-#{version}"]
+      abort "scripts differ" unless data[scripts].keys.sort == %w[galera-account-provision.sh galera-init-sst-user.sh galera-member-join.sh galera-member-leave.sh galera-prestop.sh galera-roleprobe.sh galera-start.sh] && data[scripts] == data["#{scripts}-#{version}"]
       spec = docs.find { |d| d["kind"] == "ComponentDefinition" && d.dig("metadata", "name").start_with?("mariadb-galera-") }.fetch("spec")
+      accounts = spec.fetch("systemAccounts").to_h { |a| [a.fetch("name"), a] }
+      sst = accounts.fetch("kb_sst")
+      abort "wrong kb_sst rotation" unless sst["initAccount"] == true && sst["statement"] == {"update" => "update"}
+      abort "unexpected root statement" if accounts.fetch("root").key?("statement")
+      action = spec.dig("lifecycleActions", "accountProvision", "exec")
+      abort "wrong rotation command" unless action["container"] == "mariadb" && action["command"] == ["/bin/sh", "/scripts/galera-account-provision.sh"]
+      abort "wrong rotation targets or image" unless action["targetPodSelector"] == "All" && !action.key?("image")
+      standalone = lookup.call("ComponentDefinition", "mariadb-#{chart_version}").dig("spec", "lifecycleActions", "accountProvision", "exec")
+      command = standalone.fetch("command")
+      abort "standalone provision changed" unless command.first(2) == ["/bin/sh", "-c"] && !command.fetch(2).empty? && !standalone.key?("targetPodSelector")
       abort "wrong preStop command" unless spec.dig("runtime", "containers", 0, "lifecycle", "preStop", "exec", "command") == ["/bin/bash", "/scripts/galera-prestop.sh"]
       abort "wrong config binding" unless spec.dig("configs", 0, "name") == "mariadb-galera-config" && spec.dig("configs", 0, "template") == "#{config}-#{version}"
       abort "wrong script binding" unless spec.dig("scripts", 0, "name") == scripts && spec.dig("scripts", 0, "template") == "#{scripts}-#{version}"

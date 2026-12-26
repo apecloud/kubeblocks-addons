@@ -1134,6 +1134,8 @@ systemAccounts:
       letterCase: MixedCases
   - name: kb_sst
     initAccount: true
+    statement:
+      update: update
     passwordConfig:
       length: 32
       numDigits: 8

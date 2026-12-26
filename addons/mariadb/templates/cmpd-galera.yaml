@@ -102,7 +102,13 @@ spec:
         componentVarRef:
           replicas: Required
   lifecycleActions:
-    {{- include "mariadb.lifecycleActions.accountProvision" . | nindent 4 }}
+    accountProvision:
+      exec:
+        container: mariadb
+        command:
+          - /bin/sh
+          - /scripts/galera-account-provision.sh
+        targetPodSelector: All
     roleProbe:
       periodSeconds: {{ .Values.roleProbe.periodSeconds }}
       timeoutSeconds: 5

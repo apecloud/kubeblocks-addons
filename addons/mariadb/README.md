@@ -241,6 +241,13 @@ can cause a donor with a 512Mi limit to run out of memory during consecutive
 physical SSTs. Use MariaDB `11.4.6` or later (default `11.4.10`) or set the
 container memory limit to at least 1Gi.
 
+If `kb_sst` uses an external `secretRef`, wait until all members are `Synced`
+before rotating the password. Update the external Secret, then increment
+`secretRefRevision`. KubeBlocks updates `'kb_sst'@'localhost'` on every Pod
+and, in `mariabackup` mode, refreshes `wsrep_sst_auth` in memory without
+restarting `mariadbd`. External passwords must not contain whitespace,
+control characters, `#`, `;`, `\`, `'`, `"`, or a backtick (`` ` ``).
+
 ### Migrate an existing rsync cluster
 
 1. Verify that all members are `Synced` in the `Primary` component, run the
