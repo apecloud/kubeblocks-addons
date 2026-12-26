@@ -78,7 +78,7 @@ Describe "MariaDB replication HA startup gate"
 
   replica_gate_order() {
     awk '
-      index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]; then") == 1 { replica = 1 }
+      index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]") == 1 { replica = 1 }
       replica && /^else$/ { done = 1; exit }
       !replica || /^[[:space:]]*#/ { next }
       /open_ha_startup_gate/ { opened = 1 }
@@ -99,8 +99,13 @@ Describe "MariaDB replication HA startup gate"
     setup() {
       DATA_DIR=$(mktemp -d)
       HA_STARTUP_GATE_FILE="$DATA_DIR/.syncer-ha-ready"
+      unset SYNCER_DCS_LEADER_CONFIGMAP_NAME KB_CLUSTER_COMP_NAME CLUSTER_COMPONENT_NAME
+      unset KB_CLUSTER_NAME KB_COMP_NAME KB_NAMESPACE POD_NAMESPACE POD_NAME
+      unset CLUSTER_NAME COMPONENT_NAME CLUSTER_NAMESPACE CLUSTER_DOMAIN _peer_primary_seen _no_primary_iters
       eval "$(entrypoint_function open_ha_startup_gate)"
+      eval "$(entrypoint_function ha_startup_gate_is_closed)"
       eval "$(entrypoint_function local_health_check_schema_present)"
+      eval "$(entrypoint_function reconcile_pod0_ha_startup_gate_without_primary)"
       eval "$(entrypoint_function ha_startup_gate_watch_once)"
       eval "$(entrypoint_function start_ha_startup_gate_watcher)"
     }
@@ -151,6 +156,80 @@ EOF
       The status should be success
       The output should equal "ha-startup-gate-open reason=primary-path-test"
       The contents of file "$DATA_DIR/watchdog.log" should equal "ha-startup-gate-open reason=primary-path-test"
+    End
+
+    It "lets pod-0 reconcile DCS without a primary or heartbeat table"
+      POD_INDEX=0
+      local_health_check_schema_present() { return 1; }
+      When call reconcile_pod0_ha_startup_gate_without_primary
+      The status should be success
+      The file "$HA_STARTUP_GATE_FILE" should be exist
+      The output should equal "ha-startup-gate-open reason=pod0-no-primary-dcs-reconcile"
+    End
+
+    check_pod0_gate_exclusions() {
+      local_health_check_schema_present() { [ "$schema" = yes ]; }
+      POD_INDEX=1 schema=no
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      POD_INDEX=0 schema=yes
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      schema=no
+      touch "$DATA_DIR/master.info"
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      rm "$DATA_DIR/master.info"
+      touch "$DATA_DIR/.prestop-fence-started"
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      rm "$DATA_DIR/.prestop-fence-started"
+      _peer_primary_seen=true
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      _peer_primary_seen=false
+
+      CLUSTER_NAME=db COMPONENT_NAME=mariadb CLUSTER_NAMESPACE=ns SYNCERCTL_BIN=mock-syncerctl
+      _no_primary_iters=2
+      timeout() {
+        case "$*" in
+          "3 mock-syncerctl dcs-leader-status --configmap db-mariadb-leader -n ns")
+            printf '%s\r\n  ' "$dcs_message"; return "$dcs_status" ;;
+          "3 mock-syncerctl --port 3601 --host db-mariadb-1.db-mariadb-headless.ns.svc.cluster.local getrole")
+            printf '%s\r\n' "$peer_reply"; return "$peer_status" ;;
+          *) return 99 ;;
+        esac
+      }
+      dcs_status=1 dcs_message="syncer DCS leader configmap db-mariadb-leader is not found."
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      dcs_status=2 dcs_message="failed to query syncer DCS leader configmap db-mariadb-leader"
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      dcs_status=124 dcs_message=""
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      dcs_status=0 dcs_message="syncer DCS leader configmap db-mariadb-leader exists with leader db-mariadb-1."
+      peer_reply="mariadb primary promotion in progress" peer_status=255
+      reconcile_pod0_ha_startup_gate_without_primary || return 1
+      [ "$_peer_primary_seen" = false ] || return 1
+      peer_reply=primary peer_status=0
+      reconcile_pod0_ha_startup_gate_without_primary
+    }
+
+    It "keeps the gate closed on replicas, during preStop, on DCS errors or with a live or promoting peer"
+      When call check_pod0_gate_exclusions
+      The status should be success
+      The variable _peer_primary_seen should equal true
+      The output should be blank
+      The file "$HA_STARTUP_GATE_FILE" should not be exist
+      The file "$DATA_DIR/watchdog.log" should not be exist
+    End
+
+    It "allows the local DCS leader to finish its first promotion after a restart"
+      POD_INDEX=0 KB_CLUSTER_NAME=db KB_COMP_NAME=mariadb KB_NAMESPACE=ns
+      SYNCER_DCS_LEADER_CONFIGMAP_NAME=custom SYNCERCTL_BIN=mock-syncerctl
+      local_health_check_schema_present() { return 1; }
+      timeout() {
+        [ "$*" = "3 mock-syncerctl dcs-leader-status --configmap custom -n ns" ] || return 99
+        printf 'syncer DCS leader configmap custom exists with leader db-mariadb-0.\r\n  '
+      }
+      When call reconcile_pod0_ha_startup_gate_without_primary
+      The status should be success
+      The file "$HA_STARTUP_GATE_FILE" should be exist
+      The output should equal "ha-startup-gate-open reason=pod0-no-primary-dcs-reconcile"
     End
 
     check_watch_once() {

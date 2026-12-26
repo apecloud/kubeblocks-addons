@@ -16,6 +16,7 @@ Describe "replication-member-join.sh"
     export MARIADB_CLI="mariadb"
     export PRIMARY_HOST="mdb-mariadb.demo.svc.cluster.local"
     export PRIMARY_SAMPLE_SLEEP_SECONDS=0
+    unset SYNCERCTL_BIN SYNCERCTL_PORT MARIADB_HEARTBEAT_GTID_DOMAIN
   }
   BeforeEach "setup"
 
@@ -107,7 +108,7 @@ Describe "replication-member-join.sh"
       ACTIVE_PRIMARY_HOST="mdb-mariadb.demo.svc.cluster.local"
       host_sql() {
         case "$*" in
-          *"SELECT @@server_id, @@hostname, @@global.read_only, @@global.gtid_binlog_state;"*) ;;
+          *"SELECT @@server_id, @@hostname, @@global.read_only, CONCAT_WS"*gtid_binlog_state*gtid_slave_pos*) ;;
           *) return 1 ;;
         esac
         printf '2\tmdb-mariadb-1\t0\t0-1-8550,0-2-8689\n'
@@ -127,7 +128,7 @@ Describe "replication-member-join.sh"
       echo 0 > "${TEST_DIR}/sample-count"
       host_sql() {
         case "$*" in
-          *"SELECT @@server_id, @@hostname, @@global.read_only, @@global.gtid_binlog_state;"*) ;;
+          *"SELECT @@server_id, @@hostname, @@global.read_only, CONCAT_WS"*gtid_binlog_state*gtid_slave_pos*) ;;
           *) return 1 ;;
         esac
         sample_count=$(cat "${TEST_DIR}/sample-count")
@@ -547,7 +548,7 @@ EOF
         }
         host_sql() {
           case "$*" in
-            *"SELECT @@server_id, @@hostname, @@global.read_only, @@global.gtid_binlog_state;"*)
+            *"SELECT @@server_id, @@hostname, @@global.read_only, CONCAT_WS"*gtid_binlog_state*gtid_slave_pos*)
               sample_count=$(cat "${TEST_DIR}/sample-count")
               sample_count=$((sample_count + 1))
               echo "${sample_count}" > "${TEST_DIR}/sample-count"
@@ -924,6 +925,341 @@ EOF
         "
         The status should be success
         The output should eq "${TEST_DIR}/mysql-client/bin/mariadb"
+      End
+    End
+  End
+
+  Describe "business GTID coverage"
+    It "keeps the greatest same-source sequence and falls back only when that source is absent"
+      When call gtid_state_is_covered_by "1-2-8,2-3-09" "1-2-8,1-2-3,2-4-10,2-5-2"
+      The status should be success
+    End
+
+    It "rejects a missing transaction even if another server advanced the domain"
+      When call gtid_state_is_covered_by "1-2-18446744073709551614" "1-2-18446744073709551613,1-3-18446744073709551615"
+      The status should be failure
+    End
+
+    invalid_gtids() {
+      for bad in "1--4" "-2-3" "1-2-3-4" "1-2-+4" "4294967294-1-x"; do
+        if gtid_state_is_covered_by "$bad" "1-2-10" 4294967294 ||
+           gtid_state_is_covered_by "1-2-9" "1-2-10,$bad" 4294967294; then
+          return 1
+        fi
+      done
+    }
+    It "validates both sides before skipping the heartbeat domain"
+      When call invalid_gtids
+      The status should be success
+    End
+
+    It "ignores isolated heartbeat writes in successive samples and in the final comparison"
+      mkdir "$TEST_DIR/mysql"
+      local_sql() {
+        case "$*" in
+          *gtid_strict_mode*) echo ON ;;
+          *CONCAT_WS*gtid_binlog_state*gtid_slave_pos*) echo "1-2-10,4294967294-1-2041" ;;
+          *server_id*) echo 2 ;;
+          *"STOP SLAVE"*) touch "$TEST_DIR/stopped" ;;
+        esac
+      }
+      host_sql() {
+        case "$*" in
+          *CONCAT_WS*gtid_binlog_state*gtid_slave_pos*) ;;
+          *) return 1 ;;
+        esac
+        seq=2040
+        [ ! -f "$TEST_DIR/sample" ] || seq=1493
+        touch "$TEST_DIR/sample"
+        printf '1\tmdb-mariadb-0\tOFF\t1-2-10,4294967294-1-%s,4294967294-2-2038\n' "$seq"
+      }
+      PRIMARY_SAMPLE_RETRIES=2
+      When call fail_closed_for_gtid_divergence
+      The status should be failure
+      The variable PRIMARY_SAMPLE_STABLE should equal true
+      The variable PRIMARY_SAMPLE_GTID should equal "1-2-10,4294967294-1-1493,4294967294-2-2038"
+      The path "$TEST_DIR/stopped" should not be exist
+    End
+  End
+
+  Describe "writable peer samples"
+    Context "sample rejection"
+      Parameters
+        1 mdb-mariadb-0 ON
+        1 mdb-mariadb-0 1
+        1 mdb-mariadb-1 OFF
+        1 mdb-mariadb-1.mdb-mariadb-headless.demo.svc 0
+        2 mdb-mariadb-0 0
+      End
+      It "rejects server $1 host $2 read_only=$3 after logging the sample"
+        POD_NAME=mdb-mariadb-1 PRIMARY_SAMPLE_RETRIES=1 ACTIVE_PRIMARY_HOST="$PRIMARY_HOST"
+        sample_sid="$1" sample_endpoint="$2" sample_ro="$3"
+        local_sql() { echo 2; }
+        host_sql() { printf '%s\t%s\t%s\t1-1-9\n' "$sample_sid" "$sample_endpoint" "$sample_ro"; }
+        When call sample_primary_for_divergence
+        The status should be failure
+        The variable PRIMARY_SAMPLE_STABLE should equal false
+        The variable PRIMARY_SAMPLE_LOG should include "server_id=$1 resolved_endpoint=$2 read_only=$3"
+      End
+    End
+
+    check_self_hosts() {
+      POD_NAME=mdb-mariadb-1 HEADLESS_HOST=db-headless.ns.svc.cluster.local
+      local_sql() { return 1; }
+      primary_sql() { return 1; }
+      host_sql() { touch "$TEST_DIR/probed"; }
+      for ACTIVE_PRIMARY_HOST in "$POD_NAME" "$POD_NAME.$HEADLESS_HOST"; do
+        is_self_primary || return 1
+        if sample_primary_for_divergence; then return 1; fi
+      done
+    }
+    It "recognizes local short and headless hostnames before probing"
+      When call check_self_hosts
+      The status should be success
+      The path "$TEST_DIR/probed" should not be exist
+    End
+
+    It "accepts a writable bootstrap host reporting off"
+      POD_INDEX=1 BOOTSTRAP_PRIMARY_HOST=pod-0
+      host_sql() { [ "$1" = pod-0 ] || return 1; echo off; }
+      When call probe_primary_or_defer
+      The status should be success
+      The output should include "Using bootstrap primary"
+      The variable ACTIVE_PRIMARY_HOST should equal pod-0
+    End
+  End
+
+  Describe "memberJoin role checks under /bin/sh with set -e"
+    install_join_stubs() {
+      export POD_NAME=mdb-mariadb-1 PRIMARY_SAMPLE_RETRIES=1
+      export SYNCERCTL_BIN="$TEST_DIR/syncerctl" MARIADB_CLI="$TEST_DIR/mariadb"
+      export PATH="$TEST_DIR:$PATH"
+      export JOIN_ROLE=secondary JOIN_RC=0 JOIN_SCENARIO=normal JOIN_COUNT=1 JOIN_COUNT_RC=0 JOIN_CHANGE_RC=0
+      mkdir "$TEST_DIR/mysql"
+      : > "$TEST_DIR/actions"
+      cat > "$SYNCERCTL_BIN" <<'EOF'
+#!/bin/sh
+[ "$*" = "--host 127.0.0.1 --port 3601 getrole" ] || exit 99
+case "$JOIN_SCENARIO" in
+  fence|change|transient)
+    echo probe >> "$MARIADB_DATADIR/roles"
+    n=$(wc -l < "$MARIADB_DATADIR/roles")
+    if [ "$n" -eq 1 ] || { [ "$JOIN_SCENARIO" = transient ] && [ "$n" -gt 2 ]; }; then
+      echo secondary
+      exit 0
+    fi ;;
+esac
+printf '%s\r\n' "$JOIN_ROLE" >&2
+exit "$JOIN_RC"
+EOF
+      cat > "$MARIADB_CLI" <<'EOF'
+#!/bin/sh
+actions="$MARIADB_DATADIR/actions"
+case "$*" in
+  *"SELECT COUNT("*kb_health_check*) printf ' %s\r\n' "$JOIN_COUNT"; exit "$JOIN_COUNT_RC" ;;
+  *"SELECT 1;"*) echo probe >> "$actions"; [ "$JOIN_SCENARIO" != down ] ;;
+  *"SELECT @@global.read_only;"*) exit 1 ;;
+  *"SELECT @@server_id, @@hostname,"*CONCAT_WS*gtid_binlog_state*gtid_slave_pos*)
+    echo sample >> "$actions"
+    sid=1 endpoint=mdb-mariadb-0 ro=0
+    case "$JOIN_SCENARIO" in
+      ON|1) ro="$JOIN_SCENARIO" ;;
+      self-sid) sid=2 ;;
+      self-endpoint) endpoint="$POD_NAME" ;;
+      empty-peer-gtid) printf '1\tmdb-mariadb-0\t0\t\n'; exit 0 ;;
+    esac
+    printf '%s\t%s\t%s\t1-2-10,4294967294-1-1493\n' "$sid" "$endpoint" "$ro" ;;
+  *"SELECT @@server_id;"*)
+    case "$*" in *-h127.0.0.1* ) echo 2 ;; *) if [ "$JOIN_SCENARIO" = self ]; then echo 2; else echo 1; fi ;; esac ;;
+  *gtid_strict_mode*) echo ON ;;
+  *CONCAT_WS*gtid_binlog_state*gtid_slave_pos*)
+    echo merged >> "$actions"
+    case "$JOIN_SCENARIO" in
+      fence|transient) echo 1-2-11 ;;
+      local-gtid-error) echo 1-2-10; exit 1 ;;
+      *) echo 1-2-10,4294967294-1-2041 ;;
+    esac ;;
+  *gtid_binlog_pos*|*gtid_slave_pos*) echo 1-2-10 ;;
+  *"SHOW SLAVE STATUS"*"G"*)
+    if [ "$JOIN_SCENARIO" = race1950 ]; then
+      touch "$MARIADB_DATADIR/.replication-divergence-pending"
+      printf 'Last_SQL_Errno: 1950\nLast_SQL_Error: out-of-order\n'
+    else
+      printf 'Slave_IO_Running: Yes\nSlave_SQL_Running: Yes\nLast_IO_Errno: 0\nLast_SQL_Errno: 0\n'
+    fi ;;
+  *"SHOW SLAVE STATUS"*) if grep -q change "$actions"; then echo configured; fi ;;
+  *"CHANGE MASTER TO"*) echo change >> "$actions"; exit "$JOIN_CHANGE_RC" ;;
+  *"STOP SLAVE"*) echo fence >> "$actions" ;;
+  *"SET GLOBAL read_only = 0"*) echo unlock >> "$actions" ;;
+esac
+EOF
+      chmod +x "$SYNCERCTL_BIN" "$MARIADB_CLI"
+    }
+    BeforeEach "install_join_stubs"
+    run_join() {
+      ( unset __SOURCED__; /bin/sh "$SHELLSPEC_CWD/addons/mariadb/scripts/replication-member-join.sh" ) \
+        > "$TEST_DIR/out" 2> "$TEST_DIR/err"
+    }
+
+    It "returns a real nonzero role status even with primary output on stderr"
+      JOIN_ROLE=primary JOIN_RC=255
+      When call query_local_syncer_role
+      The status should equal 255
+      The output should equal primary
+    End
+
+    It "defers an explicitly missing syncerctl instead of using the no-tool fallback"
+      SYNCERCTL_BIN="$TEST_DIR/not-installed"
+      When call query_local_syncer_role
+      The status should equal 1
+    End
+
+    It "treats a configured but non-executable syncerctl as uncertain"
+      chmod -x "$SYNCERCTL_BIN"
+      When call query_local_syncer_role
+      The status should equal 1
+    End
+
+    Context "early role check"
+      Parameters
+        primary 0 local-syncer-primary-reconciling
+        "promotion in progress" 255 local-syncer-role-uncertain
+        primary 124 local-syncer-role-uncertain
+      End
+      It "preserves markers before an unreachable Service probe on role $1 rc $2"
+        JOIN_ROLE="$1" JOIN_RC="$2" JOIN_SCENARIO=down
+        touch "$TEST_DIR/.replication-ready" "$TEST_DIR/.replication-divergence-pending"
+        When call run_join
+        The status should equal 1
+        The contents of file "$TEST_DIR/actions" should be blank
+        The contents of file "$TEST_DIR/err" should include "phase: $3"
+        The contents of file "$TEST_DIR/err" should include "next-retry-safe: yes"
+        The file "$TEST_DIR/.replication-ready" should be exist
+        The file "$TEST_DIR/.replication-divergence-pending" should be exist
+      End
+    End
+
+    It "skips an already published primary without touching replication"
+      JOIN_ROLE=primary
+      touch "$TEST_DIR/.replication-ready" "$TEST_DIR/.primary-read-write-ready"
+      When call run_join
+      The status should be success
+      The contents of file "$TEST_DIR/actions" should be blank
+    End
+
+    Context "role changes while sampling"
+      Parameters
+        fence primary 0
+        fence "promotion in progress" 255
+        change primary 0
+        change "promotion in progress" 255
+      End
+      It "rechecks the role before $1 when the initial secondary becomes $2"
+        JOIN_SCENARIO="$1" JOIN_ROLE="$2" JOIN_RC="$3"
+        When call run_join
+        The status should equal 1
+        The contents of file "$TEST_DIR/actions" should include "sample"
+        The contents of file "$TEST_DIR/actions" should not include "change"
+        The contents of file "$TEST_DIR/actions" should not include "fence"
+        The contents of file "$TEST_DIR/err" should include "next-retry-safe: yes"
+        The file "$TEST_DIR/.replication-pending" should be exist
+        The path "$TEST_DIR/.replication-divergence-pending" should not be exist
+      End
+    End
+
+    Context "one failed role probe before fencing a divergent replica"
+      Parameters
+        255 "promotion in progress"
+        124 "timeout"
+      End
+      It "ends the join on rc $1 even if the next probe would return secondary"
+        JOIN_SCENARIO=transient JOIN_RC="$1" JOIN_ROLE="$2"
+        echo evidence > "$TEST_DIR/.replication-divergence-pending"
+        When call run_join
+        The status should equal 1
+        The contents of file "$TEST_DIR/roles" should equal "probe
+probe"
+        The contents of file "$TEST_DIR/err" should include "phase: local-syncer-role-uncertain"
+        The contents of file "$TEST_DIR/err" should include "syncer_rc: $1"
+        The contents of file "$TEST_DIR/err" should include "next-retry-safe: yes"
+        The contents of file "$TEST_DIR/actions" should include sample
+        The contents of file "$TEST_DIR/actions" should not include change
+        The contents of file "$TEST_DIR/actions" should not include fence
+        The contents of file "$TEST_DIR/.replication-divergence-pending" should equal evidence
+      End
+    End
+
+    Context "invalid GTID comparison after the initial Service probe"
+      Parameters
+        ON
+        1
+        self-sid
+        self-endpoint
+        empty-peer-gtid
+        local-gtid-error
+      End
+      It "preserves divergence evidence and defers CHANGE MASTER on $1"
+        JOIN_SCENARIO="$1" JOIN_CHANGE_RC=1
+        echo evidence > "$TEST_DIR/.replication-divergence-pending"
+        When call run_join
+        The status should equal 1
+        The contents of file "$TEST_DIR/err" should include "phase: primary-sample-unstable-or-invalid"
+        The contents of file "$TEST_DIR/err" should include "next-retry-safe: yes"
+        The contents of file "$TEST_DIR/actions" should not include change
+        The contents of file "$TEST_DIR/actions" should not include fence
+        The file "$TEST_DIR/.replication-pending" should be exist
+        The contents of file "$TEST_DIR/.replication-divergence-pending" should equal evidence
+      End
+    End
+
+    It "does not open writes on a secondary behind a stale self route"
+      JOIN_SCENARIO=self
+      touch "$TEST_DIR/.replication-divergence-pending"
+      When call run_join
+      The status should equal 1
+      The contents of file "$TEST_DIR/err" should include "primary-service-stale-self-route"
+      The contents of file "$TEST_DIR/actions" should not include unlock
+      The file "$TEST_DIR/.replication-divergence-pending" should be exist
+      The path "$TEST_DIR/.replication-ready" should not be exist
+    End
+
+    Context "pending markers"
+      Parameters
+        down
+        race1950
+      End
+      It "keeps a divergence marker when the Service or replication is unstable ($1)"
+        JOIN_SCENARIO="$1"
+        if [ "$1" = down ]; then touch "$TEST_DIR/.replication-divergence-pending"; fi
+        When call run_join
+        The status should equal 1
+        The contents of file "$TEST_DIR/err" should include "next-retry-safe: yes"
+        The file "$TEST_DIR/.replication-divergence-pending" should be exist
+      End
+    End
+
+    It "permits cold replay only when the database confirms the heartbeat table is absent"
+      JOIN_ROLE="database is not ready" JOIN_RC=255 JOIN_COUNT=0
+      When call run_join
+      The status should be success
+      The contents of file "$TEST_DIR/actions" should include merged
+      The contents of file "$TEST_DIR/actions" should include change
+      The file "$TEST_DIR/.replication-ready" should be exist
+    End
+
+    Context "cold-start errors"
+      Parameters
+        1 0
+        0 1
+        0 ""
+      End
+      It "defers cold replay on table count '$2' with SQL status $1"
+        JOIN_ROLE="database is not ready" JOIN_RC=255 JOIN_COUNT="$2" JOIN_COUNT_RC="$1"
+        When call run_join
+        The status should equal 1
+        The contents of file "$TEST_DIR/err" should include "local-syncer-role-uncertain"
+        The contents of file "$TEST_DIR/actions" should be blank
+        The file "$TEST_DIR/.replication-pending" should be exist
       End
     End
   End
