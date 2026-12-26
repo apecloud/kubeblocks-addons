@@ -50,7 +50,11 @@ prune_cli() {
   shift 3
   local -a cmd=(valkey-cli --no-auth-warning --raw -h "$host" -p "$port") tls=()
   if [[ $mode == sentinel ]]; then password=${SENTINEL_PASSWORD:-}; fi
-  if [[ -n $password ]]; then cmd+=(-a "$password"); fi
+  # Older clients read REDISCLI_AUTH. An empty value still requests AUTH.
+  unset VALKEYCLI_AUTH REDISCLI_AUTH
+  if [[ -n $password ]]; then
+    export VALKEYCLI_AUTH="$password" REDISCLI_AUTH="$password"
+  fi
   read -ra tls <<< "${VALKEY_CLI_TLS_ARGS:-}"
   cmd+=("${tls[@]}")
   if [[ $mode == lease ]]; then
@@ -61,7 +65,9 @@ prune_cli() {
   fi
   (( limit > 0 )) || return 1
   format_duration "$limit"
-  timeout "$duration" "${cmd[@]}" "$@"
+  # Replace the command substitution shell. Otherwise TERM can orphan
+  # timeout before it reaps the CLI, even within the same process group.
+  exec timeout --foreground "$duration" "${cmd[@]}" "$@"
 }
 
 query() {
@@ -244,7 +250,7 @@ probe_dns_nxdomain() {
   if [[ -n ${deadline:-} ]]; then
     now && (( clock < deadline )) || return 1
     format_duration "$((deadline - clock))"
-    timer=(timeout "$duration")
+    timer=(timeout --foreground "$duration")
   fi
   "${timer[@]}" perl - "$PRUNE_RESOLV_CONF" "$1" "$2" 2>/dev/null <<'PERL' || return 1
 use strict;
@@ -517,9 +523,8 @@ skip_pass() {
   exit 0
 }
 
-# A pass owns its lease, traps and snapshots. Only the daemon retains
-# scheduling state across passes.
-prune_pass() (
+# Run in the Bash monitored by timeout so it can reap the lease on exit.
+prune_pass_run() {
   local mode=$1 master_name primary_host="" primary_port primary_id epoch
   local lease_name="valkey-sentinel-prune-$HOSTNAME" lease_fd lease_pid="" lease_id=""
   local clock started deadline reply cursor dead_sdown_ms=$PRUNE_DEAD_SDOWN_MS
@@ -556,14 +561,17 @@ prune_pass() (
   log_prune "lease: acquired id=$lease_id"
   prune_targets || exit 20
   exit 10
-)
+}
+
+# Direct unit-test calls need their own process for the pass's traps and exit.
+prune_pass() ( prune_pass_run "$@" )
 
 prune_daemon() {
   local mode=startup child="" rc fail_streak=0 next_sleep i
   read_configuration || return 0
   # Use interruptible waits for both the pass and the (potentially long)
   # backoff. The timeout process forwards TERM to the pass's process group.
-  trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 0' TERM INT
+  trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 0' TERM INT
   while :; do
     _VALKEY_PRUNE_PASS_MODE=$mode timeout 300 "$0" &
     child=$!
@@ -593,8 +601,10 @@ prune_main() {
     log_prune "skip: arguments or missing configuration"
     return 0
   fi
-  if [[ -n ${_VALKEY_PRUNE_PASS_MODE:-} || $ut_mode == true ]]; then
-    prune_pass "${_VALKEY_PRUNE_PASS_MODE:-startup}"
+  if [[ -n ${_VALKEY_PRUNE_PASS_MODE:-} ]]; then
+    prune_pass_run "$_VALKEY_PRUNE_PASS_MODE"
+  elif [[ $ut_mode == true ]]; then
+    prune_pass startup
   else
     prune_daemon
   fi
@@ -602,6 +612,15 @@ prune_main() {
 
 # This is magic for shellspec ut framework, do not modify!
 ${__SOURCED__:+false} : || return 0
+
+# A non-interactive '&' starts Bash with INT ignored, which trap cannot
+# undo. Restore the default before re-entering the daemon with the same PID.
+if (( $# == 0 )) && [[ -z ${_VALKEY_PRUNE_PASS_MODE:-} && -z ${_VALKEY_PRUNE_SIGINT_READY:-} ]] &&
+   command -v perl >/dev/null; then
+  export _VALKEY_PRUNE_SIGINT_READY=1
+  exec perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or exit 127' "${BASH:-/bin/bash}" "$0"
+fi
+unset _VALKEY_PRUNE_SIGINT_READY
 
 if (( $# == 0 )); then
   # shellcheck source=/dev/null

@@ -73,28 +73,62 @@ Describe "Valkey Sentinel pruning on startup and steady-state patrol"
   End
 
   Describe "CLI arguments"
-    timeout() { printf '%s\n' "$*"; }
+    # Exercise exec for the lease and check what an external CLI inherits.
+    install_cli() {
+      export PATH="$work:$PATH" VALKEYCLI_AUTH=stale REDISCLI_AUTH=stale
+      cat > "$work/valkey-cli" <<'CLI'
+#!/bin/bash
+printf '%s\n' "$*"
+[[ ${VALKEYCLI_AUTH-unset} == "$expected_auth" && ${REDISCLI_AUTH-unset} == "$expected_auth" ]]
+CLI
+      chmod +x "$work/valkey-cli"
+    }
+    Before "install_cli"
 
-    It "bounds data queries and passes TLS and authentication to valkey-cli"
+    It "bounds data queries and passes the data password only in the environment"
       VALKEY_CLI_TLS_ARGS="--tls --cacert /tls/ca.crt"
-      When call prune_cli data 127.0.0.1 6380 INFO replication
-      The output should eq "3 valkey-cli --no-auth-warning --raw -h 127.0.0.1 -p 6380 -a data-secret --tls --cacert /tls/ca.crt INFO replication"
+      export expected_auth=$VALKEY_DEFAULT_PASSWORD
+      When run prune_cli data 127.0.0.1 6380 INFO replication
+      The status should be success
+      The output should eq "--no-auth-warning --raw -h 127.0.0.1 -p 6380 --tls --cacert /tls/ca.crt INFO replication"
     End
 
-    It "uses the separate Sentinel credentials and TLS"
+    It "passes the separate Sentinel password only in the environment"
       VALKEY_CLI_TLS_ARGS="--tls"
-      When call prune_cli sentinel s0 26380 SENTINEL MYID
-      The output should eq "3 valkey-cli --no-auth-warning --raw -h s0 -p 26380 -a sentinel-secret --tls SENTINEL MYID"
+      export expected_auth=$SENTINEL_PASSWORD
+      When run prune_cli sentinel s0 26380 SENTINEL MYID
+      The status should be success
+      The output should eq "--no-auth-warning --raw -h s0 -p 26380 --tls SENTINEL MYID"
     End
 
-    It "omits authentication when no password is configured"
-      unset VALKEY_DEFAULT_PASSWORD VALKEY_CLI_TLS_ARGS
-      When call prune_cli data valkey-3 6379 INFO server
-      The output should eq "3 valkey-cli --no-auth-warning --raw -h valkey-3 -p 6379 INFO server"
+    It "passes the data password to the lease only in the environment"
+      unset VALKEY_CLI_TLS_ARGS
+      export expected_auth=$VALKEY_DEFAULT_PASSWORD
+      When run prune_cli lease primary 6379
+      The status should be success
+      The output should eq "--no-auth-warning --raw -h primary -p 6379"
+    End
+
+    Context "without credentials"
+      Parameters:value data sentinel lease
+      It "unsets inherited CLI authentication for $1"
+        unset VALKEY_DEFAULT_PASSWORD SENTINEL_PASSWORD VALKEY_CLI_TLS_ARGS
+        export expected_auth=unset
+        When run prune_cli "$1" host 6379
+        The status should be success
+        The output should eq "--no-auth-warning --raw -h host -p 6379"
+      End
     End
 
     Context "remaining budget"
-      timeout() { echo "$1"; }
+      install_timer() {
+        cat > "$work/timeout" <<'TIMER'
+#!/bin/bash
+echo "$1 $2 $3"
+TIMER
+        chmod +x "$work/timeout"
+      }
+      Before "install_timer"
 
       Context "positive budget"
         Parameters
@@ -107,16 +141,16 @@ Describe "Valkey Sentinel pruning on startup and steady-state patrol"
         It "limits the CLI to $2 seconds for $1 centiseconds remaining"
           clock=1000
           deadline=$((clock + $1))
-          When call prune_cli data valkey-3 6379 INFO server
+          When run prune_cli data valkey-3 6379 INFO server
           The status should be success
-          The output should eq "$2"
+          The output should eq "--foreground $2 valkey-cli"
         End
       End
 
       It "does not invoke timeout with an exhausted budget"
         clock=1000
         deadline=$clock
-        When call prune_cli data valkey-3 6379 INFO server
+        When run prune_cli data valkey-3 6379 INFO server
         The status should be failure
         The output should eq ""
       End
@@ -255,13 +289,13 @@ DNS
 
     It "bounds DNS by the remaining observation budget and rejects late results"
       read_uptime() { uptime=$stamp; }
-      timeout() { echo "$1 $2"; stamp=10.13; }
+      timeout() { echo "$1 $2 $3"; stamp=10.13; }
       stamp=10.00
       deadline=1012
       echo "nameserver 127.0.0.1" > "$PRUNE_RESOLV_CONF"
       When call probe_dns_nxdomain pri.vk.ns old.vk.ns
       The status should eq 1
-      The output should eq "0.12 perl"
+      The output should eq "--foreground 0.12 perl"
     End
   End
 
@@ -307,6 +341,92 @@ DNS
       The status should eq 0
       The contents of file "$calls" should eq "startup 300"
       The value "$(kill -0 "$(<"$work/child")" 2>/dev/null && echo alive || echo gone)" should eq gone
+    End
+  End
+
+  Describe "background prune daemon"
+    # Keep the production hook, pass, lease and both GNU timeouts. Only
+    # substitute the mounted paths, discovery result and CLI responses.
+    prepare_daemon() {
+      export work PATH="$work:$PATH" HOSTNAME VALKEY_COMPONENT_NAME SENTINEL_COMPONENT_NAME SENTINEL_POD_FQDN_LIST
+      sed -e "1s|/bin/bash|$BASH|" -e "s|/scripts/|$work/|g" -e "s|/proc/uptime|$work/uptime|g" \
+        ../scripts/valkey-sentinel-prune.sh > "$work/valkey-sentinel-prune.sh"
+      sed "s|/scripts/|$work/|g" ../scripts/valkey-start.sh > "$work/start.sh"
+      echo '1000.00 0.00' > "$work/uptime"
+      cat > "$work/common.sh" <<'COMMON'
+sleep_when_ut_mode_false() { :; }
+observe() {
+  if [[ $phase == query ]]; then
+    primary_host=primary primary_port=6379
+    candidates[s0/old]=dead
+  fi
+}
+COMMON
+      cat > "$work/valkey-cli" <<'CLI'
+#!/bin/bash
+case "$*" in
+  *" INFO replication") echo role:master; exit 0 ;;
+  *" CLIENT LIST TYPE normal") echo "$PPID $$" > "$work/query" ;;
+  *)
+    read -r command
+    [[ $command == "CLIENT SETNAME valkey-sentinel-prune-$HOSTNAME" ]] || exit 1
+    echo "$PPID $$" > "$work/lease" ;;
+esac
+exec sleep 30
+CLI
+      chmod +x "$work/valkey-sentinel-prune.sh" "$work/valkey-cli"
+    }
+    Before "prepare_daemon"
+
+    interrupt_daemon() (
+      local signal=$1 daemon i child pass lease timer query_pid pid guard=""
+      local -a children=()
+      export phase=$2
+      # shellcheck source=/dev/null
+      __SOURCED__=1 source "$work/start.sh"
+      start_sentinel_prune_daemon > "$work/log" 2>&1
+      daemon=$!
+      trap 'kill -TERM "$daemon" "${children[@]}" "$guard" 2>/dev/null || true; wait' EXIT
+      for ((i=0; i<200; i++)); do
+        if [[ $phase == sleep ]]; then
+          if child=$(pgrep -P "$daemon" -x sleep); then children=("$child"); break; fi
+        elif [[ -s $work/lease && -s $work/query ]]; then
+          read -r pass lease < "$work/lease"
+          read -r timer query_pid < "$work/query"
+          child=$(pgrep -P "$daemon") || return 1
+          children=("$child" "$pass" "$lease" "$timer" "$query_pid")
+          # No intermediate Bash may exit before reaping its child.
+          [[ $(pgrep -P "$child") == "$pass" ]] || { echo "extra pass shell"; return 1; }
+          [[ $(pgrep -P "$pass" -x timeout) == "$timer" ]] || { echo "extra query shell"; return 1; }
+          break
+        fi
+        sleep 0.01
+      done
+      (( ${#children[@]} )) || { cat "$work/log"; return 1; }
+      for pid in "${children[@]}"; do kill -0 "$pid" || return 1; done
+      # Bound wait if INT is ignored, without polling past a short orphan window.
+      trap ':' ALRM
+      perl -e 'sleep 2; kill "ALRM", shift' "$BASHPID" &
+      guard=$!
+      kill "-$signal" "$daemon" || return 1
+      wait "$daemon" || return 1
+      for pid in "${children[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then echo "unreaped process $pid"; return 1; fi
+      done
+      trap - EXIT
+      kill -TERM "$guard"
+      wait "$guard" 2>/dev/null || true
+    )
+
+    Parameters
+      INT sleep
+      INT query
+      TERM query
+    End
+    It "exits cleanly on $1 during $2 and reaps all children"
+      When run interrupt_daemon "$1" "$2"
+      The status should eq 0
+      The output should eq ""
     End
   End
 
