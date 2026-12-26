@@ -1972,7 +1972,7 @@ Describe "Valkey Switchover Bash Script Tests"
             elif [ "$scenario" = split ]; then echo master
             else echo slave; fi ;;
           vk-10.svc)
-            if [ "$scenario" = role-error ] && [ "$SECONDS" -eq 0 ]; then return 1; fi
+            [ "$scenario" != scaled-in ] || return 1
             echo slave ;;
           *) return 1 ;;
         esac
@@ -1980,7 +1980,9 @@ Describe "Valkey Switchover Bash Script Tests"
       get_run_id() {
         case "$1" in
           vk-1.svc) echo cafe ;;
-          vk-10.svc) echo beef ;;
+          vk-10.svc)
+            if [ "$scenario" = runid-error ] && [ "$SECONDS" -eq 0 ]; then return 1; fi
+            echo beef ;;
           *) return 1 ;;
         esac
       }
@@ -2024,7 +2026,7 @@ Describe "Valkey Switchover Bash Script Tests"
         shift 5
         echo "$host $*" >> "$calls"
         case "$scenario" in
-          duplicate|role-error|read-error|invalid|transient|persistent) extra=cafe ;;
+          duplicate|scaled-in|runid-error|read-error|invalid|transient|persistent) extra=cafe ;;
           mixed) if [ "$host" = s1 ]; then extra=cafe; fi ;;
           late) if [ "$p1" = 1 ]; then extra=cafe; fi ;;
         esac
@@ -2089,6 +2091,17 @@ Describe "Valkey Switchover Bash Script Tests"
         End
       End
 
+      It "normalizes a skipped priority-1 alias until the clean replica is promoted"
+        scenario=duplicate
+        p1=1
+        When call switchover_with_sentinel ""
+        The status should be success
+        The stdout should include "mode=coordinated"
+        The stderr should include "multiple replicas"
+        The contents of file "$calls" should include $'SET vk-1.svc 100\nSET vk-10.svc 1'
+        The contents of file "$calls" should end with $'s0 SENTINEL FAILOVER vk COORDINATED\nverify vk-10.svc vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 1\nSET vk-10.svc 37'
+      End
+
       It "allows a full five seconds per probe and completes the round after ten seconds"
         SENTINEL_POD_FQDN_LIST=dead,s1
         target_deadline=2
@@ -2126,6 +2139,18 @@ Describe "Valkey Switchover Bash Script Tests"
           The contents of file "$calls" should not include "SET"
           The contents of file "$calls" should not include "FAILOVER"
         End
+      End
+
+      It "fails closed immediately when the only live replica is aliased and the other pod was scaled in"
+        scenario=scaled-in
+        When call switchover_with_sentinel ""
+        The status should eq 1
+        The stderr should include "multiple replicas"
+        The stderr should include "no eligible replica"
+        The variable SECONDS should eq 0
+        The contents of file "$calls" should not include "sleep"
+        The contents of file "$calls" should not include "SET"
+        The contents of file "$calls" should not include "FAILOVER"
       End
 
       Context "when priority is zero"
@@ -2178,7 +2203,7 @@ Describe "Valkey Switchover Bash Script Tests"
       End
 
       Context "when a second replica recovers"
-        Parameters:value transient role-error read-error invalid
+        Parameters:value transient runid-error read-error invalid
         It "retries only the transient replica ($1)"
           scenario=$1
           When call switchover_with_sentinel ""

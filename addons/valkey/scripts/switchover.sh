@@ -540,7 +540,10 @@ _switchover_targeted() {
 
   for i in "${!_orig_prio_fqdns[@]}"; do
     fqdn="${_orig_prio_fqdns[i]}"
-    [[ ",$skipped_pods," != *",$fqdn,"* ]] || continue
+    # A skipped replica at priority 1 would tie the chosen candidate.
+    if [[ ",$skipped_pods," == *",$fqdn,"* ]] && [ "${_orig_prio_values[i]}" != 1 ]; then
+      continue
+    fi
     if [ "${fqdn%%.*}" = "${candidate_fqdn%%.*}" ]; then
       if [ "${_orig_prio_values[i]}" = 0 ]; then
         echo "WARNING: candidate $fqdn has replica-priority=0 (never-promote); explicit targeted switchover overrides it for this operation." >&2
@@ -625,10 +628,7 @@ switchover_with_sentinel() {
     for fqdn in "${pods[@]}"; do
       [ -n "$fqdn" ] && [ "${fqdn%%.*}" != "${current_fqdn%%.*}" ] || continue
       [[ ",$skipped_pods," != *",$fqdn,"* ]] || continue
-      if ! role=$(get_role "$fqdn"); then
-        saw_transient=1
-        continue
-      fi
+      role=$(get_role "$fqdn") || continue
       [ "$role" = slave ] || continue
       if ! priority=$(get_replica_priority "$fqdn") || ! [[ $priority =~ ^(0|[1-9][0-9]*)$ ]]; then
         saw_transient=1
