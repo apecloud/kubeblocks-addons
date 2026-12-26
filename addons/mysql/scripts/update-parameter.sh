@@ -38,11 +38,15 @@ prefix="$paramName: "
 # A missing second argument removes the override. Empty and DEFAULT are strings.
 paramValue=${2-}
 if (( $# == 1 )); then
-    # DEFAULT cannot reproduce sizes calculated at startup. Older servers
-    # return no row. Keep client warnings out of the two-column batch output.
     shopt -s nocasematch
     case "$paramName" in
+        read_only|super_read_only|loose_read_only|loose_super_read_only)
+            # DEFAULT is OFF on every replica, regardless of its HA role.
+            fail 112 "${prefix}cannot reset HA-managed write protection online"
+            ;;
         innodb_buffer_pool_size|innodb_redo_log_capacity)
+            # DEFAULT cannot reproduce sizes calculated at startup. Older servers
+            # return no row. Keep client warnings out of the two-column batch output.
             if ! sizing=$(mysql_exec "SHOW GLOBAL VARIABLES WHERE Variable_name = 'innodb_dedicated_server';"); then
                 fail 1 "${prefix}mysql client failure"
             fi

@@ -9,6 +9,14 @@ Describe "MySQL online parameter updates"
     cat > "$fixture/mysql" <<'SH'
 #!/bin/bash
 printf '%s\n' "${!#}" >> "$fixture/query"
+# A default reset would turn off the replica's write protection.
+if [[ -f $fixture/replica ]]; then
+  shopt -s nocasematch
+  case "${!#}" in
+    "SET GLOBAL read_only = DEFAULT;") echo '0 0' > "$fixture/replica" ;;
+    "SET GLOBAL super_read_only = DEFAULT;") echo '1 0' > "$fixture/replica" ;;
+  esac
+fi
 [[ $1 == "--user=$MYSQL_ADMIN_USER" && $2 == "--password=$MYSQL_ADMIN_PASSWORD" ]] || exit 1
 printf '%s\n' 'mysql: [Warning] Using a password on the command line interface can be insecure.' >&2
 if [[ ${!#} == SHOW* ]]; then
@@ -34,6 +42,8 @@ SH
 
   Describe "SQL literals and parameter names"
     Parameters
+      read_only 1 'read_only = 1'
+      super-read-only ON "super_read_only = 'ON'"
       max-connections 500 'max_connections = 500'
       long_query_time 0.5 'long_query_time = 0.5'
       optimizer_trace_offset -1 'optimizer_trace_offset = -1'
@@ -120,6 +130,28 @@ SH
     The stdout should equal "Set parameter sql_mode"
     The stderr should be blank
     The contents of file "$fixture/query" should equal "SET GLOBAL sql_mode = DEFAULT;"
+  End
+
+  Describe "HA-managed replica write protection"
+    Parameters
+      read_only read_only
+      super_read_only super_read_only
+      READ-ONLY READ_ONLY
+      Super_Read-Only Super_Read_Only
+      loose-read-only read_only
+      loose_super_read_only super_read_only
+      LOOSE_READ_ONLY LOOSE_READ_ONLY
+      Loose-Super-Read-Only Loose_Super_Read_Only
+    End
+    It "keeps the replica read-only when removal or rollback unsets $1"
+      echo '1 1' > "$fixture/replica"
+      When run bash ../scripts/update-parameter.sh "$1"
+      The status should equal 112
+      The stdout should be blank
+      The stderr should equal "$2: cannot reset HA-managed write protection online"
+      The file "$fixture/query" should not be exist
+      The contents of file "$fixture/replica" should equal "1 1"
+    End
   End
 
   Describe "removal with automatic InnoDB sizing"
