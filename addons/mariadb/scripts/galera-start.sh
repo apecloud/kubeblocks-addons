@@ -5,6 +5,7 @@ DATA_DIR="${DATA_DIR:-/var/lib/mysql}"
 GALERA_SYNCERCTL_BIN="${GALERA_SYNCERCTL_BIN:-/tools/syncerctl}"
 GALERA_OVERRIDE_ANNOTATION="${GALERA_OVERRIDE_ANNOTATION:-galera.kubeblocks.io/proceed-without}"
 GALERA_WSREP_RECOVER_TIMEOUT_SECONDS="${GALERA_WSREP_RECOVER_TIMEOUT_SECONDS:-600}"
+GALERA_WSREP_RECOVER_KILL_AFTER_SECONDS="${GALERA_WSREP_RECOVER_KILL_AFTER_SECONDS:-10}"
 GALERA_ELECT_POLL_SECONDS="${GALERA_ELECT_POLL_SECONDS:-3}"
 GALERA_ELECT_RELEASE_INTERVAL_SECONDS="${GALERA_ELECT_RELEASE_INTERVAL_SECONDS:-60}"
 GALERA_RUNTIME_STATE_DIR="${GALERA_RUNTIME_STATE_DIR:-/tmp}"
@@ -71,9 +72,8 @@ _any_peer_alive() {
       # open, we conservatively treat the peer as alive (block bootstrap).
       local cluster_status="" attempt
       for attempt in 1 2 3; do
-        cluster_status=$(timeout 5 mariadb \
-          -u"${MARIADB_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" \
-          -h "${peer}" -P3306 --ssl=0 -N -s \
+        cluster_status=$(MYSQL_PWD="${MARIADB_ROOT_PASSWORD}" timeout 5 mariadb \
+          -u"${MARIADB_ROOT_USER}" -h "${peer}" -P3306 --ssl=0 -N -s \
           -e "SHOW STATUS LIKE 'wsrep_cluster_status';" 2>/dev/null \
           | awk '{print $2}')
         [ -n "${cluster_status}" ] && break
@@ -568,7 +568,8 @@ _probe_local_recovery_state() {
   fi
 
   recover_log=$(mktemp "$GALERA_RUNTIME_STATE_DIR/.galera-recover.XXXXXX") || return 1
-  if ! _startup_run timeout "$GALERA_WSREP_RECOVER_TIMEOUT_SECONDS" mariadbd \
+  if ! _startup_run timeout --kill-after="$GALERA_WSREP_RECOVER_KILL_AFTER_SECONDS" \
+      "$GALERA_WSREP_RECOVER_TIMEOUT_SECONDS" mariadbd \
       --user=mysql --datadir="$DATA_DIR" --wsrep-cluster-address="$1" \
       --skip-networking --disable-log-error --wsrep-recover > "$recover_log" 2>&1; then
     rm -f "$recover_log"
