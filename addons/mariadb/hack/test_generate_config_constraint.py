@@ -62,11 +62,12 @@ class ConfigConstraintTest(unittest.TestCase):
             "optimizer_trace",
             valid=[
                 "default", "default,enabled=on", "enabled=off,default",
-                "enabled=on,default,enabled=off", "enabled=default",
+                "enabled=default",
             ],
             invalid=[
                 "default,default", "default,enabled=on,default", "enabled=on,default,default",
-                "0", "1", "", "enabled=1", "enabled=true", "unknown=on",
+                "enabled=on,default,enabled=off", "default,enabled=on,enabled=off",
+                "enabled=on,enabled=off", "0", "1", "", "enabled=1", "enabled=true", "unknown=on",
             ],
         )
 
@@ -87,12 +88,12 @@ class ConfigConstraintTest(unittest.TestCase):
         self.check_values(
             "sql_mode",
             valid=[
-                "", "ALL", "all", "All", "STRICT_TRANS_TABLES",
+                "", "STRICT_TRANS_TABLES",
                 "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",
                 "0", "2097152",
             ],
             invalid=[
-                "ALL,STRICT_TRANS_TABLES", "STRICT_TRANS_TABLES,ALL",
+                "ALL", "all", "All", "ALL,STRICT_TRANS_TABLES", "STRICT_TRANS_TABLES,ALL",
                 "NONEXISTENT_MODE", "STRICT_TRANS_TABLES,", ",STRICT_TRANS_TABLES",
             ],
         )

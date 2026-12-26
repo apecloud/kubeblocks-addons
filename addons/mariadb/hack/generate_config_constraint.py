@@ -79,11 +79,15 @@ def constraint(key: str, param: dict, dynamic: bool) -> str:
                 # MariaDB requires a nonempty set or a nonzero three-bit mask.
                 pattern = f"all|{members}|[1-7]"
             else:
-                pattern = f"$|all|{members}|[0-9]+"
+                # Reject sql_mode=ALL: my_getopt prefix-matches ALLOW_INVALID_DATES on startup.
+                pattern = f"$|{members}|[0-9]+"
         else:
             flag = f"({names})=(on|off|default)"
-            # A standalone default may appear once, anywhere in the list.
-            pattern = f"default(,{flag})*|{flag}(,{flag})*(,default(,{flag})*)?"
+            if len(values) == 1:
+                pattern = f"default(,{flag})?|{flag}(,default)?"
+            else:
+                # A standalone default may appear once, anywhere in the list.
+                pattern = f"default(,{flag})*|{flag}(,{flag})*(,default(,{flag})*)?"
         return "string & =~" + json.dumps(f"^(?i)({pattern})$")
     if kind == "int":
         # MariaDB 10.6 declared UINT_MAX32 for the TCP port.
