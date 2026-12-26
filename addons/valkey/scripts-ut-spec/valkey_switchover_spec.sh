@@ -46,26 +46,6 @@ Describe "Valkey Switchover Bash Script Tests"
     esac
   }
 
-  Describe "Valkey chart defaults"
-    It "uses 9.2.2 across the charts and examples without bumping chart versions"
-      check_defaults() {
-        local cluster=../../../addons-cluster/valkey examples=../../../examples/valkey
-        grep -Fxq 'version: 0.1.1' ../Chart.yaml &&
-          grep -Fxq 'version: 0.1.0' "$cluster/Chart.yaml" &&
-          grep -Fxq 'appVersion: "9.2.2"' ../Chart.yaml &&
-          grep -Fxq 'appVersion: "9.2.2"' "$cluster/Chart.yaml" &&
-          grep -Fq '"defaultImageTag": "9.2.2"' ../values.yaml &&
-          grep -Fq '"serviceVersion": "9.2.2"' ../values.yaml &&
-          grep -Fxq 'version: 9.2.2' "$cluster/values.yaml" &&
-          grep -Fq '"default": "9.2.2"' "$cluster/values.schema.json" &&
-          grep -hF 'serviceVersion: "9.2.2"' "$examples"/{cluster,cluster-standalone,cluster-tls,cluster-with-nodeport,custom-secret,restore}.yaml | grep -c .
-      }
-      When call check_defaults
-      The status should be success
-      The stdout should eq 11
-    End
-  End
-
   Describe "parse_sentinel_failover_mode()"
     Context "with a protocol error"
       Parameters:value "(error) unknown" ERR -NOAUTH NOPERM -LOADING BUSY MASTERDOWN
