@@ -317,6 +317,11 @@ kubectl apply -f examples/oceanbase-ce/expose-disable.yaml
 
 Alternatively, you may expose service by updating `spec.services`
 
+Prefer the Expose OpsRequest above for an existing cluster. Reapplying the
+complete `cluster.yaml` replaces `componentSpecs` even if you only add a
+service, so keep the existing `componentDef` and `serviceVersion` in the
+manifest.
+
 ```yaml
 # snippet of cluster.yaml
 apiVersion: apps.kubeblocks.io/v1

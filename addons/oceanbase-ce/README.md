@@ -35,7 +35,7 @@ In-place changes to `serviceVersion`, including downgrades, are unsupported.
 - `image.observer.tag` affects only the default backup and restore image.
 - `image.registry` applies to all versions.
 
-When upgrading the addon manually, use `helm upgrade --reset-then-reuse-values`. Using `--reuse-values` alone can leave `versions` empty.
+When upgrading the addon manually, use `helm upgrade --reset-then-reuse-values` (Helm 3.14 or later). Using `--reuse-values` alone can leave `versions` empty.
 
 `OB_IMAGE` is reserved and controls the image of both backup and restore Jobs. Do not set it in the Cluster component environment.
 `env` in a BackupPolicy backup method takes precedence for backup Jobs, and each Backup records it for later restores. `Restore.spec.env` and the target Pod environment can override it for restore Jobs.
@@ -60,6 +60,9 @@ When upgrading the addon, keep `extra.keepResource: true` and use
 `oceanbase-ce-1.1.0-alpha.0` must retain their ComponentDefinition,
 ParamConfigRenderer and `oceanbase-ce-config` ConfigMap. This keeps a `50Gi`
 volume's data file at `43G`. OceanBase cannot shrink an existing data file.
+If you previously disabled retention, arrange to preserve these resources, including
+the old ParamConfigRenderer, before upgrading. Re-enabling retention during the
+upgrade does not restore resources that were already deleted.
 
 Prefer an `OpsRequest` for changes to an existing cluster. Reapplying a manifest
 or upgrading the cluster release can replace the entire `componentSpecs` list.
@@ -77,8 +80,6 @@ In both cases, keep the original `serviceVersion` (the chart's `version` value).
 
 For the addon chart, avoid `helm rollback` and publish a newer patch that preserves
 both ConfigMaps and their versioned ComponentDefinitions and ParamConfigRenderers.
-To restore a previous cluster configuration, run `helm upgrade` on the cluster chart
-with the original `componentDef`, service version and values.
 
 ## Prerequisites
 
@@ -752,6 +753,11 @@ kubectl apply -f examples/oceanbase-ce/expose-disable.yaml
 #### Expose SVC using Cluster API
 
 Alternatively, you may expose service by updating `spec.services`
+
+Prefer the Expose OpsRequest above for an existing cluster. Reapplying the
+complete `cluster.yaml` replaces `componentSpecs` even if you only add a
+service, so keep the existing `componentDef` and `serviceVersion` in the
+manifest.
 
 ```yaml
 # snippet of cluster.yaml
