@@ -107,6 +107,19 @@ kubectl apply -f examples/oceanbase-ce/scale-in.yaml
 #### Scale-in/out using Cluster API
 
 Alternatively, you can update the `replicas` field in the `spec.componentSpecs.replicas` section to your desired non-zero number.
+For an existing cluster, prefer the OpsRequest above. If you edit and reapply
+`cluster.yaml`, keep the existing `componentDef` and `serviceVersion` in this
+and all subsequent Cluster API examples, and whenever you reapply a complete
+Cluster manifest.
+Otherwise `kubectl apply` drops the definition that KubeBlocks wrote back, and
+a cluster created before addon 1.2.0-alpha.2 can switch to a definition that
+shrinks `datafile_size`, which OceanBase rejects. Look up the current name with:
+
+```bash
+kubectl get cluster ob-cluster -n demo -o jsonpath='{.spec.componentSpecs[0].componentDef}'
+```
+
+See [Data file sizing and upgrades](../../addons/oceanbase-ce/README.md#data-file-sizing-and-upgrades).
 
 ```yaml
 # snippet of cluster.yaml
@@ -115,6 +128,7 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
       serviceVersion: "4.3.5"
       disableExporter: false
       replicas: 3 # increase `replicas` for scaling in, and decrease for scaling out
@@ -142,6 +156,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.5"
       replicas: 1
       resources:
         requests:
@@ -179,6 +195,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.5"
       stop: true  # set stop `true` to stop the component
       replicas: 1
 ```
@@ -202,6 +220,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.5"
       stop: false  # set to `false` (or remove this field) to start the component
       replicas: 1
 ```
@@ -298,7 +318,12 @@ kubectl apply -f examples/oceanbase-ce/expose-disable.yaml
 
 #### Expose SVC using Cluster API
 
-Alternatively, you may expose service by updating `spec.services`
+Alternatively, you may expose service by updating `spec.services`.
+
+Prefer the Expose OpsRequest above for an existing cluster. Reapplying the
+complete `cluster.yaml` replaces `componentSpecs` even if you only add a
+service, so keep the existing `componentDef` and `serviceVersion` in the
+manifest.
 
 ```yaml
 # snippet of cluster.yaml

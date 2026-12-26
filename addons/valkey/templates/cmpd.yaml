@@ -490,6 +490,7 @@ spec:
     # Triggers a Sentinel failover if the leaving pod is the primary.
     # Sentinel naturally marks the removed pod as s_down after
     # down-after-milliseconds (SENTINEL RESET is intentionally NOT called).
+    # valkey-sentinel-prune.sh cleans up replica aliases on data pod startup.
     memberLeave:
       exec:
         container: valkey

@@ -10,7 +10,7 @@ dependencies:
     version: 0.1.2
     repository: file://../kblib
     alias: extra
-appVersion: "9.0.0"
+appVersion: "9.2.2"
 keywords:
   - valkey
   - database
