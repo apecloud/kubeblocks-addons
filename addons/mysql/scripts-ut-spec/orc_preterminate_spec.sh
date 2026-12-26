@@ -250,6 +250,21 @@ CLIENT
     The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=business-mysql-0\n-c forget-cluster -i business-mysql-1:3306\n-c api -path clusters-info'
   End
 
+  Describe 'invalid cluster list after a lost forget response'
+    Parameters
+      'empty body' ''
+      'error object' '{"error":"service unavailable"}'
+    End
+    It 'warns and allows deletion without replaying the write or claiming success'
+      STAGE=forget FAULT=lost-response AFTER=$2
+      When run bash "$fixture/action"
+      The status should be success
+      The stderr should include 'Warning'
+      The stdout should be blank
+      The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -alias business\n-c api -path clusters-info'
+    End
+  End
+
   It 'warns after a lost response if the readback cannot establish the cluster identity'
     STAGE=forget FAULT=lost-response
     SEARCH_AFTER='[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":""}]'

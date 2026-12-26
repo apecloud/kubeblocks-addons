@@ -41,6 +41,7 @@ run_orchestrator_client() {
   fi
   # A lost write response leaves the outcome to the normal readback.
   if [[ $2 == forget-cluster && $rc == 75 ]]; then
+    forget_uncertain=true
     return 0
   fi
   # Earlier curl retries can precede a final business rejection.
@@ -75,7 +76,7 @@ read_cluster_presence() {
     elif ($matches | length) == 1 then true
     else null end
   ' <<< "$response") || {
-    [[ $1 == lookup ]] && cleanup_unconfirmed
+    [[ $1 == lookup || $forget_uncertain == true ]] && cleanup_unconfirmed
     mysql_error "Invalid Orchestrator cluster list"
   }
   # A shared alias cannot safely identify a target, even with one local match.
@@ -116,7 +117,7 @@ read_cluster_presence() {
 }
 
 forget_cluster() {
-  local remaining response present instance_cluster=''
+  local remaining response present instance_cluster='' forget_uncertain=false
   read_cluster_presence lookup
   if [[ "$present" == false ]]; then
     mysql_note "Cluster ${CLUSTER_NAME} already absent from Orchestrator"
