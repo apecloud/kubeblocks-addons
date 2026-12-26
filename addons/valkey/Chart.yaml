@@ -1,7 +1,7 @@
 apiVersion: v2
 name: valkey
 version: 1.0.3
-appVersion: "9.0.0"
+appVersion: "9.2.2"
 description: Valkey KubeBlocks addon
 annotations:
   addon.kubeblocks.io/kubeblocks-version: ">=1.0.0"
