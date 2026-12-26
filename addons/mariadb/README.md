@@ -243,15 +243,20 @@ container memory limit to at least 1Gi.
 
 If `kb_sst` uses an external `secretRef`, wait until all members are `Synced`
 before rotating the password. Update the external Secret, then increment
-`secretRefRevision`. KubeBlocks updates `'kb_sst'@'localhost'` on every Pod
-and, in `mariabackup` mode, refreshes `wsrep_sst_auth` in memory without
-restarting `mariadbd`. If an unreachable Pod leaves `SystemAccountProvision=False`
-mid-rotation, wait for controller retries to converge or rotate to a new
-password distinct from the previous one before rolling back; do not revert
-directly to the old password while unconverged, or KubeBlocks may match the
-prior password hash and skip rewriting already-updated Pods. External
-passwords must not contain whitespace, control characters, `#`, `;`, `\`,
-`'`, `"`, or a backtick (`` ` ``).
+`secretRefRevision` (updating the external Secret alone does not refresh
+`apps.kubeblocks.io/secret-revision` or trigger rotation). KubeBlocks updates
+`'kb_sst'@'localhost'` on every Pod and, in `mariabackup` mode, refreshes
+`wsrep_sst_auth` in memory without restarting `mariadbd`. If an unreachable
+Pod leaves `SystemAccountProvision=False` mid-rotation, wait for controller
+retries to converge or rotate to a new password distinct from the previous one
+before rolling back; do not revert directly to the old password while
+unconverged, or KubeBlocks may match the prior password hash and skip
+rewriting already-updated Pods. Session logging controls suppress built-in
+replication and query logs (`galera.cache`, binlog, `general_log`, and
+`slow_query_log`), not optional audit plugins such as `server_audit` or
+`sql_errlog` or `performance_schema` statement consumers. External passwords
+must not contain whitespace, control characters, `#`, `;`, `\`, `'`, `"`, or a
+backtick (`` ` ``).
 
 ### Migrate an existing rsync cluster
 
@@ -275,10 +280,10 @@ passwords must not contain whitespace, control characters, `#`, `;`, `\`,
    (`Serial`). Each pod starts with the saved `rsync` override.
 4. Wait for the rollout to finish and confirm the Secret exists. On each node,
    run `SHOW GRANTS FOR 'kb_sst'@'localhost';` and check for `RELOAD`, `PROCESS`,
-   `LOCK TABLES` and `BINLOG MONITOR` on `*.*`. If the first pod started before
-   the optional Secret was available and the grants are missing, restart one
-   pod after the Secret is ready. Its watcher provisions the account through
-   Galera TOI. Recheck the grants on every node before proceeding.
+   `LOCK TABLES` and `BINLOG MONITOR` on `*.*`. If any pod started before the
+   optional Secret was available and the grants are missing, restart that pod
+   after the Secret is ready so its watcher provisions the account locally.
+   Recheck the grants on every node before proceeding.
 5. Submit a Reconfigure OpsRequest to set `wsrep_sst_method=mariabackup`.
    Wait for the serial restart to finish without scaling or forcing a pod down.
    Before rebuilding any node, verify that `SELECT @@wsrep_sst_method;` returns

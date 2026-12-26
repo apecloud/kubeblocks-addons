@@ -262,11 +262,13 @@ Describe "Galera state snapshot transfer"
     It "grants only the four global privileges locally"
       expected_sql="SET SESSION sql_log_bin=0;
 SET SESSION sql_log_off=1;
+SET SESSION slow_query_log=0;
 CREATE USER IF NOT EXISTS 'kb_sst'@'localhost' IDENTIFIED BY 'testonly';
 ALTER USER 'kb_sst'@'localhost' IDENTIFIED BY 'testonly';
 ALTER USER 'kb_sst'@'localhost' ACCOUNT UNLOCK;
 GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.* TO 'kb_sst'@'localhost';
 FLUSH PRIVILEGES;
+SET SESSION slow_query_log=DEFAULT;
 SET SESSION sql_log_off=0;
 SET SESSION sql_log_bin=1;"
       When call prepare_sst_initdb_sql
@@ -334,7 +336,7 @@ SELECT 1;"
   End
 
   Describe "watcher account reconciliation"
-    # Simulate state shared between socket sessions, including a concurrent TOI.
+    # Simulate state shared between socket sessions.
     timeout() {
       [ "$1" = 2 ] || return 1
       echo "${SST_USER_TICK:-0}" >> "$TEST_DIR/calls"
@@ -416,7 +418,7 @@ SELECT 1;"
       The path "$TEST_DIR/calls" should not be exist
     End
 
-    It "skips DDL and stagger when all grants are present"
+    It "skips DDL when all grants are present"
       POD_NAME=galera-2
       touch "$TEST_DIR/ready"
       When call ensure_sst_user_once /test.sock
@@ -432,54 +434,50 @@ SELECT 1;"
       The path "$TEST_DIR/ddl" should not be exist
     End
 
-    Context "staggered repair"
+    Context "local per-pod repair"
       Parameters
-        "1" "1" "PROCESS, LOCK TABLES, BINLOG MONITOR"
-        "2" "2" "RELOAD, LOCK TABLES, BINLOG MONITOR"
-        "3" "3" "RELOAD, PROCESS, BINLOG MONITOR"
-        "8" "3" "RELOAD, PROCESS, LOCK TABLES"
+        "0" "PROCESS, LOCK TABLES, BINLOG MONITOR"
+        "1" "RELOAD, LOCK TABLES, BINLOG MONITOR"
+        "2" "RELOAD, PROCESS, BINLOG MONITOR"
+        "8" "RELOAD, PROCESS, LOCK TABLES"
       End
-      It "defers the first repair on galera-$1 for $2 ticks without sleeping"
+      It "repairs galera-$1 on the first tick without sleeping"
         POD_NAME="galera-$1"
-        PARTIAL="$3"
-        repair() {
-          local i rc
-          for ((i=0; i<$1; i++)); do
-            rc=0
-            ensure_sst_user_once /test.sock || rc=$?
-            [ "$rc" = 1 ] && [ ! -e "$TEST_DIR/ddl" ] || return 1
-          done
-          ensure_sst_user_once /test.sock
-        }
-        expected_sql="SET SESSION sql_log_off=1;
+        PARTIAL="$2"
+        expected_sql="SET SESSION wsrep_on=OFF;
+SET SESSION sql_log_bin=0;
+SET SESSION sql_log_off=1;
+SET SESSION slow_query_log=0;
 CREATE USER IF NOT EXISTS 'kb_sst'@'localhost' IDENTIFIED BY 'testonly';
 ALTER USER 'kb_sst'@'localhost' IDENTIFIED BY 'testonly';
 ALTER USER 'kb_sst'@'localhost' ACCOUNT UNLOCK;
 GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.* TO 'kb_sst'@'localhost';
 FLUSH PRIVILEGES;"
-        When call repair "$2"
+        When call ensure_sst_user_once /test.sock
         The status should be success
         The path "$TEST_DIR/sleeps" should not be exist
         The contents of file "$TEST_DIR/ddl" should equal "$expected_sql"
       End
     End
 
-    It "observes a peer repair during stagger without duplicate DDL"
+    It "skips duplicate DDL if grants converge externally before retry"
       POD_NAME=galera-2
-      peer_repair() {
+      CONFLICT=once
+      retry_after_external_repair() {
         local rc=0
         ensure_sst_user_once /test.sock || rc=$?
-        [ "$rc" = 1 ] || return 1
+        [ "$rc" = 1 ] && [ -s "$TEST_DIR/ddl" ] || return 1
+        rm "$TEST_DIR/ddl"
         touch "$TEST_DIR/ready"
         ensure_sst_user_once /test.sock
       }
-      When call peer_repair
+      When call retry_after_external_repair
       The status should be success
       The path "$TEST_DIR/sleeps" should not be exist
       The path "$TEST_DIR/ddl" should not be exist
     End
 
-    It "checks the final grants when a peer commits during a DDL conflict"
+    It "checks the final grants even if the DDL session exits non-zero"
       CONFLICT=replicated
       When call ensure_sst_user_once /test.sock
       The status should be success

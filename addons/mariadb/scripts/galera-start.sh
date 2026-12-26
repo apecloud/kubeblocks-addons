@@ -618,7 +618,9 @@ prepare_sst_initdb_sql() {
   _write_sst_file "$file" \
     "SET SESSION sql_log_bin=0;" \
     "SET SESSION sql_log_off=1;" \
+    "SET SESSION slow_query_log=0;" \
     "$sql" \
+    "SET SESSION slow_query_log=DEFAULT;" \
     "SET SESSION sql_log_off=0;" \
     "SET SESSION sql_log_bin=1;"
 }
@@ -680,7 +682,7 @@ _sst_user_grants_ok() {
 
 # One step per Primary/Synced tick. Return 0 when ready, 1 to retry, 2 to stop.
 ensure_sst_user_once() {
-  local sock="${1:-/run/mysqld/mysqld.sock}" pod_index stagger_ticks=0 sql backoff
+  local sock="${1:-/run/mysqld/mysqld.sock}" sql backoff
   local max_attempts="${GALERA_SST_USER_MAX_ATTEMPTS:-5}"
   [ -n "${MARIADB_SST_USER:-}" ] && [ -n "${MARIADB_SST_PASSWORD:-}" ] || return 0
   if ! _validate_sst_credentials; then
@@ -693,18 +695,15 @@ ensure_sst_user_once() {
   [ "$SST_USER_TICK" -ge "${SST_USER_NEXT_TICK:-0}" ] || return 1
   _sst_user_grants_ok "$sock" && return 0
 
-  # Let earlier pods replicate the account through TOI before our first DDL.
-  pod_index="${POD_NAME##*-}"
-  if [[ "$pod_index" =~ ^[1-9][0-9]*$ ]]; then
-    stagger_ticks=$((pod_index <= 3 ? pod_index : 3))
-  fi
-  if [ "$SST_USER_ATTEMPTS" = 0 ] && [ "$SST_USER_TICK" -le "$stagger_ticks" ]; then
-    return 1
-  fi
-
-  # Budget at most three 2s socket calls, including verification after a conflict.
+  # Budget at most three 2s socket calls. Keep passwords out of galera.cache,
+  # the binlog, general and slow query logs by reconciling locally per pod.
   sql=$(_sst_user_sql) || return 1
-  printf '%s\n' "SET SESSION sql_log_off=1;" "$sql" | MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout 2 mariadb \
+  printf '%s\n' \
+    "SET SESSION wsrep_on=OFF;" \
+    "SET SESSION sql_log_bin=0;" \
+    "SET SESSION sql_log_off=1;" \
+    "SET SESSION slow_query_log=0;" \
+    "$sql" | MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout 2 mariadb \
     --protocol=socket --skip-print-query-on-error -S "$sock" -u"${MARIADB_ROOT_USER:-root}" 2>/dev/null || true
   _sst_user_grants_ok "$sock" && return 0
 

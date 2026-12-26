@@ -59,6 +59,7 @@ esac
     "SET SESSION wsrep_on=OFF;" \
     "SET SESSION sql_log_bin=0;" \
     "SET SESSION sql_log_off=1;" \
+    "SET SESSION slow_query_log=0;" \
     "CREATE USER IF NOT EXISTS 'kb_sst'@'localhost' IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}';" \
     "ALTER USER 'kb_sst'@'localhost' IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}';" \
     "ALTER USER 'kb_sst'@'localhost' ACCOUNT UNLOCK;" \
