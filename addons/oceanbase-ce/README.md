@@ -50,11 +50,29 @@ The new ComponentDefinition `oceanbase-ce-1.2.0-alpha.2` uses ConfigMap
 data file. A 20 GiB volume yields `14G`, and a 50 GiB volume yields `42G`.
 The separate `data-log` volume still uses the original 85% rule.
 
+Use at least **6 GiB** for `data-file`. A volume of 5 GiB or less cannot
+fit a 1 GiB data file, 4 GiB for slog and filesystem overhead. Tests for
+these smaller volumes only verify the formula's 1 GiB lower bound.
+
 Keep the default `extra.keepResource: true` when upgrading. Existing clusters
 must retain their old ComponentDefinition and the `oceanbase-ce-config`
 ConfigMap so that reconfiguration preserves the original size (e.g. `43G`
 for 50 GiB). OceanBase cannot shrink an existing data file. If you previously
 disabled retention, arrange to preserve these resources before upgrading.
+
+Prefer an `OpsRequest` for changes to an existing cluster. Changing replicas
+with `kubectl apply` or `helm upgrade` can replace the entire `componentSpecs`
+list and drop the definition that KubeBlocks wrote back. Before reapplying
+the manifest or upgrading the cluster release, look up the current definition:
+
+```sh
+kubectl get cluster <name> -n <ns> -o jsonpath='{.spec.componentSpecs[0].componentDef}'
+```
+
+Set `spec.componentSpecs[0].componentDef` to that exact name in the manifest.
+For the `oceanbase-ce-cluster` chart (1.2.0-alpha.1 or later), pass
+`--set componentDef=<original-definition>` on each upgrade. In both cases,
+keep the original `serviceVersion` (the chart's `version` value).
 
 Once a cluster uses the new definition, **do not run `helm rollback` to
 `1.2.0-alpha.1`**. Its parameter definitions only match the older version.
@@ -283,6 +301,8 @@ kubectl apply -f examples/oceanbase-ce/scale-in.yaml
 #### Scale-in/out using Cluster API
 
 Alternatively, you can update the `replicas` field in the `spec.componentSpecs.replicas` section to your desired non-zero number.
+Keep the existing `componentDef` and `serviceVersion` in this and all subsequent
+Cluster API examples that change `componentSpecs`.
 
 ```yaml
 # snippet of cluster.yaml
@@ -291,6 +311,7 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
       serviceVersion: "4.3.5"
       disableExporter: false
       replicas: 3 # increase `replicas` for scaling in, and decrease for scaling out

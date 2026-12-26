@@ -6,8 +6,13 @@ Describe "OceanBase CE datafile sizing"
     printf '%s' "${SHELLSPEC_CWD:?}/addons/oceanbase-ce"
   }
 
+  cluster_chart_path() {
+    printf '%s' "${SHELLSPEC_CWD:?}/addons-cluster/oceanbase-ce"
+  }
+
   build_dependencies() {
-    helm dependency build "$(chart_path)" >/dev/null
+    helm dependency build "$(chart_path)" >/dev/null &&
+      helm dependency build "$(cluster_chart_path)" >/dev/null
   }
   BeforeAll 'build_dependencies'
 
@@ -104,6 +109,27 @@ RUBY
     '
   }
 
+  check_cluster() {
+    local rendered
+    rendered=$(helm template obcluster "$(cluster_chart_path)" "$@") || return
+    printf '%s\n' "$rendered" | ruby -ryaml -rrubygems -e '
+      chart, mode = ARGV
+      spec = YAML.load(STDIN.read).fetch("spec")
+      component = spec.fetch("componentSpecs").first
+      abort "unexpected cluster definition" unless spec["clusterDef"] == "oceanbase-ce"
+      abort "unexpected topology" unless spec["topology"] == "distribution"
+      abort "unexpected service version" unless component["serviceVersion"] == "4.3.5"
+      if mode == "default"
+        version = YAML.load_file("#{chart}/Chart.yaml").fetch("version")
+        abort "expected a newer cluster chart" unless Gem::Version.new(version) > Gem::Version.new("1.2.0-alpha.0")
+        abort "unexpected componentDef" if component.key?("componentDef")
+      else
+        abort "wrong componentDef" unless component["componentDef"] == "oceanbase-ce-1.2.0-alpha.1"
+        abort "expected two replicas" unless component["replicas"] == 2
+      end
+    ' "$(cluster_chart_path)" "${1:-default}"
+  }
+
   package_contents() (
     tmpdir=$(mktemp -d) || exit 1
     trap 'rm -rf "$tmpdir"' EXIT
@@ -128,6 +154,16 @@ RUBY
 
   It "keeps both parameter definitions available to existing and new clusters"
     When call check_parameters
+    The status should be success
+  End
+
+  It "bumps the cluster chart and leaves componentDef unset by default"
+    When call check_cluster
+    The status should be success
+  End
+
+  It "pins the original componentDef when scaling an existing cluster"
+    When call check_cluster --set componentDef=oceanbase-ce-1.2.0-alpha.1 --set replicas=2
     The status should be success
   End
 
