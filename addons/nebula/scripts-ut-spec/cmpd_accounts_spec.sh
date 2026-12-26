@@ -38,6 +38,85 @@ Describe "NebulaGraph v1 account generation and credential consumers"
   End
 End
 
+Describe "NebulaGraph graphd postProvision"
+  setup_console() {
+    fixture=$(mktemp -d)
+    helm template kb-addon-nebula .. --show-only templates/cmpd-graphd.yaml | ruby -ryaml -e '
+      command = YAML.load($stdin.read).dig("spec", "lifecycleActions", "postProvision", "exec", "command")
+      puts command.fetch(2).gsub("/usr/local/nebula/console/nebula-console", "./console")
+    ' > "$fixture/action.sh" || return 1
+    cat > "$fixture/console" <<'SH'
+#!/bin/sh
+echo "console output"
+echo "console diagnostic" >&2
+case "$8:${10}" in
+  "$NEBULA_ROOT_PASSWORD:YIELD 1;")
+    echo probe >> calls
+    [ "$scenario" = initialized ] || [ -f changed ]
+    ;;
+  "nebula:ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';")
+    echo alter >> calls
+    case "$scenario" in
+      initial) touch changed ;;
+      concurrent) touch changed; exit 1 ;;
+      rejected) exit 0 ;; # Statement failed despite a successful console exit.
+      *) exit 1 ;;
+    esac
+    ;;
+  *) echo unexpected >> calls; exit 1 ;;
+esac
+SH
+    chmod +x "$fixture/console"
+  }
+
+  BeforeEach 'setup_console'
+  AfterEach 'rm -rf "$fixture"'
+
+  run_action() (
+    cd "$fixture" || exit 1
+    SVC_NAME=graphd SVC_PORT=9669 NEBULA_ROOT_PASSWORD='test&only' scenario="$1" /bin/sh action.sh
+  )
+
+  It "initializes root and verifies the generated credential"
+    When call run_action initial
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq $'probe\nalter\nprobe'
+  End
+
+  It "skips ALTER on retry after the password has changed"
+    When call run_action initialized
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq "probe"
+  End
+
+  It "accepts a concurrent change even when ALTER fails"
+    When call run_action concurrent
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq $'probe\nalter\nprobe'
+  End
+
+  Context "when the generated password remains invalid"
+    Parameters
+      denied
+      rejected
+    End
+
+    It "fails even if the console exits successfully for ALTER ($1)"
+      When call run_action "$1"
+      The status should eq 1
+      The stdout should be blank
+      The stderr should eq "root password initialization failed"
+      The contents of file "$fixture/calls" should eq $'probe\nalter\nprobe'
+    End
+  End
+End
+
 Describe "NebulaGraph kbagent images"
   validate_kbagent_images() {
     helm template kb-addon-nebula .. | ruby -ryaml -e '
