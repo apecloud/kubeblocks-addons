@@ -568,11 +568,11 @@ wait_and_execute_targeted_failover() {
 
 # ── data-plane verification ──────────────────────────────────────────────────
 
-# check_switchover_result <expected_fqdn> <initial_master_fqdn>
+# check_switchover_result <expected_fqdn> <initial_master_fqdn> [require_unique=0]
 # Wait for the requested candidate (or a unique new primary) to report master
 # and for the old primary to report slave.
 check_switchover_result() {
-  local expected_fqdn="${1}" initial_master="${2}"
+  local expected_fqdn="${1}" initial_master="${2}" require_unique="${3:-0}"
   local max_wait=300 wait_interval=5 remaining
   local deadline=$((SECONDS + max_wait))
   local target_deadline=$deadline fqdn role new_master pod_fqdns=()
@@ -590,21 +590,19 @@ check_switchover_result() {
       role=$(valkey_role "${fqdn}") || continue
       [ "${role}" = "master" ] || continue
 
-      if [ -n "$expected_fqdn" ]; then
-        if [ "${fqdn%%.*}" != "$candidate_pod" ]; then
-          echo "Waiting for ${expected_fqdn} to be promoted (current primary: ${fqdn})..."
-        else
-          new_master="${fqdn}"
-        fi
-        break
-      fi
       if [ -n "$new_master" ]; then
         echo "ERROR: multiple primaries detected: ${new_master} and ${fqdn}" >&2
         return 1
       fi
       new_master="${fqdn}"
+      # Only an explicitly targeted switchover can stop at the first primary.
+      if [ -n "$expected_fqdn" ] && [ "$require_unique" != 1 ]; then break; fi
     done
 
+    if [ -n "$new_master" ] && [ -n "$expected_fqdn" ] && [ "${new_master%%.*}" != "$candidate_pod" ]; then
+      echo "Waiting for ${expected_fqdn} to be promoted (current primary: ${new_master})..."
+      new_master=""
+    fi
     if [ -n "$new_master" ]; then
       (( SECONDS < deadline )) || break
       if [ -n "$initial_master" ] && { ! role=$(valkey_role "$initial_master") || [ "$role" != slave ]; }; then
@@ -657,7 +655,7 @@ switchover_with_candidate() {
   if [ "${candidate_role}" = "master" ]; then
     # A retry can observe the promotion before the old primary has stepped down.
     if [ -n "$current_fqdn" ] && [ "${current_fqdn%%.*}" != "${candidate_fqdn%%.*}" ]; then
-      check_switchover_result "$candidate_fqdn" "$current_fqdn" || return $?
+      check_switchover_result "$candidate_fqdn" "$current_fqdn" "$fail_fast_on_alias" || return $?
     fi
     echo "Candidate ${candidate_fqdn} is already the primary — switchover target achieved (idempotent)."
     return 0
@@ -675,6 +673,12 @@ switchover_with_candidate() {
 
   local initial_master
   initial_master=$(valkey_kernel_status) || return 1
+  if [ "$fail_fast_on_alias" = 1 ] && [ -n "$current_fqdn" ] &&
+    [ "${initial_master%%.*}" != "${current_fqdn%%.*}" ]; then
+    echo "Primary already moved from $current_fqdn to $initial_master; verifying without dispatch"
+    check_switchover_result "" "$current_fqdn" || return $?
+    return 0
+  fi
 
   local all_fqdns_csv
   all_fqdns_csv="$(pod_fqdns_with_candidate "${candidate_fqdn}")"
@@ -708,7 +712,7 @@ switchover_with_candidate() {
   # priorities before the promotion would let Sentinel pick by offset/run_id
   # instead of the requested candidate.
   rc=0
-  check_switchover_result "${candidate_fqdn}" "${initial_master}" || rc=$?
+  check_switchover_result "${candidate_fqdn}" "${initial_master}" "$fail_fast_on_alias" || rc=$?
   restore_replica_priorities
   return "${rc}"
 }

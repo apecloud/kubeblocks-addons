@@ -679,7 +679,7 @@ Describe "Valkey Switchover Bash Script Tests"
         When call switchover_with_candidate valkey-2.h
         The status should eq 17
         The stdout should not include "idempotent"
-        The contents of file "$CLI_LOG" should eq "verify valkey-2.h valkey-0.h"
+        The contents of file "$CLI_LOG" should eq "verify valkey-2.h valkey-0.h 0"
       End
     End
 
@@ -864,6 +864,89 @@ Describe "Valkey Switchover Bash Script Tests"
       When call switchover_without_candidate
       The status should be failure
       The stderr should include "no primary found"
+    End
+
+    Context "when roles change during untargeted selection"
+      setup_role_change() {
+        MOCK_ROLE_OVERRIDES="valkey-0.h=master,valkey-1.h=slave,valkey-2.h=slave"
+        MOCK_PRIORITY_OVERRIDES="valkey-0.h=42,valkey-1.h=25,valkey-2.h=37"
+        split="valkey-0.h=slave,valkey-1.h=master,valkey-2.h=master"
+        moved="valkey-0.h=slave,valkey-1.h=slave,valkey-2.h=master"
+      }
+      Before "setup_role_change"
+
+      precheck_untargeted_candidate() {
+        MOCK_ROLE_OVERRIDES=${after_precheck:-$MOCK_ROLE_OVERRIDES}
+      }
+      wait_and_execute_targeted_failover() {
+        echo "dispatch $1" >> "$CLI_LOG"
+        MOCK_ROLE_OVERRIDES=${after_dispatch:-$split}
+      }
+
+      Context "with split brain after dispatch"
+        Parameters:value 1 2
+        It "rejects two new primaries immediately after dispatch to valkey-$1 and restores priorities"
+          if [ "$1" = 2 ]; then
+            MOCK_PRIORITY_OVERRIDES="valkey-0.h=42,valkey-1.h=0,valkey-2.h=37"
+          fi
+          When call switchover_without_candidate
+          The status should eq 1
+          The stderr should include "multiple primaries detected: valkey-1.h and valkey-2.h"
+          The stdout should not include "Switchover successful"
+          The variable SECONDS should eq 0
+          The contents of file "$CLI_LOG" should include "dispatch valkey-$1.h"
+          The contents of file "$CLI_LOG" should include "valkey-0.h -p 6379 CONFIG SET replica-priority 42"
+          if [ "$1" = 1 ]; then
+            The contents of file "$CLI_LOG" should include "valkey-1.h -p 6379 CONFIG SET replica-priority 25"
+          fi
+          The contents of file "$CLI_LOG" should end with "valkey-2.h -p 6379 CONFIG SET replica-priority 37"
+        End
+      End
+
+      It "waits if the sole new primary is not the selected candidate"
+        after_dispatch=$moved
+        sleep_when_ut_mode_false() {
+          SECONDS=$((SECONDS + $1))
+          MOCK_ROLE_OVERRIDES="valkey-0.h=slave,valkey-1.h=master,valkey-2.h=slave"
+        }
+        When call switchover_without_candidate
+        The status should be success
+        The stdout should include "Waiting for valkey-1.h to be promoted (current primary: valkey-2.h)"
+        The stdout should include "Switchover successful: valkey-1.h is now the primary"
+        The variable SECONDS should eq 5
+      End
+
+      It "rejects a concurrently promoted candidate with another primary before any write"
+        after_precheck=$split
+        When call switchover_without_candidate
+        The status should eq 1
+        The stderr should include "multiple primaries detected: valkey-1.h and valkey-2.h"
+        The stdout should not include "idempotent"
+        The contents of file "$CLI_LOG" should not include "CONFIG SET"
+        The contents of file "$CLI_LOG" should not include "dispatch"
+      End
+
+      It "verifies the original primary stepped down when another replica won during precheck"
+        after_precheck=$moved
+        When call switchover_without_candidate
+        The status should be success
+        The stdout should include "Primary already moved from valkey-0.h to valkey-2.h"
+        The stdout should include "Switchover successful: new primary is valkey-2.h"
+        The contents of file "$CLI_LOG" should end with "valkey-0.h -p 6379 --raw INFO replication"
+        The contents of file "$CLI_LOG" should not include "CONFIG SET"
+        The contents of file "$CLI_LOG" should not include "dispatch"
+      End
+
+      It "rejects two other replicas promoted during precheck without writing or dispatching"
+        VALKEY_POD_FQDN_LIST+=,valkey-3.h
+        MOCK_ROLE_OVERRIDES+=,valkey-3.h=slave
+        after_precheck="$moved,valkey-3.h=master"
+        When call switchover_without_candidate
+        The status should eq 1
+        The stderr should include "multiple primaries detected: valkey-2.h and valkey-3.h"
+        The contents of file "$CLI_LOG" should not include "CONFIG SET"
+        The contents of file "$CLI_LOG" should not include "dispatch"
+      End
     End
 
     Context "when selecting a replica from Sentinel snapshots"
@@ -1385,7 +1468,7 @@ Describe "Valkey Switchover Bash Script Tests"
     }
 
     check_switchover_result() {
-      echo "verify $*" >> "$calls"
+      echo "verify $1 $2" >> "$calls"
       if [ "$scenario" = verification-failed ]; then return 7; fi
     }
     sleep_when_ut_mode_false() {
@@ -1625,7 +1708,7 @@ Describe "Valkey Switchover Bash Script Tests"
       It "verifies once before restoring priorities and returns the verification status ($1)"
         SENTINEL_POD_FQDN_LIST=timeout,ready
         verify_rc=$1
-        check_switchover_result() { echo "verify $*" >> "$calls"; return "$verify_rc"; }
+        check_switchover_result() { echo "verify $1 $2" >> "$calls"; return "$verify_rc"; }
         When call switchover_with_candidate vk-1.svc
         The status should eq "$verify_rc"
         The stdout should include "Biasing"
