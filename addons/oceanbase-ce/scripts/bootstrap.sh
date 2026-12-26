@@ -63,16 +63,12 @@ function bootstrap_obcluster {
     if [ $ordinal_index -ge $ZONE_COUNT ]; then
       break
     fi
-    replica_ip=$(get_pod_ip $replica)
-    while true; do
-      if ! bash -c "echo > /dev/tcp/$replica_ip/$OB_SERVICE_PORT" 2>/dev/null; then
-        echo "Replica $replica_ip is not up yet"
-        sleep $WAIT_SERVER_SLEEP_TIME
-      else
-        echo "Replica $replica_ip is up"
-        break
-      fi
+    replica_ip=$(get_pod_ip "$replica") || abort_observer_startup "bootstrap_obcluster"
+    until ensure_observer_alive "bootstrap_obcluster" && probe_tcp_port "$replica_ip" "$OB_SERVICE_PORT"; do
+      echo "Replica $replica_ip is not up yet"
+      sleep_with_supervision "$WAIT_SERVER_SLEEP_TIME" "bootstrap_obcluster"
     done
+    echo "Replica $replica_ip is up"
 
     if [ $ordinal_index -lt $ZONE_COUNT ]; then
       if [ $ordinal_index -eq 0 ]; then
@@ -86,43 +82,49 @@ function bootstrap_obcluster {
 
   echo "zone_server_list: $ZONE_SERVER_LIST"
   echo "ALTER SYSTEM BOOTSTRAP ${ZONE_SERVER_LIST};"
-  conn_local_wo_passwd "SET SESSION ob_query_timeout=1000000000;ALTER SYSTEM BOOTSTRAP ${ZONE_SERVER_LIST};"
-
-  if [ $? -ne 0 ]; then
-    echo "Bootstrap failed, please check the store"
-    exit 1
+  ensure_observer_alive "bootstrap_obcluster"
+  if ! conn_local_wo_passwd "SET SESSION ob_query_timeout=1000000000;ALTER SYSTEM BOOTSTRAP ${ZONE_SERVER_LIST};"; then
+    abort_observer_startup "bootstrap_obcluster"
   fi
   # Wait for the server to be ready
-  sleep $WAIT_SERVER_SLEEP_TIME
+  sleep_with_supervision "$WAIT_SERVER_SLEEP_TIME" "bootstrap_obcluster"
   conn_local_wo_passwd "SELECT * FROM oceanbase.DBA_OB_SERVERS\G"
+  ensure_observer_alive "bootstrap_obcluster"
   update_root_password
+  ensure_observer_alive "bootstrap_obcluster"
 }
 
 function add_server {
   echo "add server"
-  curr_pod_ip=$(get_pod_ip ${POD_NAME})
+  curr_pod_ip=$(get_pod_ip "$POD_NAME") || abort_observer_startup "add_server"
 
   # Choose the first server and send the add server request
   replica=$(echo "$OB_POD_LIST" | cut -d',' -f1)
-  replica_ip=$(get_pod_ip $replica)
+  replica_ip=$(get_pod_ip "$replica") || abort_observer_startup "add_server"
 
-  until conn_remote $replica_ip "SELECT * FROM oceanbase.DBA_OB_SERVERS\G"; do
+  until ensure_observer_alive "add_server" && probe_tcp_port "$replica_ip" "$OB_SERVICE_PORT" &&
+    conn_remote "$replica_ip" "SELECT * FROM oceanbase.DBA_OB_SERVERS\G"; do
     echo "the cluster has not been bootstrapped, wait for them..."
-    sleep 10
+    sleep_with_supervision 10 "add_server"
   done
 
   echo "Add server ${curr_pod_ip}:${OB_RPC_PORT} to the cluster"
-  until conn_remote $replica_ip "SET SESSION ob_query_timeout=1000000000;ALTER SYSTEM ADD SERVER '${curr_pod_ip}:${OB_RPC_PORT}' ZONE '${ZONE_NAME}'"; do
+  until ensure_observer_alive "add_server" && probe_tcp_port "$replica_ip" "$OB_SERVICE_PORT" &&
+    conn_remote "$replica_ip" "SET SESSION ob_query_timeout=1000000000;ALTER SYSTEM ADD SERVER '${curr_pod_ip}:${OB_RPC_PORT}' ZONE '${ZONE_NAME}'"; do
     echo "Failed to add server ${curr_pod_ip}:$OB_RPC_PORT to the cluster, retry..."
-    sleep 10
+    sleep_with_supervision 10 "add_server"
   done
 
   echo "Get all ob servers"
-  conn_remote $replica_ip "SELECT * FROM oceanbase.DBA_OB_SERVERS"
+  ensure_observer_alive "add_server"
+  if probe_tcp_port "$replica_ip" "$OB_SERVICE_PORT"; then
+    conn_remote "$replica_ip" "SELECT * FROM oceanbase.DBA_OB_SERVERS"
+  fi
 
-  until [ -n "$(conn_remote $replica_ip "SELECT * FROM oceanbase.DBA_OB_SERVERS WHERE SVR_IP = '${curr_pod_ip}' and STATUS = 'ACTIVE' and START_SERVICE_TIME IS NOT NULL")" ]; do
+  until ensure_observer_alive "add_server" && probe_tcp_port "$replica_ip" "$OB_SERVICE_PORT" &&
+    [ -n "$(conn_remote "$replica_ip" "SELECT * FROM oceanbase.DBA_OB_SERVERS WHERE SVR_IP = '${curr_pod_ip}' and STATUS = 'ACTIVE' and START_SERVICE_TIME IS NOT NULL")" ]; do
     echo "Wait for the server to be ready..."
-    sleep 10
+    sleep_with_supervision 10 "add_server"
   done
 
   echo "Add the server to zone successfully"

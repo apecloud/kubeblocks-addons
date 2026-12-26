@@ -12,6 +12,7 @@
 # See the Mulan PSL v2 for more details.
 #
 source /scripts/bootstrap.sh
+remove_ready_flag
 
 RECOVERING="$(is_recovering)"
 echo "Recovering: $RECOVERING"
@@ -23,7 +24,8 @@ if [ $RECOVERING = "True" ]; then
     echo "IP changed, failed to rejoin the cluster"
     exit 1
   fi
-  start_observer_with_exsting_configs
+  start_observer_with_exsting_configs || abort_observer_startup "start_observer_with_exsting_configs"
+  capture_observer_pid || abort_observer_startup "capture_observer_pid"
   wait_for_observer_ready
   create_ready_flag
   echo "Check DB Status"
@@ -33,7 +35,8 @@ else
   echo "Prepare config folders"
   prepare_dirs
   echo "Start server"
-  start_observer
+  start_observer || abort_observer_startup "start_observer"
+  capture_observer_pid || abort_observer_startup "capture_observer_pid"
   wait_for_observer_ready
   echo "Creating readiness flag..."
   create_ready_flag
