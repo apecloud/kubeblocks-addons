@@ -46,15 +46,37 @@ run_orchestrator_client() {
 
 read_cluster_presence() {
   run_orchestrator_client -c api -path clusters-info
-  present=$(jq -sr --arg name "$CLUSTER_NAME" --arg target "${instance_cluster:-$CLUSTER_NAME}" '
+  local listed
+  listed=$(jq -sr --arg name "$CLUSTER_NAME" --arg target "${instance_cluster:-$CLUSTER_NAME}" \
+      --arg component "${CLUSTER_COMPONENT_NAME:-}" --arg ns "${CLUSTER_NAMESPACE:-}" '
+    # ClusterName may identify another replica. Only headless names reveal its scope.
+    def local_cluster:
+      sub(":[0-9]+$"; "") | split(".") |
+      if length >= 2 and (.[1] | endswith("-headless")) then
+        ($component == "" or .[1] == ($component + "-headless")) and
+        ($ns == "" or length < 3 or (.[2] == $ns and (length < 4 or .[3] == "svc")))
+      else true end;
     if length == 1 and (.[0] | type == "array" and all(.[];
         type == "object" and (.ClusterName | type == "string" and length > 0) and
         (.ClusterAlias | type == "string")))
-    then any(.[0][]; .ClusterName == $name or .ClusterAlias == $name or .ClusterName == $target or .ClusterAlias == $target)
-    else error("invalid cluster list") end
+    then .[0] | map(select(.ClusterName == $name or .ClusterAlias == $name or
+                          .ClusterName == $target or .ClusterAlias == $target) | .ClusterName) | unique
+    else error("invalid cluster list") end |
+    . as $matches | map(select(local_cluster)) |
+    if length == 0 then ""
+    elif length == ($matches | length) then $name
+    # A foreign cluster shares the alias. Address the local cluster by its identity.
+    elif length == 1 and .[0] != $name and (.[0] | test("[[:space:]]") | not) then .[0]
+    else error("ambiguous cluster alias") end
   ' <<< "$response") || mysql_error "Invalid Orchestrator cluster list"
+  if [[ -n "$listed" ]]; then
+    present=true
+    if [[ "$1" == lookup && "$listed" != "$CLUSTER_NAME" ]]; then instance_cluster=$listed; fi
+    return 0
+  fi
+  present=false
   # which-cluster can resolve a missing Pod to a similarly named cluster.
-  if [[ "$present" == false && -n "${KB_AGENT_POD_NAME:-}" ]]; then
+  if [[ -n "${KB_AGENT_POD_NAME:-}" ]]; then
     local query match
     query=$(jq -rn --arg pod "$KB_AGENT_POD_NAME" '$pod | @uri') ||
       mysql_error "Could not encode Orchestrator Pod name"

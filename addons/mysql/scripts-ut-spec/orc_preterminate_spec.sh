@@ -87,6 +87,71 @@ CLIENT
     The stdout should include 'successfully removed'
   End
 
+  It 'never forgets a matching alias that only belongs to another namespace'
+    CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0 CLUSTER_COMPONENT_NAME=db-mysql
+    BEFORE='[{"ClusterName":"db-mysql-0.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"}]'
+    SEARCH_BEFORE='[{"Key":{"Hostname":"db-mysql-0.db-mysql-headless.prod.svc.cluster.local","Port":3306},"ClusterName":"db-mysql-0.db-mysql-headless.prod.svc.cluster.local:3306"}]'
+    When run bash "$fixture/action"
+    The status should be success
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=db-mysql-0'
+    The stdout should include 'absent'
+  End
+
+  It 'forgets only the local cluster when aliases collide and ignores the remaining foreign alias'
+    CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0 CLUSTER_COMPONENT_NAME=db-mysql
+    BEFORE='[{"ClusterName":"db-mysql-0.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"},
+             {"ClusterName":"db-mysql-1.db-mysql-headless.dev.svc.cluster.local:3306","ClusterAlias":"db"}]'
+    AFTER='[{"ClusterName":"db-mysql-0.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"}]'
+    When run bash "$fixture/action"
+    The status should be success
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -i db-mysql-1.db-mysql-headless.dev.svc.cluster.local:3306\n-c api -path clusters-info\n-c api -path search?s=db-mysql-0'
+    The stdout should include 'successfully removed'
+  End
+
+  It 'ignores a matching alias for another headless service in the same namespace'
+    BEFORE='[{"ClusterName":"other-0.other-headless.dev.svc.cluster.local:3306","ClusterAlias":"business"}]'
+    When run bash "$fixture/action"
+    The status should be success
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
+    The stdout should include 'absent'
+  End
+
+  It 'does not guess between multiple local identities when a foreign alias conflicts'
+    BEFORE='[{"ClusterName":"business-mysql-0.business-mysql-headless.prod.svc:3306","ClusterAlias":"business"},
+             {"ClusterName":"business-mysql-0.business-mysql-headless.dev.svc:3306","ClusterAlias":"business"},
+             {"ClusterName":"business-mysql-1.business-mysql-headless.dev.svc:3306","ClusterAlias":"business"}]'
+    When run bash "$fixture/action"
+    The status should be failure
+    The stderr should include 'ambiguous'
+    The contents of file "$CALLS" should equal '-c api -path clusters-info'
+  End
+
+  It 'refuses a cluster identity identical to the conflicting alias'
+    BEFORE='[{"ClusterName":"business-mysql-0.business-mysql-headless.prod.svc:3306","ClusterAlias":"business"},
+             {"ClusterName":"business","ClusterAlias":"business"}]'
+    When run bash "$fixture/action"
+    The status should be failure
+    The stderr should include 'ambiguous'
+    The contents of file "$CALLS" should equal '-c api -path clusters-info'
+  End
+
+  Describe 'uncontested aliases'
+    Parameters
+      business-mysql-1.business-mysql-headless.dev.svc.cluster.local:3306 business-mysql dev
+      business-mysql-1.business-mysql-headless.dev.svc.cluster.local:3306 '' ''
+      10.0.0.5:3306 business-mysql dev
+      mysql.internal:3306 business-mysql dev
+    End
+    It 'keeps the alias for a local cluster or an identity without namespace information'
+      BEFORE='[{"ClusterName":"'"$1"'","ClusterAlias":"business"}]'
+      CLUSTER_COMPONENT_NAME=$2 CLUSTER_NAMESPACE=$3
+      When run bash "$fixture/action"
+      The status should be success
+      The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -alias business\n-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
+      The stdout should include 'successfully removed'
+    End
+  End
+
   It 'forgets the last cluster by alias and confirms its absence'
     When run bash "$fixture/action"
     The status should be success
