@@ -46,16 +46,17 @@ run_orchestrator_client() {
 
 read_cluster_presence() {
   run_orchestrator_client -c api -path clusters-info
-  local listed
-  listed=$(jq -sr --arg name "$CLUSTER_NAME" --arg target "${instance_cluster:-$CLUSTER_NAME}" \
-      --arg component "${CLUSTER_COMPONENT_NAME:-}" --arg ns "${CLUSTER_NAMESPACE:-}" '
-    # ClusterName may identify another replica. Only headless names reveal its scope.
+  local listed local_cluster_jq='
+    # A replica with a short hostname can inherit the ClusterName of a remote primary.
     def local_cluster:
       sub(":[0-9]+$"; "") | split(".") |
       if length >= 2 and (.[1] | endswith("-headless")) then
         ($component == "" or .[1] == ($component + "-headless")) and
         ($ns == "" or length < 3 or (.[2] == $ns and (length < 4 or .[3] == "svc")))
       else true end;
+  '
+  listed=$(jq -sr --arg name "$CLUSTER_NAME" --arg target "${instance_cluster:-$CLUSTER_NAME}" \
+      --arg component "${CLUSTER_COMPONENT_NAME:-}" --arg ns "${CLUSTER_NAMESPACE:-}" "$local_cluster_jq"'
     if length == 1 and (.[0] | type == "array" and all(.[];
         type == "object" and (.ClusterName | type == "string" and length > 0) and
         (.ClusterAlias | type == "string")))
@@ -82,7 +83,7 @@ read_cluster_presence() {
       mysql_error "Could not encode Orchestrator Pod name"
     run_orchestrator_client -c api -path "search?s=$query"
     match=$(jq -sr --arg pod "$KB_AGENT_POD_NAME" --arg component "${CLUSTER_COMPONENT_NAME:-}" \
-        --arg ns "${CLUSTER_NAMESPACE:-}" '
+        --arg ns "${CLUSTER_NAMESPACE:-}" "$local_cluster_jq"'
       # MySQL reports pod.component-headless. Check the namespace when qualified.
       def local_host:
         ($pod + "." + $component + "-headless") as $host |
@@ -93,11 +94,13 @@ read_cluster_presence() {
           (. == $qualified or . == ($qualified + ".svc") or startswith($qualified + ".svc.")));
       if length == 1 and (.[0] | type == "array" and all(.[];
           (.Key.Hostname | type == "string" and length > 0) and (.Key.Port | type == "number")))
-      then .[0] | map(select((.Key.Hostname | local_host) and .Key.Port == 3306) | .ClusterName) | unique
+      then .[0] | map(select((.Key.Hostname | local_host) and .Key.Port == 3306) | .ClusterName)
       else error("invalid search response") end |
+      if all(.[]; type == "string" and length > 0 and (test("[[:space:]]") | not))
+      then map(select(local_cluster)) | unique
+      else error("invalid cluster identity") end |
       if length == 0 then ""
-      elif length == 1 and (.[0] | type == "string" and length > 0 and (test("[[:space:]]") | not))
-      then .[0]
+      elif length == 1 then .[0]
       else error("invalid cluster identity") end
     ' <<< "$response") || mysql_error "Invalid Orchestrator instance search"
     if [[ -n "$match" ]]; then

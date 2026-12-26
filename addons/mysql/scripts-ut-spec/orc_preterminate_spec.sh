@@ -87,6 +87,29 @@ CLIENT
     The stdout should include 'successfully removed'
   End
 
+  It 'never forgets a foreign primary found through a short replica hostname'
+    CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0 CLUSTER_COMPONENT_NAME=db-mysql
+    BEFORE='[{"ClusterName":"db-mysql-1.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"}]'
+    SEARCH_BEFORE='[{"Key":{"Hostname":"db-mysql-0.db-mysql-headless","Port":3306},"ClusterName":"db-mysql-1.db-mysql-headless.prod.svc.cluster.local:3306"}]'
+    When run bash "$fixture/action"
+    The status should be success
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=db-mysql-0'
+    The stdout should include 'absent'
+  End
+
+  It 'forgets the local primary by short replica hostname and ignores the foreign primary on readback'
+    CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0 CLUSTER_COMPONENT_NAME=db-mysql
+    BEFORE='[{"ClusterName":"db-mysql-1.db-mysql-headless.dev.svc.cluster.local:3306","ClusterAlias":""},
+             {"ClusterName":"db-mysql-1.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"}]'
+    AFTER='[{"ClusterName":"db-mysql-1.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"}]'
+    SEARCH_BEFORE='[{"Key":{"Hostname":"db-mysql-0.db-mysql-headless","Port":3306},"ClusterName":"db-mysql-1.db-mysql-headless.dev.svc.cluster.local:3306"}]'
+    SEARCH_AFTER='[{"Key":{"Hostname":"db-mysql-0.db-mysql-headless","Port":3306},"ClusterName":"db-mysql-1.db-mysql-headless.prod.svc.cluster.local:3306"}]'
+    When run bash "$fixture/action"
+    The status should be success
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=db-mysql-0\n-c forget-cluster -i db-mysql-1.db-mysql-headless.dev.svc.cluster.local:3306\n-c api -path clusters-info\n-c api -path search?s=db-mysql-0'
+    The stdout should include 'successfully removed'
+  End
+
   It 'never forgets a matching alias that only belongs to another namespace'
     CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0 CLUSTER_COMPONENT_NAME=db-mysql
     BEFORE='[{"ClusterName":"db-mysql-0.db-mysql-headless.prod.svc.cluster.local:3306","ClusterAlias":"db"}]'
