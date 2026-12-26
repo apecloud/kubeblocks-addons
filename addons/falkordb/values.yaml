@@ -35,12 +35,6 @@ image:
     major4:
       minor12: v4.12.5
 
-  apeDts:
-    registry: ""
-    repository: apecloud/ape-dts
-    tag: 2.0.26-alpha.16
-    reshardTag: 2.0.26-alpha.16
-
 apeDtsImage:
   registry: ""
   repository: apecloud/ape-dts

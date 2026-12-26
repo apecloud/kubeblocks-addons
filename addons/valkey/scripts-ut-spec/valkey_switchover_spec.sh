@@ -1,11 +1,13 @@
 # shellcheck shell=bash
-# shellcheck disable=SC2034
+# ShellSpec invokes hooks and CLI mocks indirectly.
+# shellcheck disable=SC2034,SC2329
 
 if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
   echo "valkey_switchover_spec.sh skip all cases because dependency bash version 4 or higher is not installed."
   exit 0
 fi
 
+# shellcheck source=/dev/null
 source ./utils.sh
 
 common_library_file="./common.sh"
@@ -60,12 +62,13 @@ Describe "Valkey Switchover Bash Script Tests"
     End
 
     Context "when connection fails"
-      It "returns empty string (exits 0 due to pipeline)"
+      It "discards partial output and propagates the CLI failure"
         valkey-cli() {
-          return 1
+          printf 'role:master\r\n'
+          return 124
         }
         When call get_role "unreachable-host"
-        The status should be success
+        The status should be failure
         The stdout should eq ""
       End
     End
@@ -74,6 +77,7 @@ Describe "Valkey Switchover Bash Script Tests"
   Describe "build_cli()"
     _build_cli_as_string() {
       build_cli "$@"
+      # shellcheck disable=SC2154  # set by the included build_cli
       printf '%s\n' "${_cli[*]}"
     }
 
@@ -293,11 +297,13 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
-    Context "when first Sentinel fails but second accepts"
+    Context "when the first Sentinel does not acknowledge FAILOVER"
       setup() {
         export VALKEY_COMPONENT_NAME="mycluster-valkey"
         export SENTINEL_POD_FQDN_LIST="sentinel-0.headless.default.svc.cluster.local,sentinel-1.headless.default.svc.cluster.local"
         export SENTINEL_SERVICE_PORT="26379"
+        calls="${SHELLSPEC_TMPBASE}/sentinel-calls"
+        : > "$calls"
       }
       Before "setup"
 
@@ -308,18 +314,44 @@ Describe "Valkey Switchover Bash Script Tests"
       }
       After "teardown"
 
-      It "skips the failed Sentinel and returns success from the second"
-        valkey-cli() {
-          local args="$*"
-          case "${args}" in
-            *"sentinel-0"*) return 1 ;;   # sentinel-0 unreachable
-            *"sentinel-1"*) echo "OK" ;;
-          esac
-        }
+      valkey-cli() {
+        echo "$*" >> "$calls"
+        case "$*" in
+          *"sentinel-0."*" PING") [ "$scenario" != unreachable ] || return 1; echo PONG ;;
+          *"sentinel-0."*" SENTINEL FAILOVER "*)
+            [ "$scenario" != timeout ] || return 124
+            echo "NOGOODSLAVE No suitable replica to promote" ;;
+          *"sentinel-1."*" PING") echo PONG ;;
+          *"sentinel-1."*" SENTINEL FAILOVER "*) echo OK ;;
+          *) return 1 ;;
+        esac
+      }
+
+      It "skips a failed PING and returns success from the second Sentinel"
+        scenario=unreachable
         When call execute_sentinel_failover
         The status should be success
-        The stdout should include "FAILOVER accepted"
-        The stdout should include "sentinel-1"
+        The stdout should include "FAILOVER accepted by sentinel-1"
+        The contents of file "$calls" should include "sentinel-0.headless.default.svc.cluster.local -p 26379 PING"
+        The contents of file "$calls" should not include "sentinel-0.headless.default.svc.cluster.local -p 26379 SENTINEL FAILOVER"
+      End
+
+      It "stops after a successful PING and a timed-out FAILOVER"
+        scenario=timeout
+        When call execute_sentinel_failover
+        The status should eq 2
+        The stderr should include "outcome unknown"
+        The contents of file "$calls" should include "sentinel-0.headless.default.svc.cluster.local -p 26379 PING"
+        The contents of file "$calls" should end with "sentinel-0.headless.default.svc.cluster.local -p 26379 SENTINEL FAILOVER mycluster-valkey"
+        The contents of file "$calls" should not include "sentinel-1"
+      End
+
+      It "tries the second Sentinel after an explicit rejection"
+        scenario=reject
+        When call execute_sentinel_failover
+        The status should be success
+        The stderr should include "rejected by sentinel-0.headless.default.svc.cluster.local: NOGOODSLAVE No suitable replica to promote"
+        The stdout should include "FAILOVER accepted by sentinel-1"
       End
     End
 
@@ -350,6 +382,9 @@ Describe "Valkey Switchover Bash Script Tests"
   End
 
   Describe "switchover_with_sentinel() — candidate role pre-check"
+    get_run_id() { echo "cafe"; }
+    get_replica_priority() { echo "100"; }
+
     setup() {
       export VALKEY_COMPONENT_NAME="mycluster-valkey"
       export SENTINEL_POD_FQDN_LIST="sentinel-0.headless.default.svc.cluster.local"
@@ -382,11 +417,11 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
-    Context "when wait_sentinel_sees_priority_bias times out — priorities are restored before aborting"
+    Context "when wait_and_execute_targeted_failover times out — priorities are restored before aborting"
       It "restores all replica priorities to 100 and returns failure without calling execute_sentinel_failover"
         get_role() { echo "slave"; }
         set_replica_priority() { echo "SET_PRIO:${1}:${2}"; return 0; }
-        wait_sentinel_sees_priority_bias() { return 1; }
+        wait_and_execute_targeted_failover() { return 1; }
         execute_sentinel_failover() { echo "SHOULD_NOT_BE_CALLED"; }
         When call switchover_with_sentinel "valkey-1.headless.default.svc.cluster.local"
         The status should be failure
@@ -401,7 +436,7 @@ Describe "Valkey Switchover Bash Script Tests"
         export VALKEY_POD_FQDN_LIST="valkey-0.headless.default.svc.cluster.local,valkey-1.headless.default.svc.cluster.local"
         get_role() { echo "slave"; }
         set_replica_priority() { echo "SET_PRIO:${1}:${2}"; return 0; }
-        wait_sentinel_sees_priority_bias() { return 1; }
+        wait_and_execute_targeted_failover() { return 1; }
         execute_sentinel_failover() { echo "SHOULD_NOT_BE_CALLED"; }
         When call switchover_with_sentinel "valkey-3.headless.default.svc.cluster.local"
         The status should be failure
@@ -446,8 +481,7 @@ Describe "Valkey Switchover Bash Script Tests"
       It "proceeds to call Sentinel without warnings"
         get_role() { echo "slave"; }
         set_replica_priority() { return 0; }
-        wait_sentinel_sees_priority_bias() { return 0; }
-        execute_sentinel_failover() { echo "OK"; return 0; }
+        wait_and_execute_targeted_failover() { return 0; }
         wait_for_new_master() { return 0; }
         When call switchover_with_sentinel "valkey-1.headless.default.svc.cluster.local"
         The status should be success
@@ -468,8 +502,7 @@ Describe "Valkey Switchover Bash Script Tests"
           [ "${calls}" -ge 2 ] && echo "slave" || echo ""
         }
         set_replica_priority() { return 0; }
-        wait_sentinel_sees_priority_bias() { return 0; }
-        execute_sentinel_failover() { echo "OK"; return 0; }
+        wait_and_execute_targeted_failover() { return 0; }
         wait_for_new_master() { return 0; }
         When call switchover_with_sentinel "valkey-1.headless.default.svc.cluster.local"
         The status should be success
@@ -504,8 +537,7 @@ Describe "Valkey Switchover Bash Script Tests"
           echo "SET_PRIO:${1}:${2}"
           return 0
         }
-        wait_sentinel_sees_priority_bias() { return 0; }
-        execute_sentinel_failover() { echo "OK"; return 0; }
+        wait_and_execute_targeted_failover() { return 0; }
         wait_for_new_master() {
           wfnm_done=1
           restore_order="${restore_order}wfnm:"
@@ -522,47 +554,689 @@ Describe "Valkey Switchover Bash Script Tests"
   End
 
 
-  Describe "wait_sentinel_sees_priority_bias()"
-    setup() {
-      export VALKEY_COMPONENT_NAME="mycluster-valkey"
-      export SENTINEL_POD_FQDN_LIST="sentinel-0.headless.default.svc.cluster.local"
-      export SENTINEL_SERVICE_PORT="26379"
-      export KB_SWITCHOVER_CURRENT_FQDN="valkey-0.headless.default.svc.cluster.local"
+  It "reads /proc/uptime in centiseconds with monotonic_cs"
+    Skip if "/proc/uptime is unavailable" [ ! -e /proc/uptime ]
+    check_uptime() {
+      uptime_cs=$(monotonic_cs) || return 1
+      [[ $uptime_cs =~ ^[0-9]+$ ]] || return 1
+      awk -v cs="$uptime_cs" '{ delta = $1 * 100 - cs; exit !(delta > -500 && delta < 500) }' /proc/uptime
     }
-    Before "setup"
+    When call check_uptime
+    The status should be success
+    if [ -n "${uptime_cs:-}" ]; then
+      echo "Valkey switchover: checked monotonic_cs ($uptime_cs cs) against /proc/uptime"
+    fi
+  End
 
-    teardown() {
-      unset VALKEY_COMPONENT_NAME
-      unset SENTINEL_POD_FQDN_LIST
-      unset SENTINEL_SERVICE_PORT
-      unset KB_SWITCHOVER_CURRENT_FQDN
+  Describe "targeted switchover with Sentinel snapshots"
+    setup_snapshot() {
+      VALKEY_COMPONENT_NAME=vk
+      SENTINEL_POD_FQDN_LIST=s0
+      VALKEY_POD_FQDN_LIST=vk-0.svc,vk-1.svc,vk-10.svc
+      KB_SWITCHOVER_CURRENT_FQDN=vk-0.svc
+      VALKEY_CLI_TLS_ARGS=""
+      SENTINEL_PASSWORD=""
+      VALKEY_DEFAULT_PASSWORD=""
+      calls="${SHELLSPEC_TMPBASE}/switchover-calls"
+      sends="${SHELLSPEC_TMPBASE}/switchover-sends"
+      : > "$calls"
+      : > "$sends"
+      clock_cs="${SHELLSPEC_TMPBASE}/switchover-clock"
+      clock_reads="${SHELLSPEC_TMPBASE}/switchover-clock-reads"
+      echo 0 > "$clock_cs"
+      echo 0 > "$clock_reads"
+      fail_clock_read=0
+      scenario=""
+      unset override
+      peer_original=37
+      master_reply=$'name\nvk\nflags\nmaster\nnum-slaves\n2\ndown-after-milliseconds\n20000'
+      # Advertised address, reordered fields and similar runids. A name or
+      # prefix match would identify the wrong replica.
+      target=$'name\n10.0.0.2:31111\nslave-priority\n1\nflags\nslave\nlast-ping-reply\n5\nrunid\ncafe\nmaster-link-status\nok\ninfo-refresh\n19999\nlast-ok-ping-reply\n6'
+      peer=$'name\nvk-10.svc:6379\nrunid\ncafe1\nflags\nslave\ninfo-refresh\n42\nlast-ok-ping-reply\n4\nlast-ping-reply\n3\nmaster-link-status\nok\nslave-priority\n100'
     }
-    After "teardown"
+    Before "setup_snapshot"
 
-    Context "when candidate is priority 1 and other replica is priority 100"
-      It "returns success"
-        valkey-cli() {
-          printf 'name\nvalkey-1.headless.default.svc.cluster.local:6379\nslave-priority\n1\nname\nvalkey-2.headless.default.svc.cluster.local:6379\nslave-priority\n100\n'
-        }
-        When call wait_sentinel_sees_priority_bias "valkey-1.headless.default.svc.cluster.local" "valkey-0.headless.default.svc.cluster.local,valkey-1.headless.default.svc.cluster.local,valkey-2.headless.default.svc.cluster.local"
+    # CLI calls and clock reads run in separate command substitutions.
+    advance_clock() { echo "$(( $(<"$clock_cs") + $1 ))" > "$clock_cs"; }
+    monotonic_cs() {
+      local reads
+      reads=$(( $(<"$clock_reads") + 1 ))
+      echo "$reads" > "$clock_reads"
+      [ "$reads" -ne "$fail_clock_read" ] || return 1
+      echo "$(<"$clock_cs")"
+    }
+
+    # Keep the real CLI builders and parsers, and log across command substitutions.
+    valkey-cli() {
+      local host="" reply=""
+      if [ -n "$VALKEY_CLI_TLS_ARGS" ]; then
+        [[ "$*" == *"--tls --cacert /tls/ca.crt"* ]] || return 1
+        case "$*" in
+          *" SENTINEL "*) [[ "$*" == *"-a sentinelpass"* ]] || return 1 ;;
+          *) [[ "$*" == *"-a valkeypass"* ]] || return 1 ;;
+        esac
+      fi
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          -h) host=$2; shift 2 ;;
+          -a|-p|--cacert) shift 2 ;;
+          --no-auth-warning|--tls) shift ;;
+          *) break ;;
+        esac
+      done
+      echo "$host $*" >> "$calls"
+      case "$host $*" in
+        "vk-1.svc --raw INFO replication") echo "role:slave" ;;
+        "vk-1.svc --raw INFO server")
+          case "$scenario" in
+            slow-first|slow-always|at-limit)
+              if grep -q REPLICAS "$calls"; then advance_clock 80; fi ;;
+            invalid-id) echo 'run_id:not-hex'; return ;;
+            failed-id) echo 'run_id:cafe'; return 124 ;;
+            protocol-error) printf 'NOAUTH Authentication required.\nrun_id:cafe\n'; return ;;
+            retry-id) if [ "$(grep -c 'INFO server' "$calls")" -lt 3 ]; then return 124; fi ;;
+            retry-before-send)
+              if grep -q REPLICAS "$calls"; then return 124; fi ;;
+            restarted) echo 'run_id:beef'; return ;;
+            restart-before-send)
+              if grep -q REPLICAS "$calls"; then echo 'run_id:beef'; return; fi ;;
+          esac
+          printf '# Server\r\nrun_id:cafe\r\n'
+          ;;
+        "vk-0.svc --raw CONFIG GET replica-priority")
+          [ "$scenario" != missing-current ] || return 1
+          printf 'replica-priority\n42\n'
+          ;;
+        "vk-1.svc --raw CONFIG GET replica-priority")
+          if grep -q 'vk-1.svc CONFIG SET' "$calls"; then
+            case "$scenario" in
+              slow-first|slow-always) advance_clock 71 ;;
+              slow-snapshot) if [ "$(grep -c REPLICAS "$calls")" -eq 1 ]; then advance_clock 71; fi ;;
+              at-limit) advance_clock 70 ;;
+            esac
+            [ "$scenario" != changed-priority ] || { printf 'replica-priority\n9\n'; return; }
+            printf 'replica-priority\r\n1\r\n'
+          else
+            printf 'replica-priority\r\n25\r\n'
+            [ "$scenario" != missing-candidate ] || return 124
+          fi
+          ;;
+        "vk-10.svc --raw CONFIG GET replica-priority")
+          [ "$scenario" != deleted ] || return 1
+          printf 'replica-priority\n%s\n' "$peer_original"
+          ;;
+        *" CONFIG SET replica-priority "*)
+          printf 'OK\r\n'
+          if [ "$scenario" = set-timeout ] && [ "$host $*" = "vk-1.svc CONFIG SET replica-priority 1" ]; then
+            return 124
+          fi
+          if [ "$scenario" = peer-timeout ] && [ "$host $*" = "vk-10.svc CONFIG SET replica-priority 100" ]; then
+            return 124
+          fi
+          ;;
+        *" --raw SENTINEL MASTER vk")
+          [ "$host" != dead ] || return 124
+          case "$host" in
+            s-down) reply="${master_reply/master/s_down,master,disconnected}" ;;
+            o-down) reply="${master_reply/master/o_down,master}" ;;
+            disconnected) reply="${master_reply/master/master,disconnected}" ;;
+            switching) reply="${master_reply/master/$switching_flags}" ;;
+            forced) reply="${master_reply/master/master,force_failover}" ;;
+            missing-flags) reply="${master_reply/flags$'\n'master$'\n'/}" ;;
+            *) reply=$master_reply ;;
+          esac
+          printf '%s\n' "$reply"
+          [ "$scenario" != master-timeout ] || return 124
+          ;;
+        *" --raw SENTINEL REPLICAS vk")
+          if [ "$scenario" = slow-snapshot ] && [ "$host" = s0 ]; then advance_clock 80; fi
+          reply="$peer"$'\n'"$target"
+          [ "$host" != stale ] || reply="${reply/priority$'\n'1$'\n'flags/priority$'\n'100$'\n'flags}"
+          [ "${override+x}" != x ] || reply=$override
+          printf '%s\r\n' "${reply//$'\n'/$'\r\n'}"
+          [ "$scenario" != replicas-timeout ] || return 124
+          ;;
+        *" SENTINEL FAILOVER vk")
+          echo "$host" >> "$sends"
+          [ "$host" != reject ] || { echo "ERR failover in progress"; return; }
+          [ "$host" != inprog ] || { printf '%s Failover already in progress\r\n' "$inprog"; return; }
+          printf 'OK\r\n'
+          [ "$host" != timeout ] || return 124
+          ;;
+        *) return 1 ;;
+      esac
+    }
+
+    wait_for_new_master() { echo "verify $*" >> "$calls"; }
+    sleep_when_ut_mode_false() {
+      echo "sleep $1" >> "$calls"
+      case "$scenario" in
+        converge) peer="${peer%$'\n'1}"$'\n100'; scenario="" ;;
+        slow-first) scenario="" ;;
+        slow-always) SECONDS=$((SECONDS + 15)) ;;
+        restart) scenario=restarted ;;
+        retry-before-send) scenario=changed-priority ;;
+        retry-id) ;;
+        *) SECONDS=$((SECONDS + 30)) ;;
+      esac
+    }
+
+    Context "snapshot age before FAILOVER"
+      It "fetches a new snapshot after a slow first recheck"
+        scenario=slow-first
+        When call switchover_with_sentinel vk-1.svc
         The status should be success
-        The stdout should include "targeted bias"
+        The stdout should include "FAILOVER accepted"
+        The stderr should include "WARNING: snapshot from s0 is 1510ms old; fetching a new one before FAILOVER"
+        The value "$(grep -c REPLICAS "$calls")" should eq 2
+        The contents of file "$sends" should eq "s0"
+      End
+
+      It "counts REPLICAS latency and gives each Sentinel its own budget"
+        SENTINEL_POD_FQDN_LIST=s0,stale,ready
+        scenario=slow-snapshot
+        When call switchover_with_sentinel vk-1.svc
+        The status should be success
+        The stdout should include "FAILOVER accepted"
+        The stderr should include "snapshot from s0 is 1510ms old"
+        The contents of file "$sends" should eq "ready"
+      End
+
+      It "restores priorities at the 30s deadline when every recheck is slow"
+        scenario=slow-always
+        When call switchover_with_sentinel vk-1.svc
+        The status should be failure
+        The stdout should include "Biasing"
+        The stderr should include "1510ms old"
+        The stderr should include "30s"
+        The contents of file "$sends" should eq ""
+        The contents of file "$calls" should end with $'vk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+      End
+
+      It "dispatches with the first snapshot at exactly 1500ms"
+        scenario=at-limit
+        When call switchover_with_sentinel vk-1.svc
+        The status should be success
+        The stdout should include "FAILOVER accepted"
+        The value "$(grep -c REPLICAS "$calls")" should eq 1
+        The contents of file "$sends" should eq "s0"
+      End
+
+      Parameters:value 1 2
+      It "restores priorities without dispatch if clock read $1 fails"
+        fail_clock_read=$1
+        When call switchover_with_sentinel vk-1.svc
+        The status should be failure
+        The stdout should include "Biasing"
+        The stderr should include "ERROR: could not read the monotonic clock"
+        The contents of file "$sends" should eq ""
+        The contents of file "$calls" should end with $'vk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
       End
     End
 
-    Context "when another replica still has priority 1"
-      It "returns failure before FAILOVER can be issued"
-        valkey-cli() {
-          printf 'name\nvalkey-1.headless.default.svc.cluster.local:6379\nslave-priority\n1\nname\nvalkey-2.headless.default.svc.cluster.local:6379\nslave-priority\n1\n'
-        }
-        When call wait_sentinel_sees_priority_bias "valkey-1.headless.default.svc.cluster.local" "valkey-0.headless.default.svc.cluster.local,valkey-1.headless.default.svc.cluster.local,valkey-2.headless.default.svc.cluster.local"
+    It "sends only to the ready Sentinel with an advertised address over TLS"
+      SENTINEL_POD_FQDN_LIST=dead,stale,ready
+      VALKEY_CLI_TLS_ARGS="--tls --cacert /tls/ca.crt"
+      SENTINEL_PASSWORD="sentinelpass"
+      VALKEY_DEFAULT_PASSWORD="valkeypass"
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted by ready"
+      The contents of file "$sends" should eq "ready"
+      The contents of file "$calls" should include "dead --raw SENTINEL MASTER vk"
+      The contents of file "$calls" should include "stale --raw SENTINEL REPLICAS vk"
+      The contents of file "$calls" should include "verify vk-1.svc vk-0.svc"
+      The contents of file "$calls" should not include "sleep"
+    End
+
+    It "skips a Sentinel reporting an s_down master and sends only to the healthy Sentinel"
+      SENTINEL_POD_FQDN_LIST=s-down,ready
+      target="${target/19999/8500}"
+      peer="${peer/42/315}"
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted by ready"
+      The contents of file "$calls" should include "s-down --raw SENTINEL MASTER vk"
+      The contents of file "$calls" should include "ready --raw SENTINEL REPLICAS vk"
+      The contents of file "$sends" should eq "ready"
+    End
+
+    It "times out without FAILOVER and restores all priorities when no Sentinel reports healthy master flags"
+      SENTINEL_POD_FQDN_LIST=s-down,o-down,disconnected,forced,missing-flags
+      When call switchover_with_sentinel vk-1.svc
+      The status should be failure
+      The stdout should include "Biasing"
+      The stderr should include "30s"
+      The contents of file "$sends" should eq ""
+      The contents of file "$calls" should include "missing-flags --raw SENTINEL MASTER vk"
+      The contents of file "$calls" should not include "SENTINEL REPLICAS"
+      The contents of file "$calls" should end with $'sleep 1\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+    End
+
+    It "rechecks the next Sentinel after an explicit rejection and skips a stale one"
+      SENTINEL_POD_FQDN_LIST=reject,stale,ready
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted by ready"
+      The stderr should include "rejected by reject: ERR failover in progress"
+      The contents of file "$sends" should eq $'reject\nready'
+      The contents of file "$calls" should include "ready --raw SENTINEL REPLICAS vk"
+      The contents of file "$calls" should not include "sleep"
+    End
+
+    Context "when FAILOVER times out"
+      Parameters:value 0 1
+      It "verifies once before restoring priorities and returns the verification status ($1)"
+        SENTINEL_POD_FQDN_LIST=timeout,ready
+        verify_rc=$1
+        wait_for_new_master() { echo "verify $*" >> "$calls"; return "$verify_rc"; }
+        When call switchover_with_sentinel vk-1.svc
+        The status should eq "$verify_rc"
+        The stdout should include "Biasing"
+        The stderr should include "outcome unknown"
+        The contents of file "$sends" should eq "timeout"
+        The contents of file "$calls" should end with $'timeout SENTINEL FAILOVER vk\nverify vk-1.svc vk-0.svc\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+      End
+    End
+
+    Context "when Sentinel replies that a failover is in progress"
+      Parameters:value INPROG '(error) INPROG'
+      It "verifies without dispatching to another Sentinel ($1)"
+        SENTINEL_POD_FQDN_LIST=inprog,ready
+        inprog=$1
+        When call switchover_with_sentinel vk-1.svc
+        The status should be success
+        The stdout should include "Biasing"
+        The stderr should include "in progress"
+        The contents of file "$sends" should eq "inprog"
+        The contents of file "$calls" should include "verify vk-1.svc vk-0.svc"
+      End
+    End
+
+    Context "when the master snapshot shows a failover in progress"
+      Parameters:value master,failover_in_progress s_down,master,failover_in_progress
+      It "verifies without dispatching and then restores priorities ($1)"
+        SENTINEL_POD_FQDN_LIST=switching,ready
+        switching_flags=$1
+        When call switchover_with_sentinel vk-1.svc
+        The status should be success
+        The stdout should include "Biasing"
+        The stderr should include "failover already in progress on switching"
+        The contents of file "$sends" should eq ""
+        The contents of file "$calls" should end with $'switching --raw SENTINEL MASTER vk\nverify vk-1.svc vk-0.svc\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+      End
+    End
+
+    Context "when the preferred candidate cannot be promoted"
+      Parameters:value s_down disconnected link-down stale-info default-expiry info-limit ping-limit ok-ping-limit
+      It "times out and restores without FAILOVER ($1)"
+        case "$1" in
+          link-down) target="${target/status$'\n'ok/status$'\n'down}" ;;
+          stale-info) target="${target/19999/20000}" ;;
+          ping-limit) target="${target/reply$'\n'5/reply$'\n'3001}" ;;
+          ok-ping-limit) target="${target/reply$'\n'6/reply$'\n'3001}" ;;
+          info-limit) master_reply="${master_reply/20000/60000}"; target="${target/19999/28000}" ;;
+          default-expiry) master_reply=$'flags\nmaster\nnum-slaves\n2'; target="${target/19999/10000}" ;;
+          *) target="${target/flags$'\n'slave/flags$'\n'slave,$1}" ;;
+        esac
+        When call switchover_with_sentinel vk-1.svc
         The status should be failure
-        The stderr should include "full targeted priority bias"
+        The stdout should include "Biasing"
+        The stderr should include "30s"
+        The contents of file "$calls" should include "sleep 1"
+        The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
+        The contents of file "$sends" should eq ""
+      End
+    End
+
+    It "accepts fresh INFO with the default down-after and both pings at the eligibility limit"
+      master_reply=$'flags\nmaster\nnum-slaves\n2'
+      target="${target/19999/9999}"
+      target="${target/reply$'\n'5/reply$'\n'3000}"
+      target="${target/reply$'\n'6/reply$'\n'3000}"
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted"
+      The contents of file "$sends" should eq "s0"
+    End
+
+    It "accepts INFO aged 27999ms when down-after is 60000ms"
+      master_reply="${master_reply/20000/60000}"
+      target="${target/19999/27999}"
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted"
+      The contents of file "$sends" should eq "s0"
+    End
+
+    It "waits for a peer originally at 1 to converge and restores 1 after verification"
+      peer_original=1
+      peer="${peer%100}1"
+      scenario=converge
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted"
+      The contents of file "$calls" should include $'sleep 1\n'
+      The contents of file "$calls" should include $'verify vk-1.svc vk-0.svc\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 1'
+      The contents of file "$sends" should eq "s0"
+    End
+
+    It "never fails over with a competing 1 and restores the peer on timeout"
+      peer_original=1
+      peer="${peer%100}1"
+      When call switchover_with_sentinel vk-1.svc
+      The status should be failure
+      The stdout should include "Biasing"
+      The stderr should include "30s"
+      The contents of file "$calls" should end with "vk-10.svc CONFIG SET replica-priority 1"
+      The contents of file "$sends" should eq ""
+    End
+
+    It "rejects a competing replica missing from the local pod list"
+      VALKEY_POD_FQDN_LIST=vk-0.svc,vk-1.svc
+      peer="${peer%100}1"
+      When call switchover_with_sentinel vk-1.svc
+      The status should be failure
+      The stdout should include "Biasing"
+      The stderr should include "30s"
+      The contents of file "$sends" should eq ""
+    End
+
+    It "accepts a non-competing priority other than the bias value"
+      peer="${peer%100}2"
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted"
+      The contents of file "$sends" should eq "s0"
+    End
+
+    Context "with a stale replica after scale-in"
+      setup_ghost() {
+        master_reply="${master_reply/num-slaves$'\n'2/num-slaves$'\n'3}"
+        ghost="${peer/vk-10.svc/vk-9.svc}"
+      }
+      Before "setup_ghost"
+
+      switch_with_ghost() {
+        override="$peer"$'\n'"$target"$'\n'"$ghost"
+        # The release branches have a separate entry point for targeted switchover.
+        if declare -F switchover_with_sentinel >/dev/null; then
+          switchover_with_sentinel vk-1.svc
+        else
+          switchover_with_candidate vk-1.svc
+        fi
+      }
+
+      ghost_without_id() {
+        ghost="${ghost/cafe1/}"
+        ghost="${ghost/flags$'\n'slave/flags$'\n'$1}"
+        ghost="${ghost/status$'\n'ok/status$'\n'err}"
+        ghost="${ghost/42/0}"
+        ghost="${ghost%100}$2"
+      }
+
+      It "immediately accepts two non-competing replicas sharing a runid"
+        When call switch_with_ghost
+        The status should be success
+        The stdout should include "FAILOVER accepted"
+        The contents of file "$sends" should eq "s0"
+        The contents of file "$calls" should not include "sleep"
+      End
+
+      Context "when Sentinel has marked the stale replica down"
+        Parameters:value s_down,slave,disconnected s_down,o_down,slave,disconnected
+        It "accepts an empty runid with flags $1 and priority 100"
+          ghost_without_id "$1" 100
+          When call switch_with_ghost
+          The status should be success
+          The stdout should include "FAILOVER accepted"
+          The contents of file "$sends" should eq "s0"
+        End
+      End
+
+      Context "when the stale entry makes the snapshot unsafe"
+        Parameters:value competing-peer duplicate-candidate disconnected competing-down ghost-candidate duplicate-name missing-id
+        It "times out without FAILOVER and restores all priorities ($1)"
+          case "$1" in
+            competing-peer) ghost="${ghost%100}1" ;;
+            duplicate-candidate|ghost-candidate)
+              ghost="${target/10.0.0.2:31111/vk-9.svc:6379}"
+              if [ "$1" = ghost-candidate ]; then
+                # Only the stale name has connected to the candidate so far.
+                target="${target/cafe/}"
+                target="${target/flags$'\n'slave/flags$'\n'slave,disconnected}"
+                target="${target/priority$'\n'1/priority$'\n'100}"
+              fi
+              ;;
+            disconnected) ghost_without_id slave,disconnected 100 ;;
+            competing-down) ghost_without_id s_down,slave,disconnected 1 ;;
+            duplicate-name) ghost="${peer/cafe1/cafe2}" ;;
+            missing-id)
+              ghost_without_id s_down,slave,disconnected 100
+              ghost="${ghost/runid$'\n\n'/}"
+              ;;
+          esac
+          When call switch_with_ghost
+          The status should be failure
+          The stdout should include "Biasing"
+          The stderr should include "30s"
+          if [ "$1" = duplicate-candidate ]; then
+            The stderr should include "WARNING: s0 lists candidate runid cafe on multiple replicas; stale entries need SENTINEL RESET"
+          fi
+          The contents of file "$sends" should eq ""
+          The contents of file "$calls" should end with $'sleep 1\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+        End
+      End
+    End
+
+    It "allows a never-promote peer in the snapshot without writing to it"
+      peer_original=0
+      peer="${peer%100}0"
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted"
+      The contents of file "$calls" should not include "vk-10.svc CONFIG SET"
+    End
+
+    Context "when the raw replies cannot establish a complete snapshot"
+      Parameters:value empty missing-field bad-ping duplicate-id non-hex wrong-id noauth invalid-priority odd duplicate-field bad-down-after hidden master-timeout replicas-timeout duplicate-flags odd-switching
+      It "rejects $1 without sending FAILOVER"
+        case "$1" in
+          empty) override="" ;;
+          missing-field) target="${target/flags$'\n'slave$'\n'/}" ;;
+          bad-ping) target="${target/reply$'\n'5/reply$'\n'x}" ;;
+          duplicate-id) peer="${peer/cafe1/cafe}" ;;
+          non-hex) peer="${peer/cafe1/zz}" ;;
+          wrong-id) target="${target/cafe/cafe0}"; target="${target/10.0.0.2:31111/vk-1.svc:6379}" ;;
+          noauth) override="NOAUTH Authentication required." ;;
+          invalid-priority) peer="${peer%100}2x" ;;
+          odd) target+=$'\nextra-key' ;;
+          duplicate-field) target+=$'\nslave-priority\n1' ;;
+          duplicate-flags) master_reply+=$'\nflags\nmaster,failover_in_progress' ;;
+          odd-switching) master_reply=$'flags\nmaster,failover_in_progress\nextra-key' ;;
+          bad-down-after) master_reply="${master_reply/20000/bad}" ;;
+          hidden) master_reply=$'flags\nmaster\nnum-slaves\n3\ndown-after-milliseconds\n20000' ;;
+          *) scenario=$1 ;;
+        esac
+        When call switchover_with_sentinel vk-1.svc
+        The status should be failure
+        The stdout should include "Biasing"
+        The stderr should include "30s"
+        The contents of file "$calls" should include "s0 --raw SENTINEL MASTER vk"
+        The contents of file "$sends" should eq ""
+        if [ "$1" = duplicate-id ]; then
+          The stderr should include "multiple replicas"
+        fi
+      End
+    End
+
+    Context "when INFO cannot establish a valid identity"
+      Parameters:value invalid-id failed-id protocol-error
+      It "aborts without biasing or dispatching ($1)"
+        scenario=$1
+        When call switchover_with_sentinel vk-1.svc
+        The status should be failure
+        The stderr should include "run_id"
+        The contents of file "$calls" should not include "CONFIG SET"
+        The contents of file "$sends" should eq ""
+      End
+    End
+
+    It "retries a transient INFO server failure before biasing"
+      scenario=retry-id
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted"
+      The contents of file "$sends" should eq "s0"
+    End
+
+    It "discards the snapshot after a failed final INFO and detects a concurrent priority change"
+      scenario=retry-before-send
+      When call switchover_with_sentinel vk-1.svc
+      The status should be failure
+      The stdout should include "Biasing"
+      The stderr should include "candidate"
+      The contents of file "$calls" should include $'sleep 1\nvk-1.svc --raw INFO server\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk'
+      The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
+      The contents of file "$sends" should eq ""
+    End
+
+    Context "when the candidate changes"
+      Parameters:value restart restart-before-send changed-priority
+      It "aborts immediately and restores the original priorities ($1)"
+        scenario=$1
+        if [ "$1" = restart ]; then peer="${peer%100}1"; fi
+        When call switchover_with_sentinel vk-1.svc
+        The status should be failure
+        The stdout should include "Biasing"
+        The stderr should include "candidate"
+        The stderr should not include "30s"
+        The contents of file "$calls" should include "s0 --raw SENTINEL REPLICAS vk"
+        The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
+        The contents of file "$sends" should eq ""
+      End
+    End
+
+    Context "when an original priority is unknown"
+      Parameters:value missing-current missing-candidate absent-current
+      It "aborts before the first SET ($1)"
+        scenario=$1
+        if [ "$1" = absent-current ]; then VALKEY_POD_FQDN_LIST=vk-1.svc,vk-10.svc; fi
+        When call switchover_with_sentinel vk-1.svc
+        The status should be failure
+        The stderr should include "priority"
+        The stdout should include "Biasing"
+        The contents of file "$calls" should not include "CONFIG SET"
+        The contents of file "$sends" should eq ""
+      End
+    End
+
+    It "skips a scaled-in pod in both bias and restore"
+      scenario=deleted
+      master_reply="${master_reply/num-slaves$'\n'2/num-slaves$'\n'1}"
+      override="$target"
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted"
+      The stderr should include "vk-10.svc"
+      The contents of file "$calls" should include "vk-10.svc --raw CONFIG GET"
+      The contents of file "$calls" should not include "vk-10.svc CONFIG SET"
+    End
+
+    Context "when CONFIG SET may already have reached the server"
+      call_func_with_retry() { shift 2; "$@"; }
+
+      It "restores even the candidate whose SET timed out and skips untouched peers"
+        scenario=set-timeout
+        When call switchover_with_sentinel vk-1.svc
+        The status should be failure
+        The stdout should include "Biasing"
+        The stderr should include "candidate"
+        The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
+        The contents of file "$calls" should not include "vk-10.svc CONFIG SET"
+        The contents of file "$sends" should eq ""
+      End
+
+      It "restores a live peer after its SET times out"
+        scenario="peer-timeout"
+        When call switchover_with_sentinel vk-1.svc
+        The status should be failure
+        The stdout should include "Biasing"
+        The stderr should include "failed to normalize priority"
+        The contents of file "$calls" should include "vk-10.svc CONFIG SET replica-priority 37"
+        The contents of file "$sends" should eq ""
+      End
+    End
+
+    Context "with the production timeout wrapper"
+      timeout() {
+        echo "timeout $*" >> "$calls"
+        shift
+        "$@"
+      }
+
+      It "limits consecutive timeouts to one 30s budget and restores outside it"
+        ut_mode=false
+        SENTINEL_POD_FQDN_LIST=s0,s1,s2,s3,s4,s5,s6
+        # Advance the shell clock in the caller, outside CLI command substitutions.
+        unset SECONDS
+        SECONDS=0
+        check_sentinel_priority_ready() {
+          run_with_timeout valkey-cli -h "$1" probe || :
+          SECONDS=$((SECONDS + 5))
+          if [ "$1" = s0 ]; then SECONDS=$((SECONDS + 2)); fi
+          return 1
+        }
+        When call switchover_with_sentinel vk-1.svc
+        The status should be failure
+        The stdout should include "Biasing"
+        The stderr should include "30s"
+        The contents of file "$calls" should include "timeout 5 valkey-cli -h s0 probe"
+        The contents of file "$calls" should include "timeout 3 valkey-cli -h s5 probe"
+        The contents of file "$calls" should not include "s6 probe"
+        The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
+        The contents of file "$sends" should eq ""
+      End
+
+      It "allows the full five seconds for FAILOVER started one second before the deadline"
+        ut_mode=false
+        SENTINEL_SERVICE_PORT=26379
+        unset SECONDS
+        SECONDS=0
+        check_sentinel_priority_ready() { SECONDS=29; }
+        When call switchover_with_sentinel vk-1.svc
+        The status should be success
+        The stdout should include "FAILOVER accepted by s0"
+        The contents of file "$calls" should include "timeout 5 valkey-cli --no-auth-warning -h s0 -p 26379 SENTINEL FAILOVER vk"
+        The contents of file "$sends" should eq "s0"
+      End
+
+      It "refuses to launch FAILOVER if the deadline expires just before dispatch"
+        ut_mode=false
+        check_sentinel_priority_ready() { return 0; }
+        sentinel_cli_for() {
+          _sentinel_cli=(valkey-cli -h "$1")
+          SECONDS=$((SECONDS + 30))
+        }
+        When call switchover_with_sentinel vk-1.svc
+        The status should be failure
+        The stdout should include "Biasing"
+        The stderr should include "30s"
+        The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
+        The contents of file "$sends" should eq ""
       End
     End
   End
 
   Describe "set_replica_priority()"
+    It "rejects OK from a timed-out CONFIG SET"
+      valkey-cli() { echo "OK"; return 124; }
+      When call _do_set_replica_priority "valkey-1.svc" "1"
+      The status should be failure
+      The stderr should include "WARNING"
+    End
+
     It "logs a warning and returns failure when CONFIG SET returns unexpected output"
       valkey-cli() {
         echo "(error) ERR"
@@ -701,6 +1375,9 @@ Describe "Valkey Switchover Bash Script Tests"
   End
 
   Describe "switchover_with_sentinel() — success path restore ordering"
+    get_run_id() { echo "cafe"; }
+    get_replica_priority() { echo "100"; }
+
     setup() {
       export VALKEY_COMPONENT_NAME="mycluster-valkey"
       export SENTINEL_POD_FQDN_LIST="sentinel-0.headless.default.svc.cluster.local"
@@ -732,8 +1409,7 @@ Describe "Valkey Switchover Bash Script Tests"
           echo "SET_PRIO:${1}:${2}"
           return 0
         }
-        wait_sentinel_sees_priority_bias() { return 0; }
-        execute_sentinel_failover() { echo "OK"; return 0; }
+        wait_and_execute_targeted_failover() { return 0; }
         wait_for_new_master() {
           wfnm_done=1
           restore_order="${restore_order}wfnm:"
@@ -752,8 +1428,7 @@ Describe "Valkey Switchover Bash Script Tests"
       It "restores all replica priorities to 100 and returns failure"
         get_role() { echo "slave"; }
         set_replica_priority() { echo "SET_PRIO:${1}:${2}"; return 0; }
-        wait_sentinel_sees_priority_bias() { return 0; }
-        execute_sentinel_failover() { return 1; }
+        wait_and_execute_targeted_failover() { return 1; }
         wait_for_new_master() { echo "SHOULD_NOT_BE_CALLED"; return 0; }
         When call switchover_with_sentinel "valkey-1.headless.default.svc.cluster.local"
         The status should be failure
@@ -774,8 +1449,7 @@ Describe "Valkey Switchover Bash Script Tests"
           esac
         }
         set_replica_priority() { echo "SET_PRIO:${1}:${2}"; return 0; }
-        wait_sentinel_sees_priority_bias() { return 0; }
-        execute_sentinel_failover() { echo "OK"; return 0; }
+        wait_and_execute_targeted_failover() { return 0; }
         wait_for_new_master() { return 0; }
         When call switchover_with_sentinel "valkey-1.headless.default.svc.cluster.local"
         The status should be success
@@ -796,17 +1470,13 @@ Describe "Valkey Switchover Bash Script Tests"
           esac
         }
         set_replica_priority() { echo "SET_PRIO:${1}:${2}"; return 0; }
-        wait_sentinel_sees_priority_bias() { return 0; }
-        execute_sentinel_failover() { echo "OK"; return 0; }
+        wait_and_execute_targeted_failover() { return 0; }
         wait_for_new_master() { return 0; }
         When call switchover_with_sentinel "valkey-1.headless.default.svc.cluster.local"
         The status should be success
         The stdout should include "Preserving never-promote replica-priority=0 on valkey-0.headless.default.svc.cluster.local"
-        # The 0-replica must NEVER be written to 100 — not during bias, not later.
-        The stdout should not include "SET_PRIO:valkey-0.headless.default.svc.cluster.local:100"
-        # Candidate bias still applies, and restore writes back the captured 0.
+        The stdout should not include "SET_PRIO:valkey-0."
         The stdout should include "SET_PRIO:valkey-1.headless.default.svc.cluster.local:1"
-        The stdout should include "SET_PRIO:valkey-0.headless.default.svc.cluster.local:0"
       End
 
       It "warns but proceeds when the explicit candidate itself has priority 0"
@@ -818,26 +1488,13 @@ Describe "Valkey Switchover Bash Script Tests"
           esac
         }
         set_replica_priority() { echo "SET_PRIO:${1}:${2}"; return 0; }
-        wait_sentinel_sees_priority_bias() { return 0; }
-        execute_sentinel_failover() { echo "OK"; return 0; }
+        wait_and_execute_targeted_failover() { return 0; }
         wait_for_new_master() { return 0; }
         When call switchover_with_sentinel "valkey-1.headless.default.svc.cluster.local"
         The status should be success
         The stderr should include "never-promote"
         The stdout should include "SET_PRIO:valkey-1.headless.default.svc.cluster.local:1"
-      End
-
-      It "falls back to 100 when a pod's current priority cannot be read"
-        get_role() { echo "slave"; }
-        get_replica_priority() { echo ""; }
-        set_replica_priority() { echo "SET_PRIO:${1}:${2}"; return 0; }
-        wait_sentinel_sees_priority_bias() { return 0; }
-        execute_sentinel_failover() { echo "OK"; return 0; }
-        wait_for_new_master() { return 0; }
-        When call switchover_with_sentinel "valkey-1.headless.default.svc.cluster.local"
-        The status should be success
-        The stdout should include "SET_PRIO:valkey-0.headless.default.svc.cluster.local:100"
-        The stdout should include "SET_PRIO:valkey-1.headless.default.svc.cluster.local:100"
+        The stdout should include "SET_PRIO:valkey-1.headless.default.svc.cluster.local:0"
       End
     End
 
@@ -855,8 +1512,7 @@ Describe "Valkey Switchover Bash Script Tests"
           echo "SET_PRIO:${1}:${2}"
           return 0
         }
-        wait_sentinel_sees_priority_bias() { return 0; }
-        execute_sentinel_failover() { echo "OK"; return 0; }
+        wait_and_execute_targeted_failover() { return 0; }
         wait_for_new_master() {
           wfnm_done=1
           restore_order="${restore_order}wfnm|"
@@ -915,6 +1571,22 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
+    Context "when no candidate is specified and the FAILOVER outcome is unknown"
+      Parameters:value 0 1
+      It "verifies any new master except the old one and returns the verification status ($1)"
+        verify_rc=$1
+        verified=""
+        execute_sentinel_failover() { return 2; }
+        wait_for_new_master() { verified="$#:$1:$2"; return "$verify_rc"; }
+        When call switchover_with_sentinel ""
+        The status should eq "$verify_rc"
+        The variable verified should eq "2::$KB_SWITCHOVER_CURRENT_FQDN"
+        if [ "$verify_rc" -ne 0 ]; then
+          The stderr should include "no new primary confirmed"
+        fi
+      End
+    End
+
     Context "when no candidate and wait_for_new_master fails — returns failure"
       It "propagates wait_for_new_master failure instead of ignoring it"
         set_replica_priority() { return 0; }
@@ -937,7 +1609,7 @@ Describe "Valkey Switchover Bash Script Tests"
     End
 
     It "does not leave manual confirmation failures as best-effort success"
-      When call grep -F "wait_until_master \"${target_fqdn}\" 10 || true" "${switchover_script}"
+      When call grep -F "wait_until_master \"\${target_fqdn}\" 10 || true" "${switchover_script}"
       The status should be failure
     End
   End

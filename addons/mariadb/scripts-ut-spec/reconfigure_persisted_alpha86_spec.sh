@@ -550,24 +550,8 @@ mariadb-replication-merged-${version}"
   End
 
   Describe "Reconfigure action execution surface"
-    # `exec.container` shares the MariaDB container resources, but the
-    # action process itself runs in the action runtime. The reconfigure
-    # script calls the `mariadb` CLI, so pin the action image to the
-    # MariaDB image while keeping `container: mariadb` for shared mounts.
-    It "base reconfigureAction declares the MariaDB exec image"
-      When call extract_base_helper_body
-      The status should be success
-      The output should include 'container: mariadb'
-      The output should include 'image: {{ include "mariadb.image" . }}'
-    End
-
-    It "persisted reconfigureAction declares the MariaDB exec image"
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should include 'container: mariadb'
-      The output should include 'image: {{ include "mariadb.image" . }}'
-    End
-
+    # Reconfigure shares the MariaDB mounts via exec.container and runs in
+    # kb-agent. ComponentVersion supplies its image through lifecycle actions.
     It "base reconfigureAction consumes KB runtime key/value arguments"
       When call extract_base_helper_body
       The status should be success

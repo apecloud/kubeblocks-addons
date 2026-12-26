@@ -22,6 +22,8 @@ image:
 clickhouseVersions:
   - version: 26.3.33
     imageTag: 26.3.33
+  - version: 25.12.8
+    imageTag: 25.12.8
   - version: 25.9.7
     imageTag: 25.9.7
   - version: 25.4.4
@@ -65,7 +67,7 @@ backupImage:
   registry: ""
   repository: apecloud/clickhouse-backup-full
   pullPolicy: IfNotPresent
-  tag: 2.7.4
+  tag: 2.8.5
 
 restore:
   schemaReadyTimeoutSeconds: 1800

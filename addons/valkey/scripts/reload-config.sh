@@ -33,10 +33,14 @@ _write_marker() {
   return 2
 }
 
+_verify_file=
+_config_get_file=
+trap 'rm -f "$_config_get_file" "$_verify_file" 2>/dev/null || true' 0
+trap 'exit 1' 1 2 15
+
 _check_deadline() {
   if [ "$(date +%s)" -ge "$GLOBAL_DEADLINE" ]; then
     echo "ERROR: global deadline exceeded" >&2
-    rm -f "${_verify_file:-}" 2>/dev/null || true
     exit 1
   fi
 }
@@ -45,10 +49,24 @@ if [ -n "$RELOAD_VERIFY_CMD" ]; then
   _get_cmd="$RELOAD_VERIFY_CMD"
 else
   _port="${SERVICE_PORT:-6379}"
-  _get_cmd="timeout 5 valkey-cli --no-auth-warning -h 127.0.0.1 -p $_port"
+  _get_cmd="timeout 5 valkey-cli --no-auth-warning --raw -h 127.0.0.1 -p $_port"
   [ -n "${VALKEY_DEFAULT_PASSWORD:-}" ] && _get_cmd="$_get_cmd -a $VALKEY_DEFAULT_PASSWORD"
   [ -n "${VALKEY_CLI_TLS_ARGS:-}" ] && _get_cmd="$_get_cmd $VALKEY_CLI_TLS_ARGS"
 fi
+
+# Keep both raw lines until validation: command substitution strips trailing
+# newlines, including the empty value in a valid "key\n\n" response.
+_config_get_file=$(mktemp "${TMPDIR:-/tmp}/reload-config-get.XXXXXX")
+_read_config_value() {
+  $_get_cmd CONFIG GET "$1" > "$_config_get_file" 2>/dev/null || return 1
+  _config_value=$(awk -v key="$1" '
+    NR == 1 { returned_key = $0 }
+    END {
+      if (NR != 2 || returned_key != key) exit 1
+      print $0
+    }
+  ' "$_config_get_file")
+}
 
 # ── Phase 1: Pre-check — does file differ from runtime? ──────────────
 # Compare config file values against live CONFIG GET.  If any dynamic
@@ -65,13 +83,12 @@ while IFS= read -r line || [ -n "$line" ]; do
   [ -n "$key" ] || continue
   [ "$key" = "$value" ] && continue
   _check_deadline
-  _actual=""
-  _actual=$($_get_cmd CONFIG GET "$key" 2>/dev/null | tail -1) || true
-  if [ -z "$_actual" ]; then
-    _trace "pre-check ${key}: uncheckable (CONFIG GET empty)"
+  if ! _read_config_value "$key"; then
+    _trace "pre-check ${key}: uncheckable (CONFIG GET failed or malformed)"
     _has_uncheckable=true
     continue
   fi
+  _actual=$_config_value
   _cmp_val="$value"; _cmp_val="${_cmp_val#\"}"; _cmp_val="${_cmp_val%\"}"
   if [ "$_actual" != "$_cmp_val" ]; then
     _trace "pre-check ${key}: diff actual='${_actual}' desired='${_cmp_val}'"
@@ -191,14 +208,16 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$_rc" in
     0)
       _check_deadline
-      _post_val=""
-      _post_val=$($_get_cmd CONFIG GET "$key" 2>/dev/null | tail -1) || true
-      _trace "post-SET ${key}: readback='${_post_val}'"
-      if [ -n "$_post_val" ]; then
-        echo "$key $_post_val" >> "$_verify_file"
-      else
-        echo "$key $_apply_val" >> "$_verify_file"
+      _expected=$_apply_val
+      if _read_config_value "$key"; then
+        _trace "post-SET ${key}: readback='${_config_value}'"
+        # Accept normalized units, but never normalize an empty value to
+        # a non-empty value or vice versa.
+        if [ -n "$_apply_val" ] && [ -n "$_config_value" ]; then
+          _expected=$_config_value
+        fi
       fi
+      printf '%s %s\n' "$key" "$_expected" >> "$_verify_file"
       _timeouts=0
       ;;
     2) _timeouts=0 ;;
@@ -207,12 +226,12 @@ while IFS= read -r line || [ -n "$line" ]; do
       echo "WARN: timeout on ${key}" >&2
       if [ "$_timeouts" -ge 2 ]; then
         echo "ERROR: 2 consecutive timeouts, Valkey likely unresponsive" >&2
-        rm -f "$_verify_file"; exit 1
+        exit 1
       fi
-      echo "$key $_apply_val" >> "$_verify_file"
+      printf '%s %s\n' "$key" "$_apply_val" >> "$_verify_file"
       ;;
     *)
-      rm -f "$_verify_file"; exit "$_rc" ;;
+      exit "$_rc" ;;
   esac
 done < "$CONFIG_FILE"
 
@@ -224,14 +243,13 @@ if [ -s "$_verify_file" ]; then
     _vkey=${entry%% *}
     _vexpected=${entry#* }
     _check_deadline
-    _vactual=""
-    _vactual=$($_get_cmd CONFIG GET "$_vkey" 2>/dev/null | tail -1) || true
-    if [ -z "$_vactual" ]; then
-      _trace "verify ${_vkey}: actual='' expected='${_vexpected}' → FAIL (empty)"
+    if ! _read_config_value "$_vkey"; then
+      _trace "verify ${_vkey}: expected='${_vexpected}' → FAIL (CONFIG GET failed or malformed)"
       echo "VERIFY FAIL: ${_vkey}: CONFIG GET returned empty or failed" >&2
       _verify_failed=true
       continue
     fi
+    _vactual=$_config_value
     if [ "$_vactual" != "$_vexpected" ]; then
       _trace "verify ${_vkey}: actual='${_vactual}' expected='${_vexpected}' → FAIL"
       echo "VERIFY FAIL: ${_vkey}: runtime='${_vactual}' desired='${_vexpected}'" >&2
@@ -241,8 +259,6 @@ if [ -s "$_verify_file" ]; then
     fi
   done < "$_verify_file"
 fi
-
-rm -f "$_verify_file"
 
 if [ "$_verify_failed" = "true" ]; then
   echo "ERROR: CONFIG GET read-back verification failed" >&2

@@ -76,8 +76,20 @@
           "version": "9.0.4"
         },
         {
+          "imageTag": "9.0.9",
+          "version": "9.0.9"
+        },
+        {
           "imageTag": "9.1.0",
           "version": "9.1.0"
+        },
+        {
+          "imageTag": "9.1.5",
+          "version": "9.1.5"
+        },
+        {
+          "imageTag": "9.2.2",
+          "version": "9.2.2"
         }
       ],
       "sentinelComponentDef": "valkey-sentinel-9",

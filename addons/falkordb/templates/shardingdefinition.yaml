@@ -6,6 +6,7 @@ metadata:
     {{- include "falkordb.labels" . | nindent 4 }}
   annotations:
     {{- include "falkordb.apiVersion" . | nindent 4 }}
+    apps.kubeblocks.io/skip-immutable-check: "true"
 spec:
   template:
     compDef: {{ include "falkordbCluster.cmpdRegexpPattern" . }}
@@ -18,14 +19,40 @@ spec:
     - name: default
       shared: true
   lifecycleActions:
-    shardRemove:
-      timeoutSeconds: 600
+    shardAdd:
+      nonBlocking: true
+      timeoutSeconds: 3600
+      preCondition: ComponentReady
       exec:
         container: falkordb-cluster
         command:
           - /bin/bash
           - -c
           - |
-            /scripts/falkordb-cluster-manage.sh --pre-terminate > /tmp/pre-terminate.log 2>&1
+            echo "=== shard-add $(date -u +%Y-%m-%dT%H:%M:%SZ) ===" >> /tmp/shard-add.log
+            [ -f /scripts/falkordb-cluster-manage.sh ] || exit 1
+            if grep -q -- '--shard-add)' /scripts/falkordb-cluster-manage.sh; then
+              /scripts/falkordb-cluster-manage.sh --shard-add >> /tmp/shard-add.log 2>&1
+            else
+              [ "$?" -eq 1 ] || exit 1
+              grep -q -- '--post-provision)' /scripts/falkordb-cluster-manage.sh || exit 1
+              echo "legacy falkordb-cluster-manage.sh without --shard-add, skip" >> /tmp/shard-add.log
+              exit 0
+            fi
       retryPolicy:
         maxRetries: 10
+        retryIntervalSeconds: 10
+    shardRemove:
+      nonBlocking: true
+      timeoutSeconds: 3600
+      exec:
+        container: falkordb-cluster
+        command:
+          - /bin/bash
+          - -c
+          - |
+            echo "=== pre-terminate $(date -u +%Y-%m-%dT%H:%M:%SZ) ===" >> /tmp/pre-terminate.log
+            /scripts/falkordb-cluster-manage.sh --pre-terminate >> /tmp/pre-terminate.log 2>&1
+      retryPolicy:
+        maxRetries: 10
+        retryIntervalSeconds: 10

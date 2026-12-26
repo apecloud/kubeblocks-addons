@@ -379,7 +379,7 @@ register_sentinels_with_credentials() {
     sentinel_set_out=$("${sentinel_cli_base[@]}" -h "${sentinel_fqdn}" SENTINEL set "${master_name}" failover-timeout 60000 2>&1) || true
     sentinel_set_out=$(printf '%s' "${sentinel_set_out}" | tr -d '\r\n')
     [ "${sentinel_set_out}" != "OK" ] && { echo "ERROR: failed to set failover-timeout on ${sentinel_fqdn}: ${sentinel_set_out}" >&2; sentinel_configured=0; }
-    sentinel_set_out=$("${sentinel_cli_base[@]}" -h "${sentinel_fqdn}" SENTINEL set "${master_name}" parallel-syncs 1 2>&1) || true
+    sentinel_set_out=$("${sentinel_cli_base[@]}" -h "${sentinel_fqdn}" SENTINEL set "${master_name}" parallel-syncs 4 2>&1) || true
     sentinel_set_out=$(printf '%s' "${sentinel_set_out}" | tr -d '\r\n')
     [ "${sentinel_set_out}" != "OK" ] && { echo "ERROR: failed to set parallel-syncs on ${sentinel_fqdn}: ${sentinel_set_out}" >&2; sentinel_configured=0; }
     if [ -n "${DP_DB_PASSWORD:-}" ]; then

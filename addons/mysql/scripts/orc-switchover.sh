@@ -1,76 +1,146 @@
 #!/bin/bash
-# Logging functions
-mysql_log() {
-  local text="$*"; if [ "$#" -eq 0 ]; then text="$(cat)"; fi
-  printf '%s\n'  "$text"
-}
-mysql_note() {
-  mysql_log "$@"
-}
-mysql_warn() {
-  mysql_log "$@" >&2
-}
+# Leave five seconds for kbagent and shell overhead.
+BUDGET=${ORC_SWITCHOVER_BUDGET_SECONDS:-55}
+start=$SECONDS
+deadline=$((start + BUDGET))
+current=$KB_SWITCHOVER_CURRENT_NAME
+candidate=$KB_SWITCHOVER_CANDIDATE_NAME
+verified_cluster=
+
 mysql_error() {
-  mysql_log "$@" >&2
+  echo "$*" >&2
   exit 1
 }
 
-persist_cluster_alias() {
-  # Graceful takeover moves cluster_alias but v3.2.6 leaves cluster_alias_override
-  # attached to the old primary. Persist it for the new topology before returning.
-  for attempt in 1 2 3 4 5 6; do
-    # Use the chart client: the tools image may still bundle an older client.
-    if /scripts/orchestrator-client -c set-cluster-alias \
-        -i "${KB_SWITCHOVER_CURRENT_NAME}" -alias "${CLUSTER_NAME}"; then
-      return 0
-    fi
-    sleep 5
-  done
-  mysql_error "Switchover completed, but failed to persist the cluster alias"
+orc() {
+  local limit=$1 left=$((deadline - SECONDS))
+  shift
+  if (( left < limit )); then
+    limit=$left
+  fi
+  (( limit > 0 )) || return 75
+  ORC_CLIENT_REQUEST_TIMEOUT=$limit /orc-scripts/orchestrator-client "$@"
 }
 
-# Check pod role
-if [[ "$KB_SWITCHOVER_ROLE" != "primary" ]]; then
-  mysql_note "Switchover not triggered for non-primary role, skipping."
+# Run the callback in this shell so it can read attempt_timeout and save results.
+retry_until() {
+  local cutoff=$1 interval=$2 cap=$3 attempt_timeout
+  shift 3
+  while :; do
+    attempt_timeout=$((cutoff - SECONDS))
+    if (( attempt_timeout > cap )); then
+      attempt_timeout=$cap
+    fi
+    (( attempt_timeout > 0 )) || return 1
+    "$@" && return 0
+    (( cutoff - SECONDS > interval )) || return 1
+    sleep "$interval"
+  done
+}
+
+# shellcheck disable=SC2329 # Invoked by retry_until.
+precheck() {
+  local hostport='^[A-Za-z0-9._-]+:[0-9]+$'
+  # Preserve extra blank lines that command substitution would otherwise strip.
+  master=$(orc "$attempt_timeout" -c which-cluster-master -i "$current" && printf .) || return 1
+  master=${master%.}
+  master=${master%$'\n'}
+  [[ $master =~ $hostport ]]
+}
+
+# Check the old and new primary in the same snapshot. Even an acknowledged
+# takeover can leave the successor read-only or replicating from the old primary.
+# shellcheck disable=SC2329 # Invoked by retry_until.
+confirm_switched() {
+  local limit=${1:-$attempt_timeout} snapshot cluster
+  snapshot=$(orc "$limit" -c api -path "cluster/instance/$current/3306") || return 1
+  [[ -n $snapshot ]] || return 1
+  cluster=$(jq -er --arg current "$current" --arg candidate "$candidate" \
+    --arg known_pods "${MYSQL_POD_FQDN_LIST:-}" '
+    def fresh: .IsLastCheckValid == true and .IsRecentlyChecked == true;
+    def instance($host): map(select(.Key.Hostname == $host)) | first;
+    def same_host($a; $b):
+      ($a | type) == "string" and ($b | type) == "string" and
+      (($a | sub("\\.+$"; "")) as $x |
+       ($b | sub("\\.+$"; "")) as $y |
+       $x != "" and $y != "" and
+       ($x == $y or ($x | startswith($y + ".")) or ($y | startswith($x + "."))));
+    select(type == "array") |
+    ($known_pods | split(",") |
+     map(sub("^[ \t\r\n]+"; "") | sub("[ \t\r\n]+$"; "")) | map(select(. != ""))) as $pods |
+    instance($current) as $old |
+    $old.MasterKey.Hostname as $host |
+    instance($host) as $new |
+    $new.MasterKey.Hostname as $upstream |
+    (if $new.Key.Port == null then 3306 else $new.Key.Port end) as $port |
+    select(($port | type) == "number" and ($port | floor) == $port and $port > 0) |
+    "\($host):\($port)" as $cluster |
+    select(
+      ($host | type) == "string" and $host != "" and $host != $current and
+      ($candidate == "" or $host == $candidate) and
+      ($old.ClusterName == null or $old.ClusterName == "" or $old.ClusterName == $cluster) and
+      ($new.ClusterName == null or $new.ClusterName == "" or $new.ClusterName == $cluster) and
+      $old.ReadOnly == true and
+      $old.ReplicationIOThreadRuning == true and $old.ReplicationSQLThreadRuning == true and
+      $new.ReadOnly == false and $new.IsCoMaster == false and
+      ($upstream | type) == "string" and
+      ($upstream == "" or $upstream == "_" or ($upstream | startswith("//")) or
+       (all(.[]; same_host(.Key.Hostname; $upstream) | not) and
+        all($pods[]; same_host(.; $upstream) | not))) and
+      ($old | fresh) and ($new | fresh)
+    ) | $cluster
+  ' <<< "$snapshot") || return 1
+  verified_cluster=$cluster
+}
+
+# shellcheck disable=SC2329 # Invoked by retry_until.
+persist_cluster_alias() {
+  local rc=0
+  if [[ -z $verified_cluster ]]; then
+    confirm_switched 3 || return 1
+  fi
+  ORC_CLIENT_EXPECTED_CLUSTER=$verified_cluster \
+    orc "$attempt_timeout" -c set-cluster-alias -i "$current" -alias "$CLUSTER_NAME" && return 0
+  rc=$?
+  # If cluster-info disagrees with the snapshot, verify again on the next attempt.
+  if (( rc == 76 )); then
+    verified_cluster=
+  fi
+  return 1
+}
+
+if [[ $KB_SWITCHOVER_ROLE != primary ]]; then
+  echo "Switchover not triggered for non-primary role, skipping."
   exit 0
 fi
 
-# Skip if KB_SWITCHOVER_CURRENT_NAME is not the master
-master_from_orc=$(/kubeblocks/orchestrator-client -c which-cluster-master -i "${KB_SWITCHOVER_CURRENT_NAME}" 2>&1)
-if [ -z "$master_from_orc" ]; then
-  mysql_error "Could not determine current master from Orchestrator"
+precheck_deadline=$((start + 8 < deadline ? start + 8 : deadline))
+retry_until "$precheck_deadline" 1 3 precheck ||
+  mysql_error "ERROR[precheck]: could not determine the current master"
+
+if [[ ${master%%:*} == "$current" ]]; then
+  takeover=(-c graceful-master-takeover-auto -i "$current")
+  if [[ -n $candidate ]]; then
+    takeover+=(-d "$candidate")
+  fi
+
+  # Send takeover once. Reserve time to verify topology and persist the alias.
+  takeover_start=$SECONDS
+  takeover_timeout=$((deadline - 9 - takeover_start))
+  (( takeover_timeout > 0 )) ||
+    mysql_error "ERROR[unconfirmed]: insufficient time to initiate takeover"
+  echo "Takeover started at $(TZ=CST-8 date '+%Y-%m-%dT%H:%M:%S+08:00')" >&2
+  result=$(orc "$takeover_timeout" "${takeover[@]}" 2>&1)
+  rc=$?
+  echo "Takeover ended at $(TZ=CST-8 date '+%Y-%m-%dT%H:%M:%S+08:00') elapsed=$((SECONDS - takeover_start))s rc=$rc" >&2
+  if (( rc == 1 )); then
+    mysql_error "ERROR[orc-explicit]: takeover failed (rc=$rc) ${result%%$'\n'*}"
+  fi
 fi
 
-if [ "${KB_SWITCHOVER_CURRENT_NAME}" != "${master_from_orc%%:*}" ]; then
-  mysql_note "Current instance is not the master, ensuring the cluster alias."
-  persist_cluster_alias
-  exit 0
-fi
-
-# Skip switch if there is only one instance
-instance_count=$(/kubeblocks/orchestrator-client -c which-cluster-instances -i "${KB_SWITCHOVER_CURRENT_NAME}" 2>&1 | wc -l)
-if [ "$instance_count" -eq 1 ]; then
-  mysql_note "Only one instance in cluster, cannot switchover."
-  exit 0
-fi
-
-if [ -n "$KB_SWITCHOVER_CANDIDATE_NAME" ]; then
-  # Switchover to specific candidate
-  mysql_note "Initiating graceful switchover to: ${KB_SWITCHOVER_CANDIDATE_NAME}"
-  result=$(/kubeblocks/orchestrator-client -c graceful-master-takeover-auto \
-    -i "${KB_SWITCHOVER_CURRENT_NAME}" \
-    -d "${KB_SWITCHOVER_CANDIDATE_NAME}" 2>&1)
-  exit_code=$?
-else
-  # Auto-select candidate
-  mysql_note "Initiating graceful switchover with auto-selected candidate"
-  result=$(/kubeblocks/orchestrator-client -c graceful-master-takeover-auto \
-    -i "${KB_SWITCHOVER_CURRENT_NAME}" 2>&1)
-  exit_code=$?
-fi
-
-if [ $exit_code -ne 0 ]; then
-  mysql_error "Switchover command failed with exit code: ${result}"
-fi
-
-persist_cluster_alias
+# A retry may find a different primary than the requested candidate.
+retry_until "$((deadline - 4))" 2 3 confirm_switched ||
+  mysql_error "ERROR[unconfirmed]: could not confirm switchover before the deadline, check the topology"
+retry_until "$deadline" 2 4 persist_cluster_alias ||
+  mysql_error "ERROR[alias]: failed to persist the cluster alias"
+exit 0

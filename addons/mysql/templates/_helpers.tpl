@@ -250,14 +250,18 @@ tls:
   caFile: ca.pem
   certFile: cert.pem
   keyFile: key.pem
+{{ include "mysql.spec.roles" . }}
+{{- end }}
+
+{{- define "mysql.spec.roles" -}}
 roles:
   - name: primary
     updatePriority: 2
-    participatesInQuorum: false
+    participatesInQuorum: true
     isExclusive: true
   - name: secondary
     updatePriority: 1
-    participatesInQuorum: false
+    participatesInQuorum: true
 {{- end }}
 
 {{- define "mysql.spec.runtime.entrypoint" -}}
@@ -314,7 +318,7 @@ volumeMounts:
 
 {{- define "mysql.spec.runtime.images" -}}
 init-jemalloc: {{ .Values.image.registry | default "docker.io" }}/apecloud/jemalloc:5.3.0
-init-syncer: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.syncer.repository }}:{{ .Values.image.syncer.tag }}
+init-syncer: {{ .Values.image.syncer.registry | default ( .Values.image.registry | default "docker.io" ) }}/{{ .Values.image.syncer.repository }}:{{ .Values.image.syncer.tag }}
 mysql-exporter: {{ .Values.metrics.image.registry | default ( .Values.image.registry | default "docker.io" ) }}/{{ .Values.metrics.image.repository }}:{{ default .Values.metrics.image.tag }}
 {{- end -}}
 

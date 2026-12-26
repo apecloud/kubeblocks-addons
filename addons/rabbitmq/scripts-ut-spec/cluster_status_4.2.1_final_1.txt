@@ -1,0 +1,85 @@
+Cluster status of node rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test ...
+Basics
+
+Cluster name: demo
+Total CPU cores available cluster-wide: 112
+
+Cluster Tags
+
+(none)
+
+Disk Nodes
+
+rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test
+rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test
+rabbit@demo-rabbitmq-2.demo-rabbitmq-headless.test
+
+Running Nodes
+
+rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test
+rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test
+
+Versions
+
+rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test: RabbitMQ 4.2.1 on Erlang 27.3.4.6
+rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test: RabbitMQ 4.2.1 on Erlang 27.3.4.6
+
+CPU Cores
+
+Node: rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test, available CPU cores: 56
+Node: rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test, available CPU cores: 56
+
+Maintenance status
+
+Node: rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test, status: not under maintenance
+Node: rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test, status: not under maintenance
+
+Alarms
+
+(none)
+
+Network Partitions
+
+(none)
+
+Listeners
+
+Node: rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test, interface: [::], port: 15672, protocol: http, purpose: HTTP API
+Node: rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test, interface: [::], port: 15692, protocol: http/prometheus, purpose: Prometheus exporter API over HTTP
+Node: rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test, interface: [::], port: 25672, protocol: clustering, purpose: inter-node and CLI tool communication
+Node: rabbit@demo-rabbitmq-1.demo-rabbitmq-headless.test, interface: [::], port: 5672, protocol: amqp, purpose: AMQP 0-9-1 and AMQP 1.0
+Node: rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test, interface: [::], port: 15672, protocol: http, purpose: HTTP API
+Node: rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test, interface: [::], port: 15692, protocol: http/prometheus, purpose: Prometheus exporter API over HTTP
+Node: rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test, interface: [::], port: 25672, protocol: clustering, purpose: inter-node and CLI tool communication
+Node: rabbit@demo-rabbitmq-0.demo-rabbitmq-headless.test, interface: [::], port: 5672, protocol: amqp, purpose: AMQP 0-9-1 and AMQP 1.0
+
+Feature flags
+
+Flag: classic_mirrored_queue_version, state: enabled
+Flag: classic_queue_type_delivery_support, state: enabled
+Flag: detailed_queues_endpoint, state: enabled
+Flag: direct_exchange_routing_v2, state: enabled
+Flag: drop_unroutable_metric, state: enabled
+Flag: empty_basic_get_metric, state: enabled
+Flag: feature_flags_v2, state: enabled
+Flag: implicit_default_bindings, state: enabled
+Flag: khepri_db, state: enabled
+Flag: listener_records_in_ets, state: enabled
+Flag: maintenance_mode_status, state: enabled
+Flag: message_containers, state: enabled
+Flag: message_containers_deaths_v2, state: enabled
+Flag: quorum_queue, state: enabled
+Flag: quorum_queue_non_voters, state: enabled
+Flag: rabbit_exchange_type_local_random, state: enabled
+Flag: rabbitmq_4.0.0, state: enabled
+Flag: rabbitmq_4.1.0, state: enabled
+Flag: rabbitmq_4.2.0, state: enabled
+Flag: restart_streams, state: enabled
+Flag: stream_filtering, state: enabled
+Flag: stream_queue, state: enabled
+Flag: stream_sac_coordinator_unblock_group, state: enabled
+Flag: stream_single_active_consumer, state: enabled
+Flag: stream_update_config_command, state: enabled
+Flag: tracking_records_in_ets, state: enabled
+Flag: user_limits, state: enabled
+Flag: virtual_host_metadata, state: enabled

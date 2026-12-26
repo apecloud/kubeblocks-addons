@@ -15,13 +15,75 @@
 # shellcheck disable=SC2034
 # shellcheck disable=SC2153
 ut_mode="false"
-test || __() {
-  # when running in non-unit test mode, set the options "set -ex".
-  set -ex;
+test || __() { :; }
+
+redis_service_port=${SERVICE_PORT:-6379}
+work_budget=45
+sync_budget=30
+restore_deadline=55
+cli_timeout=${cli_timeout:-3}
+poll_interval=1
+max_info_refresh_ms=20000
+max_ping_reply_ms=2000
+
+# The EXIT trap may run after the candidate function has returned.
+script_start=
+phase_deadline=
+declare -A ORIGINAL_PRIORITIES RUN_IDS EXPECTED_PRIORITIES PENDING_RESTORE
+RESTORE_ATTEMPTED=false
+CANDIDATE_POD=
+SYNCED_SENTINEL=
+VIEW_MISMATCH=
+
+budget_now() {
+  echo "$SECONDS"
 }
 
-declare -A ORIGINAL_PRIORITIES
-redis_service_port=${SERVICE_PORT:-6379}
+check_budget() {
+  local cost=${1:-$cli_timeout}
+  [[ -z $phase_deadline ]] || (( $(budget_now) + cost <= phase_deadline ))
+}
+
+# Only sleep if the next call will still fit.
+poll_sleep() {
+  check_budget "$((poll_interval + cli_timeout))" || return 1
+  sleep_when_ut_mode_false "$poll_interval"
+}
+
+# Pass the variable name, never its value, through traced function calls.
+data_cli() {
+  bounded_cli REDIS_DEFAULT_PASSWORD "$@"
+}
+
+sent_cli() {
+  bounded_cli SENTINEL_PASSWORD "$@"
+}
+
+bounded_cli() {
+  local auth_var=$1 host=$2 port=$3 reply first
+  local -a tls_args
+  shift 3
+  check_budget || return 1
+  read -r -a tls_args <<< "${REDIS_CLI_TLS_CMD:-}"
+  set -- redis-cli "${tls_args[@]}" --raw --no-auth-warning -h "$host" -p "$port" "$@"
+  reply=$(
+    { set +x; } 2>/dev/null
+    if [[ -n ${!auth_var:-} ]]; then
+      REDISCLI_AUTH="${!auth_var}" timeout "$cli_timeout" "$@"
+    else
+      unset REDISCLI_AUTH
+      timeout "$cli_timeout" "$@"
+    fi
+  ) || return 1
+
+  # redis-cli can exit successfully even for a RESP error.
+  reply=${reply//$'\r'/}
+  first=${reply%%$'\n'*}
+  if [[ $first != OK && $first =~ ^[A-Z][A-Z_]+(\ |$) ]]; then
+    return 1
+  fi
+  [[ -z $reply ]] || printf '%s\n' "$reply"
+}
 
 load_common_library() {
   # the common.sh scripts is mounted to the same path which is defined in the cmpd.spec.scripts
@@ -55,26 +117,15 @@ check_environment_exist() {
 }
 
 check_redis_role() {
-  local host=$1
-  local port=$2
-  unset_xtrace_when_ut_mode_false
-  local role_info
-  if [[ -z "$REDIS_DEFAULT_PASSWORD" ]]; then
-    role_info=$(redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" info replication)
-  else
-    role_info=$(redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" -a "$REDIS_DEFAULT_PASSWORD" info replication)
-  fi
-  status=$?
-  set_xtrace_when_ut_mode_false
-
-  if [[ $status -ne 0 ]]; then
+  local host=$1 port=${2:-${SERVICE_PORT:-$redis_service_port}} role_info
+  if ! role_info=$(data_cli "$host" "$port" INFO replication); then
     echo "Failed to get role info from $host" >&2
     return 1
   fi
 
-  if echo "$role_info" | grep -q "^role:master"; then
+  if grep -q "^role:master$" <<< "$role_info"; then
     echo "primary"
-  elif echo "$role_info" | grep -q "^role:slave"; then
+  elif grep -q "^role:slave$" <<< "$role_info"; then
     echo "secondary"
   else
     echo "unknown"
@@ -83,7 +134,7 @@ check_redis_role() {
 }
 
 check_redis_kernel_status() {
-  local role
+  local role redis_pod_fqdn
   local current_master=""
   local -a redis_pod_fqdn_list
   IFS=',' read -ra redis_pod_fqdn_list <<< "${REDIS_POD_FQDN_LIST}"
@@ -107,243 +158,300 @@ check_redis_kernel_status() {
   return 0
 }
 
-check_switchover_result() {
-  local expected_master="$1"
-  local initial_master="$2"
-  local max_wait=300
-  local wait_interval=5
-  local elapsed=0
+sentinel_failover() {
+  local reply
+  reply=$(sent_cli "$1" "$SENTINEL_SERVICE_PORT" SENTINEL FAILOVER "$2") || return 1
+  [[ $reply == OK ]]
+}
 
-  while [[ $elapsed -lt $max_wait ]]; do
-    local current_master
-    if current_master=$(check_redis_kernel_status); then
-      # if expected_master is specified, check if it is achieved
-      if ! is_empty "$expected_master"; then
-        if [[ "$current_master" = "$expected_master"* ]]; then
-          echo "Switchover successful: $expected_master is now master"
-          return 0
-        fi
-      # if initial_master is specified, check if it is switched to a different node
-      elif ! is_empty "$initial_master"; then
-        if [[ "$current_master" != "$initial_master" ]]; then
-          echo "Switchover successful: new master is $current_master"
-          return 0
-        fi
-      else
-        echo "Error: Neither expected_master nor initial_master specified" >&2
-        return 1
-      fi
+# Without a candidate, retain the existing retry and fallback policy.
+execute_sentinel_failover() {
+  local master_name=${1:-$REDIS_COMPONENT_NAME} sentinel
+  local -a sentinels
+  IFS=, read -ra sentinels <<< "$SENTINEL_POD_FQDN_LIST"
+  for sentinel in "${sentinels[@]}"; do
+    if call_func_with_retry 3 5 sentinel_failover "$sentinel" "$master_name"; then
+      echo "Sentinel failover started with $sentinel"
+      return 0
     fi
-    sleep_when_ut_mode_false $wait_interval
-    elapsed=$((elapsed + wait_interval))
   done
-
-  if ! is_empty "$expected_master"; then
-    echo "Switchover verification failed: expected master $expected_master not achieved" >&2
-  else
-    echo "Switchover verification failed: could not confirm new master" >&2
-  fi
+  echo "All Sentinel failover attempts failed." >&2
   return 1
 }
 
-check_connectivity() {
-  local host=$1
-  local port=$2
-  local password=$3
-  echo "Checking connectivity to $host on port $port using redis-cli..."
-  local result
-  unset_xtrace_when_ut_mode_false
-  if ! is_empty "$password"; then
-    result=$(redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" -a "$password" PING)
-  else
-    result=$(redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" PING)
-  fi
-  set_xtrace_when_ut_mode_false
-  if [[ "$result" == "PONG" ]]; then
-    echo "$host is reachable on port $port."
-    return 0
-  else
-    echo "$host is not reachable on port $port." >&2
-    return 1
-  fi
-}
-
-execute_sub_command() {
-  local host=$1
-  local port=$2
-  local password=$3
-  local command=$4
-
-  local output
-  unset_xtrace_when_ut_mode_false
-  if ! is_empty "$password"; then
-    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" -a "$password" $command)
-  else
-    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" $command)
-  fi
-  local status=$?
-  set_xtrace_when_ut_mode_false
-
-  echo "execute_sub_command output: $output"
-  if [[ $status -ne 0 ]] || [[ "$output" != "OK" ]]; then
-    echo "Command failed with status $status or output not OK." >&2
-    return 1
-  fi
-  echo "Command executed successfully."
-  return 0
-}
-
-redis_config_get() {
-  local host=$1
-  local port=$2
-  local password=$3
-  local command=$4
-
-  local output
-  unset_xtrace_when_ut_mode_false
-  if ! is_empty "$password"; then
-    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" -a "$password" $command)
-  else
-    output=$(redis-cli $REDIS_CLI_TLS_CMD -h "$host" -p "$port" $command)
-  fi
-  local status=$?
-  set_xtrace_when_ut_mode_false
-
-  if [[ $status -ne 0 ]]; then
-    echo "Command failed with status $status." >&2
-    return 1
-  fi
-
-  if [[ -z "$output" ]]; then
-    echo "Command returned no output." >&2
-    return 1
-  fi
-
-  echo "$output"
-  return 0
-}
-
-execute_sentinel_failover() {
-  local master_name=$1
-  local success=false
-
-  if [[ -z "$master_name" ]]; then
-    master_name=$REDIS_COMPONENT_NAME
-  fi
-
-  local -a sentinel_pod_fqdn_list
-  IFS=',' read -ra sentinel_pod_fqdn_list <<< "${SENTINEL_POD_FQDN_LIST}"
-  unset_xtrace_when_ut_mode_false
-  for sentinel_pod_fqdn in "${sentinel_pod_fqdn_list[@]}"; do
-    if call_func_with_retry 3 5 execute_sub_command "$sentinel_pod_fqdn" "$SENTINEL_SERVICE_PORT" "$SENTINEL_PASSWORD" "SENTINEL FAILOVER $master_name"; then
-      echo "Sentinel failover started with $sentinel_pod_fqdn"
-      success=true
-      break
+resolve_candidate_pod() {
+  local candidate=$KB_SWITCHOVER_CANDIDATE_FQDN pod
+  local -a pods matches=()
+  IFS=, read -ra pods <<< "$REDIS_POD_FQDN_LIST"
+  for pod in "${pods[@]}"; do
+    if [[ $pod == "$candidate" || $pod == "$candidate".* ]]; then
+      matches+=("$pod")
     fi
   done
-  set_xtrace_when_ut_mode_false
-
-  if [[ "$success" == false ]]; then
-    echo "All Sentinel failover attempts failed." >&2
+  if (( ${#matches[@]} != 1 )); then
+    echo "Expected exactly one pod matching candidate $candidate" >&2
     return 1
   fi
-  return 0
+  CANDIDATE_POD=${matches[0]}
 }
 
-# set target candidate highest priority to make sure it will be promoted to master
-set_redis_priorities() {
-  local candidate_fqdn="$1"
-
-  local -a redis_pod_fqdn_list
-  IFS=',' read -ra redis_pod_fqdn_list <<< "${REDIS_POD_FQDN_LIST}"
-  for redis_pod_fqdn in "${redis_pod_fqdn_list[@]}"; do
-    call_func_with_retry 3 5 check_connectivity "$redis_pod_fqdn" "$redis_service_port" "$REDIS_DEFAULT_PASSWORD" || return 1
-
-    # Get original priority
-    local redis_get_cmd="CONFIG GET replica-priority"
-    local original_priority
-    original_priority=$(redis_config_get "$redis_pod_fqdn" "$redis_service_port" "$REDIS_DEFAULT_PASSWORD" "$redis_get_cmd" | sed -n '2p')
-    status=$?
-    if [ $status -ne 0 ]; then
-      echo "Error: Failed to get replica-priority for $redis_pod_fqdn" >&2
+record_priorities_and_runids() {
+  local pod reply priority runid
+  local -a pods
+  IFS=, read -ra pods <<< "$REDIS_POD_FQDN_LIST"
+  for pod in "${pods[@]}"; do
+    if ! reply=$(data_cli "$pod" "$redis_service_port" CONFIG GET replica-priority) ||
+       ! priority=$(sed -n '2p' <<< "$reply") || [[ ! $priority =~ ^-?[0-9]+$ ]]; then
+      echo "Failed to get replica-priority for $pod" >&2
       return 1
     fi
-
-    # Save original priority to global variable
-    ORIGINAL_PRIORITIES[$redis_pod_fqdn]=$original_priority
-
-    local redis_set_cmd
-    if [[ "$redis_pod_fqdn" = "$candidate_fqdn"* ]]; then
-      redis_set_cmd="CONFIG SET replica-priority 1"
-    else
-      redis_set_cmd="CONFIG SET replica-priority 100"
+    if ! reply=$(data_cli "$pod" "$redis_service_port" INFO server) ||
+       ! runid=$(sed -n 's/^run_id://p' <<< "$reply") || [[ ! $runid =~ ^[[:xdigit:]]{40}$ ]]; then
+      echo "Failed to get run_id for $pod" >&2
+      return 1
     fi
-
-    call_func_with_retry 3 5 execute_sub_command "$redis_pod_fqdn" "$redis_service_port" "$REDIS_DEFAULT_PASSWORD" "$redis_set_cmd" || return 1
+    ORIGINAL_PRIORITIES[$pod]=$priority
+    RUN_IDS[$pod]=$runid
   done
-  return 0
 }
 
-# recover all redis replica-priority
-recover_redis_priorities() {
-  local -a redis_pod_fqdn_list
-  IFS=',' read -ra redis_pod_fqdn_list <<< "${REDIS_POD_FQDN_LIST}"
+arm_restore_guard() {
+  trap 'restore_guard_on_exit' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+}
 
-  echo "Recovering all FalkorDB replica-priority..."
-  for redis_pod_fqdn in "${redis_pod_fqdn_list[@]}"; do
-    local redis_set_recover_cmd="CONFIG SET replica-priority ${ORIGINAL_PRIORITIES[$redis_pod_fqdn]}"
-    call_func_with_retry 3 5 execute_sub_command "$redis_pod_fqdn" "$redis_service_port" "$REDIS_DEFAULT_PASSWORD" "$redis_set_recover_cmd" || return 1
+restore_guard_on_exit() {
+  local exit_rc=$?
+  trap '' TERM INT
+  set +e
+  if [[ $RESTORE_ATTEMPTED == false ]]; then
+    if ! restore_priorities || (( ${#PENDING_RESTORE[@]} )); then
+      if (( exit_rc == 0 )); then exit_rc=1; fi
+    fi
+  fi
+  exit "$exit_rc"
+}
+
+set_priority() {
+  local reply
+  reply=$(data_cli "$1" "$redis_service_port" CONFIG SET replica-priority "$2") || return 1
+  [[ $reply == OK ]]
+}
+
+apply_candidate_priorities() {
+  local primary=$1 pod original expected
+  local -a pods
+  IFS=, read -ra pods <<< "$REDIS_POD_FQDN_LIST"
+  for pod in "${pods[@]}"; do
+    [[ $pod != "$primary" ]] || continue
+    original=${ORIGINAL_PRIORITIES[$pod]}
+    # Keep only the candidate eligible when Sentinel selects a replica.
+    expected=0
+    if [[ $pod == "$CANDIDATE_POD" ]]; then
+      expected=$original
+      if [[ $original == 0 ]]; then expected=1; fi
+    fi
+    EXPECTED_PRIORITIES[$pod]=$expected
+    [[ $original != "$expected" ]] || continue
+
+    # A timed-out SET may already have taken effect on the server.
+    check_budget || return 1
+    PENDING_RESTORE[$pod]=1
+    if ! set_priority "$pod" "$expected"; then
+      if ! poll_sleep || ! set_priority "$pod" "$expected"; then
+        echo "Failed to set replica-priority for $pod" >&2
+        return 1
+      fi
+    fi
   done
-  echo "All FalkorDB config set replica-priority recovered."
-  return 0
+}
+
+# --raw flattens each replica into alternating key and value lines.
+parse_sentinel_replicas() {
+  awk '
+    # Bash read collapses consecutive tabs, so preserve empty columns.
+    function field(value) { return value == "" ? "-" : value }
+    function emit() {
+      if (runid != "") printf "%s\t%s\t%s\t%s\t%s\t%s\n", runid, field(priority),
+        field(flags), field(link), field(refresh), field(ping)
+    }
+    NR % 2 { key = $0; next }
+    key == "name" { emit(); runid = priority = flags = link = refresh = ping = "" }
+    key == "runid" { runid = $0 }
+    key == "slave-priority" { priority = $0 }
+    key == "flags" { flags = $0 }
+    key == "master-link-status" { link = $0 }
+    key == "info-refresh" { refresh = $0 }
+    key == "last-ok-ping-reply" { ping = $0 }
+    END { emit() }
+  '
+}
+
+sentinel_view_matches() {
+  local pod runid priority flags link refresh ping down
+  local -A priorities=()
+  VIEW_MISMATCH=
+  while IFS=$'\t' read -r runid priority flags link refresh ping; do
+    [[ $runid =~ ^[[:xdigit:]]{40}$ ]] || continue
+    priorities[$runid]=$priority
+    case ",$flags," in
+      *,s_down,*|*,o_down,*|*,disconnected,*) down=true ;;
+      *) down=false ;;
+    esac
+    if [[ $runid == "${RUN_IDS[$CANDIDATE_POD]}" ]]; then
+      if [[ $down == true ]]; then
+        VIEW_MISMATCH="candidate flags $flags"
+      elif [[ $link != ok ]]; then
+        VIEW_MISMATCH="candidate master-link-status $link"
+      elif [[ ! $refresh =~ ^[0-9]+$ ]] || (( 10#$refresh > max_info_refresh_ms )); then
+        VIEW_MISMATCH="candidate info-refresh ${refresh}ms"
+      elif [[ ! $ping =~ ^[0-9]+$ ]] || (( 10#$ping > max_ping_reply_ms )); then
+        VIEW_MISMATCH="candidate last-ok-ping-reply ${ping}ms"
+      fi
+    elif [[ $down == false && $priority != 0 ]]; then
+      VIEW_MISMATCH="eligible non-candidate replica $runid priority $priority"
+    fi
+    [[ -z $VIEW_MISMATCH ]] || return 1
+  done <<< "$1"
+
+  # Even a down pod must have synced its priority in case it reconnects.
+  for pod in "${!EXPECTED_PRIORITIES[@]}"; do
+    runid=${RUN_IDS[$pod]}
+    if [[ ${priorities[$runid]} != "${EXPECTED_PRIORITIES[$pod]}" ]]; then
+      VIEW_MISMATCH="$pod priority not synced"
+      return 1
+    fi
+  done
+}
+
+wait_sentinel_priority_sync() {
+  local sentinel reply view master=${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}
+  local reason=
+  local -a sentinels
+  IFS=, read -ra sentinels <<< "$SENTINEL_POD_FQDN_LIST"
+  SYNCED_SENTINEL=
+  phase_deadline=$((script_start + (sync_budget < work_budget ? sync_budget : work_budget)))
+  while check_budget; do
+    for sentinel in "${sentinels[@]}"; do
+      check_budget || break 2
+      reply=$(sent_cli "$sentinel" "$SENTINEL_SERVICE_PORT" SENTINEL REPLICAS "$master") || continue
+      view=$(parse_sentinel_replicas <<< "$reply") || continue
+      [[ -n $view ]] || continue
+
+      if ! sentinel_view_matches "$view"; then
+        reason="$sentinel: $VIEW_MISMATCH"
+        continue
+      fi
+      SYNCED_SENTINEL=$sentinel
+      break 2
+    done
+    poll_sleep || break
+  done
+  phase_deadline=$((script_start + work_budget))
+  if [[ -z $SYNCED_SENTINEL ]]; then
+    echo "sentinel priority sync timed out${reason:+: $reason}" >&2
+    return 1
+  fi
+}
+
+trigger_failover_on_synced_sentinel() {
+  if ! sentinel_failover "$SYNCED_SENTINEL" "${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}"; then
+    echo "sentinel failover failed" >&2
+    return 1
+  fi
+}
+
+wait_candidate_promotion() {
+  local pod role reason=
+  local -a pods
+  IFS=, read -ra pods <<< "$REDIS_POD_FQDN_LIST"
+  while check_budget; do
+    reason=
+    if role=$(check_redis_role "$CANDIDATE_POD") && [[ $role == primary ]]; then
+      # Sentinel can promote the candidate before demoting the old primary.
+      for pod in "${pods[@]}"; do
+        [[ $pod != "$CANDIDATE_POD" ]] || continue
+        if ! check_budget; then
+          reason="insufficient time to check $pod"
+          break 2
+        fi
+        if role=$(check_redis_role "$pod") && [[ $role == secondary ]]; then
+          continue
+        fi
+        if [[ $role == primary ]]; then
+          reason="Multiple primaries detected: $CANDIDATE_POD and $pod"
+        else
+          reason="could not confirm $pod is secondary"
+        fi
+        break
+      done
+      [[ -z $reason ]] && return 0
+    fi
+    poll_sleep || break
+  done
+  echo "candidate promotion timed out${reason:+: $reason}" >&2
+  return 1
+}
+
+restore_priorities() {
+  trap '' TERM INT
+  RESTORE_ATTEMPTED=true
+  phase_deadline=$((script_start + restore_deadline))
+  (( ${#PENDING_RESTORE[@]} )) || return 0
+
+  local pod
+  local -a pods
+  IFS=, read -ra pods <<< "$REDIS_POD_FQDN_LIST"
+  while check_budget; do
+    for pod in "${pods[@]}"; do
+      [[ -n ${PENDING_RESTORE[$pod]} ]] || continue
+      check_budget || break 2
+      if set_priority "$pod" "${ORIGINAL_PRIORITIES[$pod]}"; then
+        unset "PENDING_RESTORE[$pod]"
+        (( ${#PENDING_RESTORE[@]} )) || return 0
+      fi
+    done
+    poll_sleep || break
+  done
+  for pod in "${!PENDING_RESTORE[@]}"; do
+    echo "failed to restore replica-priority for $pod (original=${ORIGINAL_PRIORITIES[$pod]})" >&2
+  done
+  return 1
+}
+
+run_candidate_switchover() {
+  local role primary
+  resolve_candidate_pod || return 1
+  if ! role=$(check_redis_role "$CANDIDATE_POD") || [[ $role != secondary ]]; then
+    echo "Error: Candidate node $CANDIDATE_POD is not in secondary role" >&2
+    return 1
+  fi
+  primary=$(check_redis_kernel_status) || return 1
+  if [[ $primary == "$CANDIDATE_POD" ]]; then
+    echo "Candidate $CANDIDATE_POD became primary during preflight" >&2
+    return 1
+  fi
+  record_priorities_and_runids || return 1
+  arm_restore_guard || return 1
+  apply_candidate_priorities "$primary" || return 1
+  wait_sentinel_priority_sync || return 1
+  trigger_failover_on_synced_sentinel || return 1
+  wait_candidate_promotion
 }
 
 switchover_with_candidate() {
-  # check the role of candidate before switchover
-  local candidate_role
-  candidate_role=$(check_redis_role "$KB_SWITCHOVER_CANDIDATE_FQDN" "$redis_service_port")
-  if [[ "$candidate_role" != "secondary" ]]; then
-    echo "Error: Candidate node $KB_SWITCHOVER_CANDIDATE_FQDN is not in secondary role" >&2
-    return 1
-  fi
-
-  # check redis kernel role before switchover
-  local initial_master
-  initial_master=$(check_redis_kernel_status) || return 1
-
-  local redis_get_cmd="CONFIG GET replica-priority"
-  local redis_set_switchover_cmd="CONFIG SET replica-priority 1"
-  local redis_set_lowest_priority_cmd="CONFIG SET replica-priority 100"
-
-  # set target candidate highest priority to make sure it will be promoted to master
-  unset_xtrace_when_ut_mode_false
-  set_redis_priorities "$KB_SWITCHOVER_CANDIDATE_FQDN" || return 1
-
-  # do switchover
-  execute_sentinel_failover "$CUSTOM_SENTINEL_MASTER_NAME" || return 1
-
-  # check switchover result
-  check_switchover_result "$KB_SWITCHOVER_CANDIDATE_FQDN" "" || return 1
-
-  # recover all redis replica-priority
-  echo "Recovering all FalkorDB replica-priority..."
-  recover_redis_priorities || return 1
-
-  set_xtrace_when_ut_mode_false
-  echo "All FalkorDB config set replica-priority recovered."
+  local rc=0
+  script_start=$(budget_now)
+  phase_deadline=$((script_start + work_budget))
+  run_candidate_switchover || rc=1
+  restore_priorities || rc=1
+  return "$rc"
 }
 
 switchover_without_candidate() {
-  # check redis kernel role before switchover
-  local initial_master
-  initial_master=$(check_redis_kernel_status) || return 1
-
-  # do switchover
+  check_redis_kernel_status >/dev/null || return 1
   execute_sentinel_failover "$CUSTOM_SENTINEL_MASTER_NAME" || return 1
-
-  # check switchover result using initial_master
-  # if no candidate specified, skip check
-  # check_switchover_result "" "$initial_master" || return 1
 }
 
 # This is magic for shellspec ut framework.
@@ -354,6 +462,7 @@ switchover_without_candidate() {
 ${__SOURCED__:+false} : || return 0
 
 # main
+set -ex
 load_common_library
 check_environment_exist || exit 1
 if is_empty "$KB_SWITCHOVER_CANDIDATE_FQDN"; then

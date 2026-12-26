@@ -6,45 +6,50 @@ function mysql_exec() {
 }
 
 paramName="${1:?missing param name}"
-paramValue="${2:?missing value}"
+paramValue="${2?missing value}"
 
-if echo "${paramName}" | grep -q "^loose_"; then
-    paramName=${paramName//"loose_"/}
+paramName=${paramName//-/_}
+is_loose=false
+if [[ ${paramName} == loose_* ]]; then
+    is_loose=true
+    paramName=${paramName#loose_}
 fi
-paramName=$(echo "${paramName}" | tr '-' '_')
-
-var_int=-1
-if [[ "${paramValue}" =~ ^[0-9]+$ ]]; then
-    var_int="${paramValue}"
-fi
-if [ "${var_int}" -lt 0 ]; then
-    if [[ "${paramValue}" =~ ^([0-9]+)(K|KB|k|kb)$ ]]; then
-        number="${BASH_REMATCH[1]}"
-        var_int=$((number * 1024))
-    elif [[ "${paramValue}" =~ ^([0-9]+)(M|MB|m|mb)$ ]]; then
-        number="${BASH_REMATCH[1]}"
-        var_int=$((number * 1024 * 1024))
-    elif [[ "${paramValue}" =~ ^([0-9]+)(G|GB|g|gb)$ ]]; then
-        number="${BASH_REMATCH[1]}"
-        var_int=$((number * 1024 * 1024 * 1024))
-    fi
+if [[ ! ${paramName} =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    printf '%s\n' "Invalid parameter name: $1" >&2
+    exit 1
 fi
 
-if [ "${var_int}" -ge 0 ]; then
-    ret=$(mysql_exec "SET GLOBAL ${paramName} = ${var_int};" 2>&1)
-    status=$?
+if [[ ${paramValue} =~ ^-?([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]]; then
+    sql_value=${paramValue}
+elif [[ ${paramValue} =~ ^([0-9]+)(K|KB|k|kb)$ ]]; then
+    sql_value=$((10#${BASH_REMATCH[1]} * 1024))
+elif [[ ${paramValue} =~ ^([0-9]+)(M|MB|m|mb)$ ]]; then
+    sql_value=$((10#${BASH_REMATCH[1]} * 1024 * 1024))
+elif [[ ${paramValue} =~ ^([0-9]+)(G|GB|g|gb)$ ]]; then
+    sql_value=$((10#${BASH_REMATCH[1]} * 1024 * 1024 * 1024))
 else
-    ret=$(mysql_exec "SET GLOBAL ${paramName} = '${paramValue}';" 2>&1)
-    status=$?
+    escaped_value=${paramValue//\\/\\\\}
+    escaped_value=${escaped_value//\'/\'\'}
+    sql_value="'${escaped_value}'"
 fi
 
-if [ $status -ne 0 ]; then
-    if echo "${ret}" | grep -q "ERROR 1045 (28000)"; then
-        echo "Failed to set parameter ${paramName} to value ${paramValue}, result: ${ret}"
-        exit 1
-    fi
-    # Ignore other errors
-else
-    echo "Set parameter ${paramName} to value ${paramValue}, result: ${ret}"
+if ret=$(mysql_exec "SET GLOBAL ${paramName} = ${sql_value};" 2>&1); then
+    printf '%s\n' "Set parameter ${paramName} to value ${paramValue}, result: ${ret}"
+    exit 0
 fi
 
+# The mysql client may print a password warning before the actual error.
+error_line=$(grep -m 1 '^ERROR ' <<< "${ret}" || true)
+if [[ ${error_line} == 'ERROR 1045 '* ]]; then
+    printf '%s\n' "Failed to set parameter ${paramName} to value ${paramValue}, result: ${ret}" >&2
+    exit 1
+fi
+if [[ ${is_loose} == true && ${error_line} == 'ERROR 1193 '* ]]; then
+    printf '%s\n' "Optional parameter ${paramName} is unknown on this instance; skipped."
+    exit 0
+fi
+
+# Until KubeBlocks #10578 is resolved, keep the action successful and log
+# the failure on stdout, the stream kbagent captures on exit 0.
+printf '%s\n' "WARNING: failed to set parameter ${paramName} to value ${paramValue} online, result: ${ret}"
+exit 0

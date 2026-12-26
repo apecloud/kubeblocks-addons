@@ -211,7 +211,7 @@
 	// Indicates the status of the Event Scheduler
 	event_scheduler?: string & "ON" | "OFF"
 
-	expire_logs_days: int & >=0 & <=4294967295 | *2592000
+	expire_logs_days?: int & >=0 & <=99 | *0
 
 	// Needed for 5.6.7
 	explicit_defaults_for_timestamp: string & "OFF" | "ON" | *"ON"

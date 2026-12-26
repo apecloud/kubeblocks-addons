@@ -1,0 +1,15 @@
+Disk Nodes
+
+rabbit@rabbitmq-0
+rabbit@rabbitmq-1
+rabbit@rabbitmq-2
+rabbit@rabbitmq-3
+
+Running Nodes
+
+rabbit@rabbitmq-0
+rabbit@rabbitmq-1
+
+Network Partitions
+
+(none)
