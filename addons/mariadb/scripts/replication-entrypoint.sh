@@ -1928,11 +1928,25 @@ query_local_syncer_role() {
 }
 local_dcs_leader_is_self() {
   local syncerctl="${SYNCERCTL_BIN:-/tools/syncerctl}" out rc=0
+  local cm="${SYNCER_DCS_LEADER_CONFIGMAP_NAME:-${KB_CLUSTER_COMP_NAME:-${CLUSTER_COMPONENT_NAME:-}}}"
   local cl="${KB_CLUSTER_NAME:-${CLUSTER_NAME:-}}" comp="${KB_COMP_NAME:-${COMPONENT_NAME:-}}"
+  local ns="${KB_NAMESPACE:-${POD_NAMESPACE:-${CLUSTER_NAMESPACE:-}}}"
   local self_pod="${POD_NAME:-${cl:+${comp:+${cl}-${comp}-${POD_INDEX}}}}"
+  local -a args=(dcs-leader-status)
   [ -n "${self_pod}" ] || return 1
   [ -x "${syncerctl}" ] || [ -n "${SYNCERCTL_BIN:-}" ] || return 1
-  out=$(timeout 3 "${syncerctl}" dcs-leader-status 2>/dev/null) || rc=$?
+  # syncerctl cannot derive the ConfigMap from separate cluster and component names.
+  if [ -z "${cm}" ] && [ -n "${cl}" ] && [ -n "${comp}" ]; then
+    cm="${cl}-${comp}"
+  fi
+  if [ -n "${cm}" ]; then
+    if [ -z "${SYNCER_DCS_LEADER_CONFIGMAP_NAME:-}" ] && [[ "${cm}" != *-leader ]]; then
+      cm="${cm}-leader"
+    fi
+    args+=(--configmap "${cm}")
+  fi
+  [ -z "${ns}" ] || args+=(-n "${ns}")
+  out=$(timeout 3 "${syncerctl}" "${args[@]}" 2>/dev/null) || rc=$?
   [ "${rc}" -eq 0 ] || return 1
   out="${out//$'\r'/}"
   out="${out//$'\n'/}"

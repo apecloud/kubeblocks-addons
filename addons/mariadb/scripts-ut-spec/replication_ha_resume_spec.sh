@@ -10,7 +10,9 @@ Describe "MariaDB HA pause and primary write publication"
     listener="$DATA_DIR/.sql-listener-ready"
     writable="$DATA_DIR/.primary-read-write-ready"
     prestop="$DATA_DIR/.prestop-fence-started"
-    unset SYNCER_HA_RESUME_PENDING_FILE KB_CLUSTER_NAME KB_COMP_NAME CLUSTER_NAME COMPONENT_NAME
+    unset SYNCER_HA_RESUME_PENDING_FILE SYNCER_DCS_LEADER_CONFIGMAP_NAME KB_CLUSTER_COMP_NAME CLUSTER_COMPONENT_NAME
+    unset KB_CLUSTER_NAME KB_COMP_NAME KB_NAMESPACE REDIS_COMPONENT_NAME
+    CLUSTER_NAME=db COMPONENT_NAME=mariadb CLUSTER_NAMESPACE=cluster-ns POD_NAMESPACE=ns
     POD_NAME=db-mariadb-1 POD_INDEX=1 HAS_EXISTING_DATA=true SERVICE_ID=2 MARIADB_PID=42
     SYNCERCTL_BIN=mock-syncerctl
     LOCAL=(sql)
@@ -71,8 +73,12 @@ Describe "MariaDB HA pause and primary write publication"
         if [ -f "$writable" ]; then record resume-ready; else record resume; fi
         [ "${race:-}" != prestop ] || touch "$prestop"
         [ "$resumes" -gt "$failures" ] ;;
-      "3 mock-syncerctl dcs-leader-status")
-        record leader
+      "3 mock-syncerctl dcs-leader-status"*)
+        record "$*"
+        if [ "${4:-}" != --configmap ]; then
+          echo "syncer DCS leader configmap name is unknown."
+          return 2
+        fi
         printf '  configmap db exists with leader %s.\r\n' "$leader"
         echo "ignored stderr warning" >&2
         return "$dcs_rc" ;;
@@ -159,7 +165,7 @@ stop
 start 0.0.0.0
 reset
 semisync
-leader
+3 mock-syncerctl dcs-leader-status --configmap db-mariadb-leader -n ns
 open
 getrole
 unlock-local
@@ -188,10 +194,40 @@ resume-ready"
     The file "$listener" should be exist
   End
 
+  It "derives the leader ConfigMap and pod from the OSS cluster and component names"
+    unset POD_NAME CLUSTER_NAMESPACE
+    When call local_dcs_leader_is_self
+    The status should be success
+    The contents of file "$trace" should equal "3 mock-syncerctl dcs-leader-status --configmap db-mariadb-leader -n ns"
+  End
+
+  It "uses the explicit ConfigMap verbatim and prefers KB_NAMESPACE"
+    SYNCER_DCS_LEADER_CONFIGMAP_NAME=custom KB_NAMESPACE=other
+    When call local_dcs_leader_is_self
+    The status should be success
+    The contents of file "$trace" should equal "3 mock-syncerctl dcs-leader-status --configmap custom -n other"
+  End
+
+  It "keeps an existing leader suffix and falls back to the cluster namespace"
+    KB_CLUSTER_COMP_NAME=other-leader
+    unset POD_NAMESPACE
+    When call local_dcs_leader_is_self
+    The status should be success
+    The contents of file "$trace" should equal "3 mock-syncerctl dcs-leader-status --configmap other-leader -n cluster-ns"
+  End
+
+  It "leaves resolution to syncerctl with only POD_NAME and rejects an unknown ConfigMap"
+    unset CLUSTER_NAME COMPONENT_NAME CLUSTER_NAMESPACE POD_NAMESPACE
+    When call local_dcs_leader_is_self
+    The status should equal 1
+    The contents of file "$trace" should equal "3 mock-syncerctl dcs-leader-status"
+  End
+
   check_leader() {
-    POD_NAME=""
+    unset POD_NAME CLUSTER_NAME COMPONENT_NAME
     leader=""
     if local_dcs_leader_is_self; then return 1; fi
+    [ ! -s "$trace" ] || return 1
     KB_CLUSTER_NAME=db KB_COMP_NAME=mariadb leader=db-mariadb-1 dcs_rc=2
     if local_dcs_leader_is_self; then return 1; fi
     dcs_rc=0
