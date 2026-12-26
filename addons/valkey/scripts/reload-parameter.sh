@@ -106,7 +106,7 @@ if ! output=$(timeout 15 "${cli_base[@]}" CONFIG SET "${valkey_param}" "${param_
 fi
 # valkey-cli can exit successfully for protocol errors.
 case "${output}" in
-  "OK") ;;
+  "OK") exit 0 ;;
   "NOAUTH"*|"WRONGPASS"*|"NOPERM"*)
     emit_key_err "valkey authentication or permission check failed"
     exit 1 ;;
@@ -117,7 +117,7 @@ case "${output}" in
     emit_key_err "CONFIG SET rejected: unknown or immutable parameter"
     exit 112 ;;
   # Value validation messages from src/config.c.
-  "ERR "*"must be "*|"ERR "*"couldn't be parsed"*|"ERR "*[Ii]nvalid*|"ERR "*"less or equal"*)
+  "ERR "*"must be "*|"ERR "*"couldn't be parsed"*|"ERR "*[Ii]nvalid*|"ERR "*"less or equal"*|"ERR "*"not able to handle the specified number of clients"*)
     emit_key_err "CONFIG SET rejected: invalid value"
     exit 112 ;;
   "ERR "*)
@@ -128,77 +128,3 @@ case "${output}" in
     emit_key_err "CONFIG SET returned unexpected response"
     exit 1 ;;
 esac
-
-has_p=0
-if [ "${valkey_param}" = "notify-keyspace-events" ]; then
-  _ver="${VALKEY_SERVER_VERSION:-$(valkey-server --version 2>/dev/null || true)}"
-  if [[ "$_ver" =~ v=([0-9]+)\.([0-9]+) ]]; then
-    major=${BASH_REMATCH[1]}
-    minor=${BASH_REMATCH[2]}
-    if (( major > 9 || (major == 9 && minor >= 2) )); then
-      has_p=1
-    fi
-  fi
-fi
-
-# Stream the raw reply to preserve an empty second line. ENVIRON keeps
-# backslashes literal, and concatenating "" forces exact string comparisons.
-timeout 10 "${cli_base[@]}" --raw CONFIG GET "${valkey_param}" |
-  KEY="$valkey_param" EXPECTED="$param_value" HAS_P="$has_p" awk '
-  function bytes(value,    num, unit, base, power) {
-    if (value !~ /^[0-9]+([bB]|[kKmMgGtT][bB]?)$/) return value
-    num = value
-    sub(/[a-zA-Z]+$/, "", num)
-    if (length(num) > 12) return value
-    unit = tolower(substr(value, length(num) + 1))
-    base = length(unit) == 2 ? 1024 : 1000
-    power = index("kmgt", substr(unit, 1, 1))
-    return sprintf("%.0f", num * (base ^ power))
-  }
-  function events(value,    order, result, i, bit) {
-    order = "g$lshzxetdpnKEm"
-    gsub(/A/, all_events, value)
-    for (i = 1; i <= length(order); i++) {
-      bit = substr(order, i, 1)
-      if (index(value, bit)) result = result bit
-    }
-    return result
-  }
-  function digits(value) {
-    if (value !~ /^[0-9]+$/) return value
-    sub(/^0+/, "", value)
-    return value == "" ? "0" : value
-  }
-  function schedule(value,    field, n, i, result) {
-    n = split(value, field, /[[:space:]]+/)
-    for (i = 1; i <= n; i++) {
-      if (field[i] != "") result = result (result == "" ? "" : " ") digits(field[i])
-    }
-    return result
-  }
-  function matches(actual, expected) {
-    if ("" actual == "" expected) return 1
-    if (actual == "" || expected == "") return 0
-    if ("" bytes(actual) == "" bytes(expected)) return 1
-    if (key == "notify-keyspace-events") {
-      all_events = "g$lshzxetd"
-      if (ENVIRON["HAS_P"] == 1) all_events = all_events "p"
-      allowed = "^[A" all_events "nKEm]*$"
-      return actual ~ allowed && expected ~ allowed && events(actual) == events(expected)
-    }
-    if (key == "save") return "" schedule(actual) == "" schedule(expected)
-    return 0
-  }
-  NR == 1 { name = $0 }
-  NR == 2 { actual = $0 }
-  END {
-    key = ENVIRON["KEY"]
-    if (NR != 2 || "" name != "" key) exit 1
-    if (!matches(actual, ENVIRON["EXPECTED"])) exit 3
-  }'
-case "${PIPESTATUS[0]}:${PIPESTATUS[1]}" in
-  0:0) exit 0 ;;
-  0:3) emit_key_err "CONFIG GET readback value mismatch" ;;
-  *)   emit_key_err "CONFIG GET verification failed" ;;
-esac
-exit 1

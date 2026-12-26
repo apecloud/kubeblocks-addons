@@ -12,8 +12,7 @@ Describe "Valkey reload-parameter.sh"
     export PATH="$fakebin:$PATH" CALLS="$fakebin/calls"
     : > "$CALLS"
     unset VALKEY_DEFAULT_PASSWORD VALKEY_CLI_TLS_ARGS SERVICE_PORT PHY_MEMORY
-    unset SET_REPLY SET_STATUS GET_STATUS GET_FRAME READBACK STATE
-    export VALKEY_SERVER_VERSION="Valkey server v=8.1.0"
+    unset SET_REPLY SET_STATUS STATE
     cat > "$fakebin/timeout" <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >> "$CALLS"
@@ -23,24 +22,10 @@ SH
     cat > "$fakebin/valkey-cli" <<'SH'
 #!/bin/sh
 while [ "$1" != CONFIG ] && [ "$#" -gt 0 ]; do shift; done
-case "$2" in
-  SET)
-    [ "$#" -eq 4 ] || exit 1
-    [ -z "${STATE:-}" ] || printf '%s' "$4" > "$STATE/$3"
-    printf '%s\n' "${SET_REPLY-OK}"
-    exit "${SET_STATUS:-0}" ;;
-  GET)
-    echo 'secret-value secret-password /private/client' >&2
-    if [ "${GET_FRAME+x}" ]; then
-      printf '%s' "$GET_FRAME"
-    elif [ -n "${STATE:-}" ]; then
-      printf '%s\n%s\n' "$3" "$(cat "$STATE/$3")"
-    else
-      printf '%s\n%s\n' "$3" "$READBACK"
-    fi
-    exit "${GET_STATUS:-0}" ;;
-  *) exit 1 ;;
-esac
+[ "$#" -eq 4 ] && [ "$2" = SET ] || exit 1
+[ -z "${STATE:-}" ] || printf '%s' "$4" > "$STATE/$3"
+printf '%s\n' "${SET_REPLY-OK}"
+exit "${SET_STATUS:-0}"
 SH
     chmod +x "$fakebin/timeout" "$fakebin/valkey-cli"
     base='valkey-cli --no-auth-warning -h 127.0.0.1 -p 6379'
@@ -107,14 +92,13 @@ SH
       maxmemory 0 invalid
       maxmemory 0
     End
-    It "restores the engine default for $1 and verifies it"
-      export READBACK="$2" PHY_MEMORY="${3-}"
+    It "restores the engine default for $1"
+      export PHY_MEMORY="${3-}"
       When run bash ../scripts/reload-parameter.sh "$1"
       The status should equal 0
       The stdout should be blank
       The stderr should be blank
-      The contents of file "$CALLS" should equal "15 $base CONFIG SET $1 $2
-10 $base --raw CONFIG GET $1"
+      The contents of file "$CALLS" should equal "15 $base CONFIG SET $1 $2"
     End
   End
 
@@ -189,16 +173,15 @@ SH
     End
   End
 
-  It "uses the normalized key, credentials, TLS and port for both calls"
+  It "uses the normalized key, credentials, TLS and port"
     export VALKEY_DEFAULT_PASSWORD='secret password' VALKEY_CLI_TLS_ARGS='--tls --cacert /private/ca'
-    export SERVICE_PORT=6380 READBACK=allkeys-lru
+    export SERVICE_PORT=6380
     base='valkey-cli --no-auth-warning -h 127.0.0.1 -p 6380 -a secret password --tls --cacert /private/ca'
     When run bash ../scripts/reload-parameter.sh MAXMEMORY_POLICY allkeys-lru
     The status should equal 0
     The stdout should be blank
     The stderr should be blank
-    The contents of file "$CALLS" should equal "15 $base CONFIG SET maxmemory-policy allkeys-lru
-10 $base --raw CONFIG GET maxmemory-policy"
+    The contents of file "$CALLS" should equal "15 $base CONFIG SET maxmemory-policy allkeys-lru"
   End
 
   Describe "reset with a template value"
@@ -207,14 +190,12 @@ SH
       hash-max-listpack-entries 128
       maxmemory 858993459
     End
-    It "applies and verifies the supplied $1 value"
-      export READBACK="$2"
+    It "applies the supplied $1 value"
       When run bash ../scripts/reload-parameter.sh "$1" "$2"
       The status should equal 0
       The stdout should be blank
       The stderr should be blank
-      The contents of file "$CALLS" should equal "15 $base CONFIG SET $1 $2
-10 $base --raw CONFIG GET $1"
+      The contents of file "$CALLS" should equal "15 $base CONFIG SET $1 $2"
     End
   End
 
@@ -227,12 +208,10 @@ SH
       single_quote_char '"' '"'
     End
     It "passes a single value after removing a complete pair of quotes"
-      export READBACK="$3"
       When run bash ../scripts/reload-parameter.sh save "$2"
       The status should equal 0
       The stderr should be blank
-      The contents of file "$CALLS" should equal "15 $base CONFIG SET save $3
-10 $base --raw CONFIG GET save"
+      The contents of file "$CALLS" should equal "15 $base CONFIG SET save $3"
     End
   End
 
@@ -260,7 +239,7 @@ SH
       'ERR unknown' 1 'CONFIG SET timed out or client connection failed' 124
       disconnected 1 'CONFIG SET timed out or client connection failed' 1
     End
-    It "classifies $1 without leaking client output or proceeding to GET"
+    It "classifies $1 without leaking client output"
       export SET_REPLY="$1 secret-value secret-password /private/client" SET_STATUS="${4:-0}"
       export VALKEY_DEFAULT_PASSWORD=secret-password
       When run bash ../scripts/reload-parameter.sh TEST_KEY secret-value
@@ -268,6 +247,21 @@ SH
       The stdout should be blank
       The stderr should equal "test-key: $3"
       The contents of file "$CALLS" should equal "15 $base -a secret-password CONFIG SET test-key secret-value"
+    End
+  End
+
+  Describe "maxclients system limits"
+    Parameters
+      "The operating system is not able to handle the specified number of clients, try with 1000"
+      "The event loop API is not able to handle the specified number of clients"
+    End
+    It "reports a definite rejection without exposing the limit"
+      export SET_REPLY="ERR CONFIG SET failed (possibly related to argument 'maxclients') - $1"
+      When run bash ../scripts/reload-parameter.sh maxclients 2000
+      The status should equal 112
+      The stdout should be blank
+      The stderr should equal "maxclients: CONFIG SET rejected: invalid value"
+      The contents of file "$CALLS" should equal "15 $base CONFIG SET maxclients 2000"
     End
   End
 
@@ -292,103 +286,6 @@ SH
     The stderr should equal "reconfigure action terminated unexpectedly"
   End
 
-  Describe "GET failures"
-    Parameters
-      empty_frame '' 0
-      single_line_frame $'save\n' 0
-      extra_line_frame $'save\n\nextra\n' 0
-      mismatched_key_frame $'other\n\n' 0
-      timeout_exit_124 $'save\n\n' 124
-      error_exit_1 $'save\n\n' 1
-    End
-    It "rejects bad frames and client failures even with matching empty values"
-      export GET_FRAME="$2" GET_STATUS="$3"
-      When run bash ../scripts/reload-parameter.sh save ""
-      The status should equal 1
-      The stdout should be blank
-      The stderr should equal "save: CONFIG GET verification failed"
-    End
-  End
-
-  Describe "readback normalization"
-    Parameters
-      maxmemory 64mb 67108864
-      maxmemory 1g 1000000000
-      maxmemory 100k 100000
-      maxmemory 512b 512
-      maxmemory 1KB 1024
-      maxmemory 1M 1000000
-      maxmemory 1Gb 1073741824
-      maxmemory 1t 1000000000000
-      maxmemory 1TB 1099511627776
-      maxmemory 123456789012B 123456789012
-      maxmemory 1099511627776 1099511627776
-      save $' 900  1\t300 10 ' '900 1 300 10'
-      save '0900 01' '900 1'
-      save '0 0' '0 0'
-      test-key 'a\tb' 'a\tb'
-    End
-    It "matches $1 $2 with $3"
-      export READBACK="$3"
-      When run bash ../scripts/reload-parameter.sh "$1" "$2"
-      The status should equal 0
-      The stdout should be blank
-      The stderr should be blank
-    End
-  End
-
-  Describe "readback mismatches"
-    Parameters
-      maxmemory 1234567890123b 1234567890123
-      maxmemory 512bb 0
-      maxmemory 0 00
-      maxmemory 1000000000000000001 1000000000000000002
-      save '' 0
-      save 0 ''
-      test-key 'a  b' 'a b'
-      test-key secret-value secret-password
-    End
-    It "rejects unequal $1 values without echoing them"
-      export READBACK="$3"
-      When run bash ../scripts/reload-parameter.sh "$1" "$2"
-      The status should equal 1
-      The stdout should be blank
-      The stderr should equal "$1: CONFIG GET readback value mismatch"
-    End
-  End
-
-  Describe "keyspace notifications"
-    Parameters
-      8.1 Ex xE 0
-      8.1 'g$lshzxetdK' AK 0
-      8.1 AmnK AnKm 0
-      8.1 AmK AK 1
-      8.1 AnK AK 1
-      9.0 Ex xE 0
-      9.0 'g$lshzxetdK' AK 0
-      9.0 AmnK AnKm 0
-      9.0 AmK AK 1
-      9.0 AnK AK 1
-      9.0 pK Kp 1
-      9.2 'g$lshzxetdpK' AK 0
-      9.2 AK 'g$lshzxetdK' 1
-      9.2 AK 'g$lshzxetdpK' 0
-      9.2 KZ ZK 1
-      10.0 KAA 'g$lshzxetdpK' 0
-    End
-    It "checks the exact event set for $2 on Valkey $1"
-      export VALKEY_SERVER_VERSION="Valkey server v=$1.0" READBACK="$3"
-      When run bash ../scripts/reload-parameter.sh notify-keyspace-events "$2"
-      The status should equal "$4"
-      The stdout should be blank
-      if [ "$4" = 0 ]; then
-        The stderr should be blank
-      else
-        The stderr should equal "notify-keyspace-events: CONFIG GET readback value mismatch"
-      fi
-    End
-  End
-
   Describe "reload-config.sh forwarding"
     mount_scripts() {
       mkdir "$fakebin/scripts"
@@ -398,13 +295,11 @@ SH
     BeforeEach mount_scripts
 
     It "forwards a removal without adding a value"
-      export READBACK=no
       When run sh "$fakebin/scripts/reload-config.sh" appendonly
       The status should equal 0
       The stdout should be blank
       The stderr should be blank
-      The contents of file "$CALLS" should equal "15 $base CONFIG SET appendonly no
-10 $base --raw CONFIG GET appendonly"
+      The contents of file "$CALLS" should equal "15 $base CONFIG SET appendonly no"
     End
 
     It "propagates the maxclients removal rejection"
@@ -421,13 +316,11 @@ SH
         save ''
       End
       It "preserves the second argument for $1"
-        export READBACK="$2"
         When run sh "$fakebin/scripts/reload-config.sh" "$1" "$2"
         The status should equal 0
         The stdout should be blank
         The stderr should be blank
-        The contents of file "$CALLS" should equal "15 $base CONFIG SET $1 $2
-10 $base --raw CONFIG GET $1"
+        The contents of file "$CALLS" should equal "15 $base CONFIG SET $1 $2"
       End
     End
 
@@ -437,14 +330,6 @@ SH
       The status should equal 112
       The stdout should be blank
       The stderr should equal "save: CONFIG SET rejected: invalid value"
-    End
-
-    It "propagates a sanitized readback mismatch"
-      export READBACK=secret-readback
-      When run sh "$fakebin/scripts/reload-config.sh" save secret-value
-      The status should equal 1
-      The stdout should be blank
-      The stderr should equal "save: CONFIG GET readback value mismatch"
     End
   End
 End
