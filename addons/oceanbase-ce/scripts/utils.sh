@@ -19,7 +19,7 @@ OB_SUPERVISE_INTERVAL_SEC="${OB_SUPERVISE_INTERVAL_SEC:-2}"
 OB_TCP_PROBE_TIMEOUT_SEC="${OB_TCP_PROBE_TIMEOUT_SEC:-3}"
 OB_READY_FLAG_FILE="${OB_READY_FLAG_FILE:-/tmp/ready}"
 OBSERVER_PID="${OBSERVER_PID:-}"
-OB_SHUTDOWN_TIMEOUT_SEC="${OB_SHUTDOWN_TIMEOUT_SEC:-35}"
+OB_SHUTDOWN_TIMEOUT_SEC="${OB_SHUTDOWN_TIMEOUT_SEC:-125}"
 OB_STOPPING="${OB_STOPPING:-0}"
 OB_SLEEP_PID="${OB_SLEEP_PID:-}"
 
@@ -177,7 +177,7 @@ function handle_shutdown_signal {
   fi
 
   local target_pid="$OBSERVER_PID" timeout_sec="$OB_SHUTDOWN_TIMEOUT_SEC"
-  [[ "$timeout_sec" =~ ^[0-9]+$ ]] || timeout_sec=35
+  [[ "$timeout_sec" =~ ^[0-9]+$ ]] || timeout_sec=125
   local retries=$((timeout_sec * 5))
   echo "INFO: received shutdown signal, sending SIGUSR1 to observer (pid=${target_pid})"
   kill -s USR1 "$target_pid" 2>/dev/null || true

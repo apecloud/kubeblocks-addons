@@ -49,6 +49,7 @@ spec:
       - http
       - pprof
   runtime:
+    terminationGracePeriodSeconds: 120
     initContainers:
       - name: init-obtools
         imagePullPolicy: {{ default "IfNotPresent" .Values.image.pullPolicy }}

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 source /scripts/utils.sh
+trap 'exit 0' TERM INT
 
 function retry {
   until "$@" ; do
@@ -83,4 +84,4 @@ monagent.pipeline.ob.alertmanager.status=inactive,\
 monagent.second.metric.cache.update.interval=5s,\
 ocp.agent.manager.http.port=${MANAGER_PORT},\
 ocp.agent.monitor.http.port=${SERVICE_PORT} && \
-/home/admin/obagent/bin/ob_monagent -c /home/admin/obagent/conf/monagent.yaml
+exec /home/admin/obagent/bin/ob_monagent -c /home/admin/obagent/conf/monagent.yaml

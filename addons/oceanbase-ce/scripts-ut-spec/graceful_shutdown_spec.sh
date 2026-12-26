@@ -243,4 +243,97 @@ zombie=1
 live=0
 dead=1"
   End
+
+  It "defaults to a 125s observer shutdown timeout"
+    # shellcheck disable=SC2016
+    When run "$BASH" -c '
+      unset OB_SHUTDOWN_TIMEOUT_SEC
+      source ../scripts/utils.sh >/dev/null
+      echo "$OB_SHUTDOWN_TIMEOUT_SEC"
+    '
+    The status should be success
+    The output should eq 125
+  End
+
+  It "falls back to 125s for a non-numeric observer shutdown timeout"
+    export OB_SHUTDOWN_TIMEOUT_SEC=invalid
+    When run "$BASH" -c '
+      source ../scripts/utils.sh >/dev/null
+      is_observer_alive() { return 0; }
+      kill() { :; }
+      sleep() { :; }
+      handle_shutdown_signal
+    '
+    The status should eq 1
+    The output should include "sending SIGUSR1"
+    The stderr should include "did not exit within 125s after SIGUSR1"
+  End
+
+  Context "metrics shutdown"
+    prepare_metrics() {
+      export POD_NAME=obce-0 INITIAL_DELAY=0
+      # shellcheck disable=SC2016
+      sed -e 's|/scripts/utils.sh|../scripts/utils.sh|' \
+          -e 's|/kb_tools/obtools|true|' \
+          -e 's|/home/admin/obagent/bin/|"$work"/|g' ../scripts/setupmetrics.sh > "$work/setupmetrics.sh"
+      cat > "$work/ob_agentctl" <<'EOF'
+#!/usr/bin/env bash
+echo "$1 $2" > "$work/config"
+EOF
+      cat > "$work/ob_monagent" <<'EOF'
+#!/usr/bin/env python3
+import os, signal, sys
+print("monagent started")
+assert os.getpid() == int(os.environ["METRICS_PID"])
+assert sys.argv[1:] == ["-c", "/home/admin/obagent/conf/monagent.yaml"]
+for sig in (signal.SIGTERM, signal.SIGINT):
+    assert signal.getsignal(sig) != signal.SIG_IGN
+EOF
+      chmod +x "$work/ob_agentctl" "$work/ob_monagent"
+    }
+    BeforeEach 'prepare_metrics'
+
+    It "exits cleanly on TERM during the initial delay without starting monagent"
+      # shellcheck disable=SC2016
+      When run "$BASH" -c '
+        sleep() { kill -TERM "$$"; }
+        source "$work/setupmetrics.sh"
+      '
+      The status should be success
+      The output should include "Waiting for observer"
+      The output should not include "monagent started"
+      The file "$work/config" should not be exist
+    End
+
+    It "execs monagent after configuration without ignoring TERM or INT"
+      # Run in the foreground so Bash does not inherit an ignored INT.
+      # shellcheck disable=SC2016
+      When run "$BASH" -c '
+        export METRICS_PID=$$
+        source "$work/setupmetrics.sh"
+      '
+      The status should be success
+      The contents of file "$work/config" should eq "config -u"
+      The output should include "monagent started"
+    End
+  End
+
+  It "renders a 120s Pod grace period with immutable checks enabled"
+    check_grace_period() {
+      local rendered
+      if ! compgen -G '../charts/kblib-*.tgz' >/dev/null; then
+        helm dependency build --skip-refresh .. >/dev/null || return 1
+      fi
+      rendered=$(helm template obce ..) || return 1
+      ruby -ryaml -e '
+        definitions = YAML.load_stream(STDIN.read).compact.select { |d| d["kind"] == "ComponentDefinition" }
+        abort "expected one ComponentDefinition" unless definitions.length == 1
+        definition = definitions.first
+        abort "expected a 120s grace period" unless definition.dig("spec", "runtime", "terminationGracePeriodSeconds").eql?(120)
+        abort "immutable checks skipped" if definition.dig("metadata", "annotations").to_h.key?("apps.kubeblocks.io/skip-immutable-check")
+      ' <<< "$rendered"
+    }
+    When call check_grace_period
+    The status should be success
+  End
 End
