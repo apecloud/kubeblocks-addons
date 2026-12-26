@@ -14,6 +14,8 @@ Describe "MariaDB replication startup role convergence"
       /^(local_syncer_confirmed_secondary_or_gate_closed|wait_primary_can_configure_replication)\(\) \{/ { fn=1 }
       /^(syncer_dcs_leader_configmap_absent|pod0_can_bootstrap_without_dcs_lease|publish_default_pod0_primary)\(\) \{/ { fn=1 }
       /^(reconcile_sql_listener_for_syncer_primary_once|configure_replication_from_primary_service_once|slave_status_is_healthy)\(\) \{/ { fn=1 }
+      /^(resume_pending_syncer_ha|hold_divergence_until_promoted_or_exit|reconcile_sql_listener_for_syncer_secondary_once)\(\) \{/ { fn=1 }
+      /^(block_existing_datadir_self_election_without_primary|recover_empty_existing_slave_config_once)\(\) \{/ { fn=1 }
       fn { print }
       fn && /^}$/ { fn=0 }
       /^if .*PRIMARY_SID.* = .*SERVICE_ID.*; then$/ { dispatch=1; print "startup_role_dispatch() {" }
@@ -38,6 +40,7 @@ Describe "MariaDB replication startup role convergence"
     marker="$DATA_DIR/.replication-divergence-pending"
     : > "$trace"
     unset HA_STARTUP_GATE_FILE KB_MARIADB_HA_STARTUP_GATE_FILE
+    unset SYNCER_HA_RESUME_PENDING_FILE MARIADB_HEARTBEAT_GTID_DOMAIN
     unset SYNCER_DCS_LEADER_CONFIGMAP_NAME KB_CLUSTER_COMP_NAME CLUSTER_COMPONENT_NAME
     unset KB_CLUSTER_NAME KB_COMP_NAME KB_NAMESPACE POD_NAMESPACE POD_NAME KB_TTL
     CLUSTER_NAME=db COMPONENT_NAME=mariadb CLUSTER_NAMESPACE=ns CLUSTER_DOMAIN=cluster.local
@@ -50,7 +53,7 @@ Describe "MariaDB replication startup role convergence"
     SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS=45 POD0_DCS_BOOTSTRAP_GRACE_UNTIL=0
     DIVERGENCE_PEER="" DIVERGENCE_PEER_SINCE=0
     local_role=secondary local_role_rc=0 health_schema=no peer_role=primary peer_role_rc=0 peer_pod=db-mariadb-0
-    service_sid=1 sample_sid=1 sample_rc=0 local_rc=0
+    service_sid=1 sample_sid=1 sample_ro=0 sample_rc=0 local_rc=0 alive=no
     binlog_pos=1-1-11 slave_pos=1-1-11 peer_gtid=1-1-10
     stored="" healthy=yes dcs=empty
     verbose_rc=0 verbose_partial=""
@@ -61,6 +64,7 @@ Describe "MariaDB replication startup role convergence"
 
   record() { echo "$*" >> "$trace"; }
   date() { echo "$clock"; }
+  kill() { [ "$*" = "-0 $MARIADB_PID" ] && [ "$alive" = yes ]; }
   wait() { record terminal-wait; }
   prestop_watchdog_log() { record "$@"; }
   lock_remote_root_writes() { record remote-lock "$1"; }
@@ -109,9 +113,9 @@ Describe "MariaDB replication startup role convergence"
   }
   mariadb() {
     case "$*" in
-      *"@@server_id, @@hostname, CONCAT_WS"*gtid_binlog_state*gtid_slave_pos*)
+      *"@@server_id, @@hostname, UPPER(CAST(@@global.read_only AS CHAR)), CONCAT_WS"*gtid_binlog_state*gtid_slave_pos*)
         record sample "$limit"
-        printf '%s\t%s\t%s\n' "$sample_sid" "$peer_pod" "$peer_gtid"
+        printf '%s\t%s\t%s\t%s\n' "$sample_sid" "$peer_pod" "$sample_ro" "$peer_gtid"
         return "$sample_rc" ;;
       *"@@server_id;"*) echo "$service_sid" ;;
       *gtid_binlog*) echo "$peer_gtid" ;;
@@ -1055,5 +1059,145 @@ EOF
     The status should be success
     The contents of file "$trace" should include "gate-observed 106"
     The contents of file "$trace" should include "expose default-pod0-primary"
+  End
+
+  check_rejected_sample() {
+    DIVERGENCE_PEER=old
+    check_rc 2 fail_closed_for_gtid_divergence && [ -z "$DIVERGENCE_PEER" ] || return 1
+    confirm 2 || return 1
+    check_rc 1 configure_replication_from_primary_service_once
+  }
+  Context "peer validity"
+    Parameters
+      1 ON
+      1 1
+      2 OFF
+    End
+    It "defers fencing and reconfiguration for server $1 with read_only=$2"
+      sample_sid="$1" sample_ro="$2"
+      When call check_rejected_sample
+      The status should be success
+      The contents of file "$trace" should include "reason=gtid-divergence rc=2"
+      The contents of file "$trace" should not include "stop-slave"
+      The contents of file "$trace" should not include "sql-change-master"
+      The path "$marker" should not be exist
+    End
+  End
+
+  check_sample_boundaries() {
+    sample_rc=124
+    check_rc 1 fail_closed_for_gtid_divergence && confirm 2 || return 1
+    sample_rc=0 sample_sid=""
+    check_rc 1 fail_closed_for_gtid_divergence && confirm 2 || return 1
+    sample_sid=1 sample_ro=OFF MARIADB_HEARTBEAT_GTID_DOMAIN=44
+    binlog_pos=44-2-99 slave_pos=1-1-10
+    check_rc 1 fail_closed_for_gtid_divergence &&
+      ! gtid_state_is_covered_by "$binlog_pos" "$slave_pos"
+  }
+  It "distinguishes missing samples from read-only peers and skips a custom heartbeat only across nodes"
+    When call check_sample_boundaries
+    The status should be success
+    The path "$marker" should not be exist
+  End
+
+  quarantine_startup() {
+    local site="$1"
+    SLAVE_STATUS=configured alive=yes KB_TTL=1 MARIADB_NO_PRIMARY_RETRY_BUDGET_SECONDS=0
+    case "$site" in
+      1) pod0; PRIMARY_SID=2; MARIADB_NO_PRIMARY_RETRY_BUDGET_SECONDS=10 ;;
+      2|2b) pod0; sample_rc=124 ;;
+      3|3b) sample_rc=124 ;;
+      4) SLAVE_STATUS="" ;;
+    esac
+    peer_gtid=1-1-10
+    publish_replica_after_rejoin_ready() {
+      [ ! -f "$marker" ] || exit 91
+      case "$site" in 2|3) sample_rc=0 ;; esac
+      return 1
+    }
+    # In 2b/3b, the peer becomes reachable only during empty-config recovery.
+    query_slave_status_verbose() { return 0; }
+    query_primary_service_server_id() { echo "$sample_sid"; }
+    if [[ "$site" = *b ]]; then
+      set_replica_read_only() { sample_rc=0; }
+    fi
+    tick() {
+      if [ -f "$marker" ]; then
+        [ "$1" = 1 ] && [ -f "$DATA_DIR/.replication-pending" ] || exit 92
+        local_role=primary
+      fi
+    }
+    startup_role_dispatch
+    [ "$site" != 1 ] || [ -z "$PRIMARY_SID" ] || return 1
+    local_primary_role_published
+  }
+  Context "quarantined startup paths"
+    Parameters
+      1 existing-slave-startup
+      2 existing-slave-blocked-self-election
+      2b existing-slave-blocked-self-election-recover
+      3 existing-slave-rejoin
+      3b existing-slave-rejoin-recover
+      4 wait-primary-confirm-peer
+    End
+    It "keeps primary reconciliation live in quarantine at $2"
+      When call run_startup quarantine_startup "$1"
+      The status should be success
+      The contents of file "$trace" should include "divergence-quarantine-enter label=$2"
+      The contents of file "$trace" should include "divergence-quarantine-exit label=$2 reason=syncer-promoted-primary"
+      The contents of file "$trace" should not include "stale-slave-no-primary"
+      The contents of file "$trace" should not include "sql-change-master"
+      The contents of file "$trace" should not include "start-slave"
+      The contents of file "$trace" should not include "sleep 5"
+      The contents of file "$trace" should not include "terminal-wait"
+      The file "$DATA_DIR/.replication-ready" should be exist
+      The path "$marker" should not be exist
+    End
+  End
+
+  It "waits for shutdown without publishing if preStop starts in quarantine"
+    alive=yes local_role=primary
+    touch "$marker" "$DATA_DIR/.prestop-fence-started"
+    When call run_startup hold_divergence_until_promoted_or_exit shutdown
+    The status should equal 1
+    The contents of file "$trace" should include "terminal-wait"
+    The contents of file "$trace" should not include "expose"
+    The file "$marker" should be exist
+  End
+
+  It "skips the entire runtime secondary tick while divergence is pending"
+    touch "$marker"
+    query_local_syncer_role() { record unexpected-role-probe; echo secondary; }
+    When call reconcile_sql_listener_for_syncer_secondary_once
+    The status should be success
+    The contents of file "$trace" should be blank
+    The file "$marker" should be exist
+  End
+
+  failed_startup_expose() {
+    pod0
+    HAS_EXISTING_DATA=false MARIADB_NO_PRIMARY_RETRY_BUDGET_SECONDS=0
+    case "$1" in
+      primary-service-route) PRIMARY_SID=1 ;;
+      stale-slave-no-primary) SLAVE_STATUS=configured ;;
+    esac
+    expose_sql_listener_for_primary_role() { record expose "$1"; return 1; }
+    startup_role_dispatch
+    record runtime
+  }
+  Context "failed primary publication"
+    Parameters
+      primary-service-route
+      stale-slave-no-primary
+    End
+    It "falls through to runtime reconciliation after $1 exposure fails"
+      When call run_startup failed_startup_expose "$1"
+      The status should be success
+      The contents of file "$trace" should include "expose $1"
+      The contents of file "$trace" should include runtime
+      The contents of file "$trace" should not include terminal-wait
+      The file "$DATA_DIR/.replication-pending" should be exist
+      The path "$DATA_DIR/.replication-ready" should not be exist
+    End
   End
 End

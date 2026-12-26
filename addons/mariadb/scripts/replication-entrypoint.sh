@@ -364,14 +364,38 @@ fail_primary_read_write_gate() {
   prestop_watchdog_log "primary-read-write ${reason} rc=1"
 }
 set_primary_read_write() {
-  local label="${1:-primary-read-write}"
+  local label="${1:-primary-read-write}" role_guard="${2:-no-dcs-check}"
   if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
     prestop_watchdog_log "skip-primary-read-write reason=prestop-fence-started"
     mark_replication_pending
     return 1
   fi
+  # A newly rebound server is read-only, so getrole cannot yet report primary.
+  # Check the leader name first, then verify the live lease before granting writes.
+  if [ "${role_guard}" = require-dcs-lease-rebind ]; then
+    if ! local_dcs_leader_is_self; then
+      prestop_watchdog_log "primary-read-write-defer label=${label} reason=dcs-leader-not-self"
+      fail_primary_read_write_gate "${label}" "dcs-primary-changed"
+      return 1
+    fi
+  elif [ "${role_guard}" = require-dcs-primary ] && ! local_syncer_primary; then
+    fail_primary_read_write_gate "${label}" "dcs-primary-changed"
+    return 1
+  fi
+
+  # LOCAL is kb_internal_root. Both user root accounts are still fenced here.
+  if ! "${LOCAL[@]}" -e "SET GLOBAL read_only = 0;" 2>/dev/null && \
+     ! "${LOCAL[@]}" -e "SET GLOBAL read_only = 'OFF';" 2>/dev/null; then
+    fail_primary_read_write_gate "${label}" "read-only-open"
+    prestop_watchdog_log "primary-read-write rc=1 label=${label}"
+    return 1
+  fi
+  if [ "${role_guard}" != no-dcs-check ] && ! local_syncer_primary; then
+    fail_primary_read_write_gate "${label}" "dcs-primary-changed-after-open"
+    return 1
+  fi
   if ! unlock_local_root_writes "${label}"; then
-    rm -f ${DATA_DIR}/.primary-read-write-ready
+    fail_primary_read_write_gate "${label}" "local-root-unlock"
     prestop_watchdog_log "primary-read-write local-root-unlock rc=1 label=${label}"
     return 1
   fi
@@ -379,37 +403,22 @@ set_primary_read_write() {
     fail_primary_read_write_gate "${label}" "remote-root-unlock"
     return 1
   fi
-  if "${LOCAL[@]}" -e "SET GLOBAL read_only = 0;" 2>/dev/null; then
-    if ! primary_internal_root_write_ready "${label}"; then
-      fail_primary_read_write_gate "${label}" "write-gate"
-      return 1
-    fi
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-      fail_primary_read_write_gate "${label}" "prestop-fence-started"
-      return 1
-    fi
-    rm -f ${DATA_DIR}/.remote-root-fence-role
-    touch ${DATA_DIR}/.primary-read-write-ready
-    prestop_watchdog_log "primary-read-write rc=0 label=${label}"
-    return 0
+  if [ "${role_guard}" != no-dcs-check ] && ! local_syncer_primary; then
+    fail_primary_read_write_gate "${label}" "dcs-primary-changed-before-publish"
+    return 1
   fi
-  if "${LOCAL[@]}" -e "SET GLOBAL read_only = 'OFF';" 2>/dev/null; then
-    if ! primary_internal_root_write_ready "${label}"; then
-      fail_primary_read_write_gate "${label}" "write-gate"
-      return 1
-    fi
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-      fail_primary_read_write_gate "${label}" "prestop-fence-started"
-      return 1
-    fi
-    rm -f ${DATA_DIR}/.remote-root-fence-role
-    touch ${DATA_DIR}/.primary-read-write-ready
-    prestop_watchdog_log "primary-read-write rc=0 label=${label}"
-    return 0
+  if ! primary_internal_root_write_ready "${label}"; then
+    fail_primary_read_write_gate "${label}" "write-gate"
+    return 1
   fi
-  fail_primary_read_write_gate "${label}" "read-only-open"
-  prestop_watchdog_log "primary-read-write rc=1 label=${label}"
-  return 1
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    fail_primary_read_write_gate "${label}" "prestop-fence-started"
+    return 1
+  fi
+  rm -f "${DATA_DIR}/.remote-root-fence-role"
+  touch "${DATA_DIR}/.primary-read-write-ready"
+  prestop_watchdog_log "primary-read-write rc=0 label=${label}"
+  return 0
 }
 mark_replication_pending() {
   rm -f ${DATA_DIR}/.replication-ready
@@ -454,10 +463,11 @@ accept_syncer_primary_promotion_from_replica_path() {
   local label="${1:-replica-path}"
   local_syncer_primary || return 1
   prestop_watchdog_log "replica-path-accept-dcs-primary label=${label} action=accept-primary-promotion"
-  if expose_sql_listener_for_primary_role "syncer-primary-during-${label}"; then
+  if expose_sql_listener_for_primary_role "syncer-primary-during-${label}" "fenced-promotion"; then
     mark_replication_ready
     return 0
   fi
+  mark_replication_pending
   return 2
 }
 gtid_state_is_covered_by() {
@@ -563,7 +573,7 @@ block_existing_datadir_self_election_without_primary() {
 # 0: fenced, 1: covered or incomparable, 2: defer to role reconciliation.
 # Existing slave configurations keep their immediate divergence check.
 fail_closed_for_gtid_divergence() {
-  local primary_state local_state slave_status sample primary_sid primary_pod
+  local primary_state local_state slave_status sample primary_sid primary_pod primary_ro
   local confirm=false sample_timeout=0
   [ "${1:-}" != "confirm-peer" ] || { confirm=true; sample_timeout=10; }
   [ "${HAS_EXISTING_DATA}" = "true" ] || return 1
@@ -578,13 +588,30 @@ fail_closed_for_gtid_divergence() {
     return 1
   fi
 
-  # Pin identity and GTID state to the same Service connection.
+  # A stale Service endpoint may have already been demoted. Sample its
+  # identity, writability and GTIDs on the same connection.
   sample=$(timeout "${sample_timeout}" mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
-    -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id, @@hostname, CONCAT_WS(',', NULLIF(@@global.gtid_binlog_state, ''), NULLIF(@@global.gtid_slave_pos, ''));" 2>/dev/null) || sample=""
-  IFS=$'\t' read -r primary_sid primary_pod primary_state <<< "${sample}"
-  if [ "${confirm}" = true ] && { [ -z "${primary_sid}" ] || [ "${primary_sid}" = "${SERVICE_ID}" ]; }; then
+    -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id, @@hostname, UPPER(CAST(@@global.read_only AS CHAR)), CONCAT_WS(',', NULLIF(@@global.gtid_binlog_state, ''), NULLIF(@@global.gtid_slave_pos, ''));" 2>/dev/null) || sample=""
+  # A whitespace IFS would shift the remaining columns over an empty SID.
+  IFS='|' read -r primary_sid primary_pod primary_ro primary_state <<< "${sample//$'\t'/|}"
+  if [ -z "${primary_sid}" ]; then
     DIVERGENCE_PEER=""
+    [ "${confirm}" = true ] || return 1
     prestop_watchdog_log "gtid-divergence-defer reason=no-peer-sample"
+    return 2
+  fi
+  if [ "${primary_sid}" = "${SERVICE_ID}" ]; then
+    DIVERGENCE_PEER=""
+    if [ "${confirm}" = true ]; then
+      prestop_watchdog_log "gtid-divergence-defer reason=no-peer-sample"
+    else
+      prestop_watchdog_log "gtid-divergence-defer reason=self-peer-sample"
+    fi
+    return 2
+  fi
+  if [ "${primary_ro}" != 0 ] && [ "${primary_ro}" != OFF ]; then
+    DIVERGENCE_PEER=""
+    prestop_watchdog_log "gtid-divergence-defer reason=peer-read-only read_only=${primary_ro:-<empty>}"
     return 2
   fi
   if [ -z "${primary_state}" ]; then
@@ -593,7 +620,7 @@ fail_closed_for_gtid_divergence() {
   fi
   # Syncer advances the heartbeat cursor separately. Only skip it when
   # comparing peers, never when checking the local restart position.
-  if gtid_state_is_covered_by "${local_state}" "${primary_state}" "4294967294"; then
+  if gtid_state_is_covered_by "${local_state}" "${primary_state}" "${MARIADB_HEARTBEAT_GTID_DOMAIN:-4294967294}"; then
     DIVERGENCE_PEER=""
     return 1
   fi
@@ -1531,6 +1558,49 @@ pause_syncer_for_prestop() {
   prestop_watchdog_log "syncerctl-pause rc=${rc}"
   return 0
 }
+resume_pending_syncer_ha() {
+  local label="${1:-pending-resume}" attempt rc
+  local pending_file="${SYNCER_HA_RESUME_PENDING_FILE:-${DATA_DIR}/.syncer-ha-resume-pending}"
+  [ -f "${pending_file}" ] || return 0
+  mkdir -p "${DATA_DIR}/log" 2>/dev/null || true
+  for attempt in 1 2 3; do
+    [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+    rc=0
+    timeout 3 "${SYNCERCTL_BIN:-/tools/syncerctl}" resume >> "${DATA_DIR}/log/prestop-watchdog.log" 2>&1 || rc=$?
+    prestop_watchdog_log "syncerctl-resume label=${label} attempt=${attempt} rc=${rc}"
+    if [ "${rc}" -eq 0 ]; then
+      if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+        pause_syncer_for_prestop
+        return 1
+      fi
+      rm -f "${pending_file}" || return 1
+      return 0
+    fi
+    [ "${attempt}" -eq 3 ] || sleep 1
+  done
+  return 1
+}
+pause_syncer_ha_temporarily() {
+  local label="$1" rc=0 out
+  local pending_file="${SYNCER_HA_RESUME_PENDING_FILE:-${DATA_DIR}/.syncer-ha-resume-pending}"
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+  resume_pending_syncer_ha "${label}-previous-pause" || true
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+  mkdir -p "${DATA_DIR}/log" 2>/dev/null || true
+  # Persist the obligation before sending pause, even if the reply is lost.
+  touch "${pending_file}" || return 1
+  out=$(timeout 30 "${SYNCERCTL_BIN:-/tools/syncerctl}" pause 2>&1) || rc=$?
+  prestop_watchdog_log "syncerctl-temporary-pause label=${label} rc=${rc}"
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+  # Only tolerate a transient connection failure before the control port
+  # starts listening on a fresh pod. A timeout still leaves resume pending.
+  if [ "${HAS_EXISTING_DATA:-true}" != true ] && { [ "${rc}" -eq 1 ] || [ "${rc}" -eq 255 ]; }; then
+    case "${out}" in
+      *"connection refused"*|*"connection reset by peer"*|*"failed to connect"*) return 0 ;;
+    esac
+  fi
+  return "${rc}"
+}
 fence_read_only_for_prestop() {
   timeout 2 "${LOCAL[@]}" -e "SET GLOBAL read_only = NO_LOCK_NO_ADMIN;" \
     >> ${DATA_DIR}/log/prestop-watchdog.log 2>&1 \
@@ -1775,7 +1845,12 @@ reset_semisync_master_ack_receiver_if_enabled() {
   "${LOCAL[@]}" -e "SET GLOBAL rpl_semi_sync_master_enabled=0; SET GLOBAL rpl_semi_sync_master_enabled=1;" 2>/dev/null || true
 }
 expose_sql_listener_for_primary_role() {
-  local label="$1"
+  local label="$1" accept_mode="${2:-standard}"
+  local role_guard=no-dcs-check fresh_role_guard=no-dcs-check
+  if [ "${accept_mode}" = fenced-promotion ]; then
+    role_guard=require-dcs-primary
+    fresh_role_guard=require-dcs-lease-rebind
+  fi
   if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
     prestop_watchdog_log "skip-sql-listener-primary-expose label=${label} reason=prestop-fence-started"
     mark_replication_pending
@@ -1783,51 +1858,57 @@ expose_sql_listener_for_primary_role() {
   fi
   # The primary needs syncer Promote to create the heartbeat table.
   open_ha_startup_gate "primary-path-${label}"
-  # alpha.107 (Doc B Rule 6): gate reconciled-existing fast path on
-  # direct mariadbd bind verify. Without this, a stale
-  # `.sql-listener-ready` marker (reaper bug, PVC residue, etc.)
-  # lets us skip the actual rebind and leave mariadbd on 127.0.0.1
-  # bootstrap — pods can't be reached by Service traffic. If the
-  # marker exists but mariadbd is still bootstrap-bound, fall
-  # through to the fresh-listener path below.
-  if [ -f "${DATA_DIR}/.sql-listener-ready" ] && mariadbd_listen_on_all_interfaces; then
+  # A failed write gate must not restart an already exposed listener.
+  if mariadbd_listen_on_all_interfaces; then
+    touch "${DATA_DIR}/.sql-listener-ready"
     "${LOCAL[@]}" -e "STOP SLAVE; RESET SLAVE ALL;" 2>/dev/null || true
     reset_semisync_master_ack_receiver_if_enabled "primary-existing-listener-${label}"
     if ! ensure_semisync_primary_role "primary-existing-listener-${label}"; then
       mark_replication_pending
+      resume_pending_syncer_ha "primary-existing-listener-failed-${label}" || true
       prestop_watchdog_log "sql-listener-primary-expose-failed label=${label} reason=existing-listener-semisync-role-shape"
       return 1
     fi
-    if set_primary_read_write "${label}"; then
-      touch ${DATA_DIR}/.sql-listener-ready
+    if set_primary_read_write "${label}" "${role_guard}"; then
+      resume_pending_syncer_ha "primary-existing-listener-${label}" || true
       prestop_watchdog_log "sql-listener-primary-existing-reconciled label=${label}"
       return 0
     fi
     mark_replication_pending
+    resume_pending_syncer_ha "primary-existing-listener-failed-${label}" || true
     prestop_watchdog_log "sql-listener-primary-expose-failed label=${label} reason=existing-listener-local-write-not-ready"
     return 1
   fi
   mark_replication_pending
   prestop_watchdog_log "sql-listener-primary-expose-begin label=${label}"
+  if ! pause_syncer_ha_temporarily "primary-listener-${label}"; then
+    prestop_watchdog_log "sql-listener-primary-expose-failed label=${label} reason=syncer-pause-failed"
+    return 1
+  fi
   stop_mariadbd_process "sql-listener-primary-${label}"
   start_mariadbd_process "0.0.0.0" "sql-listener-primary-${label}"
   if ! wait_for_mariadb_local; then
+    resume_pending_syncer_ha "primary-listener-not-ready-${label}" || true
     wait ${MARIADB_PID}
     exit $?
   fi
+  touch "${DATA_DIR}/.sql-listener-ready"
   "${LOCAL[@]}" -e "STOP SLAVE; RESET SLAVE ALL;" 2>/dev/null || true
   reset_semisync_master_ack_receiver_if_enabled "primary-fresh-listener-${label}"
   if ! ensure_semisync_primary_role "primary-fresh-listener-${label}"; then
     mark_replication_pending
+    resume_pending_syncer_ha "primary-fresh-listener-failed-${label}" || true
     prestop_watchdog_log "sql-listener-primary-expose-failed label=${label} reason=fresh-listener-semisync-role-shape"
     return 1
   fi
-  if ! set_primary_read_write "${label}"; then
+  if ! set_primary_read_write "${label}" "${fresh_role_guard}"; then
     mark_replication_pending
+    resume_pending_syncer_ha "primary-fresh-listener-failed-${label}" || true
     prestop_watchdog_log "sql-listener-primary-expose-failed label=${label}"
     return 1
   fi
-  touch ${DATA_DIR}/.sql-listener-ready
+  # The first WriteCheck after resume must see a writable primary.
+  resume_pending_syncer_ha "primary-fresh-listener-${label}" || true
   prestop_watchdog_log "sql-listener-primary-expose-complete label=${label}"
 }
 # Before syncer passes the HA gate, a fresh replica must be able to
@@ -1844,6 +1925,20 @@ query_local_syncer_role() {
   out="${out//$'\n'/}"
   printf '%s' "${out}"
   return "${rc}"
+}
+local_dcs_leader_is_self() {
+  local syncerctl="${SYNCERCTL_BIN:-/tools/syncerctl}" out rc=0
+  local cl="${KB_CLUSTER_NAME:-${CLUSTER_NAME:-}}" comp="${KB_COMP_NAME:-${COMPONENT_NAME:-}}"
+  local self_pod="${POD_NAME:-${cl:+${comp:+${cl}-${comp}-${POD_INDEX}}}}"
+  [ -n "${self_pod}" ] || return 1
+  [ -x "${syncerctl}" ] || [ -n "${SYNCERCTL_BIN:-}" ] || return 1
+  out=$(timeout 3 "${syncerctl}" dcs-leader-status 2>/dev/null) || rc=$?
+  [ "${rc}" -eq 0 ] || return 1
+  out="${out//$'\r'/}"
+  out="${out//$'\n'/}"
+  out="${out#"${out%%[![:space:]]*}"}"
+  out="${out%"${out##*[![:space:]]}"}"
+  [[ "${out}" = *" exists with leader ${self_pod}." ]]
 }
 local_syncer_primary() {
   local role
@@ -2022,6 +2117,7 @@ local_has_user_tables() {
 reconcile_sql_listener_for_syncer_primary_once() {
   local now primary_sid role
   [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 0
+  resume_pending_syncer_ha "runtime-reconcile" || true
   # alpha.80 v1 (Helen): the alpha.76 `switchover_fence_active_is_fresh`
   # early-skip has been removed. alpha.79 v1 minimalist deleted the
   # marker writer in switchover.sh, so this check could never observe
@@ -2039,7 +2135,7 @@ reconcile_sql_listener_for_syncer_primary_once() {
     # other primary promotion paths. The addon-owned probe is local-only
     # (sql_log_bin=0), so repeated reconciliation does not generate
     # orphan replication heartbeat events.
-    expose_sql_listener_for_primary_role "syncer-promoted-primary-existing-listener" || return 1
+    expose_sql_listener_for_primary_role "syncer-promoted-primary-existing-listener" "fenced-promotion" || return 1
     mark_replication_ready
     prestop_watchdog_log "runtime-primary-listener-reconcile-repair-complete role=${role}"
     return 0
@@ -2059,9 +2155,27 @@ reconcile_sql_listener_for_syncer_primary_once() {
     prestop_watchdog_log "runtime-primary-listener-reconcile-override reason=dcs-primary-overrides-service-routing primary_sid=${primary_sid} service_id=${SERVICE_ID} syncer_role=${role}"
   fi
   prestop_watchdog_log "runtime-primary-listener-reconcile-begin role=${role}"
-  expose_sql_listener_for_primary_role "syncer-promoted-primary" || return 1
+  expose_sql_listener_for_primary_role "syncer-promoted-primary" "fenced-promotion" || return 1
   mark_replication_ready
   prestop_watchdog_log "runtime-primary-listener-reconcile-complete role=${role}"
+}
+hold_divergence_until_promoted_or_exit() {
+  local label="${1:-gtid-divergence}"
+  prestop_watchdog_log "divergence-quarantine-enter label=${label}"
+  # Divergence blocks replica repair. A later authoritative promotion still
+  # needs the entrypoint to publish the listener and write readiness.
+  while kill -0 "${MARIADB_PID}" 2>/dev/null; do
+    [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || break
+    reconcile_sql_listener_for_syncer_primary_once || true
+    if local_primary_role_published; then
+      prestop_watchdog_log "divergence-quarantine-exit label=${label} reason=syncer-promoted-primary"
+      echo "Recovered from GTID divergence quarantine after syncer primary promotion (${label})"
+      return 0
+    fi
+    sleep 1
+  done
+  wait "${MARIADB_PID}" 2>/dev/null || true
+  exit 1
 }
 configure_replication_from_primary_service_once() {
   # alpha.64 v2 (Jack 10:32 HOLD blocker 1): Tier B required path.
@@ -2187,6 +2301,7 @@ reconcile_sql_listener_for_syncer_secondary_once() {
   # after replica fencing and the SQL listener gate both converge.
   local role slave_status slave_rejoin_rc
   [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 0
+  [ ! -f "${DATA_DIR}/.replication-divergence-pending" ] || return 0
   role="$(query_local_syncer_role)" || return 0
   [ "${role}" = "secondary" ] || return 0
   # Before the first lease, getrole reports secondary even on pod-0.
@@ -2309,22 +2424,23 @@ start_ha_startup_gate_watcher
 if [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; then
   # Primary service routes to us — we are the current primary.
   # Clear any stale slave config and mark initialization as complete.
-  if ! expose_sql_listener_for_primary_role "primary-service-route"; then
-    wait ${MARIADB_PID}
-    exit 1
+  if expose_sql_listener_for_primary_role "primary-service-route"; then
+    mark_replication_ready
+    echo "Starting as primary (server_id=${SERVICE_ID})"
+  else
+    mark_replication_pending
+    echo "Primary Service route publication failed, retrying in runtime role reconciliation"
   fi
-  mark_replication_ready
-  echo "Starting as primary (server_id=${SERVICE_ID})"
 elif [ -n "${SLAVE_STATUS}" ]; then
   # We have existing slave config from a previous run.
   # Do not let an existing datadir self-elect while the primary service is
   # temporarily empty. A terminating old primary can otherwise publish stale
   # local transactions as the new source of truth.
   if fail_closed_for_gtid_divergence; then
-    wait ${MARIADB_PID}
-    exit 1
+    hold_divergence_until_promoted_or_exit "existing-slave-startup"
+    PRIMARY_SID=""
   fi
-  if [ "${POD_INDEX}" = "0" ] && [ -z "${PRIMARY_SID}" ]; then
+  if [ "${POD_INDEX}" = "0" ] && [ -z "${PRIMARY_SID}" ] && ! local_primary_role_published; then
     # alpha.92 (Helen 2026-05-24, live N=1 first-blocker from
     # vcluster mariadb-test5 kubeblocks-tests async cluster
     # mdb-async-98800): after a rolling restart of pod-0 (which
@@ -2409,11 +2525,16 @@ elif [ -n "${SLAVE_STATUS}" ]; then
             break
           fi
           if fail_closed_for_gtid_divergence; then
-            wait ${MARIADB_PID}
-            exit 1
+            hold_divergence_until_promoted_or_exit "existing-slave-blocked-self-election"
+            blocked_self_election_resolved=true
+            break
           fi
           if recover_empty_existing_slave_config_once "existing-slave-config-blocked-self-election"; then
             echo "Reconfigured replication from Primary Service after existing slave runtime status disappeared"
+            blocked_self_election_resolved=true
+            break
+          elif [ -f "${DATA_DIR}/.replication-divergence-pending" ]; then
+            hold_divergence_until_promoted_or_exit "existing-slave-blocked-self-election-recover"
             blocked_self_election_resolved=true
             break
           fi
@@ -2422,12 +2543,13 @@ elif [ -n "${SLAVE_STATUS}" ]; then
         done
       fi
       if [ "${blocked_self_election_resolved}" != "true" ]; then
-        if ! expose_sql_listener_for_primary_role "stale-slave-no-primary"; then
-          wait ${MARIADB_PID}
-          exit 1
+        if expose_sql_listener_for_primary_role "stale-slave-no-primary"; then
+          mark_replication_ready
+          echo "Starting as primary (pod-0 with stale slave config, no primary found after ${no_primary_budget}s wait)"
+        else
+          mark_replication_pending
+          echo "Stale slave primary publication failed, retrying in runtime role reconciliation"
         fi
-        mark_replication_ready
-        echo "Starting as primary (pod-0 with stale slave config, no primary found after ${no_primary_budget}s wait)"
       fi
       PRIMARY_SID=""  # signal: resolved locally; do not fall through to rejoin
     fi
@@ -2449,11 +2571,14 @@ elif [ -n "${SLAVE_STATUS}" ]; then
         break
       fi
       if fail_closed_for_gtid_divergence; then
-        wait ${MARIADB_PID}
-        exit 1
+        hold_divergence_until_promoted_or_exit "existing-slave-rejoin"
+        break
       fi
       if recover_empty_existing_slave_config_once "existing-slave-config"; then
         echo "Reconfigured replication from Primary Service after existing slave runtime status disappeared"
+        break
+      elif [ -f "${DATA_DIR}/.replication-divergence-pending" ]; then
+        hold_divergence_until_promoted_or_exit "existing-slave-rejoin-recover"
         break
       fi
       echo "Existing slave config is not healthy yet; keeping replication pending and read-only, retrying in 5s."
@@ -2531,7 +2656,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ] || ! pod0_can_bootstrap
     divergence_rc=0
     fail_closed_for_gtid_divergence confirm-peer || divergence_rc=$?
     case "${divergence_rc}" in
-      0) wait ${MARIADB_PID}; exit 1 ;;
+      0) hold_divergence_until_promoted_or_exit "wait-primary-confirm-peer"; break ;;
       2) sleep 3; continue ;;
     esac
     _wait_role_rc=0
