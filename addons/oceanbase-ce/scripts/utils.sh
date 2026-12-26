@@ -87,8 +87,10 @@ function is_observer_pid_alive {
   local pid="$1" comm key state
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   if [ ! -d "$OB_PROC_ROOT" ]; then
-    kill -0 "$pid" 2>/dev/null
-    return
+    if kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    return 1
   fi
 
   # The PID may have been reused, or the process may already be a zombie.
@@ -96,8 +98,10 @@ function is_observer_pid_alive {
   [ "$comm" = observer ] || return 1
   while read -r key state _; do
     if [ "$key" = State: ]; then
-      [[ -n "$state" && "$state" != [ZXx]* ]]
-      return
+      if [[ -n "$state" && "$state" != [ZXx]* ]]; then
+        return 0
+      fi
+      return 1
     fi
   done 2>/dev/null < "$OB_PROC_ROOT/$pid/status"
   return 1
