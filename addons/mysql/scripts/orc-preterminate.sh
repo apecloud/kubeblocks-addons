@@ -41,15 +41,6 @@ run_orchestrator_client() {
       grep -Eq '^([^[:space:]]+\[[0-9]+\]: )?Cannot access orchestrator([ .(]|$)|^curl: \((5|6|7|18|28|35|52|55|56)\)' <<< "$last_error"; then
     cleanup_unconfirmed
   fi
-  local golib_error_prefix='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} ERROR '
-  if [[ $last_error =~ $golib_error_prefix ]]; then
-    last_error=${last_error#"${BASH_REMATCH[0]}"}
-  fi
-  if [[ $2 == which-cluster && ( "$last_error" == "Unable to determine cluster name. clusterHint=$4" ||
-                                 "$last_error" == "No cluster info found for "* ) ]]; then
-    response=''
-    return 0
-  fi
   mysql_error "Orchestrator command failed for ${CLUSTER_NAME}: $* (rc=$rc)"
 }
 
@@ -62,20 +53,32 @@ read_cluster_presence() {
     then any(.[0][]; .ClusterName == $name or .ClusterAlias == $name or .ClusterName == $target or .ClusterAlias == $target)
     else error("invalid cluster list") end
   ' <<< "$response") || mysql_error "Invalid Orchestrator cluster list"
-  # A cluster without its business alias can still be identified by this Pod.
+  # which-cluster can resolve a missing Pod to a similarly named cluster.
   if [[ "$present" == false && -n "${KB_AGENT_POD_NAME:-}" ]]; then
-    run_orchestrator_client -c which-cluster -i "$KB_AGENT_POD_NAME"
-    if [[ -n "$response" && "$response" != null ]]; then
-      [[ "$response" != *[[:space:]]* ]] || mysql_error "Invalid Orchestrator cluster identity"
-      instance_cluster=$response
+    local query match
+    query=$(jq -rn --arg pod "$KB_AGENT_POD_NAME" '$pod | @uri') ||
+      mysql_error "Could not encode Orchestrator Pod name"
+    run_orchestrator_client -c api -path "search?s=$query"
+    match=$(jq -sr --arg pod "$KB_AGENT_POD_NAME" '
+      if length == 1 and (.[0] | type == "array" and all(.[];
+          (.Key.Hostname | type == "string" and length > 0) and (.Key.Port | type == "number")))
+      then .[0] | map(select((.Key.Hostname | split(".")[0]) == $pod and .Key.Port == 3306) | .ClusterName) | unique
+      else error("invalid search response") end |
+      if length == 0 then ""
+      elif length == 1 and (.[0] | type == "string" and length > 0 and (test("[[:space:]]") | not))
+      then .[0]
+      else error("invalid cluster identity") end
+    ' <<< "$response") || mysql_error "Invalid Orchestrator instance search"
+    if [[ -n "$match" ]]; then
       present=true
+      if [[ "$1" == lookup ]]; then instance_cluster=$match; fi
     fi
   fi
 }
 
 forget_cluster() {
   local remaining response present instance_cluster=''
-  read_cluster_presence
+  read_cluster_presence lookup
   if [[ "$present" == false ]]; then
     mysql_note "Cluster ${CLUSTER_NAME} already absent from Orchestrator"
     return 0
@@ -89,7 +92,7 @@ forget_cluster() {
   remaining=$((deadline - SECONDS))
   (( remaining > 0 )) || cleanup_unconfirmed
   sleep "$((remaining < 3 ? remaining : 3))"
-  read_cluster_presence
+  read_cluster_presence verify
   if [[ "$present" == true ]]; then
     mysql_error "Cluster ${CLUSTER_NAME} still exists in Orchestrator"
   fi

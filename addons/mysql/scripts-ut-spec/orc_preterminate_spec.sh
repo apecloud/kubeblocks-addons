@@ -4,8 +4,8 @@ Describe 'Orchestrator preTerminate'
   setup() {
     fixture=$(mktemp -d)
     export CALLS="$fixture/calls" PATH="$fixture:$PATH" CLUSTER_NAME=business KB_AGENT_POD_NAME=business-mysql-0
-    export RESOLVE_ERROR="2026-12-09 08:15:02 ERROR Unable to determine cluster name. clusterHint=$KB_AGENT_POD_NAME"
-    export INSTANCE_BEFORE='' INSTANCE_AFTER=''
+    export MEMBER='[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":"business-mysql-1:3306"}]'
+    export SEARCH_BEFORE='[]' SEARCH_AFTER='[]'
     export BEFORE='[{"ClusterName":"mysql-0:3306","ClusterAlias":"business"}]' AFTER='[]'
     export FAULT='' STAGE='' ORC_PRETERMINATE_CLIENT_TIMEOUT_SECONDS=8
     : > "$CALLS"
@@ -17,8 +17,12 @@ Describe 'Orchestrator preTerminate'
     cat > "$fixture/client" <<'CLIENT'
 #!/bin/bash
 case "$2" in
-  clusters-alias|api)
-    [[ ! -s "$CALLS" ]] && step=before || step=after ;;
+  api)
+    case "$4" in
+      clusters-info) [[ ! -s "$CALLS" ]] && step=before || step=after ;;
+      search\?s=*) step=search ;;
+      *) exit 99 ;;
+    esac ;;
   forget-cluster) step=forget ;;
   which-cluster) step=resolve ;;
   *) exit 99 ;;
@@ -36,14 +40,15 @@ fi
 case "$step" in
   before) printf '%s' "$BEFORE" ;;
   after) printf '%s' "$AFTER" ;;
-  resolve)
-    identity=$INSTANCE_BEFORE
-    if grep -q '^-c forget-cluster ' "$CALLS"; then identity=$INSTANCE_AFTER; fi
-    if [[ -z "$identity" ]]; then
-      echo "$RESOLVE_ERROR" >&2
-      exit 1
-    fi
-    echo "$identity" ;;
+  search|resolve)
+    matches=$SEARCH_BEFORE
+    if grep -q '^-c forget-cluster ' "$CALLS"; then matches=$SEARCH_AFTER; fi
+    if [[ "$step" == search ]]; then
+      echo "$matches"
+    else
+      # The old which-cluster lookup accepted a substring match.
+      jq -r '.[0].ClusterName' <<< "$matches"
+    fi ;;
 esac
 CLIENT
     chmod +x "$fixture/client" "$fixture/sleep"
@@ -51,48 +56,51 @@ CLIENT
   BeforeEach 'setup'
   AfterEach 'rm -rf "$fixture"'
 
+  It 'never forgets a similarly named cluster when the target is absent from shared Orchestrator'
+    CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0
+    BEFORE='[{"ClusterName":"prod-db-mysql-0:3306","ClusterAlias":"prod-db"}]'
+    SEARCH_BEFORE='[{"Key":{"Hostname":"prod-db-mysql-0","Port":3306},"ClusterName":"prod-db-mysql-0:3306"}]'
+    When run bash "$fixture/action"
+    The status should be success
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=db-mysql-0'
+    The stdout should include 'absent'
+  End
+
   It 'forgets the last cluster by alias and confirms its absence'
     When run bash "$fixture/action"
     The status should be success
     The stdout should include 'successfully removed'
-    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -alias business\n-c api -path clusters-info\n-c which-cluster -i business-mysql-0'
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -alias business\n-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
   End
 
-  It 'confirms removal when Orchestrator reports no cluster info with a log prefix'
-    RESOLVE_ERROR="2026-12-09 08:15:02 ERROR No cluster info found for $KB_AGENT_POD_NAME"
+  It 'ignores similar hostnames and other ports on readback'
+    SEARCH_AFTER='[{"Key":{"Hostname":"prod-business-mysql-0","Port":3306},"ClusterName":"prod"},
+                   {"Key":{"Hostname":"business-mysql-0","Port":3307},"ClusterName":"other"}]'
     When run bash "$fixture/action"
     The status should be success
     The stdout should include 'successfully removed'
   End
 
-  It 'fails when the prefixed unknown-instance error names a different pod'
-    RESOLVE_ERROR="2026-12-09 08:15:02 ERROR Unable to determine cluster name. clusterHint=business-mysql-1"
-    When run bash "$fixture/action"
-    The status should equal 1
-    The stderr should include 'which-cluster'
-    The stdout should not include 'successfully removed'
-  End
-
   It 'skips the delete when the cluster is already absent'
-    RESOLVE_ERROR="Unable to determine cluster name. clusterHint=$KB_AGENT_POD_NAME"
     BEFORE='[]'
     When run bash "$fixture/action"
     The status should be success
     The stdout should include 'absent'
-    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c which-cluster -i business-mysql-0'
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
   End
 
   It 'forgets the resolved identity once and verifies it when the business alias is missing'
-    INSTANCE_BEFORE=business-mysql-1:3306
+    SEARCH_BEFORE='[{"Key":{"Hostname":"prod-business-mysql-0","Port":3306},"ClusterName":"prod"},
+                    {"Key":{"Hostname":"business-mysql-0.business-mysql-headless","Port":3306},"ClusterName":"business-mysql-1:3306"}]'
     BEFORE='[{"ClusterName":"business-mysql-1:3306","ClusterAlias":"business-mysql-1:3306"}]'
     When run bash "$fixture/action"
     The status should be success
     The stdout should include 'successfully removed'
-    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c which-cluster -i business-mysql-0\n-c forget-cluster -i business-mysql-1:3306\n-c api -path clusters-info\n-c which-cluster -i business-mysql-0'
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=business-mysql-0\n-c forget-cluster -i business-mysql-1:3306\n-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
   End
 
   It 'fails if readback still lists the resolved identity after the instance was forgotten'
-    INSTANCE_BEFORE=business-mysql-1:3306
+    SEARCH_BEFORE=$MEMBER
     BEFORE='[{"ClusterName":"business-mysql-1:3306","ClusterAlias":"other"}]' AFTER=$BEFORE
     When run bash "$fixture/action"
     The status should be failure
@@ -101,11 +109,28 @@ CLIENT
   End
 
   It 'fails if the instance still resolves despite an empty list on readback'
-    INSTANCE_AFTER=business-mysql-1:3306
+    SEARCH_AFTER=$MEMBER
     When run bash "$fixture/action"
     The status should be failure
     The stderr should include 'still exists'
     The stdout should not include 'successfully removed'
+  End
+
+  Describe 'invalid instance search'
+    Parameters
+      1 'null'
+      2 '[{}]'
+      3 '[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":""}]'
+      4 '[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":"bad name"}]'
+      5 '[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":"one"},{"Key":{"Hostname":"business-mysql-0.other","Port":3306},"ClusterName":"two"}]'
+    End
+    It 'fails without forgetting an unverified target'
+      BEFORE='[]' SEARCH_BEFORE=$2
+      When run bash "$fixture/action"
+      The status should be failure
+      The stderr should include 'Invalid'
+      The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
+    End
   End
 
   It 'propagates an HTTP 403 from the chart client after exactly one forget request'
@@ -138,6 +163,7 @@ CURL
       before
       forget
       after
+      search
     End
     It 'warns and allows deletion without claiming cleanup'
       STAGE=$1 FAULT=offline
@@ -154,11 +180,12 @@ CURL
       forget rejected-after-retry
       before api-error
       after api-error
-      resolve denied
+      search denied
+      search api-error
     End
     It 'fails on an explicit rejection'
       STAGE=$1 FAULT=$2
-      if [[ "$STAGE" == resolve ]]; then BEFORE='[]'; fi
+      if [[ "$STAGE" == search ]]; then BEFORE='[]'; fi
       When run bash "$fixture/action"
       The status should be failure
       The stderr should not be blank
