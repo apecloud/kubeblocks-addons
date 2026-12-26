@@ -59,10 +59,19 @@ read_cluster_presence() {
     query=$(jq -rn --arg pod "$KB_AGENT_POD_NAME" '$pod | @uri') ||
       mysql_error "Could not encode Orchestrator Pod name"
     run_orchestrator_client -c api -path "search?s=$query"
-    match=$(jq -sr --arg pod "$KB_AGENT_POD_NAME" '
+    match=$(jq -sr --arg pod "$KB_AGENT_POD_NAME" --arg component "${CLUSTER_COMPONENT_NAME:-}" \
+        --arg ns "${CLUSTER_NAMESPACE:-}" '
+      # MySQL reports pod.component-headless. Check the namespace when qualified.
+      def local_host:
+        ($pod + "." + $component + "-headless") as $host |
+        ($host + "." + $ns) as $qualified |
+        . == $pod or
+        ($component != "" and . == $host) or
+        ($component != "" and $ns != "" and
+          (. == $qualified or . == ($qualified + ".svc") or startswith($qualified + ".svc.")));
       if length == 1 and (.[0] | type == "array" and all(.[];
           (.Key.Hostname | type == "string" and length > 0) and (.Key.Port | type == "number")))
-      then .[0] | map(select((.Key.Hostname | split(".")[0]) == $pod and .Key.Port == 3306) | .ClusterName) | unique
+      then .[0] | map(select((.Key.Hostname | local_host) and .Key.Port == 3306) | .ClusterName) | unique
       else error("invalid search response") end |
       if length == 0 then ""
       elif length == 1 and (.[0] | type == "string" and length > 0 and (test("[[:space:]]") | not))

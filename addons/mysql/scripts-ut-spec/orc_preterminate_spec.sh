@@ -4,6 +4,7 @@ Describe 'Orchestrator preTerminate'
   setup() {
     fixture=$(mktemp -d)
     export CALLS="$fixture/calls" PATH="$fixture:$PATH" CLUSTER_NAME=business KB_AGENT_POD_NAME=business-mysql-0
+    export CLUSTER_COMPONENT_NAME=business-mysql CLUSTER_NAMESPACE=dev
     export MEMBER='[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":"business-mysql-1:3306"}]'
     export SEARCH_BEFORE='[]' SEARCH_AFTER='[]'
     export BEFORE='[{"ClusterName":"mysql-0:3306","ClusterAlias":"business"}]' AFTER='[]'
@@ -57,13 +58,33 @@ CLIENT
   AfterEach 'rm -rf "$fixture"'
 
   It 'never forgets a similarly named cluster when the target is absent from shared Orchestrator'
-    CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0
+    CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0 CLUSTER_COMPONENT_NAME=db-mysql
     BEFORE='[{"ClusterName":"prod-db-mysql-0:3306","ClusterAlias":"prod-db"}]'
     SEARCH_BEFORE='[{"Key":{"Hostname":"prod-db-mysql-0","Port":3306},"ClusterName":"prod-db-mysql-0:3306"}]'
     When run bash "$fixture/action"
     The status should be success
     The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=db-mysql-0'
     The stdout should include 'absent'
+  End
+
+  It 'never forgets the same Pod name in another namespace'
+    BEFORE='[{"ClusterName":"prod-primary:3306","ClusterAlias":""}]'
+    SEARCH_BEFORE='[{"Key":{"Hostname":"business-mysql-0.business-mysql-headless.prod.svc.cluster.local","Port":3306},"ClusterName":"prod-primary:3306"}]'
+    When run bash "$fixture/action"
+    The status should be success
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
+    The stdout should include 'absent'
+  End
+
+  It 'ignores the same Pod name in another namespace on readback'
+    BEFORE='[{"ClusterName":"dev-primary:3306","ClusterAlias":""},{"ClusterName":"prod-primary:3306","ClusterAlias":""}]'
+    AFTER='[{"ClusterName":"prod-primary:3306","ClusterAlias":""}]'
+    SEARCH_BEFORE='[{"Key":{"Hostname":"business-mysql-0.business-mysql-headless.dev.svc.cluster.local","Port":3306},"ClusterName":"dev-primary:3306"}]'
+    SEARCH_AFTER='[{"Key":{"Hostname":"business-mysql-0.business-mysql-headless.prod.svc.cluster.local","Port":3306},"ClusterName":"prod-primary:3306"}]'
+    When run bash "$fixture/action"
+    The status should be success
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c api -path search?s=business-mysql-0\n-c forget-cluster -i dev-primary:3306\n-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
+    The stdout should include 'successfully removed'
   End
 
   It 'forgets the last cluster by alias and confirms its absence'
@@ -75,6 +96,7 @@ CLIENT
 
   It 'ignores similar hostnames and other ports on readback'
     SEARCH_AFTER='[{"Key":{"Hostname":"prod-business-mysql-0","Port":3306},"ClusterName":"prod"},
+                   {"Key":{"Hostname":"business-mysql-0.other-headless.dev.svc.cluster.local","Port":3306},"ClusterName":"other"},
                    {"Key":{"Hostname":"business-mysql-0","Port":3307},"ClusterName":"other"}]'
     When run bash "$fixture/action"
     The status should be success
@@ -122,7 +144,7 @@ CLIENT
       2 '[{}]'
       3 '[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":""}]'
       4 '[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":"bad name"}]'
-      5 '[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":"one"},{"Key":{"Hostname":"business-mysql-0.other","Port":3306},"ClusterName":"two"}]'
+      5 '[{"Key":{"Hostname":"business-mysql-0","Port":3306},"ClusterName":"one"},{"Key":{"Hostname":"business-mysql-0.business-mysql-headless","Port":3306},"ClusterName":"two"}]'
     End
     It 'fails without forgetting an unverified target'
       BEFORE='[]' SEARCH_BEFORE=$2
