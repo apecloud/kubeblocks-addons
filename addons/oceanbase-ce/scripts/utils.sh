@@ -19,6 +19,9 @@ OB_SUPERVISE_INTERVAL_SEC="${OB_SUPERVISE_INTERVAL_SEC:-2}"
 OB_TCP_PROBE_TIMEOUT_SEC="${OB_TCP_PROBE_TIMEOUT_SEC:-3}"
 OB_READY_FLAG_FILE="${OB_READY_FLAG_FILE:-/tmp/ready}"
 OBSERVER_PID="${OBSERVER_PID:-}"
+OB_SHUTDOWN_TIMEOUT_SEC="${OB_SHUTDOWN_TIMEOUT_SEC:-35}"
+OB_STOPPING="${OB_STOPPING:-0}"
+OB_SLEEP_PID="${OB_SLEEP_PID:-}"
 
 function prepare_dirs {
   # log dir
@@ -144,6 +147,50 @@ function ensure_observer_alive {
   is_observer_alive || abort_observer_startup "${1:-supervision}"
 }
 
+# Bash can interrupt wait for a trapped signal while a foreground sleep would defer it.
+function interruptible_sleep {
+  sleep "${1:-1}" >/dev/null 2>&1 &
+  OB_SLEEP_PID=$!
+  wait "$OB_SLEEP_PID" 2>/dev/null || true
+  OB_SLEEP_PID=""
+}
+
+function handle_shutdown_signal {
+  [ "${OB_STOPPING:-0}" -eq 0 ] || return 0
+  OB_STOPPING=1
+  trap '' TERM INT
+
+  if [ -n "${OB_SLEEP_PID:-}" ]; then
+    kill "$OB_SLEEP_PID" 2>/dev/null || true
+    wait "$OB_SLEEP_PID" 2>/dev/null || true
+    OB_SLEEP_PID=""
+  fi
+
+  remove_ready_flag
+  if ! is_observer_alive; then
+    echo "INFO: received shutdown signal, no active observer process, exiting"
+    exit 0
+  fi
+
+  local target_pid="$OBSERVER_PID" timeout_sec="$OB_SHUTDOWN_TIMEOUT_SEC"
+  [[ "$timeout_sec" =~ ^[0-9]+$ ]] || timeout_sec=35
+  local retries=$((timeout_sec * 5))
+  echo "INFO: received shutdown signal, sending SIGUSR1 to observer (pid=${target_pid})"
+  kill -s USR1 "$target_pid" 2>/dev/null || true
+  while true; do
+    if ! is_observer_alive; then
+      echo "INFO: observer (pid=${target_pid}) exited gracefully"
+      exit 0
+    fi
+    (( retries > 0 )) || break
+    sleep 0.2
+    retries=$((retries - 1))
+  done
+
+  echo "ERROR: observer (pid=${target_pid}) did not exit within ${timeout_sec}s after SIGUSR1" >&2
+  exit 1
+}
+
 function sleep_with_supervision {
   local remaining="$1" stage="$2" step="$OB_SUPERVISE_INTERVAL_SEC"
   [[ "$step" =~ ^[1-9][0-9]*$ ]] || step=2
@@ -151,7 +198,7 @@ function sleep_with_supervision {
   ensure_observer_alive "$stage"
   while (( remaining > 0 )); do
     (( step <= remaining )) || step=$remaining
-    sleep "$step"
+    interruptible_sleep "$step"
     ensure_observer_alive "$stage"
     remaining=$((remaining - step))
   done
