@@ -239,17 +239,28 @@ member_leave_main() {
       return 1 ;;
   esac
 
-  local failover_out attempt
-  if ! failover_out=$("${s_cli[@]}" SENTINEL FAILOVER "$master_name" 2>&1); then
+  local failover_out attempt legacy=false
+  if ! failover_out=$("${s_cli[@]}" SENTINEL FAILOVER "$master_name" COORDINATED 2>/dev/null); then
     echo "ERROR: SENTINEL FAILOVER command failed." >&2
     return 1
   fi
+  failover_out="${failover_out//$'\r'/}"
+  if [[ "$failover_out" == *"wrong number of arguments"* ]]; then
+    legacy=true
+    if ! failover_out=$("${s_cli[@]}" SENTINEL FAILOVER "$master_name" 2>/dev/null); then
+      echo "ERROR: SENTINEL FAILOVER command failed." >&2
+      return 1
+    fi
+    failover_out="${failover_out//$'\r'/}"
+  fi
   # valkey-cli may exit successfully for protocol errors.
-  case "$failover_out" in
-    *ERR*|*error*|*BUSY*)
-      echo "ERROR: SENTINEL FAILOVER rejected — $failover_out" >&2
-      return 1 ;;
-  esac
+  if [ "$failover_out" != "OK" ]; then
+    echo "ERROR: SENTINEL FAILOVER rejected — $failover_out" >&2
+    return 1
+  fi
+  if [ "$legacy" = true ]; then
+    echo "WARNING: Sentinel FAILOVER mode=legacy (Valkey < 9.0 Sentinel): acknowledged writes during switchover are bounded by async replication RPO" >&2
+  fi
 
   for ((attempt = 0; attempt < 10; attempt++)); do
     sleep_when_ut_mode_false 3
