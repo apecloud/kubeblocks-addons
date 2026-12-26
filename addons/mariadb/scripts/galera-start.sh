@@ -2,6 +2,14 @@
 set -eo pipefail
 
 DATA_DIR="${DATA_DIR:-/var/lib/mysql}"
+GALERA_SYNCERCTL_BIN="${GALERA_SYNCERCTL_BIN:-/tools/syncerctl}"
+GALERA_OVERRIDE_ANNOTATION="${GALERA_OVERRIDE_ANNOTATION:-galera.kubeblocks.io/proceed-without}"
+GALERA_WSREP_RECOVER_TIMEOUT_SECONDS="${GALERA_WSREP_RECOVER_TIMEOUT_SECONDS:-600}"
+GALERA_ELECT_POLL_SECONDS="${GALERA_ELECT_POLL_SECONDS:-3}"
+GALERA_ELECT_RELEASE_INTERVAL_SECONDS="${GALERA_ELECT_RELEASE_INTERVAL_SECONDS:-60}"
+GALERA_RUNTIME_STATE_DIR="${GALERA_RUNTIME_STATE_DIR:-/tmp}"
+NIL_UUID=00000000-0000-0000-0000-000000000000
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
 # Build wsrep_cluster_address from PEER_FQDNS (comma-separated FQDNs injected by KubeBlocks)
 build_cluster_address() {
@@ -294,6 +302,9 @@ _run_mariadbd() {
     wait "${pid}" || true
   done
   wait "${pid}" || rc=$?
+  if [ -n "${GALERA_WATCHER_PID:-}" ]; then
+    kill -TERM "$GALERA_WATCHER_PID" 2>/dev/null || true
+  fi
   exit "${rc}"
 }
 
@@ -470,8 +481,258 @@ should_bootstrap() {
   return 1
 }
 
+_path_exists() {
+  [ -e "$1" ] || [ -L "$1" ]
+}
+
+# Keep PID 1 in an interruptible wait, including during long InnoDB recovery.
+_startup_run() {
+  local rc=0
+  "$@" &
+  startup_pid=$!
+  wait "$startup_pid" || rc=$?
+  startup_pid=""
+  return "$rc"
+}
+
+_interrupt_startup() {
+  trap '' TERM INT
+  if [ -n "$startup_pid" ]; then
+    kill -TERM "$startup_pid" 2>/dev/null || true
+    # GNU timeout owns a process group. Bound shutdown even if InnoDB
+    # is still blocking TERM while recovering.
+    sleep 0.1 || true
+    kill -KILL -- "-$startup_pid" 2>/dev/null || true
+    kill -KILL "$startup_pid" 2>/dev/null || true
+    wait "$startup_pid" 2>/dev/null || true
+  fi
+  [ -z "$recover_log" ] || rm -f "$recover_log" || true
+  exit "$1"
+}
+
+_write_atomic() {
+  local tmp
+  [ ! -d "$1" ] || return 1
+  tmp=$(mktemp "$1.tmp.XXXXXX") || return 1
+  if ! printf '%s\n' "$2" > "$tmp" || ! mv -f "$tmp" "$1"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+_rewrite_grastate_fields() {
+  local file="$DATA_DIR/grastate.dat" tmp="$DATA_DIR/.grastate.dat.tmp.$$"
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  rm -f "$tmp" || return 1
+  if ! awk -v seq="$1" -v safe="$2" '
+    /^seqno:/ && seq != "keep" { print "seqno: " seq; has_seq=1; next }
+    /^safe_to_bootstrap:/ { print "safe_to_bootstrap: " safe; has_safe=1; next }
+    { print }
+    END {
+      if (!has_seq && seq != "keep") print "seqno: " seq
+      if (!has_safe) print "safe_to_bootstrap: " safe
+    }
+  ' "$file" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  chown mysql:mysql "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+  [ -f "$file" ] && [ ! -L "$file" ] &&
+    grep -qx "safe_to_bootstrap: $2" "$file" &&
+    { [ "$1" = keep ] || [ "$(_grastate_seqno)" = "$1" ]; }
+}
+
+_grastate_uuid() {
+  local file="$DATA_DIR/grastate.dat"
+  [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ] || return 1
+  awk '/^uuid:/ { sub(/^uuid:[ \t]*/, ""); sub(/[ \t]+$/, ""); print; exit }' "$file" |
+    tr '[:upper:]' '[:lower:]'
+}
+
+# A failed probe is reported as such and retried. A valid checkpoint on an
+# untrusted disk still supplies a high-water mark that can block a stale winner.
+_probe_local_recovery_state() {
+  local file="$DATA_DIR/grastate.dat" disk_uuid="" uuid seqno
+  local position_re='^([^:]+):(-?[0-9]+)(,[0-9]+-[0-9]+-[0-9]+)?$'
+  recovery_group="" recovery_pos=-1 rec_raw_pos=""
+  if _path_exists "$DATA_DIR/sst_in_progress"; then
+    recovery_state=ineligible
+    return 0
+  fi
+  if _path_exists "$file"; then
+    disk_uuid=$(_grastate_uuid) && [[ $disk_uuid =~ $UUID_RE ]] || return 1
+  elif ! _path_exists "$DATA_DIR/mysql" && ! _path_exists "$DATA_DIR/ibdata1"; then
+    recovery_state=empty
+    return 0
+  fi
+
+  recover_log=$(mktemp "$GALERA_RUNTIME_STATE_DIR/.galera-recover.XXXXXX") || return 1
+  if ! _startup_run timeout "$GALERA_WSREP_RECOVER_TIMEOUT_SECONDS" mariadbd \
+      --user=mysql --datadir="$DATA_DIR" --wsrep-cluster-address="$1" \
+      --skip-networking --disable-log-error --wsrep-recover > "$recover_log" 2>&1; then
+    rm -f "$recover_log"
+    return 1
+  fi
+  rec_raw_pos=$(awk '/WSREP: Recovered position:/ {
+      sub(/^.*WSREP: Recovered position:[ \t]*/, ""); pos=$1
+    } END {print pos}' "$recover_log") || rec_raw_pos=""
+  rm -f "$recover_log"
+  [[ $rec_raw_pos =~ $position_re ]] || return 1
+  uuid="${BASH_REMATCH[1]}" seqno="${BASH_REMATCH[2]}"
+  uuid=$(printf '%s' "$uuid" | tr '[:upper:]' '[:lower:]')
+  [[ $uuid =~ $UUID_RE ]] || return 1
+
+  recovery_state=ineligible
+  if [ -n "$disk_uuid" ] && [ "$disk_uuid" != "$NIL_UUID" ]; then
+    recovery_group="$disk_uuid"
+    [ "$uuid" != "$NIL_UUID" ] || return 0
+    [ "$uuid" = "$disk_uuid" ] || return 1
+    if [ "$seqno" -ge 0 ]; then
+      recovery_state=candidate
+      recovery_pos="$seqno"
+    fi
+  elif [ "$seqno" -ge 0 ]; then
+    recovery_pos="$seqno"
+    if [ "$uuid" != "$NIL_UUID" ]; then recovery_group="$uuid"; fi
+  fi
+}
+
+_can_claim() {
+  local seq_re='^[0-9]+$'
+  [ "${GALERA_PRIOR_GRACEFUL_SHUTDOWN:-0}" = 1 ] &&
+    ! _path_exists "$reported" && ! _path_exists "$DATA_DIR/sst_in_progress" &&
+    grastate_uuid=$(_grastate_uuid) && [[ $grastate_uuid =~ $UUID_RE ]] &&
+    [ "$grastate_uuid" != "$NIL_UUID" ] &&
+    grastate_seqno=$(_grastate_seqno) && [[ $grastate_seqno =~ $seq_re ]] &&
+    grep -qE '^safe_to_bootstrap:[[:space:]]+1[[:space:]]*$' "$DATA_DIR/grastate.dat"
+}
+
+_revoke_graceful_shutdown() {
+  local file="$DATA_DIR/grastate.dat"
+  # A failed disk cleanup must retry cleanup, never a rejected claim.
+  GALERA_PRIOR_GRACEFUL_SHUTDOWN=0
+  if [ -f "$file" ] && [ ! -L "$file" ] && grep -qE '^safe_to_bootstrap:[[:space:]]+1[[:space:]]*$' "$file"; then
+    _rewrite_grastate_fields keep 0 || return 1
+  fi
+  rm -f "$DATA_DIR/.galera-bootstrap-pending" "$DATA_DIR/.galera-shutting-down"
+}
+
+_record_enrollment() {
+  _write_atomic "$enrolled" "$POD_UID" && rm -f "$reported" && ! _path_exists "$reported"
+}
+
+_ensure_withdrawn_and_enrolled() {
+  local uid=""
+  if ! _path_exists "$reported" && [ -f "$enrolled" ] && [ ! -L "$enrolled" ] &&
+      IFS= read -r uid < "$enrolled" && [ "$uid" = "$POD_UID" ]; then
+    return 0
+  fi
+  _startup_run "$GALERA_SYNCERCTL_BIN" elect release || return 1
+  _record_enrollment
+}
+
+_prepare_join() {
+  _revoke_graceful_shutdown && _ensure_withdrawn_and_enrolled || return 1
+  if [ "$recovery_state" = candidate ]; then
+    _rewrite_grastate_fields -1 0 || return 1
+    wsrep_args+=("--wsrep-start-position=$rec_raw_pos")
+  fi
+  echo "Joining Galera Primary at $cluster_address."
+}
+
+_primary_visible() {
+  _any_peer_alive quiet && [ "$GALERA_PEER_OBSERVATION" = primary ]
+}
+
+_election_step() {
+  local rc=0 grastate_uuid grastate_seqno claimed=0
+  local report=()
+  if [ ! -f "$GALERA_SYNCERCTL_BIN" ] || [ ! -x "$GALERA_SYNCERCTL_BIN" ] || [ -z "${POD_UID:-}" ]; then
+    echo "Galera recovery requires executable syncerctl and POD_UID." >&2
+    return 1
+  fi
+  if _startup_run _primary_visible; then
+    _prepare_join
+    return
+  fi
+
+  if _can_claim; then
+    _startup_run "$GALERA_SYNCERCTL_BIN" elect --claim --group "$grastate_uuid" \
+      --position "$grastate_seqno" || rc=$?
+    case "$rc" in
+      0) claimed=1 ;;
+      10) _revoke_graceful_shutdown || return 1 ;;
+      *) echo "Galera claim failed (exit $rc)." >&2; return 1 ;;
+    esac
+  elif _path_exists "$DATA_DIR/.galera-bootstrap-pending"; then
+    _revoke_graceful_shutdown || return 1
+  fi
+
+  if [ "$claimed" = 0 ]; then
+    if [ -z "$recovery_state" ] || [ "$recovery_state" = probe-failed ]; then
+      _probe_local_recovery_state "$cluster_address" || recovery_state=probe-failed
+    fi
+    case "$recovery_state" in
+      empty) report=(--empty) ;;
+      candidate) report=(--group "$recovery_group" --position "$recovery_pos") ;;
+      ineligible)
+        report=(--eligible=false)
+        if [ -n "$recovery_group" ]; then report+=(--group "$recovery_group"); fi
+        report+=(--position "$recovery_pos") ;;
+      probe-failed) report=(--probe-failed) ;;
+    esac
+    # A crash after submitting a report must force withdrawal on the next join.
+    _write_atomic "$reported" "$POD_UID" || return 1
+    rc=0
+    _startup_run "$GALERA_SYNCERCTL_BIN" elect "${report[@]}" \
+      --override-annotation "$GALERA_OVERRIDE_ANNOTATION" || rc=$?
+    case "$recovery_state:$rc" in
+      *:10) return 10 ;;
+      candidate:0|candidate:11|empty:12) ;;
+      *) echo "Galera election failed ($recovery_state, exit $rc)." >&2; return 1 ;;
+    esac
+  fi
+
+  # Recheck before changing grastate or consuming the local report.
+  if _startup_run _primary_visible; then
+    _prepare_join
+    return
+  fi
+  _record_enrollment || return 1
+  if [ "$recovery_state" = candidate ]; then
+    _rewrite_grastate_fields -1 1 || return 1
+  fi
+  wsrep_args+=(--wsrep-new-cluster)
+  # Forced recovery must generate a new UUID to fence the missing members.
+  if [ "$recovery_state" = candidate ] && [ "$rc" = 0 ]; then
+    wsrep_args+=("--wsrep-start-position=$rec_raw_pos")
+  fi
+  echo "Starting Galera bootstrap (${recovery_state:-claim}, exit $rc)."
+}
+
+_wait_for_election() {
+  local startup_pid="" recover_log="" rc
+  local reported="$DATA_DIR/.galera-recovery-reported" enrolled="$DATA_DIR/.galera-recovery-enrolled"
+  local recovery_state="" recovery_group="" recovery_pos=-1 rec_raw_pos=""
+  trap '_interrupt_startup 143' TERM
+  trap '_interrupt_startup 130' INT
+  until _clear_stale_markers_on_start && _prepare_data_dir; do
+    echo "Galera data directory preparation failed, retrying before election." >&2
+    _startup_run sleep "$GALERA_ELECT_POLL_SECONDS" || return 1
+  done
+  while true; do
+    rc=0
+    _election_step || rc=$?
+    if [ "$rc" = 0 ]; then break; fi
+    if [ "$rc" != 10 ]; then echo "Galera recovery blocked, retrying before startup." >&2; fi
+    _startup_run sleep "$GALERA_ELECT_POLL_SECONDS" || return 1
+  done
+  trap - TERM INT
+}
+
 setup_data_dir() {
-  mkdir -p "${DATA_DIR}"/{log,binlog,tmp}
+  mkdir -p "${DATA_DIR}"/{log,binlog,tmp} || return 1
   chown -R mysql:mysql "${DATA_DIR}" || true
 }
 
@@ -506,13 +767,141 @@ remove_stale_galera_sst_auth() {
   fi
 }
 
-main() {
-  setup_data_dir
-  _report_previous_prestop_outcome
-  _capture_prior_graceful_shutdown_evidence
+_read_wsrep_status() {
+  local rows key value
+  STATE="" CLUSTER_STATUS="" WSREP_UUID="" WSREP_INCOMING=""
+  rows=$(MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout 5 mariadb -u"$MARIADB_ROOT_USER" \
+    -S "$SOCK" -N -s -e "SHOW STATUS WHERE Variable_name IN ('wsrep_local_state','wsrep_cluster_status','wsrep_cluster_state_uuid','wsrep_incoming_addresses')" \
+    2>/dev/null) || return 1
+  while read -r key value; do
+    case "$key" in
+      wsrep_local_state) STATE="$value" ;;
+      wsrep_cluster_status) CLUSTER_STATUS="$value" ;;
+      wsrep_cluster_state_uuid) WSREP_UUID="$value" ;;
+      wsrep_incoming_addresses) WSREP_INCOMING="$value" ;;
+    esac
+  done <<< "$rows"
+}
 
-  local cluster_address
-  cluster_address=$(build_cluster_address)
+_release_healthy() {
+  local tok token_re='^[A-Za-z0-9_-]+$'
+  # The heartbeat that triggered this task predates the coordination snapshot.
+  # Only a fresh SQL observation can release this round's claim.
+  tok=$("$GALERA_SYNCERCTL_BIN" elect release --print-token) || return 1
+  [[ $tok =~ $token_re ]] || return 1
+  _read_wsrep_status || return 1
+  [ "$STATE" = 4 ] && [ "$CLUSTER_STATUS" = Primary ] &&
+    [ -n "$WSREP_UUID" ] && [ "$WSREP_UUID" != "$NIL_UUID" ] && [ -n "$WSREP_INCOMING" ] || return 1
+  "$GALERA_SYNCERCTL_BIN" elect release --token "$tok" --group "$WSREP_UUID" \
+    --member-ips "$WSREP_INCOMING" || return 1
+  _write_atomic "$ELECT_RELEASE_FILE" "$(date +%s)|$WSREP_UUID|$WSREP_INCOMING"
+}
+
+_elect_release_tick() {
+  local now last_ts="" last_uuid="" last_addrs=""
+  if [ -n "$ELECT_RELEASE_BG_PID" ]; then
+    if kill -0 "$ELECT_RELEASE_BG_PID" 2>/dev/null; then return 0; fi
+    if wait "$ELECT_RELEASE_BG_PID"; then
+      ELECT_RELEASE_LAST_FAIL_TS=0
+    else
+      ELECT_RELEASE_LAST_FAIL_TS=$(date +%s)
+      echo "Galera health release failed, will retry." >&2
+    fi
+    ELECT_RELEASE_BG_PID=""
+  fi
+  [ "$STATE" = 4 ] && [ "$CLUSTER_STATUS" = Primary ] || return 0
+  now=$(date +%s)
+  (( now - ELECT_RELEASE_LAST_FAIL_TS >= 6 )) || return 0
+  if [ -f "$ELECT_RELEASE_FILE" ] &&
+      IFS='|' read -r last_ts last_uuid last_addrs < "$ELECT_RELEASE_FILE" &&
+      [[ $last_ts =~ ^[0-9]+$ ]] &&
+      [ "$last_uuid" = "$WSREP_UUID" ] && [ "$last_addrs" = "$WSREP_INCOMING" ] &&
+      (( now - last_ts < GALERA_ELECT_RELEASE_INTERVAL_SECONDS )); then
+    return 0
+  fi
+  _release_healthy &
+  ELECT_RELEASE_BG_PID=$!
+}
+
+# kbagent consumes these two files on the PVC. Keep the heartbeat independent
+# of the API server and start the socketless self-heal timer only after recovery.
+_watch_galera() {
+  set +e
+  local SOCK="$1" ELECT_RELEASE_BG_PID="" ELECT_RELEASE_LAST_FAIL_TS=0
+  local ELECT_RELEASE_FILE="$GALERA_RUNTIME_STATE_DIR/.galera-elect-release-${POD_UID:-default}"
+  NON_PRIMARY_COUNT=0
+  NON_PRIMARY_THRESHOLD=30  # 30 × 3s = 90s
+  NO_SOCKET_COUNT=0
+  NO_SOCKET_THRESHOLD="${GALERA_SOCKETLESS_MARIADBD_THRESHOLD:-30}"  # 30 × 3s = 90s
+  while true; do
+    # The graceful-shutdown guard lives inside _restart_mariadbd_for_self_heal
+    # so every self-heal call site is covered (and unit-testable): while
+    # .galera-shutting-down exists the helper no-ops instead of SIGKILLing
+    # mariadbd mid clean-shutdown.
+    STATE=""
+    CLUSTER_STATUS=""
+    if [ -S "${SOCK}" ]; then
+      NO_SOCKET_COUNT=0
+      _read_wsrep_status
+    fi
+    if [ "${STATE}" = "4" ] && [ "${CLUSTER_STATUS}" = "Primary" ]; then
+      _complete_prior_graceful_shutdown_evidence \
+        || echo "Galera startup: retry-pending bootstrap authority completion deferred; watcher will retry."
+      printf "primary" > "${DATA_DIR}/.galera-role.tmp" \
+        && chown mysql:mysql "${DATA_DIR}/.galera-role.tmp" 2>/dev/null \
+        && mv "${DATA_DIR}/.galera-role.tmp" "${DATA_DIR}/.galera-role"
+      # Re-touch .galera-synced every tick (not once): the roleprobe and
+      # memberJoin freshness gates reject markers older than 30s to detect a
+      # dead writer, so a live-and-synced node MUST keep refreshing the
+      # marker's mtime or memberJoin would wrongly report it stale and never
+      # close.
+      touch "${DATA_DIR}/.galera-synced"
+      chown mysql:mysql "${DATA_DIR}/.galera-synced" 2>/dev/null || true
+      NON_PRIMARY_COUNT=0
+    else
+      rm -f "${DATA_DIR}/.galera-synced" 2>/dev/null || true
+      printf "secondary" > "${DATA_DIR}/.galera-role.tmp" \
+        && chown mysql:mysql "${DATA_DIR}/.galera-role.tmp" 2>/dev/null \
+        && mv "${DATA_DIR}/.galera-role.tmp" "${DATA_DIR}/.galera-role"
+      if [ -S "${SOCK}" ] && [ -n "${CLUSTER_STATUS}" ] && [ "${CLUSTER_STATUS}" != "Primary" ]; then
+        NON_PRIMARY_COUNT=$((NON_PRIMARY_COUNT + 1))
+        if [ ${NON_PRIMARY_COUNT} -ge ${NON_PRIMARY_THRESHOLD} ]; then
+          _restart_mariadbd_for_self_heal "wsrep_cluster_status=${CLUSTER_STATUS} for $((NON_PRIMARY_COUNT * 3))s"
+          NON_PRIMARY_COUNT=0
+        fi
+      elif [ -f "${DATA_DIR}/sst_in_progress" ] || pgrep -f 'wsrep_sst_' >/dev/null 2>&1; then
+        # A joiner performing SST (State Snapshot Transfer) runs mariadbd
+        # WITHOUT a SQL socket until the transfer completes. A large-dataset
+        # rsync/mariabackup SST can take much longer than the socketless
+        # threshold, so killing mariadbd here would abort a healthy SST,
+        # restart, and abort it again — permanent non-convergence, and each
+        # round re-blocks the donor. The Galera SST-in-progress marker
+        # (${DATA_DIR}/sst_in_progress, created by wsrep_sst_common) and a
+        # live wsrep_sst_* helper process both mean SST is underway, not a
+        # stall. Do not count these ticks toward the socketless kill.
+        NO_SOCKET_COUNT=0
+      else
+        NON_PRIMARY_COUNT=0
+        if pgrep -x mariadbd >/dev/null 2>&1 || pidof mariadbd >/dev/null 2>&1; then
+          NO_SOCKET_COUNT=$((NO_SOCKET_COUNT + 1))
+          if [ ${NO_SOCKET_COUNT} -ge ${NO_SOCKET_THRESHOLD} ]; then
+            _restart_mariadbd_for_self_heal "mariadbd running without ${SOCK} for $((NO_SOCKET_COUNT * 3))s" socketless
+            NO_SOCKET_COUNT=0
+          fi
+        else
+          NO_SOCKET_COUNT=0
+        fi
+      fi
+    fi
+    if _path_exists "$GALERA_SYNCERCTL_BIN"; then _elect_release_tick; fi
+    sleep 3
+  done
+}
+
+_prepare_data_dir() {
+  setup_data_dir || return 1
+  _report_previous_prestop_outcome
+  _capture_prior_graceful_shutdown_evidence || return 1
 
   # Do NOT persist wsrep_sst_auth. It is only consumed by the mariabackup/
   # xtrabackup/mysqldump SST methods; this addon uses `wsrep_sst_method = rsync`
@@ -521,8 +910,12 @@ main() {
   # `needSnapshot: true` volume — so the plaintext root password rode into every
   # volume snapshot / backup. Remove any stale file left by a previous chart
   # version; do not recreate it.
-  remove_stale_galera_sst_auth || return 1
+  remove_stale_galera_sst_auth
+}
 
+main() {
+  local cluster_address elect_enabled=0
+  cluster_address=$(build_cluster_address)
   local wsrep_args=(
     "--wsrep-cluster-address=${cluster_address}"
     "--wsrep-cluster-name=${CLUSTER_NAME:-mariadb-galera}"
@@ -530,141 +923,33 @@ main() {
     "--wsrep-node-address=${POD_IP:-127.0.0.1}"
   )
 
-  # Background watcher: persistently write current Galera role/state to files
-  # under DATA_DIR. The kbagent sidecar (kubeblocks-tools image) has no mariadb
-  # client binary, so it cannot query wsrep_local_state directly. The new KB
-  # main API also dropped ExecAction.container, which means probe/action scripts
-  # always run inside kbagent — never inside the mariadb container. Therefore
-  # the only working pattern is: data plane writes role to a shared file, and
-  # the kbagent-side probe reads that file.
-  #
-  # Files written:
-  #   ${DATA_DIR}/.galera-role    — "primary" when wsrep_local_state=4, otherwise "secondary"
-  #   ${DATA_DIR}/.galera-synced  — touched once after first time state reaches 4
-  #
-  # The watcher must be tolerant of failures (mariadbd not yet listening,
-  # transient socket errors, SST in progress). Disable set -e inside the
-  # subshell so a single failed query never kills the loop. Run forever
-  # so role flapping (state transitions Synced → Donor/Joining → Synced)
-  # is reflected in the file in near real time.
-  #
-  # Self-healing: if wsrep_cluster_status stays non-Primary/Disconnected for
-  # 90s after the socket is available, the node is stuck in a dead partition.
-  # If mariadbd is running for 90s without creating the local socket, it is
-  # possibly stuck before SQL accept readiness. Rule out SST and InnoDB
-  # recovery before forcing a restart.
-  # In both cases, kill mariadbd so the container restarts and re-evaluates
-  # whether to join the current Primary component (e.g.
-  # pod-1/2 formed a 2-node non-Primary group after losing pod-0 mid-SST
-  # during a TOCTOU race in parallel restart). Kill mariadbd to force a
-  # container restart; galera-start.sh will re-evaluate and join the now-
-  # stable Primary cluster.
-  (
-    set +e
-    # Clear stale role/liveness markers on start. Bootstrap election evidence
-    # remains retry-pending until this watcher observes Primary convergence.
-    _clear_stale_markers_on_start
-    SOCK=/run/mysqld/mysqld.sock
-    SYNCED_ONCE=0
-    NON_PRIMARY_COUNT=0
-    NON_PRIMARY_THRESHOLD=30  # 30 × 3s = 90s
-    NO_SOCKET_COUNT=0
-    NO_SOCKET_THRESHOLD="${GALERA_SOCKETLESS_MARIADBD_THRESHOLD:-30}"  # 30 × 3s = 90s
-    while true; do
-      # The graceful-shutdown guard lives inside _restart_mariadbd_for_self_heal
-      # so every self-heal call site is covered (and unit-testable): while
-      # .galera-shutting-down exists the helper no-ops instead of SIGKILLing
-      # mariadbd mid clean-shutdown.
-      STATE=""
-      CLUSTER_STATUS=""
-      if [ -S "${SOCK}" ]; then
-        NO_SOCKET_COUNT=0
-        STATE=$(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
-          -S "${SOCK}" -N -s \
-          -e "SHOW STATUS LIKE 'wsrep_local_state';" 2>/dev/null \
-          | awk '{print $2}')
-        CLUSTER_STATUS=$(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
-          -S "${SOCK}" -N -s \
-          -e "SHOW STATUS LIKE 'wsrep_cluster_status';" 2>/dev/null \
-          | awk '{print $2}')
-      fi
-      if [ "${STATE}" = "4" ] && [ "${CLUSTER_STATUS}" = "Primary" ]; then
-        _complete_prior_graceful_shutdown_evidence \
-          || echo "Galera startup: retry-pending bootstrap authority completion deferred; watcher will retry."
-        printf "primary" > "${DATA_DIR}/.galera-role.tmp" \
-          && chown mysql:mysql "${DATA_DIR}/.galera-role.tmp" 2>/dev/null \
-          && mv "${DATA_DIR}/.galera-role.tmp" "${DATA_DIR}/.galera-role"
-        # Re-touch .galera-synced every tick (not once): the roleprobe and
-        # memberJoin freshness gates reject markers older than 30s to detect a
-        # dead writer, so a live-and-synced node MUST keep refreshing the
-        # marker's mtime or memberJoin would wrongly report it stale and never
-        # close. SYNCED_ONCE only gates the one-time "first reached Synced" log.
-        touch "${DATA_DIR}/.galera-synced"
-        chown mysql:mysql "${DATA_DIR}/.galera-synced" 2>/dev/null || true
-        if [ "${SYNCED_ONCE}" = "0" ]; then
-          SYNCED_ONCE=1
-        fi
-        NON_PRIMARY_COUNT=0
-      else
-        rm -f "${DATA_DIR}/.galera-synced" 2>/dev/null || true
-        SYNCED_ONCE=0
-        printf "secondary" > "${DATA_DIR}/.galera-role.tmp" \
-          && chown mysql:mysql "${DATA_DIR}/.galera-role.tmp" 2>/dev/null \
-          && mv "${DATA_DIR}/.galera-role.tmp" "${DATA_DIR}/.galera-role"
-        if [ -S "${SOCK}" ] && [ -n "${CLUSTER_STATUS}" ] && [ "${CLUSTER_STATUS}" != "Primary" ]; then
-          NON_PRIMARY_COUNT=$((NON_PRIMARY_COUNT + 1))
-          if [ ${NON_PRIMARY_COUNT} -ge ${NON_PRIMARY_THRESHOLD} ]; then
-            _restart_mariadbd_for_self_heal "wsrep_cluster_status=${CLUSTER_STATUS} for $((NON_PRIMARY_COUNT * 3))s"
-            NON_PRIMARY_COUNT=0
-          fi
-        elif [ -f "${DATA_DIR}/sst_in_progress" ] || pgrep -f 'wsrep_sst_' >/dev/null 2>&1; then
-          # A joiner performing SST (State Snapshot Transfer) runs mariadbd
-          # WITHOUT a SQL socket until the transfer completes. A large-dataset
-          # rsync/mariabackup SST can take much longer than the socketless
-          # threshold, so killing mariadbd here would abort a healthy SST,
-          # restart, and abort it again — permanent non-convergence, and each
-          # round re-blocks the donor. The Galera SST-in-progress marker
-          # (${DATA_DIR}/sst_in_progress, created by wsrep_sst_common) and a
-          # live wsrep_sst_* helper process both mean SST is underway, not a
-          # stall. Do not count these ticks toward the socketless kill.
-          NO_SOCKET_COUNT=0
-        else
-          NON_PRIMARY_COUNT=0
-          if pgrep -x mariadbd >/dev/null 2>&1 || pidof mariadbd >/dev/null 2>&1; then
-            NO_SOCKET_COUNT=$((NO_SOCKET_COUNT + 1))
-            if [ ${NO_SOCKET_COUNT} -ge ${NO_SOCKET_THRESHOLD} ]; then
-              _restart_mariadbd_for_self_heal "mariadbd running without ${SOCK} for $((NO_SOCKET_COUNT * 3))s" socketless
-              NO_SOCKET_COUNT=0
-            fi
-          else
-            NO_SOCKET_COUNT=0
-          fi
-        fi
-      fi
-      sleep 3
-    done
-  ) &
-
-  local bootstrap_mode=0
-  if should_bootstrap; then
-    bootstrap_mode=1
-  fi
-
-  if [ "${bootstrap_mode}" = "1" ]; then
-    echo "Starting Galera cluster bootstrap (--wsrep-new-cluster)..."
-    _run_mariadbd "${wsrep_args[@]}" --wsrep-new-cluster
+  if _path_exists "$GALERA_SYNCERCTL_BIN"; then
+    elect_enabled=1
+    _wait_for_election || return 1
   else
-    if [ -n "${GALERA_BOOTSTRAP_DEFER_REASON:-}" ]; then
-      echo "Galera bootstrap deferred: ${GALERA_BOOTSTRAP_DEFER_REASON}"
-      exit 1
-    fi
-    local pod_index="${POD_NAME##*-}"
-    if [ "$pod_index" != "0" ]; then
-      _wait_for_primary_peer
-    fi
-    echo "Joining Galera cluster at ${cluster_address}..."
-    _run_mariadbd "${wsrep_args[@]}"
+    _prepare_data_dir || return 1
+    _clear_stale_markers_on_start || true
   fi
+
+  _watch_galera /run/mysqld/mysqld.sock &
+  GALERA_WATCHER_PID=$!
+  if [ "$elect_enabled" = 0 ]; then
+    # Old ComponentDefinitions lack the tool and retain local bootstrap rules.
+    if should_bootstrap; then
+      echo "Starting Galera cluster bootstrap (--wsrep-new-cluster)..."
+      wsrep_args+=(--wsrep-new-cluster)
+    else
+      if [ -n "${GALERA_BOOTSTRAP_DEFER_REASON:-}" ]; then
+        echo "Galera bootstrap deferred: ${GALERA_BOOTSTRAP_DEFER_REASON}"
+        exit 1
+      fi
+      if [ "${POD_NAME##*-}" != 0 ]; then
+        _wait_for_primary_peer
+      fi
+      echo "Joining Galera cluster at ${cluster_address}..."
+    fi
+  fi
+  _run_mariadbd "${wsrep_args[@]}"
 }
 
 # This is magic for shellspec ut framework, do not modify!

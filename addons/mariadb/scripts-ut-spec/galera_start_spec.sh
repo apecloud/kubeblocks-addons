@@ -1026,28 +1026,33 @@ CHILD
       The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "0"
     End
 
-    It "keeps retry authority through both supervisor call sites and completes it only in the Primary watcher branch"
-      When run sh -c '
-        f="$(printf "%s/addons/mariadb/scripts/galera-start.sh" "'"${SHELLSPEC_CWD:?}"'")"
-        setup=$(grep -n "^  setup_data_dir$" "$f" | tail -1 | cut -d: -f1)
-        report=$(grep -n "^  _report_previous_prestop_outcome$" "$f" | tail -1 | cut -d: -f1)
-        capture=$(grep -n "^  _capture_prior_graceful_shutdown_evidence$" "$f" | tail -1 | cut -d: -f1)
-        election=$(grep -n "^  if should_bootstrap; then$" "$f" | tail -1 | cut -d: -f1)
-        primary=$(grep -n "if \[ \"\${STATE}\" = \"4\" \] && \[ \"\${CLUSTER_STATUS}\" = \"Primary\" \]; then" "$f" | head -1 | cut -d: -f1)
-        complete=$(grep -n "^        _complete_prior_graceful_shutdown_evidence" "$f" | head -1 | cut -d: -f1)
-        run_first=$(grep -n "^[[:space:]]*_run_mariadbd " "$f" | head -1 | cut -d: -f1)
-        run_last=$(grep -n "^[[:space:]]*_run_mariadbd " "$f" | tail -1 | cut -d: -f1)
-        test -n "$setup" && test -n "$report" && test -n "$capture" && test -n "$election" \
-          && test "$setup" -lt "$report" && test "$report" -lt "$capture" \
-          && test -n "$primary" && test -n "$complete" \
-          && test -n "$run_first" && test -n "$run_last" \
-          && test "$capture" -lt "$primary" \
-          && test "$primary" -lt "$complete" \
-          && test "$complete" -lt "$election" \
-          && test "$election" -lt "$run_first" \
-          && test "$run_first" -lt "$run_last" \
-          && ! sed -n "/local bootstrap_mode=0/,\$p" "$f" | grep -q "_complete_prior_graceful_shutdown_evidence"
-      '
+    It "completes pending authority only on a Synced Primary watcher tick"
+      exercise_watcher() {
+        export GALERA_SYNCERCTL_BIN="$TEST_DIR/absent"
+        touch "$DATA_DIR/.galera-shutting-down"
+        _capture_prior_graceful_shutdown_evidence || exit 1
+        python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$SOCK"
+        tick=0
+        chown() { :; }
+        timeout() {
+          case "$tick" in
+            0) printf "wsrep_local_state\t2\nwsrep_cluster_status\tPrimary\n" ;;
+            1) printf "wsrep_local_state\t4\nwsrep_cluster_status\tnon-Primary\n" ;;
+            2) printf "wsrep_local_state\t4\nwsrep_cluster_status\tPrimary\n" ;;
+          esac
+        }
+        sleep() {
+          if [ "$tick" -lt 2 ]; then
+            [ -f "$DATA_DIR/.galera-bootstrap-pending" ] || exit 11
+            tick=$((tick+1))
+          else
+            [ ! -e "$DATA_DIR/.galera-bootstrap-pending" ] && [ -f "$DATA_DIR/.galera-synced" ] || exit 12
+            exit 0
+          fi
+        }
+        _watch_galera "$SOCK"
+      }
+      When run exercise_watcher
       The status should be success
     End
   End
@@ -1104,6 +1109,654 @@ CHILD
       The status should be failure
       The stderr should include "still exists after deletion"
       The path "${DATA_DIR}/.galera-sst-auth.cnf" should be exist
+    End
+  End
+
+  Describe "syncerctl recovery"
+    setup_election() {
+      export TEST_DIR POD_UID=uid-1 GALERA_RUNTIME_STATE_DIR="$TEST_DIR"
+      export GALERA_SYNCERCTL_BIN="$TEST_DIR/syncerctl"
+      export UUID=631a68d0-7697-11f1-923e-42be04dfa95f
+      nil=00000000-0000-0000-0000-000000000000
+      reported="$DATA_DIR/.galera-recovery-reported"
+      enrolled="$DATA_DIR/.galera-recovery-enrolled"
+      pending="$DATA_DIR/.galera-bootstrap-pending"
+      grastate="$DATA_DIR/grastate.dat"
+      calls="$TEST_DIR/calls"
+      export ELECT_RC=10 CLAIM_RC=0 RELEASE_RC=0
+      recovered="$UUID:66"
+      primary_at=0
+      max_polls=0
+      : > "$calls"
+      cat > "$GALERA_SYNCERCTL_BIN" <<'CLI'
+#!/bin/sh
+echo "$*" >> "$TEST_DIR/calls"
+case "$2" in
+  --claim) exit "$CLAIM_RC" ;;
+  release) exit "$RELEASE_RC" ;;
+esac
+[ "$(cat "$DATA_DIR/.galera-recovery-reported")" = "$POD_UID" ] || exit 91
+[ ! -e "$DATA_DIR/.galera-bootstrap-pending" ] || exit 92
+[ "${GALERA_PRIOR_GRACEFUL_SHUTDOWN:-0}" = 0 ] || exit 93
+if [ "$ELECT_RC" = 255 ]; then echo 'unknown command "elect"'; fi
+exit "$ELECT_RC"
+CLI
+      chmod +x "$GALERA_SYNCERCTL_BIN"
+      chown() { :; }
+      timeout() {
+        echo "$*" >> "$TEST_DIR/recover"
+        [ -z "$recovered" ] || printf 'WSREP: Recovered position: %s\n' "$recovered" >&2
+        return "${recover_rc:-0}"
+      }
+      _any_peer_alive() {
+        echo probe >> "$TEST_DIR/probes"
+        GALERA_PEER_OBSERVATION=uncertain
+        if [ "$primary_at" -gt 0 ] && [ "$(wc -l < "$TEST_DIR/probes")" -ge "$primary_at" ]; then
+          GALERA_PEER_OBSERVATION=primary
+        fi
+        return 0
+      }
+      # Bound even a permanently blocked startup. A failed sleep ends the fixture.
+      sleep() {
+        echo "$1" >> "$TEST_DIR/polls"
+        [ "$(wc -l < "$TEST_DIR/polls")" -le "$max_polls" ]
+      }
+      _watch_galera() { touch "$TEST_DIR/watcher"; }
+      _run_mariadbd() {
+        wait "$GALERA_WATCHER_PID" || return 1
+        printf '%s\n' "$@" > "$TEST_DIR/args"
+        echo "$GALERA_PRIOR_GRACEFUL_SHUTDOWN" > "$TEST_DIR/graceful"
+      }
+      start() { main > "$TEST_DIR/stdout" 2> "$TEST_DIR/stderr"; }
+    }
+    BeforeEach setup_election
+
+    It "keeps legacy pod-0 bootstrap without a syncerctl binary"
+      rm "$GALERA_SYNCERCTL_BIN"
+      POD_NAME=mariadb-0
+      When call start
+      The status should be success
+      The contents of file "$TEST_DIR/args" should include "--wsrep-new-cluster"
+      The path "$reported" should not be exist
+      The path "$enrolled" should not be exist
+    End
+
+    It "requires the all-empty election result even on pod-0"
+      POD_NAME=mariadb-0
+      ELECT_RC=12
+      When call start
+      The status should be success
+      The contents of file "$calls" should equal "elect --empty --override-annotation galera.kubeblocks.io/proceed-without"
+      The contents of file "$TEST_DIR/args" should include "--wsrep-new-cluster"
+      The contents of file "$TEST_DIR/args" should not include "--wsrep-start-position"
+      The contents of file "$enrolled" should equal "$POD_UID"
+      The path "$reported" should not be exist
+      The path "$TEST_DIR/recover" should not be exist
+    End
+
+    Context "blocked before startup"
+      Parameters
+        non-executable
+        broken-link
+        no-uid
+        1
+        126
+        127
+        255
+        10
+      End
+      It "polls without starting the watcher or falling back on $1"
+        POD_NAME=mariadb-0
+        max_polls=1
+        touch "$DATA_DIR/.galera-role" "$DATA_DIR/.galera-synced"
+        case "$1" in
+          non-executable) chmod -x "$GALERA_SYNCERCTL_BIN" ;;
+          broken-link) rm "$GALERA_SYNCERCTL_BIN"; ln -s missing "$GALERA_SYNCERCTL_BIN" ;;
+          no-uid) unset POD_UID ;;
+          *) ELECT_RC="$1" ;;
+        esac
+        When call start
+        The status should be failure
+        The contents of file "$TEST_DIR/polls" should equal "$(printf '3\n3')"
+        The path "$TEST_DIR/watcher" should not be exist
+        The path "$TEST_DIR/args" should not be exist
+        The path "$DATA_DIR/.galera-role" should not be exist
+        The path "$DATA_DIR/.galera-synced" should not be exist
+      End
+    End
+
+    It "claims a graceful stop without recovering or consuming the pending marker"
+      write_grastate 120 1
+      touch "$DATA_DIR/.galera-shutting-down"
+      When call start
+      The status should be success
+      The contents of file "$calls" should equal "elect --claim --group $UUID --position 120"
+      The contents of file "$grastate" should include "seqno:   120"
+      The contents of file "$enrolled" should equal "$POD_UID"
+      The path "$pending" should be file
+      The path "$TEST_DIR/recover" should not be exist
+      The contents of file "$TEST_DIR/args" should include "--wsrep-new-cluster"
+      The contents of file "$TEST_DIR/args" should not include "--wsrep-start-position"
+    End
+
+    It "retries a failed claim without reporting or discarding the credential"
+      write_grastate 120 1
+      touch "$pending"
+      CLAIM_RC=255
+      When call start
+      The status should be failure
+      The contents of file "$calls" should equal "elect --claim --group $UUID --position 120"
+      The path "$pending" should be file
+      The path "$reported" should not be exist
+      The path "$TEST_DIR/args" should not be exist
+    End
+
+    Context "withdrawal of stale graceful evidence"
+      Parameters
+        refused
+        negative
+        reported
+      End
+      It "revokes $1 evidence on disk and in the parent before reporting"
+        write_grastate 120 1
+        touch "$pending"
+        CLAIM_RC=10
+        case "$1" in
+          negative) write_grastate -1 1 ;;
+          reported) touch "$reported" ;;
+        esac
+        timeout() {
+          grep -q '^safe_to_bootstrap: 0$' "$grastate" || return 1
+          [ ! -e "$pending" ] && [ "$GALERA_PRIOR_GRACEFUL_SHUTDOWN" = 0 ] || return 1
+          echo "WSREP: Recovered position: $UUID:91"
+        }
+        ELECT_RC=0
+        expected="elect --group $UUID --position 91 --override-annotation galera.kubeblocks.io/proceed-without"
+        if [ "$1" = refused ]; then expected="$(printf 'elect --claim --group %s --position 120\n%s' "$UUID" "$expected")"; fi
+        When call start
+        The status should be success
+        The contents of file "$calls" should equal "$expected"
+        The contents of file "$TEST_DIR/graceful" should equal 0
+        The path "$pending" should not be exist
+      End
+    End
+
+    scan_count() { awk 'END {print NR}' "$TEST_DIR/recover"; }
+
+    Context "disk classification"
+      Parameters
+        missing         grouped  66
+        ibdata          grouped  66
+        nil-grastate    grouped  66
+        nil-recovered   grouped  -1
+        negative        grouped  -1
+        both-nil        ungrouped  66
+        no-checkpoint   ungrouped  -1
+        sst             ungrouped  -1
+        sst-link        ungrouped  -1
+        invalid-file    failed  -
+        grastate-link   failed  -
+        mismatch        failed  -
+        timeout         failed  -
+        bad-exit        failed  -
+        no-position     failed  -
+        invalid-uuid    failed  -
+        invalid-seqno   failed  -
+        invalid-gtid    failed  -
+      End
+      It "reports $1 without authorizing bootstrap"
+        mkdir "$DATA_DIR/mysql"
+        write_grastate -1 0
+        scans=1
+        case "$1" in
+          missing) rm "$grastate" ;;
+          ibdata) rm "$grastate"; rmdir "$DATA_DIR/mysql"; touch "$DATA_DIR/ibdata1" ;;
+          nil-grastate) echo "uuid: $nil" > "$grastate" ;;
+          nil-recovered) recovered="$nil:66" ;;
+          negative) recovered="$UUID:-2" ;;
+          both-nil) echo "uuid: $nil" > "$grastate"; recovered="$nil:66" ;;
+          no-checkpoint) rm "$grastate"; recovered="$UUID:-1" ;;
+          sst) touch "$DATA_DIR/sst_in_progress"; scans=0 ;;
+          sst-link) ln -s absent "$DATA_DIR/sst_in_progress"; scans=0 ;;
+          invalid-file) echo "uuid: invalid" > "$grastate"; scans=0 ;;
+          grastate-link) rm "$grastate"; ln -s absent "$grastate"; scans=0 ;;
+          mismatch) recovered="731a68d0-7697-11f1-923e-42be04dfa95f:66" ;;
+          timeout) recover_rc=124 ;;
+          bad-exit) recover_rc=1 ;;
+          no-position) recovered="" ;;
+          invalid-uuid) recovered="abc:66" ;;
+          invalid-seqno) recovered="$UUID:66x" ;;
+          invalid-gtid) recovered="$UUID:66,1-2" ;;
+        esac
+        case "$2" in
+          grouped) expected="--eligible=false --group $UUID --position $3" ;;
+          ungrouped) expected="--eligible=false --position $3" ;;
+          failed) expected="--probe-failed" ;;
+        esac
+        : > "$TEST_DIR/recover"
+        When call start
+        The status should be failure
+        The contents of file "$calls" should equal "elect $expected --override-annotation galera.kubeblocks.io/proceed-without"
+        The result of function scan_count should equal "$scans"
+        The contents of file "$reported" should equal "$POD_UID"
+        The path "$TEST_DIR/args" should not be exist
+      End
+    End
+
+    It "retries failed probes while caching a successful recovery across elections"
+      write_grastate -1 0
+      timeout() {
+        echo "$*" >> "$TEST_DIR/recover"
+        if [ "$(wc -l < "$TEST_DIR/recover")" -eq 1 ]; then return 124; fi
+        echo "WSREP: Recovered position: $UUID:66"
+      }
+      max_polls=2
+      When call start
+      The status should be failure
+      The result of function scan_count should equal 2
+      The contents of file "$calls" should include "--probe-failed"
+      The contents of file "$calls" should include "--group $UUID --position 66"
+    End
+
+    Context "candidate election"
+      Parameters
+        0
+        11
+      End
+      It "uses the last recovered position and maps exit $1 to the correct group"
+        write_grastate 12 0
+        ELECT_RC="$1"
+        recovered="$(printf '%s:10\n[Note] WSREP: Recovered position: %s:66,1-2-3' "$UUID" "$UUID")"
+        address=$(build_cluster_address)
+        When call start
+        The status should be success
+        The contents of file "$TEST_DIR/recover" should equal "600 mariadbd --user=mysql --datadir=$DATA_DIR --wsrep-cluster-address=$address --skip-networking --disable-log-error --wsrep-recover"
+        The contents of file "$calls" should equal "elect --group $UUID --position 66 --override-annotation galera.kubeblocks.io/proceed-without"
+        The contents of file "$grastate" should include "seqno: -1"
+        The contents of file "$grastate" should include "safe_to_bootstrap: 1"
+        The contents of file "$TEST_DIR/args" should include "--wsrep-new-cluster"
+        if [ "$1" = 0 ]; then
+          The contents of file "$TEST_DIR/args" should include "--wsrep-start-position=$UUID:66,1-2-3"
+        else
+          The contents of file "$TEST_DIR/args" should not include "--wsrep-start-position"
+        fi
+        The contents of file "$enrolled" should equal "$POD_UID"
+        The path "$reported" should not be exist
+      End
+    End
+
+    Context "a peer becomes Primary"
+      Parameters
+        10
+        0
+        11
+      End
+      It "withdraws after exit $1 and joins from the recovered position"
+        write_grastate 12 0
+        ELECT_RC="$1"
+        primary_at=2
+        max_polls=1
+        When call start
+        The status should be success
+        The contents of file "$calls" should include "elect release"
+        The contents of file "$grastate" should include "seqno: -1"
+        The contents of file "$grastate" should include "safe_to_bootstrap: 0"
+        The contents of file "$TEST_DIR/args" should include "--wsrep-start-position=$UUID:66"
+        The contents of file "$TEST_DIR/args" should not include "--wsrep-new-cluster"
+        The path "$reported" should not be exist
+      End
+    End
+
+    Context "pre-bootstrap recheck"
+      Parameters
+        claim
+        empty
+      End
+      It "joins instead when a Primary appears after $1 authorization"
+        primary_at=2
+        if [ "$1" = claim ]; then
+          write_grastate 7 1
+          touch "$pending"
+        else
+          ELECT_RC=12
+        fi
+        When call start
+        The status should be success
+        The contents of file "$calls" should include "elect release"
+        The contents of file "$TEST_DIR/args" should not include "--wsrep-new-cluster"
+        The contents of file "$TEST_DIR/args" should not include "--wsrep-start-position"
+        The path "$pending" should not be exist
+        The path "$reported" should not be exist
+        The contents of file "$enrolled" should equal "$POD_UID"
+      End
+    End
+
+    It "retries marker cleanup before probing any peer"
+      mkdir "$DATA_DIR/.galera-role"
+      max_polls=1
+      When call start
+      The status should be failure
+      The contents of file "$TEST_DIR/polls" should equal "$(printf '3\n3')"
+      The path "$TEST_DIR/probes" should not be exist
+      The path "$TEST_DIR/watcher" should not be exist
+    End
+
+    Context "direct join"
+      Parameters
+        new
+        replaced
+        enrolled
+        reported
+      End
+      It "honors the Pod UID and report on $1 startup"
+        primary_at=1
+        write_grastate 7 1
+        touch "$pending"
+        expected="elect release"
+        case "$1" in
+          replaced) echo old-uid > "$enrolled" ;;
+          enrolled) echo "$POD_UID" > "$enrolled"; expected="" ;;
+          reported) echo "$POD_UID" > "$enrolled"; touch "$reported" ;;
+        esac
+        When call start
+        The status should be success
+        The contents of file "$calls" should equal "$expected"
+        The contents of file "$enrolled" should equal "$POD_UID"
+        The path "$reported" should not be exist
+        The path "$pending" should not be exist
+        The contents of file "$TEST_DIR/graceful" should equal 0
+        The contents of file "$grastate" should include "safe_to_bootstrap: 0"
+        The contents of file "$TEST_DIR/args" should not include "--wsrep-new-cluster"
+        The contents of file "$TEST_DIR/args" should not include "--wsrep-start-position"
+        The path "$TEST_DIR/recover" should not be exist
+      End
+    End
+
+    Context "persistence and withdrawal errors"
+      Parameters
+        report
+        enroll
+        delete
+        release
+        rewrite
+      End
+      It "blocks startup on $1 failure"
+        ELECT_RC=12
+        case "$1" in
+          report) mkdir "$reported" ;;
+          enroll) mkdir "$enrolled" ;;
+          delete) rm() { if [[ "$*" == *".galera-recovery-reported"* ]]; then return 1; fi; command rm "$@"; } ;;
+          release) primary_at=1; RELEASE_RC=1; touch "$reported" ;;
+          rewrite) write_grastate 5 0; ELECT_RC=0
+            mv() { if [[ "$*" == *"grastate.dat"* ]]; then return 1; fi; command mv "$@"; } ;;
+        esac
+        When call start
+        The status should be failure
+        The path "$TEST_DIR/args" should not be exist
+        The path "$TEST_DIR/watcher" should not be exist
+        if [ "$1" = report ]; then
+          The contents of file "$calls" should equal ""
+        fi
+      End
+    End
+
+    It "adds missing grastate fields without discarding other keys"
+      printf 'version: 2.1\nuuid: %s\n' "$UUID" > "$grastate"
+      When call _rewrite_grastate_fields -1 1
+      The status should be success
+      The contents of file "$grastate" should equal "$(printf 'version: 2.1\nuuid: %s\nseqno: -1\nsafe_to_bootstrap: 1' "$UUID")"
+    End
+
+    Context "startup signals"
+      Parameters
+        recover TERM 143
+        elect INT 130
+        poll TERM 143
+      End
+      It "interrupts $1 promptly on $2 and cleans up the child"
+        interrupt_startup() {
+          PEER_FQDNS="$POD_NAME" python3 - "$BASH" "$(script_file)" "$@" <<'PY'
+import os, pathlib, signal, subprocess, sys, time
+shell, script, phase, sig, status = sys.argv[1:]
+root = pathlib.Path(os.environ["TEST_DIR"])
+data = root / "data"
+if phase == "recover":
+    (data / "mysql").mkdir()
+for name in ["timeout", "syncerctl", "sleep", "chown"]:
+    stub = root / name
+    command = "exit 0" if name == "chown" else "exit 10"
+    if name == dict(recover="timeout", elect="syncerctl", poll="sleep")[phase]:
+        command = 'echo $$ > "$TEST_DIR/child.pid"\nexec /bin/sleep 20'
+    if name == "sleep":
+        command = 'if [ "$1" != 3 ]; then exec /bin/sleep "$@"; fi\n' + command
+    stub.write_text("#!/bin/sh\n" + command + "\n")
+    stub.chmod(0o755)
+os.environ["PATH"] = str(root) + ":" + os.environ["PATH"]
+# Parallel ShellSpec workers can inherit SIG_IGN for INT from a background
+# shell. Give the entrypoint the foreground signal disposition used in a Pod.
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+p = subprocess.Popen([shell, script], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(1000):
+        child = root / "child.pid"
+        if child.exists() and child.stat().st_size:
+            break
+        time.sleep(0.01)
+    pid = int(child.read_text())
+    p.send_signal(getattr(signal, "SIG" + sig))
+    rc = p.wait(timeout=3)
+    assert rc == int(status), rc
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError("startup child left running")
+    assert not list(root.glob(".galera-recover*"))
+finally:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+PY
+        }
+        When call interrupt_startup "$1" "$2" "$3"
+        The status should be success
+        The error should equal ""
+      End
+    End
+  End
+
+  Describe "watcher health release"
+    setup_health() {
+      export TEST_DIR POD_UID=uid-1 GALERA_RUNTIME_STATE_DIR="$TEST_DIR"
+      export GALERA_SYNCERCTL_BIN="$TEST_DIR/syncerctl"
+      export POST_UUID=631a68d0-7697-11f1-923e-42be04dfa95f POST_ADDRS=10.0.0.1:3306
+      export POST_STATE=4 POST_STATUS=Primary
+      STATE=4 CLUSTER_STATUS=Primary WSREP_UUID="$POST_UUID" WSREP_INCOMING="$POST_ADDRS"
+      ELECT_RELEASE_FILE="$TEST_DIR/.galera-elect-release-$POD_UID"
+      ELECT_RELEASE_BG_PID="" ELECT_RELEASE_LAST_FAIL_TS=0
+      cat > "$GALERA_SYNCERCTL_BIN" <<'CLI'
+#!/bin/sh
+echo "$*" >> "$TEST_DIR/order"
+if [ "$3" = --print-token ]; then
+  if [ -f "$TEST_DIR/slow" ]; then
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      [ -f "$TEST_DIR/slow" ] || break
+      sleep 0.1
+    done
+    [ ! -f "$TEST_DIR/slow" ] || touch "$TEST_DIR/blocked"
+  fi
+  echo "${TOKEN-test_tok-1}"
+  exit "${TOKEN_RC:-0}"
+fi
+exit "${RELEASE_RC:-0}"
+CLI
+      chmod +x "$GALERA_SYNCERCTL_BIN"
+      chown() { :; }
+      timeout() {
+        [ "$1 $2" = '5 mariadb' ] && [ "$MYSQL_PWD" = "$MARIADB_ROOT_PASSWORD" ] || return 1
+        [[ "$*" == *"-S $SOCK "* && "$*" != *"-p"* ]] || return 1
+        echo sql >> "$TEST_DIR/order"
+        printf 'wsrep_cluster_state_uuid\t%s\nwsrep_incoming_addresses\t%s\n' "$POST_UUID" "$POST_ADDRS"
+        printf 'wsrep_cluster_status\t%s\nwsrep_local_state\t%s\n' "$POST_STATUS" "$POST_STATE"
+      }
+    }
+    BeforeEach setup_health
+
+    It "checks health after fetching the token and publishes only the new snapshot"
+      WSREP_UUID=stale WSREP_INCOMING=stale
+      When call _release_healthy
+      The status should be success
+      The contents of file "$TEST_DIR/order" should equal "$(printf 'elect release --print-token\nsql\nelect release --token test_tok-1 --group %s --member-ips %s' "$POST_UUID" "$POST_ADDRS")"
+      The contents of file "$ELECT_RELEASE_FILE" should include "|$POST_UUID|$POST_ADDRS"
+    End
+
+    Context "incomplete health snapshot"
+      Parameters
+        token-error
+        token-noise
+        joining
+        non-primary
+        zero-uuid
+        no-address
+        stale-token
+      End
+      It "does not cache success for $1"
+        case "$1" in
+          token-error) export TOKEN_RC=255 ;;
+          token-noise) export TOKEN="unknown command" ;;
+          joining) POST_STATE=2 ;;
+          non-primary) POST_STATUS=non-Primary ;;
+          zero-uuid) POST_UUID=00000000-0000-0000-0000-000000000000 ;;
+          no-address) POST_ADDRS="" ;;
+          stale-token) export RELEASE_RC=1 ;;
+        esac
+        When call _release_healthy
+        The status should be failure
+        The path "$ELECT_RELEASE_FILE" should not be exist
+        if [ "$1" != stale-token ]; then
+          The contents of file "$TEST_DIR/order" should not include "--token "
+        fi
+      End
+    End
+
+    It "keeps writing both markers while a single release is in flight"
+      heartbeat() {
+        touch "$TEST_DIR/slow"
+        python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$SOCK"
+        tick=0
+        sleep() {
+          [ "$(cat "$DATA_DIR/.galera-role")" = primary ] && [ -e "$DATA_DIR/.galera-synced" ] || exit 1
+          if [ "$tick" = 0 ]; then
+            rm "$DATA_DIR/.galera-role" "$DATA_DIR/.galera-synced"
+            tick=1
+            for ((i=0; i<100; i++)); do
+              grep -q -- '--print-token' "$TEST_DIR/order" && return 0
+              command sleep 0.01
+            done
+            exit 2
+          fi
+          rm "$TEST_DIR/slow"
+          wait "$ELECT_RELEASE_BG_PID" || exit 3
+          [ "$(grep -c -- '--print-token' "$TEST_DIR/order")" -eq 1 ] || exit 4
+          exit 0
+        }
+        _watch_galera "$SOCK"
+      }
+      When run heartbeat
+      The status should be success
+      The path "$TEST_DIR/blocked" should not be exist
+      The path "$ELECT_RELEASE_FILE" should be file
+    End
+
+    It "reaps failed children, backs off, and refreshes changed or expired membership"
+      ticks() {
+        fake_time=100
+        date() { echo "$fake_time"; }
+        finish_task() {
+          [ -n "$ELECT_RELEASE_BG_PID" ] || return 1
+          for ((i=0; i<200; i++)); do
+            kill -0 "$ELECT_RELEASE_BG_PID" 2>/dev/null || break
+            command sleep 0.01
+          done
+          _elect_release_tick
+          [ -z "$ELECT_RELEASE_BG_PID" ]
+        }
+        export RELEASE_RC=1
+        _elect_release_tick
+        finish_task && [ "$ELECT_RELEASE_LAST_FAIL_TS" = 100 ] || return 1
+        fake_time=105
+        _elect_release_tick
+        [ -z "$ELECT_RELEASE_BG_PID" ] || return 1
+        RELEASE_RC=0 fake_time=106
+        _elect_release_tick
+        finish_task || return 1
+        fake_time=165
+        _elect_release_tick
+        [ -z "$ELECT_RELEASE_BG_PID" ] || return 1
+        fake_time=166
+        _elect_release_tick
+        finish_task || return 1
+        POST_ADDRS=10.0.0.2:3306 WSREP_INCOMING=10.0.0.2:3306
+        _elect_release_tick
+        finish_task || return 1
+        grep -c -- '--print-token' "$TEST_DIR/order"
+      }
+      When call ticks
+      The status should be success
+      The output should equal 4
+      The error should include "health release"
+    End
+  End
+
+  Describe "Galera ComponentDefinition"
+    Context "rendered chart"
+      Parameters
+        default
+        override
+      End
+      It "limits election permissions and resolves the $1 image from ComponentVersion"
+        render_galera() {
+          local image=docker.io/apecloud/syncer:0.8.2
+          local args=()
+          if [ "$1" = override ]; then
+            image=registry.example.org/test/syncer:elect
+            args=(--set image.syncer.registry=registry.example.org,image.syncer.repository=test/syncer,image.syncer.tag=elect)
+          fi
+          helm template test "$SHELLSPEC_CWD/addons/mariadb" -s templates/cmpd-galera.yaml -s templates/cmpv.yaml "${args[@]}" > "$TEST_DIR/chart" || return 1
+          python3 - "$TEST_DIR/chart" "$image" <<'PY'
+import sys, yaml
+with open(sys.argv[1]) as stream:
+    specs = {doc["kind"]: doc["spec"] for doc in yaml.safe_load_all(stream)}
+cmpd = specs["ComponentDefinition"]
+assert cmpd["policyRules"] == [
+    dict(apiGroups=[""], resources=["configmaps"], verbs=["get", "create", "update"]),
+    dict(apiGroups=[""], resources=["pods"], verbs=["get", "list"]),
+    dict(apiGroups=["apps.kubeblocks.io"], resources=["clusters"], verbs=["get"]),
+    dict(apiGroups=[""], resources=["events"], verbs=["create"]),
+]
+pod = cmpd["runtime"]
+init, = pod["initContainers"]
+assert init["name"] == "init-syncer" and "image" not in init
+assert init["imagePullPolicy"] == "IfNotPresent"
+assert init["securityContext"] == dict(runAsUser=0, runAsGroup=0)
+assert init["command"] == ["/bin/sh", "-c", "cp -f /bin/syncerctl /tools/syncerctl && chmod 0755 /tools/syncerctl"]
+mount = dict(name="tools", mountPath="/tools")
+assert init["volumeMounts"] == [mount] and dict(name="tools", emptyDir={}) in pod["volumes"]
+db = pod["containers"][0]
+assert db["name"] == "mariadb" and mount in db["volumeMounts"]
+assert dict(name="POD_UID", valueFrom=dict(fieldRef=dict(apiVersion="v1", fieldPath="metadata.uid"))) in db["env"]
+cv = specs["ComponentVersion"]
+images = {r["name"]: r["images"]["init-syncer"] for r in cv["releases"]}
+versions = next(rule["releases"] for rule in cv["compatibilityRules"] if "^mariadb-galera-" in rule["compDefs"])
+assert versions and all(images[v] == sys.argv[2] for v in versions)
+PY
+        }
+        When call render_galera "$1"
+        The status should be success
+        The error should equal ""
+      End
     End
   End
 End
