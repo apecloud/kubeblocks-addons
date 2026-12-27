@@ -458,14 +458,14 @@ reset_target() {
     fi
     sampled=$clock
     candidates=()
+    if ! verify_primary || ! read_live_replicas || ! same_live_set; then
+      log_prune "stop: primary live replicas changed before $s"
+      return 1
+    fi
     read_master "$s" || { log_prune "stop: $s primary not confirmed"; return 1; }
     if ! [[ ${fields[last-ok-ping-reply]} =~ ^[0-9]+$ && ${fields[down-after-milliseconds]} =~ ^[0-9]+$ ]] ||
        (( fields[last-ok-ping-reply] >= 2000 || fields[down-after-milliseconds] < 5000 )); then
       log_prune "stop: $s primary ping outside safety margin"
-      return 1
-    fi
-    if ! verify_primary || ! read_live_replicas || ! same_live_set; then
-      log_prune "stop: primary live replicas changed before $s"
       return 1
     fi
     if ! read_replicas_fast "$s" || ! same_candidates 11000 "$s"; then
@@ -620,15 +620,6 @@ prune_main() {
 
 # This is magic for shellspec ut framework, do not modify!
 ${__SOURCED__:+false} : || return 0
-
-# A non-interactive '&' starts Bash with INT ignored, which trap cannot
-# undo. Restore the default before re-entering the daemon with the same PID.
-if (( $# == 0 )) && [[ -z ${_VALKEY_PRUNE_PASS_MODE:-} && -z ${_VALKEY_PRUNE_SIGINT_READY:-} ]] &&
-   command -v perl >/dev/null; then
-  export _VALKEY_PRUNE_SIGINT_READY=1
-  exec perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or exit 127' "${BASH:-/bin/bash}" "$0"
-fi
-unset _VALKEY_PRUNE_SIGINT_READY
 
 if (( $# == 0 )); then
   # shellcheck source=/dev/null

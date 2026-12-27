@@ -420,7 +420,7 @@ CLI
       done
       (( ${#children[@]} )) || { cat "$work/log"; return 1; }
       for pid in "${children[@]}"; do kill -0 "$pid" || return 1; done
-      # Bound wait if INT is ignored, without polling past a short orphan window.
+      # Bound the wait without polling past a short orphan window.
       trap ':' ALRM
       perl -e 'sleep 2; kill "ALRM", shift' "$BASHPID" &
       guard=$!
@@ -435,8 +435,7 @@ CLI
     )
 
     Parameters
-      INT sleep
-      INT query
+      TERM sleep
       TERM query
     End
     It "exits cleanly on $1 during $2 and reaps all children"
@@ -507,7 +506,12 @@ CLI
     }
 
     primary_info() {
-      local role=master id=aa state=online
+      local role=master id=aa state=online count
+      # Count the first of INFO and MASTER once per lease recheck, in either order.
+      if [[ $lists -gt 1 && ! -f $work/reset-s0 && ! -f $work/primary-$lists ]]; then
+        : > "$work/primary-$lists"
+        if [[ ! -f $work/guarded-$lists ]]; then next_count samples; fi
+      fi
       if [[ $no_live == true || ( $scenario == dead_final_zero && -f $work/samples ) ]]; then
         printf 'run_id:aa\r\nrole:master\r\nconnected_slaves:0\r\n'
         return
@@ -551,11 +555,16 @@ CLI
       if [[ $node == s0 && $lists -gt 1 && ! -f $work/reset-s0 ]]; then
         next_count "guarded-$lists"
         if ((count == 1)); then
-          next_count samples
+          if [[ -f $work/primary-$lists ]]; then
+            read -r count < "$work/samples"
+          else
+            next_count samples
+          fi
           case "$scenario" in
             ping) ping=2000 ;;
             down) down=4999 ;;
             final_flags) flags=master,s_down ;;
+            final_switchover) if [[ -f $work/primary-$lists ]]; then flags=master,failover_in_progress,force_failover; fi ;;
             slow_master) echo "$((elapsed + 280))" > "$work/jump" ;;
             slow_master_once) if ((count == 1)); then echo "$((elapsed + 280))" > "$work/jump"; fi ;;
             delay) echo 200 > "$work/gap" ;;
@@ -931,6 +940,17 @@ CLI
       When run prune_main
       The status should eq 20
       The stdout should include "stop: primary live replicas changed before s0"
+      The contents of file "$work/samples" should eq 1
+      The contents of file "$work/lists" should eq 2
+      The value "$(writes)" should eq lease
+      The value "$(lease_state)" should eq closed
+    End
+
+    It "stops when a forced failover starts during the final primary check"
+      scenario=final_switchover
+      When run prune_main
+      The status should eq 20
+      The stdout should include "stop: s0 primary not confirmed"
       The contents of file "$work/samples" should eq 1
       The contents of file "$work/lists" should eq 2
       The value "$(writes)" should eq lease
