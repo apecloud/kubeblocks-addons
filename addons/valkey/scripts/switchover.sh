@@ -200,7 +200,8 @@ restore_replica_priorities() {
 }
 
 parse_sentinel_master_meta() {
-  awk '
+  local expected_master_id="${2:-}"
+  awk -v expected_master="$expected_master_id" '
     NR % 2 { key = $0; next }
     {
       if (key !~ /^[a-z][a-z0-9-]*$/ || key in meta || $0 ~ /^(\(error\) |[-]?(ERR|NOAUTH|NOPERM)( |$))/) bad = 1
@@ -209,6 +210,10 @@ parse_sentinel_master_meta() {
     END {
       if (bad || NR % 2) exit 1
       if (("," meta["flags"] ",") ~ /,failover_in_progress,/) exit 2
+      if (expected_master != "") {
+        if (!("runid" in meta) || meta["runid"] !~ /^[[:xdigit:]]+$/) exit 1
+        if ("id:" meta["runid"] != "id:" expected_master) exit 2
+      }
       if (!("down-after-milliseconds" in meta)) meta["down-after-milliseconds"] = 10000
       # Require a healthy master. sentinelSelectReplica allows INFO up to
       # 30000ms old unless the master is s_down, when it allows only 5000ms.
@@ -221,17 +226,18 @@ parse_sentinel_master_meta() {
 
 check_sentinel_priority_ready() {
   local sentinel="$1" candidate_id="$2" require_bias="${3:-1}" candidate_fqdn="${4:-}"
+  local expected_master_id="${5:-}" ignore_down_priority="${6:-0}"
   local master meta count down_after replicas
   sentinel_cli_for "$sentinel"
   master=$(run_with_timeout "${_sentinel_cli[@]}" --raw SENTINEL MASTER "$VALKEY_COMPONENT_NAME" 2>/dev/null) || return 1
-  meta=$(parse_sentinel_master_meta "$master") || return $?
+  meta=$(parse_sentinel_master_meta "$master" "$expected_master_id") || return $?
   read -r count down_after <<< "$meta"
   replicas=$(run_with_timeout "${_sentinel_cli[@]}" --raw SENTINEL REPLICAS "$VALKEY_COMPONENT_NAME" 2>/dev/null) || return 1
 
   # Raw REPLICAS is a flat list of key/value pairs. Only "name" delimits
   # records. Advertised addresses need not resemble the candidate DNS name.
   awk -v candidate="$candidate_id" -v expected="$count" -v down_after="$down_after" -v sentinel="$sentinel" \
-      -v require_bias="$require_bias" -v candidate_fqdn="$candidate_fqdn" '
+      -v require_bias="$require_bias" -v candidate_fqdn="$candidate_fqdn" -v ignore_down_priority="$ignore_down_priority" '
     BEGIN {
       dot = index(candidate_fqdn, ".")
       cand_domain = dot ? substr(candidate_fqdn, dot) : ""
@@ -263,7 +269,7 @@ check_sentinel_priority_ready() {
 
       if (!is_candidate) {
         # After IP reuse several names can point to the same non-candidate.
-        if (require_bias && !(priority == 0 || priority > 1)) return 0
+        if (require_bias && !(ignore_down_priority && ("," field["flags"] ",") ~ /,(s_down|o_down),/) && !(priority == 0 || priority > 1)) return 0
         if (field["runid"] == "") return ("," field["flags"] ",") ~ /,(s_down|o_down),/
         return field["runid"] ~ /^[[:xdigit:]]+$/
       }
@@ -418,6 +424,7 @@ monotonic_cs() {
 
 wait_and_execute_targeted_failover() {
   local candidate="$1" candidate_id="$2" fail_fast_on_alias="${3:-0}" live_id priority sentinel sentinel_fqdns=() rc
+  local expected_master_id="${4:-}"
   local target_deadline=$((SECONDS + 30))
   # Ping age + snapshot and rechecks + dispatch margin: 3000 + 1500 + 500 = 5000ms.
   local snapshot_cs now_cs max_snapshot_age_cs=150
@@ -437,7 +444,7 @@ wait_and_execute_targeted_failover() {
         echo "ERROR: could not read the monotonic clock" >&2
         return 1
       }
-      check_sentinel_priority_ready "$sentinel" "$candidate_id" 1 "$candidate" || rc=$?
+      check_sentinel_priority_ready "$sentinel" "$candidate_id" 1 "$candidate" "$expected_master_id" "$fail_fast_on_alias" || rc=$?
       if [ "$rc" -eq 3 ] && [ "$fail_fast_on_alias" = 1 ]; then
         echo "WARNING: Sentinel alias detected after biasing $candidate; skipping candidate" >&2
         return 3
@@ -513,6 +520,7 @@ _switchover_targeted() {
   local candidate_fqdn="$1" fail_fast_on_alias="${2:-0}"
   local current_fqdn="${3:-${KB_SWITCHOVER_CURRENT_FQDN:-}}" skipped_pods="${4:-}"
   local expected_run_id="${5:-}"
+  local expected_master_id=""
   local unavailable_rc=1 rc=0
   if [ "$fail_fast_on_alias" = 1 ]; then unavailable_rc=3; fi
 
@@ -575,6 +583,7 @@ _switchover_targeted() {
         return 1
       fi
     done
+    expected_master_id=$(get_run_id "$current_fqdn" 1) || expected_master_id=""
   fi
 
   echo "Biasing Sentinel toward candidate ${candidate_fqdn}..."
@@ -627,7 +636,7 @@ _switchover_targeted() {
     fi
   done
 
-  wait_and_execute_targeted_failover "$candidate_fqdn" "$candidate_id" "$fail_fast_on_alias" || rc=$?
+  wait_and_execute_targeted_failover "$candidate_fqdn" "$candidate_id" "$fail_fast_on_alias" "$expected_master_id" || rc=$?
   if [ "$rc" -ne 0 ]; then
     restore_replica_priorities || rc=1
     return "$rc"
@@ -637,8 +646,9 @@ _switchover_targeted() {
   # command; Sentinel selects the slave asynchronously (~1s window).  Restoring
   # priority=100 before +selected-slave would equalise valkey-1 and valkey-2,
   # letting Sentinel pick by offset/run_id instead of the intended candidate.
-  local wfnm_rc=0
-  wait_for_new_master "${candidate_fqdn}" "${current_fqdn}" || wfnm_rc=$?
+  local wfnm_rc=0 verify_target="$candidate_fqdn"
+  if [ "$fail_fast_on_alias" = 1 ]; then verify_target=""; fi
+  wait_for_new_master "${verify_target}" "${current_fqdn}" || wfnm_rc=$?
   # Restore priorities on both success and failure paths — Sentinel has now
   # committed +switch-master (or timed out), so the bias is no longer needed.
   restore_replica_priorities || true

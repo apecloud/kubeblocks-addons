@@ -2016,6 +2016,71 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
+    replica() {
+      printf 'name\n%s:6379\nrunid\n%s\nslave-priority\n%s\nflags\n%s\n' "$1" "$2" "$3" "${4:-slave}"
+      printf 'master-link-status\nok\ninfo-refresh\n42\nlast-ping-reply\n3\nlast-ok-ping-reply\n4\n'
+    }
+
+    Context "when failover starts after biasing the selected replica"
+      It "confirms a different new primary and the old primary's demotion without waiting or dispatching"
+        unset SECONDS VALKEY_CLI_TLS_ARGS SENTINEL_PASSWORD
+        SECONDS=0
+        VALKEY_COMPONENT_NAME=vk
+        SENTINEL_POD_FQDN_LIST=s0
+        VALKEY_POD_FQDN_LIST=vk-0.svc,vk-1.svc,vk-10.svc
+        KB_SWITCHOVER_CURRENT_FQDN=vk-0.svc
+        live_primary=vk-0.svc
+        calls="$SHELLSPEC_TMPBASE/failover-calls"
+        : > "$calls"
+
+        monotonic_cs() { echo 100; }
+        sleep_when_ut_mode_false() { SECONDS=$((SECONDS + $1)); }
+        get_role() {
+          if [ "$live_primary" = vk-10.svc ]; then echo "role $1" >> "$calls"; fi
+          if [ "$1" = "$live_primary" ]; then echo master; else echo slave; fi
+        }
+        get_run_id() {
+          case "$1" in
+            vk-0.svc) echo feed ;;
+            vk-1.svc) echo cafe ;;
+            vk-10.svc) echo beef ;;
+          esac
+        }
+        get_replica_priority() {
+          case "$1" in
+            vk-0.svc) echo 42 ;;
+            vk-1.svc) echo 25 ;;
+            vk-10.svc) echo 37 ;;
+          esac
+        }
+        set_replica_priority() {
+          echo "SET $1 $2" >> "$calls"
+          if [ "$1 $2" = "vk-10.svc 100" ]; then live_primary=vk-10.svc; fi
+        }
+        valkey-cli() {
+          shift 5
+          echo "$*" >> "$calls"
+          case "$*" in
+            "--raw INFO server") sentinel_info 9.2.2 ;;
+            "--raw SENTINEL MASTER vk")
+              if [ "$live_primary" = vk-10.svc ]; then printf 'flags\nmaster,failover_in_progress\n'
+              else printf 'flags\nmaster\nrunid\nfeed\nnum-slaves\n2\n'; fi ;;
+            "--raw SENTINEL REPLICAS vk")
+              replica vk-1.svc cafe 25
+              replica vk-10.svc beef 37 ;;
+          esac
+        }
+        When call switchover_with_sentinel ""
+        The status should be success
+        The variable SECONDS should eq 0
+        The stdout should include "New primary confirmed: vk-10.svc"
+        The stderr should include "failover already in progress on s0"
+        The contents of file "$calls" should include $'SET vk-0.svc 100\nSET vk-1.svc 1\nSET vk-10.svc 100'
+        The contents of file "$calls" should not include "FAILOVER"
+        The contents of file "$calls" should end with $'role vk-10.svc\nrole vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 37'
+      End
+    End
+
     Context "when selecting a replica from Sentinel snapshots"
       setup_selection() {
         unset SECONDS VALKEY_CLI_TLS_ARGS SENTINEL_PASSWORD
@@ -2064,6 +2129,9 @@ Describe "Valkey Switchover Bash Script Tests"
       }
       get_run_id() {
         case "$1" in
+          vk-0.svc)
+            if [ "$scenario" = changed-master ]; then echo "run_id $1 $2" >> "$calls"; fi
+            echo feed ;;
           vk-1.svc)
             if [ "$scenario" != restarted ]; then echo cafe
             elif grep -q REPLICAS "$calls"; then echo dd
@@ -2106,12 +2174,8 @@ Describe "Valkey Switchover Bash Script Tests"
         return "$verify_rc"
       }
 
-      replica() {
-        printf 'name\n%s:6379\nrunid\n%s\nslave-priority\n%s\nflags\n%s\n' "$1" "$2" "$3" "${4:-slave}"
-        printf 'master-link-status\nok\ninfo-refresh\n42\nlast-ping-reply\n3\nlast-ok-ping-reply\n4\n'
-      }
       valkey-cli() {
-        local host=$3 extra="" id=cafe
+        local host=$3 extra="" id=cafe master_id=feed count=2
         shift 5
         case "$scenario" in
           duplicate|scaled-in|runid-error|read-error|invalid|transient|persistent) extra=cafe ;;
@@ -2130,10 +2194,21 @@ Describe "Valkey Switchover Bash Script Tests"
               sentinel_info 9.2.2
             fi ;;
           "--raw SENTINEL MASTER vk")
-            if [ "$scenario" = switching ]; then printf 'flags\nmaster,failover_in_progress\n'
-            elif [ -n "$extra" ] || [ "$scenario" = ghost ]; then printf 'flags\nmaster\nnum-slaves\n3\n'
-            else printf 'flags\nmaster\nnum-slaves\n2\n'; fi ;;
+            if [ "$scenario" = switching ]; then printf 'flags\nmaster,failover_in_progress\n'; return; fi
+            if [ -n "$extra" ] || [ "$scenario" = ghost ]; then count=3; fi
+            if [ "$scenario" = down-priority ]; then count=4; fi
+            if [ "$p1" = 1 ]; then
+              case "$scenario:$host" in
+                changed-master:*) master_id=beef ;;
+                empty-master:s0) master_id="" ;;
+              esac
+            fi
+            printf 'flags\nmaster\nrunid\n%s\nnum-slaves\n%s\n' "$master_id" "$count" ;;
           "--raw SENTINEL REPLICAS vk")
+            if [ "$scenario" = down-priority ]; then
+              replica vk-8.svc "" 1 s_down,slave,disconnected
+              replica vk-9.svc dead 1 s_down,o_down,slave,disconnected
+            fi
             if [ "$scenario" = ghost ]; then
               replica vk-1.svc dead 25 s_down,slave,disconnected
               replica vk-3.svc cafe "$p1"
@@ -2166,7 +2241,51 @@ Describe "Valkey Switchover Bash Script Tests"
         When call switchover_with_sentinel ""
         The status should be success
         The stdout should include "mode=coordinated"
-        The contents of file "$calls" should eq $'s0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\nSET vk-0.svc 100\nSET vk-1.svc 1\nSET vk-10.svc 100\ns0 --raw INFO server\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\nverify vk-1.svc vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 1'
+        The contents of file "$calls" should eq $'s0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\nSET vk-0.svc 100\nSET vk-1.svc 1\nSET vk-10.svc 100\ns0 --raw INFO server\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\nverify  vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 1'
+      End
+
+      It "skips dispatch and the post-bias replica query when Sentinel reports a different primary runid"
+        scenario=changed-master
+        When call switchover_with_sentinel ""
+        The status should be success
+        The stdout should include "Biasing"
+        The stderr should include "failover already in progress on s0"
+        The contents of file "$calls" should eq $'s0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\nrun_id vk-0.svc 1\nSET vk-0.svc 100\nSET vk-1.svc 1\nSET vk-10.svc 100\ns0 --raw INFO server\ns0 --raw SENTINEL MASTER vk\nverify  vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 37'
+      End
+
+      Context "with an unusable Sentinel master identity"
+        Parameters:value empty missing invalid
+        It "returns retry status 1 when runid is $1"
+          raw=$'flags\nmaster\n'
+          case "$1" in
+            empty) raw+=$'runid\n\n' ;;
+            invalid) raw+=$'runid\nzz\n' ;;
+          esac
+          raw+=$'num-slaves\n2'
+          When call parse_sentinel_master_meta "$raw" feed
+          The status should eq 1
+          The stdout should eq ""
+        End
+      End
+
+      It "continues past an empty master runid and dispatches once through the next Sentinel"
+        scenario=empty-master
+        SENTINEL_POD_FQDN_LIST=s0,s1
+        When call switchover_with_sentinel ""
+        The status should be success
+        The stdout should include "accepted by s1"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$calls" should include $'s0 --raw SENTINEL MASTER vk\ns1 --raw INFO server\ns1 --raw SENTINEL MASTER vk\ns1 --raw SENTINEL REPLICAS vk\ns1 SENTINEL FAILOVER vk COORDINATED'
+        The contents of file "$calls" should end with $'verify  vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 37'
+      End
+
+      It "ignores priority 1 on down non-candidates with empty or stale runids"
+        scenario=down-priority
+        When call switchover_with_sentinel ""
+        The status should be success
+        The stdout should include "accepted by s0"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$calls" should end with $'verify  vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 37'
       End
 
       Context "with an unsafe first replica"
@@ -2184,7 +2303,7 @@ Describe "Valkey Switchover Bash Script Tests"
           fi
           The contents of file "$calls" should not include "SET vk-1.svc"
           The contents of file "$calls" should not include "sleep"
-          The contents of file "$calls" should end with $'verify vk-10.svc vk-0.svc\nSET vk-0.svc 42\nSET vk-10.svc 37'
+          The contents of file "$calls" should end with $'verify  vk-0.svc\nSET vk-0.svc 42\nSET vk-10.svc 37'
         End
       End
 
@@ -2196,7 +2315,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stdout should include "mode=coordinated"
         The stderr should include "multiple replicas"
         The contents of file "$calls" should include $'SET vk-1.svc 100\nSET vk-10.svc 1'
-        The contents of file "$calls" should end with $'s0 SENTINEL FAILOVER vk COORDINATED\nverify vk-10.svc vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 1\nSET vk-10.svc 37'
+        The contents of file "$calls" should end with $'s0 SENTINEL FAILOVER vk COORDINATED\nverify  vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 1\nSET vk-10.svc 37'
       End
 
       It "allows a full five seconds per probe and completes the round after ten seconds"
@@ -2221,7 +2340,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stderr should include "vk-1.svc"
         The variable SECONDS should eq 10
         The value "$(grep -c '^timeout 5$' "$calls")" should eq 2
-        The contents of file "$calls" should include "verify vk-10.svc vk-0.svc"
+        The contents of file "$calls" should include "verify  vk-0.svc"
       End
 
       Context "without an eligible replica"
@@ -2261,7 +2380,7 @@ Describe "Valkey Switchover Bash Script Tests"
           The stderr should include "replica-priority=0"
           The contents of file "$calls" should not include "SET vk-1.svc"
           The value "$(grep -c 'SET vk-0.svc 100' "$calls")" should eq 1
-          The contents of file "$calls" should include "verify vk-10.svc vk-0.svc"
+          The contents of file "$calls" should include "verify  vk-0.svc"
         End
       End
 
@@ -2273,7 +2392,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stderr should include "multiple replicas"
         The variable SECONDS should eq 11
         The contents of file "$calls" should include $'SET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 37\ns0 --raw SENTINEL MASTER vk'
-        The contents of file "$calls" should include "verify vk-10.svc vk-0.svc"
+        The contents of file "$calls" should include "verify  vk-0.svc"
         The value "$(grep -c FAILOVER "$calls")" should eq 1
       End
 
@@ -2299,7 +2418,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stderr should include "run_id changed since precheck (aa -> dd)"
         The contents of file "$calls" should not include "SET vk-1.svc"
         The contents of file "$calls" should include $'SET vk-10.svc 1\n'
-        The contents of file "$calls" should end with $'s0 SENTINEL FAILOVER vk COORDINATED\nverify vk-10.svc vk-0.svc\nSET vk-0.svc 42\nSET vk-10.svc 37'
+        The contents of file "$calls" should end with $'s0 SENTINEL FAILOVER vk COORDINATED\nverify  vk-0.svc\nSET vk-0.svc 42\nSET vk-10.svc 37'
       End
 
       Context "when another replica takes over during precheck"
@@ -2341,7 +2460,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The contents of file "$calls" should not include "SET vk-1.svc"
         The contents of file "$calls" should include $'SET vk-10.svc 1\nSET vk-0.svc 100\n'
         The value "$(grep -c FAILOVER "$calls")" should eq 1
-        The contents of file "$calls" should end with $'s0 SENTINEL FAILOVER vk COORDINATED\nverify vk-10.svc vk-0.svc\nSET vk-10.svc 37\nSET vk-0.svc 42'
+        The contents of file "$calls" should end with $'s0 SENTINEL FAILOVER vk COORDINATED\nverify  vk-0.svc\nSET vk-10.svc 37\nSET vk-0.svc 42'
       End
 
       It "verifies any new master when precheck sees a failover in progress"
@@ -2376,7 +2495,7 @@ Describe "Valkey Switchover Bash Script Tests"
           The stderr should include "multiple replicas"
           The variable SECONDS should eq 1
           The value "$(grep -c REPLICAS "$calls")" should eq "$([ "$1" = transient ] && echo 4 || echo 3)"
-          The contents of file "$calls" should include "verify vk-10.svc vk-0.svc"
+          The contents of file "$calls" should include "verify  vk-0.svc"
         End
       End
 
@@ -2412,7 +2531,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stderr should eq "WARNING: Sentinel FAILOVER mode=legacy: acknowledged writes during switchover are bounded by async replication RPO"
         The value "$(grep -c FAILOVER "$calls")" should eq 1
         The contents of file "$calls" should not include "COORDINATED"
-        The contents of file "$calls" should include $'s0 SENTINEL FAILOVER vk\nverify vk-1.svc vk-0.svc'
+        The contents of file "$calls" should include $'s0 SENTINEL FAILOVER vk\nverify  vk-0.svc'
       End
 
       It "restores and aborts when dispatch is rejected throughout the targeted budget"
@@ -2432,7 +2551,7 @@ Describe "Valkey Switchover Bash Script Tests"
           unknown 1
           accepted 1
         End
-        It "verifies only the selected replica and restores ($1, verification status $2)"
+        It "verifies any new primary and restores ($1, verification status $2)"
           scenario=$1
           verify_rc=$2
           When call switchover_with_sentinel ""
@@ -2442,7 +2561,7 @@ Describe "Valkey Switchover Bash Script Tests"
             The stderr should include "outcome unknown"
           fi
           The value "$(grep -c FAILOVER "$calls")" should eq 1
-          The contents of file "$calls" should end with $'verify vk-1.svc vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 37'
+          The contents of file "$calls" should end with $'verify  vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 37'
         End
       End
     End
