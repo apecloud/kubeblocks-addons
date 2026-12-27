@@ -197,11 +197,15 @@ capture_replica_priorities() {
 }
 
 restore_replica_priorities() {
-  local i
+  local i rc=0
+  [ "${#_biased_indices[@]}" -gt 0 ] || return 0
   for i in "${_biased_indices[@]}"; do
-    set_replica_priority "${_orig_prio_fqdns[i]}" "${_orig_prio_values[i]}" ||
+    if ! set_replica_priority "${_orig_prio_fqdns[i]}" "${_orig_prio_values[i]}"; then
       echo "WARNING: failed to restore replica-priority on ${_orig_prio_fqdns[i]}" >&2
+      rc=1
+    fi
   done
+  return "$rc"
 }
 
 parse_sentinel_master_meta() {
@@ -517,6 +521,7 @@ wait_for_new_master() {
 _switchover_targeted() {
   local candidate_fqdn="$1" fail_fast_on_alias="${2:-0}"
   local current_fqdn="${3:-${KB_SWITCHOVER_CURRENT_FQDN:-}}" skipped_pods="${4:-}"
+  local expected_run_id="${5:-}"
   local unavailable_rc=1 rc=0
   if [ "$fail_fast_on_alias" = 1 ]; then unavailable_rc=3; fi
 
@@ -549,6 +554,18 @@ _switchover_targeted() {
   if ! candidate_id=$(get_run_id "$candidate_fqdn"); then
     echo "ERROR: could not determine candidate run_id on $candidate_fqdn" >&2
     return "$unavailable_rc"
+  fi
+  if [ -n "$expected_run_id" ] && [ "$candidate_id" != "$expected_run_id" ]; then
+    echo "WARNING: candidate $candidate_fqdn run_id changed since precheck ($expected_run_id -> $candidate_id); skipping candidate" >&2
+    return "$unavailable_rc"
+  fi
+  if [ "$fail_fast_on_alias" = 1 ] && [ -n "$current_fqdn" ]; then
+    local current_role=""
+    if current_role=$(get_role "$current_fqdn") && [ "$current_role" = slave ]; then
+      echo "Old primary $current_fqdn already stepped down; verifying without dispatch"
+      wait_for_new_master "" "$current_fqdn" || return $?
+      return 0
+    fi
   fi
 
   echo "Biasing Sentinel toward candidate ${candidate_fqdn}..."
@@ -590,14 +607,14 @@ _switchover_targeted() {
       else
         echo "ERROR: failed to normalize priority on $fqdn" >&2
       fi
-      restore_replica_priorities
+      restore_replica_priorities || true
       return 1
     fi
   done
 
   wait_and_execute_targeted_failover "$candidate_fqdn" "$candidate_id" "$fail_fast_on_alias" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    restore_replica_priorities
+    restore_replica_priorities || rc=1
     return "$rc"
   fi
   # Defer priority restoration until AFTER wait_for_new_master completes.
@@ -609,7 +626,7 @@ _switchover_targeted() {
   wait_for_new_master "${candidate_fqdn}" "${current_fqdn}" || wfnm_rc=$?
   # Restore priorities on both success and failure paths — Sentinel has now
   # committed +switch-master (or timed out), so the bias is no longer needed.
-  restore_replica_priorities
+  restore_replica_priorities || true
   return "${wfnm_rc}"
 }
 
@@ -675,7 +692,7 @@ switchover_with_sentinel() {
         2) wait_for_new_master "" "$current_fqdn"; return $? ;;
         3) echo "WARNING: skipping $fqdn due to a Sentinel alias" >&2 ;;
         0)
-          _switchover_targeted "$fqdn" 1 "$current_fqdn" "$skipped_pods" || rc=$?
+          _switchover_targeted "$fqdn" 1 "$current_fqdn" "$skipped_pods" "$cand_id" || rc=$?
           [ "$rc" -eq 3 ] || return "$rc"
           ;;
         *) saw_transient=1; continue ;;
