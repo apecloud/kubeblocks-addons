@@ -507,9 +507,12 @@ remove_stale_galera_sst_auth() {
 }
 
 main() {
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
   setup_data_dir
   _report_previous_prestop_outcome
   _capture_prior_graceful_shutdown_evidence
+  rm -f "${DATA_DIR}/sst_in_progress" 2>/dev/null || true
 
   local cluster_address
   cluster_address=$(build_cluster_address)
