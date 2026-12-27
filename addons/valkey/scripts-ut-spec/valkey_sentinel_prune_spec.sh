@@ -81,7 +81,13 @@ Describe "Valkey Sentinel pruning on startup and steady-state patrol"
 printf '%s\n' "$*"
 [[ ${VALKEYCLI_AUTH-unset} == "$expected_auth" && ${REDISCLI_AUTH-unset} == "$expected_auth" ]]
 CLI
-      chmod +x "$work/valkey-cli"
+      cat > "$work/timeout" <<'TIMER'
+#!/bin/bash
+[[ $1 == --foreground && -n $2 ]] || exit 1
+shift 2
+exec "$@"
+TIMER
+      chmod +x "$work/valkey-cli" "$work/timeout"
     }
     Before "install_cli"
 
@@ -345,10 +351,20 @@ DNS
   End
 
   Describe "background prune daemon"
+    gnu_timeout=""
+    for timer in timeout gtimeout; do
+      if "$timer" --foreground 1 true >/dev/null 2>&1; then
+        gnu_timeout=$(command -v "$timer")
+        break
+      fi
+    done
+    Skip if "GNU timeout is unavailable" [ -z "$gnu_timeout" ]
+
     # Keep the production hook, pass, lease and both GNU timeouts. Only
     # substitute the mounted paths, discovery result and CLI responses.
     prepare_daemon() {
       export work PATH="$work:$PATH" HOSTNAME VALKEY_COMPONENT_NAME SENTINEL_COMPONENT_NAME SENTINEL_POD_FQDN_LIST
+      if [[ ${gnu_timeout##*/} == gtimeout ]]; then ln -s "$gnu_timeout" "$work/timeout"; fi
       sed -e "1s|/bin/bash|$BASH|" -e "s|/scripts/|$work/|g" -e "s|/proc/uptime|$work/uptime|g" \
         ../scripts/valkey-sentinel-prune.sh > "$work/valkey-sentinel-prune.sh"
       sed "s|/scripts/|$work/|g" ../scripts/valkey-start.sh > "$work/start.sh"
@@ -397,7 +413,7 @@ CLI
           children=("$child" "$pass" "$lease" "$timer" "$query_pid")
           # No intermediate Bash may exit before reaping its child.
           [[ $(pgrep -P "$child") == "$pass" ]] || { echo "extra pass shell"; return 1; }
-          [[ $(pgrep -P "$pass" -x timeout) == "$timer" ]] || { echo "extra query shell"; return 1; }
+          [[ $(pgrep -P "$pass" -x 'g?timeout') == "$timer" ]] || { echo "extra query shell"; return 1; }
           break
         fi
         sleep 0.01
@@ -481,6 +497,8 @@ CLI
         duplicate) echo "id=9 name=valkey-sentinel-prune-valkey-3" ;;
         lost) if ((count > 1)); then return 0; fi ;;
         smaller) if ((count > 1)); then echo "id=9 name=valkey-sentinel-prune-first"; fi ;;
+        dead_lost) if [[ -f $work/observed ]]; then return 0; fi ;;
+        dead_smaller) if [[ -f $work/observed ]]; then echo "id=9 name=valkey-sentinel-prune-first"; fi ;;
         second_connection) if ((count > 1)); then echo "id=11 name=valkey-sentinel-prune-valkey-3"; fi ;;
         replaced) if ((count > 1)); then own=11; fi ;;
         lost_after_first|delay_lost) if ((count > 2)); then return 0; fi ;;
@@ -490,8 +508,11 @@ CLI
 
     primary_info() {
       local role=master id=aa state=online
+      if [[ $no_live == true ]]; then
+        printf 'run_id:aa\r\nrole:master\r\nconnected_slaves:0\r\n'
+        return
+      fi
       case "$scenario" in
-        dead_only) printf 'run_id:aa\r\nrole:master\r\nconnected_slaves:0\r\n'; return ;;
         wrong_role) role=slave ;;
         wrong_id) id=bb ;;
         offline) state=wait_bgsave ;;
@@ -517,15 +538,15 @@ CLI
           master_id) runid=cc ;;
           hidden) n=4 ;;
           count_mismatch) if ((round == 1)); then n=4; fi ;;
-          guard_epoch) if ((lists > 1)); then epoch=8; fi ;;
+          guard_epoch) if ((round > 3)); then epoch=8; fi ;;
           post_epoch) if [[ -f $work/flushed ]]; then epoch=8; fi ;;
           post_address) if [[ -f $work/flushed ]]; then host=elsewhere; fi ;;
         esac
       fi
-      # The first MASTER per lease check belongs to observe, then comes the target sample.
+      # The first MASTER after each lease recheck is the final target sample.
       if [[ $node == s0 && $lists -gt 1 && ! -f $work/reset-s0 ]]; then
         next_count "guarded-$lists"
-        if ((count > 1)); then
+        if ((count == 1)); then
           next_count samples
           case "$scenario" in
             ping) ping=2000 ;;
@@ -609,7 +630,7 @@ CLI
       local flags3=slave count
       [[ $ip3 == *:* ]] && name3="[$ip3]:$port3"
       if [[ -f $work/reset-$node ]]; then
-        if [[ $scenario == dead_only ]]; then return 0; fi
+        if [[ $no_live == true ]]; then return 0; fi
         if [[ $scenario == timeout ]]; then return 0; fi
         if [[ $scenario == boundary && $elapsed -lt 28400 ]]; then return 0; fi
         if [[ $scenario == still_wrong ]]; then id4=33; fi
@@ -622,11 +643,14 @@ CLI
           if [[ $scenario != dead_mixed ]]; then dead_replica valkey-1 s_down,slave; fi
           case "$scenario" in
             dead_many|dead_only|dead_mixed) dead_replica valkey-2 s_down,slave,disconnected ;;
+            dead_lost|dead_smaller)
+              # Change ownership during the first reset_target observation.
+              if [[ $node == s2 && $round == 4 ]]; then : > "$work/observed"; fi ;;
           esac
-          if [[ $scenario == dead_only ]]; then return 0; fi ;;
+          if [[ $no_live == true ]]; then return 0; fi ;;
         late|late_01|late_92|boundary)
           # Finish the global check at 260s, then delay the target REPLICAS reply.
-          if [[ $node == s2 && $lists == 2 ]]; then
+          if [[ $node == s2 && $round == 4 ]]; then
             echo 26000 > "$work/jump"
           elif [[ $node == s0 && $elapsed == 26000 ]]; then
             case "$scenario" in
@@ -657,11 +681,11 @@ CLI
         wrong_report) role=master ;;
         link_down) link=err ;;
         blocker_later) if ((round > 1)) && [[ $node == s2 ]]; then flags=slave,s_down; fi ;;
-        guard_dead) if ((lists > 1)) && [[ $node == s2 ]]; then flags=slave,s_down; fi ;;
+        guard_dead) if ((round > 3)) && [[ $node == s2 ]]; then flags=slave,s_down; fi ;;
         final_stale|final_id)
           if [[ $node == s0 && $lists == 2 ]]; then
             next_count checked
-            if ((count > 1)); then
+            if ((count == 1)); then
               if [[ $scenario == final_stale ]]; then age=11000; else id=44; fi
             fi
           fi ;;
@@ -674,7 +698,7 @@ CLI
 
     prune_cli() {
       local mode=$1 node=$2 port=$3 count lists=0 round=0 ip3=valkey-3 port3=6379 ip4=valkey-4
-      local n=3 missing=false alias_present=true
+      local n=3 missing=false alias_present=true no_live=false
       shift 3
       if [[ $mode == lease ]]; then
         local command
@@ -696,11 +720,17 @@ CLI
           if [[ $scenario != dead_mixed ]]; then alias_present=false; fi
           case "$scenario" in
             dead_many|dead_mixed) n=4 ;;
-            dead_only) n=2 ;;
-          esac ;;
+            dead_only|dead_sole) no_live=true ;;
+            dead_confirm_zero) if ((round >= 2)); then no_live=true; fi ;;
+            dead_reset_zero) if ((round >= 4)); then no_live=true; fi ;;
+          esac
+          if [[ $no_live == true ]]; then
+            n=1
+            if [[ $scenario == dead_only ]]; then n=2; fi
+          fi ;;
         ipv6) ip3=2001:db8::3 ;;
         changing_live) if ((round % 2 == 0)); then ip4=valkey-5; fi ;;
-        guard_live) if ((lists > 1)); then ip4=valkey-5; fi ;;
+        guard_live) if ((round > 3)); then ip4=valkey-5; fi ;;
         missing) missing=true ;;
         discovery) if ((round < 3)); then missing=true; fi ;;
         mixed) if [[ $node == s2 ]]; then n=4; fi ;;
@@ -710,7 +740,7 @@ CLI
       if [[ $missing == true ]]; then n=2; fi
       if [[ -f $work/reset-$node || ( $alias_present == false && $scenario != dead_* ) ]]; then
         n=2
-        if [[ $scenario == dead_only ]]; then n=0; fi
+        if [[ $no_live == true ]]; then n=0; fi
       fi
       if [[ $scenario == boundary && -f $work/flushed && $node == s2 ]]; then
         echo "$((elapsed + 100))" > "$work/jump"
@@ -826,7 +856,6 @@ CLI
       Parameters
         dead_single 6
         dead_many 12
-        dead_only 12
         dead_mixed 6
         dead_root 6
         dead_slow 6
@@ -842,6 +871,48 @@ CLI
         The value "$(writes)" should eq "$(printf '%s\n' lease 's0 RESET' 's0 FLUSHCONFIG' 's1 RESET' 's1 FLUSHCONFIG' 's2 RESET' 's2 FLUSHCONFIG')"
         The value "$(verify_timing)" should eq ""
         The value "$(awk 'END {print NR}' "$work/dns")" should eq "$2"
+        The value "$(lease_state)" should eq closed
+      End
+    End
+
+    Context "zero online replicas"
+      Parameters:value dead_sole dead_only
+      It "skips patrol before DNS or writes ($1)"
+        scenario=$1
+        primary="valkey-0.$domain"
+        When run prune_pass patrol
+        The status should eq 0
+        The stdout should eq ""
+        The contents of file "$work/rounds" should eq 1
+        The value "$(writes)" should eq ""
+        The path "$work/dns" should not be exist
+      End
+
+      It "retries startup without DNS or writes ($1)"
+        scenario=$1
+        primary="valkey-0.$domain"
+        When run prune_main
+        The status should eq 0
+        The stdout should include "skip: no stable view before deadline"
+        The contents of file "$work/elapsed" should eq 3000
+        The value "$(writes)" should eq ""
+        The path "$work/dns" should not be exist
+      End
+    End
+
+    Context "zero online replicas under lease"
+      Parameters
+        dead_confirm_zero 2 0 'skip: no stable view under lease'
+        dead_reset_zero 4 20 'stop: topology changed before s0'
+      End
+      It "releases the lease as soon as the live set becomes empty ($1)"
+        scenario=$1
+        primary="valkey-0.$domain"
+        When run prune_main
+        The status should eq "$3"
+        The stdout should include "$4"
+        The contents of file "$work/rounds" should eq "$2"
+        The value "$(writes)" should eq lease
         The value "$(lease_state)" should eq closed
       End
     End
@@ -1022,20 +1093,38 @@ CLI
       It "stops before issuing any RESET ($1)"
         scenario=$1
         primary="valkey-0.$domain"
+        checks=2
+        if [[ $scenario == guard_* ]]; then checks=1; fi
         When run prune_main
         The status should eq 20
         The stdout should include "valkey-sentinel-prune: stop:"
         The stdout should not include "secret"
         The value "$(writes)" should eq lease
-        The value "$(grep -c 'CLIENT LIST' "$calls")" should eq 2
+        The value "$(grep -c 'CLIENT LIST' "$calls")" should eq "$checks"
+      End
+    End
+
+    Context "lease changes during the full observation"
+      Parameters:value dead_lost dead_smaller
+      It "stops before the final sample and RESET ($1)"
+        scenario=$1
+        primary="valkey-0.$domain"
+        When run prune_main
+        The status should eq 20
+        The stdout should include "stop: lease lost"
+        The path "$work/observed" should be exist
+        The contents of file "$work/rounds" should eq 4
+        The contents of file "$work/lists" should eq 2
+        The value "$(writes)" should eq lease
+        The value "$(lease_state)" should eq closed
       End
     End
 
     Context "changes during a slow sample"
       Parameters
-        delay_lost 'lease lost' 4
-        delay_dead 'topology changed' 5
-        delay_id 'topology changed' 5
+        delay_lost 'lease lost' 3
+        delay_dead 'topology changed' 2
+        delay_id 'topology changed' 2
       End
       It "rechecks the lease and all views before sampling again ($1)"
         scenario=$1
@@ -1043,8 +1132,8 @@ CLI
         The status should eq 20
         The stdout should include "stop: $2"
         The value "$(writes)" should eq lease
-        The contents of file "$work/lists" should eq 3
-        The value "$(grep -c 's2 26379 SENTINEL REPLICAS' "$calls")" should eq "$3"
+        The contents of file "$work/lists" should eq "$3"
+        The value "$(grep -c 's2 26379 SENTINEL REPLICAS' "$calls")" should eq 5
         The contents of file "$work/samples" should eq 1
       End
     End

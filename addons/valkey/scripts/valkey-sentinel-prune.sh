@@ -214,7 +214,7 @@ read_live_replicas() {
         live_ids[$id]=1 ;;
     esac
   done <<< "$reply"
-  [[ $connected == "${#live[@]}" ]]
+  (( ${#live[@]} >= 1 )) && [[ $connected == "${#live[@]}" ]]
 }
 
 # Peers advertise their persistent Sentinel MYID, not INFO server's run_id.
@@ -390,7 +390,7 @@ observe() {
 
 same_live_set() {
   local name
-  (( ${#live[@]} == ${#initial_live[@]} )) || return 1
+  (( ${#live[@]} >= 1 && ${#live[@]} == ${#initial_live[@]} )) || return 1
   for name in "${!live[@]}"; do
     [[ ${initial_live[$name]} == "${live[$name]}" ]] || return 1
   done
@@ -410,7 +410,7 @@ same_candidates() {
 
 confirm_candidates() {
   local first sampled key
-  observe && (( ${#candidates[@]} > 0 )) || return 1
+  observe && (( ${#live[@]} >= 1 && ${#candidates[@]} > 0 )) || return 1
   for key in "${!live[@]}"; do initial_live[$key]=${live[$key]}; done
   for key in "${!candidates[@]}"; do expected[$key]=${candidates[$key]}; done
   # Measure from the end of the first sample to the start of the second.
@@ -442,11 +442,11 @@ reset_target() {
   for ((attempt=1; attempt<=3; attempt++)); do
     # query uses an exclusive start bound. Allow reads at exactly 260.00s.
     deadline=$((started + 26001))
-    verify_lease || { log_prune "stop: lease lost or deadline reached"; return 1; }
-    if ! observe || ! same_live_set || ! same_candidates 0 ""; then
+    if ! observe || (( ${#live[@]} < 1 )) || ! same_live_set || ! same_candidates 0 ""; then
       log_prune "stop: topology changed before $s"
       return 1
     fi
+    verify_lease || { log_prune "stop: lease lost or deadline reached"; return 1; }
 
     if ! now || (( clock > started + 26000 )); then
       log_prune "stop: RESET deadline reached"
