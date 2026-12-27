@@ -323,8 +323,8 @@ has_existing_datadir() {
 
 is_gtid_strict_mode_enabled() {
   local strict_mode
-  strict_mode=$(local_sql -e "SELECT @@global.gtid_strict_mode;" 2>/dev/null | tr '[:lower:]' '[:upper:]')
-  [ "${strict_mode}" = "ON" ] || [ "${strict_mode}" = "1" ]
+  strict_mode=$(local_sql -e "SELECT @@global.gtid_strict_mode;" 2>/dev/null) || return 2
+  case "$strict_mode" in [Oo][Nn]|1) return 0 ;; *) return 1 ;; esac
 }
 
 gtid_state_is_covered_by() {
@@ -375,8 +375,8 @@ gtid_state_is_covered_by() {
 fail_closed_for_gtid_divergence() {
   local primary_state local_state slave_status
   has_existing_datadir || return 1
-  is_gtid_strict_mode_enabled || return 1
-  local_state=$(local_sql -e "SELECT @@global.gtid_binlog_state;" 2>/dev/null)
+  is_gtid_strict_mode_enabled || return $?
+  local_state=$(local_sql -e "SELECT @@global.gtid_binlog_state;" 2>/dev/null) || return 2
   [ -n "${local_state}" ] || return 1
   slave_status=$(local_sql -e "SHOW SLAVE STATUS;" 2>/dev/null || true)
   if ! sample_primary_for_divergence; then
@@ -510,6 +510,14 @@ replication_member_join_diagnose_not_ready() {
   } >&2
 }
 
+# Local checks return 2 for a failed read and 1 for a negative result.
+# A failed read cannot clear an earlier divergence decision.
+defer_failed_local_read() {
+  rm -f "${DATA_DIR}/.replication-ready"
+  touch "${DATA_DIR}/.replication-pending"
+  replication_member_join_diagnose_not_ready "local-state-query-failed" "  check: $1" "yes"
+}
+
 # Single-shot probe of the primary service endpoint. No in-process polling —
 # the runtime re-fires this action on rc=1 retry=yes, which gives us a fresh
 # 60s window each time. If neither the headless primary service nor the
@@ -538,7 +546,8 @@ probe_primary_or_defer() {
 # Return 0 if the primary service currently routes to this pod (we are the primary).
 is_self_primary() {
   local local_sid primary_sid
-  local_sid=$(local_sql -e "SELECT @@server_id;" 2>/dev/null)
+  local_sid=$(local_sql -e "SELECT @@server_id;" 2>/dev/null) || return 2
+  [ -n "$local_sid" ] || return 2
   primary_sid=$(primary_sql -e "SELECT @@server_id;" 2>/dev/null)
   [ -n "$primary_sid" ] && [ "$primary_sid" = "$local_sid" ]
 }
@@ -546,10 +555,10 @@ is_self_primary() {
 # Return 0 if slave is configured AND IO thread is actively running.
 is_slave_running() {
   local slave_status slave_running
-  slave_status=$(local_sql -e "SHOW SLAVE STATUS;" 2>/dev/null)
+  slave_status=$(local_sql -e "SHOW SLAVE STATUS;" 2>/dev/null) || return 2
   [ -z "$slave_status" ] && return 1
-  slave_running=$(local_sql -e "SHOW STATUS LIKE 'Slave_running';" 2>/dev/null | awk '{print $2}')
-  [ "$slave_running" = "ON" ]
+  slave_running=$(local_sql -e "SHOW STATUS LIKE 'Slave_running';" 2>/dev/null) || return 2
+  [ "$(printf '%s\n' "$slave_running" | awk '{print $2}')" = "ON" ]
 }
 
 # Configure and start GTID-based replication from the primary.
@@ -559,7 +568,10 @@ setup_replication() {
   # keep the local gtid_slave_pos so missing transactions are replayed.
   local master_gtid local_gtid
   master_gtid=$(primary_sql -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null)
-  local_gtid=$(local_sql -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null)
+  if ! local_gtid=$(local_sql -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null); then
+    defer_failed_local_read "gtid_slave_pos"
+    return 1
+  fi
   echo "Primary GTID: ${master_gtid}, local GTID: ${local_gtid:-<empty>}"
 
   # Fresh pod: gtid_slave_pos stays empty → MariaDB replicates from earliest available binlog.
@@ -575,6 +587,9 @@ setup_replication() {
   primary_gtid_binlog_pos: ${master_gtid:-<empty>}
   marker: .replication-divergence-pending written; rebuild/resync required" \
       "no"
+    return 1
+  elif [ "$?" -eq 2 ]; then
+    defer_failed_local_read "gtid-divergence"
     return 1
   fi
 
@@ -687,6 +702,9 @@ CHANGE MASTER TO
   marker: .replication-divergence-pending; rebuild/resync required" \
         "no"
       return 1
+    elif [ "$?" -eq 2 ]; then
+      defer_failed_local_read "gtid-divergence-after-1950"
+      return 1
     fi
     mark_replication_pending
     echo "WARNING: replication rejoin hit GTID out-of-order (1950) before primary truth stabilized; keeping roleProbe pending for retry"
@@ -747,6 +765,9 @@ main() {
     echo "Replication already configured and running. Nothing to do."
     mark_replication_ready || return 1
     return 0
+  elif [ "$?" -eq 2 ]; then
+    defer_failed_local_read "slave-running"
+    return 1
   fi
 
   if ! probe_primary_or_defer; then
@@ -765,10 +786,16 @@ main() {
     local_sql -e "SET GLOBAL read_only = 0;" 2>/dev/null || true
     mark_replication_ready || return 1
     return 0
+  elif [ "$?" -eq 2 ]; then
+    defer_failed_local_read "server_id"
+    return 1
   fi
 
   local slave_status
-  slave_status=$(local_sql -e "SHOW SLAVE STATUS;" 2>/dev/null)
+  if ! slave_status=$(local_sql -e "SHOW SLAVE STATUS;" 2>/dev/null); then
+    defer_failed_local_read "slave-status-before-reconfigure"
+    return 1
+  fi
   if [ -n "$slave_status" ]; then
     echo "Slave configured but stopped; reconfiguring..."
   fi

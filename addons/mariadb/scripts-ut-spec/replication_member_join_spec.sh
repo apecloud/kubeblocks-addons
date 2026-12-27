@@ -103,6 +103,113 @@ SH
     End
   End
 
+  Describe "critical local reads at the production set -e entrypoint"
+    join_with_read_fault() {
+      local shell=$1 fault=$2 rc=0
+      export MARIADB_CLI="$TEST_DIR/mariadb" MARIADB_REPL_START_SQL_TIMEOUT=1
+      export PATH="$TEST_DIR:$PATH"
+      unset __SOURCED__
+      cat > "$MARIADB_CLI" <<'SH'
+#!/bin/sh
+case "$*" in
+  *-h127.0.0.1*) ;;
+  *"@@server_id,"*) printf '2\tprimary\t0\t0-1-8550,0-2-8689\n'; exit 0 ;;
+  *"@@server_id;"*) echo 2; exit 0 ;;
+  *"gtid_binlog_pos;"*) echo "0-2-8689"; exit 0 ;;
+  *) exit 0 ;;
+esac
+
+reply() {
+  if [ "$FAULT" = "$1" ]; then
+    echo "$1" > "$DATA_DIR/injected"
+    sleep 3
+  fi
+  echo "$2"
+}
+case "$*" in
+  *"SHOW SLAVE STATUS;"*)
+    if [ -f "$DATA_DIR/checked" ]; then
+      reply recheck configured
+    else
+      touch "$DATA_DIR/checked"
+      reply status configured
+    fi ;;
+  *"Slave_running"*)
+    case "$FAULT" in
+      status|running) reply running "Slave_running ON" ;;
+      *) echo "Slave_running OFF" ;;
+    esac ;;
+  *"@@server_id;"*)
+    case "$FAULT" in
+      empty-id) echo empty-id > "$DATA_DIR/injected" ;;
+      server-id) reply server-id 2 ;;
+      *) echo 1 ;;
+    esac ;;
+  *"gtid_slave_pos;"*) reply position "0-1-8283" ;;
+  *"gtid_strict_mode;"*) reply strict ON ;;
+  *"gtid_binlog_state;"*) reply state "0-1-8551" ;;
+  *"CHANGE MASTER TO"*) echo CHANGE >> "$DATA_DIR/writes" ;;
+  *"START SLAVE"*) echo START >> "$DATA_DIR/writes" ;;
+  *"-e SET GLOBAL read_only"*) echo read_only >> "$DATA_DIR/writes" ;;
+esac
+SH
+      chmod +x "$MARIADB_CLI"
+      : > "$TEST_DIR/writes"
+      case "$fault" in
+        strict|state)
+          # Establish a real divergence decision before the timed-out retry.
+          mkdir -p "$TEST_DIR/mysql"
+          FAULT= "$shell" ../scripts/replication-member-join.sh > "$TEST_DIR/first" 2>&1 || rc=$?
+          [ "$rc" -eq 1 ] && grep -q 'phase: gtid-divergence-fail-closed' "$TEST_DIR/first" || return 98
+          ;;
+        *) echo prior-decision > "$TEST_DIR/.replication-divergence-pending" ;;
+      esac
+      previous=$(cat "$TEST_DIR/.replication-divergence-pending") || return 99
+      touch "$TEST_DIR/.replication-ready"
+      FAULT="$fault" "$shell" ../scripts/replication-member-join.sh > "$TEST_DIR/output"
+    }
+
+    Parameters:matrix
+      dash "$BASH"
+      status running server-id empty-id recheck position strict state
+    End
+    It "defers $2 failure in $1 without changing replication or losing divergence evidence"
+      When call join_with_read_fault "$1" "$2"
+      The status should equal 1
+      The contents of file "$TEST_DIR/injected" should equal "$2"
+      The contents of file "$TEST_DIR/writes" should equal ""
+      The path "$TEST_DIR/.replication-ready" should not be exist
+      The file "$TEST_DIR/.replication-pending" should be exist
+      The contents of file "$TEST_DIR/.replication-divergence-pending" should equal "$previous"
+      The stderr should include "phase: local-state-query-failed"
+      The stderr should include "next-retry-safe: yes"
+    End
+  End
+
+  It "preserves divergence evidence if the second GTID check fails after errno 1950"
+    mkdir -p "$TEST_DIR/mysql"
+    echo prior-decision > "$TEST_DIR/.replication-divergence-pending"
+    primary_sql() { echo "0-2-8689"; }
+    local_sql() {
+      case "$*" in
+        *"gtid_slave_pos;"*) echo "0-1-8283" ;;
+        *"gtid_strict_mode;"*) echo OFF; [ ! -f "$TEST_DIR/recheck" ] ;;
+        *"SHOW SLAVE STATUS;"*) echo configured ;;
+      esac
+    }
+    query_slave_status_verbose() {
+      touch "$TEST_DIR/recheck"
+      echo "Last_SQL_Errno: 1950 out-of-order"
+    }
+    When call setup_replication
+    The status should equal 1
+    The output should include "Primary GTID"
+    The stderr should include "phase: local-state-query-failed"
+    The stderr should include "next-retry-safe: yes"
+    The file "$TEST_DIR/.replication-pending" should be exist
+    The contents of file "$TEST_DIR/.replication-divergence-pending" should equal prior-decision
+  End
+
   Describe "preStop fence"
     It "reports failure if preStop races the already-running publication"
       is_slave_running() { return 0; }
