@@ -508,11 +508,15 @@ CLI
 
     primary_info() {
       local role=master id=aa state=online
-      if [[ $no_live == true ]]; then
+      if [[ $no_live == true || ( $scenario == dead_final_zero && -f $work/samples ) ]]; then
         printf 'run_id:aa\r\nrole:master\r\nconnected_slaves:0\r\n'
         return
       fi
       case "$scenario" in
+        dead_final_zero)
+          printf 'run_id:aa\r\nrole:master\r\nconnected_slaves:1\r\n'
+          printf 'slave0:ip=%s,port=%s,state=online\r\n' "$ip3" "$port3"
+          return ;;
         wrong_role) role=slave ;;
         wrong_id) id=bb ;;
         offline) state=wait_bgsave ;;
@@ -723,6 +727,10 @@ CLI
             dead_only|dead_sole) no_live=true ;;
             dead_confirm_zero) if ((round >= 2)); then no_live=true; fi ;;
             dead_reset_zero) if ((round >= 4)); then no_live=true; fi ;;
+            dead_final_zero)
+              missing=true
+              # Sentinel retains the last online replica until RESET.
+              if [[ -f $work/reset-$node ]]; then no_live=true; fi ;;
           esac
           if [[ $no_live == true ]]; then
             n=1
@@ -915,6 +923,18 @@ CLI
         The value "$(writes)" should eq lease
         The value "$(lease_state)" should eq closed
       End
+    End
+
+    It "stops when the primary loses its last replica during the final sample"
+      scenario=dead_final_zero
+      primary="valkey-0.$domain"
+      When run prune_main
+      The status should eq 20
+      The stdout should include "stop: primary live replicas changed before s0"
+      The contents of file "$work/samples" should eq 1
+      The contents of file "$work/lists" should eq 2
+      The value "$(writes)" should eq lease
+      The value "$(lease_state)" should eq closed
     End
 
     Context "unconfirmed deletion"
