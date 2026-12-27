@@ -1045,7 +1045,10 @@ Describe "Valkey Switchover Bash Script Tests"
       }
       get_run_id() {
         case "$1" in
-          vk-1.svc) echo cafe ;;
+          vk-1.svc)
+            if [ "$scenario" != restarted ]; then echo cafe
+            elif grep -q REPLICAS "$calls"; then echo dd
+            else echo aa; fi ;;
           vk-10.svc)
             if [ "$scenario" = runid-error ] && [ "$SECONDS" -eq 0 ]; then return 1; fi
             echo beef ;;
@@ -1071,6 +1074,7 @@ Describe "Valkey Switchover Bash Script Tests"
       }
       set_replica_priority() {
         echo "SET $1 $2" >> "$calls"
+        if [ "$scenario" = restore-error ] && [ "$1 $2" = "vk-1.svc 25" ]; then return 1; fi
         case "$1" in
           vk-1.svc) p1=$2 ;;
           vk-10.svc) p10=$2 ;;
@@ -1088,14 +1092,17 @@ Describe "Valkey Switchover Bash Script Tests"
         printf 'master-link-status\nok\ninfo-refresh\n42\nlast-ping-reply\n3\nlast-ok-ping-reply\n4\n'
       }
       valkey-cli() {
-        local host=$3 extra=""
+        local host=$3 extra="" id=cafe
         shift 5
-        echo "$host $*" >> "$calls"
         case "$scenario" in
           duplicate|scaled-in|runid-error|read-error|invalid|transient|persistent) extra=cafe ;;
           mixed) if [ "$host" = s1 ]; then extra=cafe; fi ;;
-          late) if [ "$p1" = 1 ]; then extra=cafe; fi ;;
+          late|restore-error) if [ "$p1" = 1 ]; then extra=cafe; fi ;;
+          restarted)
+            id=$(get_run_id vk-1.svc)
+            if [ "$id" = dd ]; then extra=dd; fi ;;
         esac
+        echo "$host $*" >> "$calls"
         case "$*" in
           "--raw INFO server")
             if [ "$scenario" = legacy ]; then
@@ -1116,7 +1123,7 @@ Describe "Valkey Switchover Bash Script Tests"
               replica vk-4.svc beef "$p10"
               return
             else
-              replica vk-1.svc cafe "$p1"
+              replica vk-1.svc "$id" "$p1"
             fi
             if [ -n "$extra" ]; then replica vk-3.svc "$extra" "$p1"; fi
             if [ "$scenario" = persistent ] || { [ "$scenario" = transient ] && [ "$SECONDS" -eq 0 ]; }; then
@@ -1253,6 +1260,31 @@ Describe "Valkey Switchover Bash Script Tests"
         The contents of file "$calls" should include $'SET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 37\ns0 --raw SENTINEL MASTER vk'
         The contents of file "$calls" should include "verify vk-10.svc vk-0.svc"
         The value "$(grep -c FAILOVER "$calls")" should eq 1
+      End
+
+      It "stops after a late alias if restoration fails and still restores the remaining peer"
+        scenario=restore-error
+        When call switchover_without_candidate
+        The status should eq 1
+        The stdout should include "Biasing"
+        The stderr should include "multiple replicas"
+        The stderr should include "failed to restore replica-priority on vk-1.svc"
+        The variable p1 should eq 1
+        The value "${_orig_prio_values[*]}" should eq "42 25 37"
+        The contents of file "$calls" should end with $'SET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 37'
+        The contents of file "$calls" should not include $'SET vk-10.svc 1\n'
+        The contents of file "$calls" should not include "FAILOVER"
+      End
+
+      It "skips a restarted replica without biasing its new aliased run_id"
+        scenario=restarted
+        When call switchover_without_candidate
+        The status should be success
+        The stdout should include "mode=coordinated"
+        The stderr should include "run_id changed since precheck (aa -> dd)"
+        The contents of file "$calls" should not include "SET vk-1.svc"
+        The contents of file "$calls" should include $'SET vk-10.svc 1\n'
+        The contents of file "$calls" should end with $'s0 SENTINEL FAILOVER vk COORDINATED\nverify vk-10.svc vk-0.svc\nSET vk-0.svc 42\nSET vk-10.svc 37'
       End
 
       Context "when failover is already in progress"
