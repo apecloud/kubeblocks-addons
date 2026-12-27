@@ -317,15 +317,15 @@ parse_sentinel_master_meta() {
     END {
       if (bad || NR % 2) exit 1
       if (("," meta["flags"] ",") ~ /,failover_in_progress,/) exit 2
-      if (expected_master != "") {
-        if (!("runid" in meta) || meta["runid"] !~ /^[[:xdigit:]]+$/) exit 1
-        if ("id:" meta["runid"] != "id:" expected_master) exit 2
-      }
       if (!("down-after-milliseconds" in meta)) meta["down-after-milliseconds"] = 10000
       # Require a healthy master. sentinelSelectReplica allows INFO up to
       # 30000ms old unless the master is s_down, when it allows only 5000ms.
       if (meta["flags"] != "master" || meta["num-slaves"] !~ /^[1-9][0-9]*$/ ||
           meta["down-after-milliseconds"] !~ /^[1-9][0-9]*$/) exit 1
+      if (expected_master != "") {
+        if (!("runid" in meta) || meta["runid"] !~ /^[[:xdigit:]]+$/) exit 1
+        if ("id:" meta["runid"] != "id:" expected_master) exit 2
+      }
       print meta["num-slaves"], meta["down-after-milliseconds"]
     }
   ' <<< "${1//$'\r'/}"
