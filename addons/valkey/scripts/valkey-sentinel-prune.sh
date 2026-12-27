@@ -146,12 +146,16 @@ read_master() {
      ${fields[runid]} == "$primary_id" && ${fields[config-epoch]} == "$epoch" ]]
 }
 
-verify_master() {
-  local s
-  for s in "${sentinels[@]}"; do read_master "$s" || return 1; done
+verify_primary() {
   query data "$primary_host" "$primary_port" INFO server replication || return 1
   [[ $reply =~ (^|$'\n')role:master($|$'\n') &&
      $reply =~ (^|$'\n')run_id:([[:xdigit:]]+)($|$'\n') && ${BASH_REMATCH[2]} == "$primary_id" ]]
+}
+
+verify_master() {
+  local s
+  for s in "${sentinels[@]}"; do read_master "$s" || return 1; done
+  verify_primary
 }
 
 release_lease() {
@@ -458,6 +462,10 @@ reset_target() {
     if ! [[ ${fields[last-ok-ping-reply]} =~ ^[0-9]+$ && ${fields[down-after-milliseconds]} =~ ^[0-9]+$ ]] ||
        (( fields[last-ok-ping-reply] >= 2000 || fields[down-after-milliseconds] < 5000 )); then
       log_prune "stop: $s primary ping outside safety margin"
+      return 1
+    fi
+    if ! verify_primary || ! read_live_replicas || ! same_live_set; then
+      log_prune "stop: primary live replicas changed before $s"
       return 1
     fi
     if ! read_replicas_fast "$s" || ! same_candidates 11000 "$s"; then
