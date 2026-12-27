@@ -8,7 +8,13 @@ Describe "MariaDB replication shutdown"
       cat > "$dir/flock" <<'SH'
 #!/bin/sh
 [ "$1" = -n ] || exit 1
-exec python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$2" 2>/dev/null
+exec python3 -c '
+import errno, fcntl, os, sys
+fd = int(sys.argv[1])
+if (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) == os.O_RDONLY:
+    raise OSError(errno.EBADF, "read-only lock fd")
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+' "$2" 2>/dev/null
 SH
       chmod +x "$dir/flock"
       ln -s "$(command -v dash || printf '%s' "$BASH")" "$dir/sh"
@@ -74,8 +80,8 @@ pidof() {
   [ "$scenario" = absent ] || echo "41 42"
 }
 sleep() {
-  if [ "$scenario" = in-flight ]; then
-    # A failed nonblocking flock is the signal to finish START.
+  if [ "$scenario" = in-flight ] || [ "$scenario" = late ]; then
+    # Signal contention and use real polling while the other process holds the lock.
     touch "$MARIADB_DATADIR/lock-busy"
     command sleep "$1"
   else
@@ -183,6 +189,90 @@ $3 -KILL 42"
     The contents of file "$dir/actions" should not include "-KILL"
   End
 
+  Describe "shared PVC lock"
+    lock_info() {
+      stat -c 'mode=%a inode=%i' "$dir/.replication-op.lock" 2>/dev/null ||
+        stat -f 'mode=%Lp inode=%i' "$dir/.replication-op.lock"
+    }
+
+    upgrade_old_lock() {
+      DATA_DIR=$dir
+      eval "$(sed -n '/^chmod 0660 .*runtime-overrides\.cnf/ { n; p; }' ../scripts/replication-entrypoint.sh)"
+      lock_info
+    }
+
+    It "upgrades the old 0644 lock in place at entrypoint startup"
+      touch "$dir/.replication-op.lock"
+      chmod 0644 "$dir/.replication-op.lock"
+      before=$(lock_info)
+      When call upgrade_old_lock
+      The status should be success
+      The output should equal "mode=666 ${before#* }"
+    End
+
+    lock_in_shell() {
+      local rc=0
+      MARIADB_DATADIR="$dir" "$1" -es -- "$2" <<'SH' || rc=$?
+DATA_DIR=$MARIADB_DATADIR
+eval "$(sed -n '
+  /^data_dir() {$/,/^}$/p
+  /^replication_op_lock_file() {$/,/^}$/p
+  /^try_flock_replication_op_fd() {$/,/^}$/p
+  /^acquire_replication_op_lock() {$/,/^}$/p
+  /^release_replication_op_lock() {$/,/^}$/p
+' "../scripts/replication-$1.sh")"
+if flock --help 2>&1 | grep -q -- --fcntl; then
+  try_flock_replication_op_fd() { flock --fcntl -n 6; }
+fi
+umask 077
+acquire_replication_op_lock 1 || { echo "acquire=$?"; exit 1; }
+python3 -c 'import fcntl, os; print("O_RDWR" if fcntl.fcntl(6, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR else "not O_RDWR")'
+release_replication_op_lock
+SH
+      if [ -f "$dir/.replication-op.lock" ]; then lock_info; fi
+      return "$rc"
+    }
+
+    Context "acquire_replication_op_lock"
+      Parameters
+        dash entrypoint
+        dash member-join
+        dash prestop
+        dash roleprobe
+        "$BASH" entrypoint
+        "$BASH" member-join
+        "$BASH" prestop
+        "$BASH" roleprobe
+      End
+
+      It "takes a writable lock under umask 077 in $1 ($2)"
+        When call lock_in_shell "$1" "$2"
+        The status should be success
+        The line 1 of output should equal "O_RDWR"
+        The line 2 of output should include "mode=666 "
+      End
+
+      It "returns 1 without replacing a read-only lock in $1 ($2)"
+        touch "$dir/.replication-op.lock"
+        chmod 0444 "$dir/.replication-op.lock"
+        before=$(lock_info)
+        When call lock_in_shell "$1" "$2"
+        The status should equal 1
+        The output should equal "acquire=1
+$before"
+      End
+
+      It "returns 1 when the lock directory is not writable in $1 ($2)"
+        chmod 0555 "$dir"
+        When call lock_in_shell "$1" "$2"
+        The status should equal 1
+        The output should equal "acquire=1"
+        The path "$dir/.replication-op.lock" should not be exist
+        chmod 0755 "$dir"
+      End
+    End
+  End
+
   load_replication_ops() {
     DATA_DIR=$dir
     eval "$(sed -n '
@@ -281,6 +371,61 @@ lookup
     The file "$dir/.prestop-fence-complete" should be exist
     The file "$dir/.replication-pending" should be exist
     The path "$dir/.replication-ready" should not be exist
+  End
+
+  slow_member_join() (
+    local pos=$1
+    (
+      MARIADB_DATADIR=$dir
+      __SOURCED__=1
+      . ../scripts/replication-member-join.sh
+      primary_sql() { echo "0-1-100"; }
+      fail_closed_for_gtid_divergence() { return 1; }
+      local_sql() {
+        case "$*" in
+          *"gtid_slave_pos;"*) echo "$pos" ;;
+          *"CHANGE MASTER TO"*)
+            touch "$dir/entered"
+            await_file flushed
+            echo change-master-done >> "$dir/actions" ;;
+        esac
+        # A START in the same batch would still execute after the flush.
+        case "$*" in *"START SLAVE"*) echo start-slave >> "$dir/actions" ;; esac
+      }
+      rc=0
+      setup_replication > "$dir/join" 2>&1 || rc=$?
+      touch "$dir/reconciled"
+      exit "$rc"
+    ) &
+    join_pid=$!
+    (await_file entered; export MARIADB_PRESTOP_REPL_LOCK_WAIT_SECONDS=1; prestop late "") &
+    hook=$!
+    rc=0
+    wait "$join_pid" || rc=$?
+    wait "$hook" && [ "$rc" -eq 1 ]
+  )
+
+  Context "memberJoin holds the lock beyond the preStop deadline"
+    Parameters
+      change-master-or-start-io-failed ""
+      start-slave-failed "0-1-50"
+    End
+    It "blocks slow memberJoin after preStop times out and flushes (GTID '$2')"
+      When call slow_member_join "$2"
+      The status should be success
+      The output should include "replication-op-lock timeout budget=1s"
+      The file "$dir/lock-busy" should be exist
+      The contents of file "$dir/actions" should equal "fence socket
+stop socket 10
+flush socket 5
+change-master-done
+lookup
+0 -TERM 41 42"
+      The contents of file "$dir/join" should include "phase: $1"
+      The file "$dir/.prestop-fence-started" should be exist
+      The file "$dir/.replication-pending" should be exist
+      The path "$dir/.replication-ready" should not be exist
+    End
   End
 
   fence_while_waiting() (

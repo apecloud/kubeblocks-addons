@@ -35,7 +35,19 @@ resolve_mariadb_cli() {
 
 MARIADB_CLI="${MARIADB_CLI:-$(resolve_mariadb_cli || true)}"
 
-local_sql()   { "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 --connect-timeout=5 -N -s "$@" 6<&-; }
+local_sql() {
+  local _sql_timeout="${MARIADB_REPL_START_SQL_TIMEOUT:-10}"
+  case "$_sql_timeout" in ''|*[!0-9]*|0*) _sql_timeout=10 ;; esac
+  case "$(command -v "${MARIADB_CLI}" 2>/dev/null || true)" in
+    /*)
+      if command -v timeout >/dev/null 2>&1; then
+        timeout "$_sql_timeout" "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 --connect-timeout=5 -N -s "$@" 6<&-
+        return $?
+      fi
+      ;;
+  esac
+  "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 --connect-timeout=5 -N -s "$@" 6<&-
+}
 host_sql()    { local host="$1"; shift; "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 "-h${host}" --connect-timeout=5 -N -s "$@"; }
 primary_sql() { host_sql "${ACTIVE_PRIMARY_HOST}" "$@"; }
 
@@ -120,16 +132,12 @@ try_flock_replication_op_fd() {
 acquire_replication_op_lock() {
   local _lock_file _limit="$1" _start _now _polls=0
   _lock_file="${DATA_DIR}/.replication-op.lock"
-  if [ ! -e "$_lock_file" ]; then
-    (umask 022 && : >> "$_lock_file") 2>/dev/null || true
-    chmod a+r "$_lock_file" 2>/dev/null || true
-  fi
-  [ -r "$_lock_file" ] || return 1
+  [ -e "$_lock_file" ] || (umask 0 && : >> "$_lock_file") 2>/dev/null || true
   command -v flock >/dev/null 2>&1 || return 1
   case "$_limit" in ''|*[!0-9]*|0*) return 1 ;; esac
   # dash/ash need command to make an open error recoverable.
   exec 6<&-
-  { command exec 6<"$_lock_file"; } 2>/dev/null || return 1
+  { command exec 6<>"$_lock_file"; } 2>/dev/null || return 1
   try_flock_replication_op_fd && return 0
   _start=$(date +%s 2>/dev/null || true)
   while [ "$_polls" -lt $((_limit * 10)) ]; do
@@ -479,10 +487,8 @@ repair_kb_health_check_replication_error() {
     echo "WARNING: failed to repair kubeblocks health check replication error; keeping roleProbe pending."
     return 1
   fi
-  if [ ! -f "${DATA_DIR}/.prestop-fence-started" ]; then
-    local_sql -e "START SLAVE SQL_THREAD;" 2>/dev/null || true
-  fi
   release_replication_op_lock
+  run_locked_member_join_start_sql -e "START SLAVE SQL_THREAD;" 2>/dev/null || { mark_replication_pending; return 1; }
   check_replication_fence || return 1
   return 0
 }
@@ -572,6 +578,8 @@ setup_replication() {
     return 1
   fi
 
+  # A slow CHANGE MASTER can outlast preStop's lock wait. Recheck the fence
+  # under a fresh lock before sending any START.
   if [ -z "${local_gtid}" ]; then
     if ! run_locked_member_join_start_sql -e "
 STOP SLAVE;
@@ -581,8 +589,7 @@ CHANGE MASTER TO
   MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
   MASTER_USE_GTID=slave_pos,
   MASTER_CONNECT_RETRY=10;
-START SLAVE IO_THREAD;
-"; then
+" || ! run_locked_member_join_start_sql -e "START SLAVE IO_THREAD;"; then
       echo "CHANGE MASTER TO or START SLAVE IO_THREAD failed. Keeping roleProbe pending."
       mark_replication_pending
       replication_member_join_diagnose_not_ready \
@@ -620,12 +627,22 @@ CHANGE MASTER TO
   MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
   MASTER_USE_GTID=slave_pos,
   MASTER_CONNECT_RETRY=10;
-START SLAVE;
 "; then
       echo "CHANGE MASTER TO failed. Keeping roleProbe pending."
       mark_replication_pending
       replication_member_join_diagnose_not_ready \
         "change-master-failed" \
+        "  branch: rejoining-pod (local gtid_slave_pos preserved)
+  master_host: ${PRIMARY_HOST}
+  local_gtid_slave_pos: ${local_gtid}" \
+        "no"
+      return 1
+    fi
+    if ! run_locked_member_join_start_sql -e "START SLAVE;"; then
+      echo "START SLAVE failed. Keeping roleProbe pending."
+      mark_replication_pending
+      replication_member_join_diagnose_not_ready \
+        "start-slave-failed" \
         "  branch: rejoining-pod (local gtid_slave_pos preserved)
   master_host: ${PRIMARY_HOST}
   local_gtid_slave_pos: ${local_gtid}" \

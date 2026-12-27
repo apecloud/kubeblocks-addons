@@ -13,16 +13,12 @@ try_flock_replication_op_fd() {
 acquire_replication_op_lock() {
   local _lock_file _limit="$1" _start _now _polls=0
   _lock_file="${DATA_DIR}/.replication-op.lock"
-  if [ ! -e "$_lock_file" ]; then
-    (umask 022 && : >> "$_lock_file") 2>/dev/null || true
-    chmod a+r "$_lock_file" 2>/dev/null || true
-  fi
-  [ -r "$_lock_file" ] || return 1
+  [ -e "$_lock_file" ] || (umask 0 && : >> "$_lock_file") 2>/dev/null || true
   command -v flock >/dev/null 2>&1 || return 1
   case "$_limit" in ''|*[!0-9]*|0*) return 1 ;; esac
   # dash/ash need command to make an open error recoverable.
   exec 6<&-
-  { command exec 6<"$_lock_file"; } 2>/dev/null || return 1
+  { command exec 6<>"$_lock_file"; } 2>/dev/null || return 1
   try_flock_replication_op_fd && return 0
   _start=$(date +%s 2>/dev/null || true)
   while [ "$_polls" -lt $((_limit * 10)) ]; do

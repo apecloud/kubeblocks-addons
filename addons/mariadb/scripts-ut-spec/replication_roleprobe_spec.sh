@@ -11,7 +11,13 @@ Describe "replication-roleprobe.sh"
       cat > "$TEST_DIR/flock" <<'SH'
 #!/bin/sh
 [ "$1" = -n ] || exit 1
-exec python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$2" 2>/dev/null
+exec python3 -c '
+import errno, fcntl, os, sys
+fd = int(sys.argv[1])
+if (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) == os.O_RDONLY:
+    raise OSError(errno.EBADF, "read-only lock fd")
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+' "$2" 2>/dev/null
 SH
       chmod +x "$TEST_DIR/flock"
     fi

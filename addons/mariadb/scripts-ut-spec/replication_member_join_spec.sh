@@ -11,7 +11,13 @@ Describe "replication-member-join.sh"
       cat > "$TEST_DIR/flock" <<'SH'
 #!/bin/sh
 [ "$1" = -n ] || exit 1
-exec python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$2" 2>/dev/null
+exec python3 -c '
+import errno, fcntl, os, sys
+fd = int(sys.argv[1])
+if (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) == os.O_RDONLY:
+    raise OSError(errno.EBADF, "read-only lock fd")
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+' "$2" 2>/dev/null
 SH
       chmod +x "$TEST_DIR/flock"
       export PATH="$TEST_DIR:$PATH"
@@ -42,6 +48,60 @@ SH
   AfterEach "cleanup"
 
   Include ../scripts/replication-member-join.sh
+
+  Describe "memberJoin SQL execution"
+    timed_join() {
+      MARIADB_REPL_START_SQL_TIMEOUT=1
+      MARIADB_CLI="$TEST_DIR/mariadb"
+      cat > "$MARIADB_CLI" <<'SH'
+#!/bin/sh
+case "$*" in
+  *"gtid_slave_pos;"*) echo "0-1-50" ;;
+  *"CHANGE MASTER TO"*) echo change >> "$DATA_DIR/events"; exec sleep 3 ;;
+  *"START SLAVE"*) echo start >> "$DATA_DIR/events" ;;
+esac
+SH
+      chmod +x "$MARIADB_CLI"
+      primary_sql() { echo "0-1-100"; }
+      fail_closed_for_gtid_divergence() { return 1; }
+      timeout() {
+        command timeout "$@" || {
+          local result=$?
+          echo "$result" >> "$TEST_DIR/events"
+          return "$result"
+        }
+      }
+      local rc=0
+      setup_replication || rc=$?
+      (acquire_replication_op_lock 1) || return 98
+      return "$rc"
+    }
+
+    It "times out a hung CHANGE MASTER, releases the lock and never sends START"
+      When call timed_join
+      The status should equal 1
+      The contents of file "$TEST_DIR/events" should equal "change
+124"
+      The output should include "Keeping roleProbe pending"
+      The stderr should include "phase: change-master-failed"
+      The file "$TEST_DIR/.replication-pending" should be exist
+      The path "$TEST_DIR/.replication-ready" should not be exist
+    End
+
+    It "rechecks the fence while reacquiring the lock after health table cleanup"
+      try_flock_replication_op_fd() {
+        flock -n 6 || return 1
+        if [ -f "$TEST_DIR/cleared" ]; then touch "$TEST_DIR/.prestop-fence-started"; fi
+      }
+      clear_local_kb_health_check_table() { touch "$TEST_DIR/cleared"; }
+      local_sql() { case "$*" in *"START SLAVE"*) touch "$TEST_DIR/started" ;; esac; }
+      When call repair_kb_health_check_replication_error "Last_SQL_Errno: 1062 kubeblocks.kb_health_check"
+      The status should equal 1
+      The file "$TEST_DIR/.prestop-fence-started" should be exist
+      The file "$TEST_DIR/.replication-pending" should be exist
+      The path "$TEST_DIR/started" should not be exist
+    End
+  End
 
   Describe "preStop fence"
     It "reports failure if preStop races the already-running publication"
@@ -253,7 +313,8 @@ EOF
         }
         local_sql() {
           case "$*" in
-            *"START SLAVE IO_THREAD"*) echo "change-master" >> "${TEST_DIR}/call-log"; echo "start-io" >> "${TEST_DIR}/call-log" ;;
+            *"CHANGE MASTER TO"*) echo "change-master" >> "${TEST_DIR}/call-log" ;;
+            *"START SLAVE IO_THREAD"*) echo "start-io" >> "${TEST_DIR}/call-log" ;;
             *"CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check"*) echo "cleanup" >> "${TEST_DIR}/call-log" ;;
             *"START SLAVE SQL_THREAD"*) echo "start-sql" >> "${TEST_DIR}/call-log" ;;
             *"gtid_slave_pos;"*) echo "" ;;

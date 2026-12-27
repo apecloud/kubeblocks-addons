@@ -51,15 +51,11 @@ try_flock_replication_op_fd() {
 acquire_replication_op_lock() {
   local _lock_file
   _lock_file="$(replication_op_lock_file)"
-  if [ ! -e "$_lock_file" ]; then
-    (umask 022 && : >> "$_lock_file") 2>/dev/null || true
-    chmod a+r "$_lock_file" 2>/dev/null || true
-  fi
-  [ -r "$_lock_file" ] || return 1
+  [ -e "$_lock_file" ] || (umask 0 && : >> "$_lock_file") 2>/dev/null || true
   command -v flock >/dev/null 2>&1 || return 1
   # dash/ash need command to make an open error recoverable.
   exec 6<&-
-  { command exec 6<"$_lock_file"; } 2>/dev/null || return 1
+  { command exec 6<>"$_lock_file"; } 2>/dev/null || return 1
   try_flock_replication_op_fd && return 0
   exec 6<&-
   return 1

@@ -38,6 +38,7 @@ chgrp 1000 ${DATA_DIR}/runtime-overrides.d 2>/dev/null || true
 chmod 0770 ${DATA_DIR}/runtime-overrides.d 2>/dev/null || true
 chgrp 1000 ${DATA_DIR}/runtime-overrides.cnf 2>/dev/null || true
 chmod 0660 ${DATA_DIR}/runtime-overrides.cnf 2>/dev/null || true
+[ ! -e "${DATA_DIR}/.replication-op.lock" ] || chmod 0666 "${DATA_DIR}/.replication-op.lock" 2>/dev/null || true
 # alpha.89 v1 commit 13 v2 (Helen 2026-05-20, Jack
 # post-commit-13-v1 install-time write-site requirement
 # msg `696e7b16`) — seed runtime-overrides.d/ from
@@ -1269,16 +1270,12 @@ try_flock_replication_op_fd() {
 acquire_replication_op_lock() {
   local _lock_file _limit="$1" _start _now _polls=0
   _lock_file="${DATA_DIR}/.replication-op.lock"
-  if [ ! -e "$_lock_file" ]; then
-    (umask 022 && : >> "$_lock_file") 2>/dev/null || true
-    chmod a+r "$_lock_file" 2>/dev/null || true
-  fi
-  [ -r "$_lock_file" ] || return 1
+  [ -e "$_lock_file" ] || (umask 0 && : >> "$_lock_file") 2>/dev/null || true
   command -v flock >/dev/null 2>&1 || return 1
   case "$_limit" in ''|*[!0-9]*|0*) return 1 ;; esac
   # dash/ash need command to make an open error recoverable.
   exec 6<&-
-  { command exec 6<"$_lock_file"; } 2>/dev/null || return 1
+  { command exec 6<>"$_lock_file"; } 2>/dev/null || return 1
   try_flock_replication_op_fd && return 0
   _start=$(date +%s 2>/dev/null || true)
   while [ "$_polls" -lt $((_limit * 10)) ]; do
