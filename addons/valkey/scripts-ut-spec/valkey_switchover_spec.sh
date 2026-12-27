@@ -1181,6 +1181,12 @@ Describe "Valkey Switchover Bash Script Tests"
                 disconnected-master:s0)
                   printf 'flags\ns_down,master,disconnected\nrunid\nbeef\nnum-slaves\n2\n'
                   return ;;
+                demoted-master:s0)
+                  printf 'flags\nmaster\nrole-reported\nslave\nrunid\nbeef\nnum-slaves\n2\n'
+                  return ;;
+                demoted-master:s1)
+                  printf 'flags\nmaster\nrole-reported\nmaster\nrunid\nfeed\nnum-slaves\n2\n'
+                  return ;;
               esac
             fi
             printf 'flags\nmaster\nrunid\n%s\nnum-slaves\n%s\n' "$master_id" "$count" ;;
@@ -1261,6 +1267,17 @@ Describe "Valkey Switchover Bash Script Tests"
 
       It "skips a disconnected Sentinel with a stale master runid and dispatches once through the next Sentinel"
         scenario=disconnected-master
+        SENTINEL_POD_FQDN_LIST=s0,s1
+        When call switchover_without_candidate
+        The status should be success
+        The stdout should include "accepted by s1"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$calls" should include $'s0 --raw SENTINEL MASTER vk\ns1 --raw INFO server\ns1 --raw SENTINEL MASTER vk\ns1 --raw SENTINEL REPLICAS vk\ns1 SENTINEL FAILOVER vk COORDINATED'
+        The contents of file "$calls" should end with $'verify  vk-0.svc\nSET vk-0.svc 42\nSET vk-1.svc 25\nSET vk-10.svc 37'
+      End
+
+      It "skips a Sentinel that reports the old master as a replica and dispatches once through the next Sentinel"
+        scenario=demoted-master
         SENTINEL_POD_FQDN_LIST=s0,s1
         When call switchover_without_candidate
         The status should be success
