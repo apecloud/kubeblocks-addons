@@ -860,10 +860,19 @@ Last_SQL_Error: Could not execute Write_rows event on table kubeblocks.kb_health
         The contents of file "$TEST_DIR/sql_calls" should equal ""
       End
 
-      It "repairs without an external timeout and verifies secondary health"
+      It "locks and times out cleanup and START separately before rechecking health"
         unset MARIADB_ROLEPROBE_SKIP_DB_READY
         touch "$TEST_DIR/.replication-ready" "$TEST_DIR/master.info"
-        timeout() { return 99; }
+        try_flock_replication_op_fd() { echo lock >> "$TEST_DIR/order"; flock -n 6; }
+        release_replication_op_lock() { exec 6<&-; echo unlock >> "$TEST_DIR/order"; }
+        timeout() {
+          case "$*" in
+            *"STOP SLAVE SQL_THREAD;"*) echo "$1 cleanup" >> "$TEST_DIR/order" ;;
+            *"START SLAVE SQL_THREAD;"*) echo "$1 start" >> "$TEST_DIR/order" ;;
+          esac
+          shift
+          "$@"
+        }
         query_slave_status() {
           if [ -s "$MOCK_MARIADB_CAPTURE_FILE" ]; then
             printf '%s\n' 'Slave_IO_Running: Yes' 'Slave_SQL_Running: Yes' 'Last_IO_Errno: 0' 'Last_SQL_Errno: 0'
@@ -876,6 +885,46 @@ Last_SQL_Error: Could not execute Write_rows event on table kubeblocks.kb_health
         The output should equal secondary
         The stderr should include "rc=0"
         The contents of file "$TEST_DIR/sql_calls" should include "START SLAVE SQL_THREAD;"
+        The contents of file "$TEST_DIR/order" should equal "lock
+1 cleanup
+unlock
+lock
+1 start
+unlock"
+      End
+
+      Context "interrupted repair"
+        Parameters
+          timeout 124
+          fence 1
+          busy 1
+          locked-fence 1
+        End
+        It "releases the repair lock and suppresses START on $1"
+          fault=$1
+          try_flock_replication_op_fd() {
+            if [ -f "$TEST_DIR/cleanup" ]; then
+              [ "$fault" != busy ] || return 1
+              if [ "$fault" = locked-fence ]; then touch "$TEST_DIR/.prestop-fence-started"; fi
+            fi
+            flock -n 6
+          }
+          timeout() {
+            shift
+            "$@" || return 1
+            touch "$TEST_DIR/cleanup"
+            case "$fault" in
+              timeout) return 124 ;;
+              fence) touch "$TEST_DIR/.prestop-fence-started" ;;
+            esac
+          }
+          When call secondary_kb_health_check_repair_attempt
+          The status should be success
+          The stderr should include "rc=$2"
+          The contents of file "$TEST_DIR/sql_calls" should include "DELETE FROM kubeblocks.kb_health_check;"
+          The contents of file "$TEST_DIR/sql_calls" should not include "START SLAVE SQL_THREAD;"
+          Assert sh -c 'exec 6<>"$DATA_DIR/.replication-op.lock"; flock -n 6'
+        End
       End
 
       It "skips repair altogether when preStop is already fencing"

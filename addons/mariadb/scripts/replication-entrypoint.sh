@@ -38,7 +38,7 @@ chgrp 1000 ${DATA_DIR}/runtime-overrides.d 2>/dev/null || true
 chmod 0770 ${DATA_DIR}/runtime-overrides.d 2>/dev/null || true
 chgrp 1000 ${DATA_DIR}/runtime-overrides.cnf 2>/dev/null || true
 chmod 0660 ${DATA_DIR}/runtime-overrides.cnf 2>/dev/null || true
-[ ! -e "${DATA_DIR}/.replication-op.lock" ] || chmod 0666 "${DATA_DIR}/.replication-op.lock" 2>/dev/null || true
+[ ! -L "${DATA_DIR}/.replication-op.lock" ] && [ -e "${DATA_DIR}/.replication-op.lock" ] && chmod 0666 "${DATA_DIR}/.replication-op.lock" 2>/dev/null || true
 # alpha.89 v1 commit 13 v2 (Helen 2026-05-20, Jack
 # post-commit-13-v1 install-time write-site requirement
 # msg `696e7b16`) — seed runtime-overrides.d/ from
@@ -438,8 +438,9 @@ mark_replication_ready() {
   check_replication_fence || return 1
   touch ${DATA_DIR}/.replication-ready || return 1
   touch ${DATA_DIR}/.sql-listener-ready || return 1
-  rm -f ${DATA_DIR}/.replication-pending ${DATA_DIR}/.replication-divergence-pending || return 1
+  rm -f ${DATA_DIR}/.replication-pending || return 1
   check_replication_fence || return 1
+  rm -f ${DATA_DIR}/.replication-divergence-pending || return 1
 }
 mark_replication_divergence_pending() {
   mark_replication_pending
@@ -1297,7 +1298,8 @@ release_replication_op_lock() {
 }
 
 run_locked_replication_start_sql() {
-  local rc=0
+  local rc=0 _sql_timeout="${MARIADB_REPL_START_SQL_TIMEOUT:-10}"
+  case "$_sql_timeout" in ''|*[!0-9]*|0*) _sql_timeout=10 ;; esac
   check_replication_fence || return 1
   acquire_replication_op_lock "${MARIADB_REPL_OP_LOCK_WAIT_SECONDS:-15}" || return 1
   if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
@@ -1306,7 +1308,7 @@ run_locked_replication_start_sql() {
     return 1
   fi
   if [ "$(type -t "${LOCAL[0]}")" = file ] && command -v timeout >/dev/null 2>&1; then
-    timeout "${MARIADB_REPL_START_SQL_TIMEOUT:-10}" "${LOCAL[@]}" "$@" 6<&- || rc=$?
+    timeout "$_sql_timeout" "${LOCAL[@]}" "$@" 6<&- || rc=$?
   else
     "${LOCAL[@]}" "$@" 6<&- || rc=$?
   fi
@@ -1332,7 +1334,7 @@ recover_semisync_slave_health_after_rejoin() {
   done
 
   echo "Rpl_semi_sync_slave_status=OFF after replication rejoin; restarting IO thread"
-  run_locked_replication_start_sql -e "STOP SLAVE IO_THREAD; START SLAVE IO_THREAD;" 2>/dev/null || true
+  run_locked_replication_start_sql -e "STOP SLAVE IO_THREAD;" 2>/dev/null && run_locked_replication_start_sql -e "START SLAVE IO_THREAD;" 2>/dev/null || true
   check_replication_fence || return 1
 
   deadline=$((SECONDS + 15))
@@ -1858,13 +1860,13 @@ syncer_dcs_leader_configmap_absent() {
   return 1
 }
 publish_default_pod0_primary() {
-  if expose_sql_listener_for_primary_role "default-pod0-primary"; then
-    mark_replication_ready || return 1
+  if expose_sql_listener_for_primary_role "default-pod0-primary" && mark_replication_ready; then
     POD0_DCS_BOOTSTRAP_GRACE_UNTIL=$(( $(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS ))
     echo "Starting as primary by default (index=0)"
   else
     mark_replication_pending
     echo "Default pod-0 primary publish failed; entering runtime role reconcile loop"
+    return 1
   fi
 }
 pod0_dcs_bootstrap_grace_active() {
@@ -1976,8 +1978,7 @@ configure_replication_from_primary_service_once() {
         MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
         MASTER_USE_GTID=slave_pos,
         MASTER_CONNECT_RETRY=10;
-      START SLAVE IO_THREAD;
-    " 2>/dev/null; then
+    " 2>/dev/null || ! run_locked_replication_start_sql -e "START SLAVE IO_THREAD;" 2>/dev/null; then
       prestop_watchdog_log "runtime-secondary-follow-configure-io-failed label=${label}"
       return 1
     fi
@@ -2010,8 +2011,7 @@ configure_replication_from_primary_service_once() {
         MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
         MASTER_USE_GTID=slave_pos,
         MASTER_CONNECT_RETRY=10;
-      START SLAVE;
-    " 2>/dev/null; then
+    " 2>/dev/null || ! run_locked_replication_start_sql -e "START SLAVE;" 2>/dev/null; then
       prestop_watchdog_log "runtime-secondary-follow-configure-start-failed label=${label}"
       return 1
     fi
@@ -2431,8 +2431,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
           MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
           MASTER_USE_GTID=slave_pos,
           MASTER_CONNECT_RETRY=10;
-        START SLAVE IO_THREAD;
-      " 2>/dev/null; then
+      " 2>/dev/null || ! run_locked_replication_start_sql -e "START SLAVE IO_THREAD;" 2>/dev/null; then
         exit_if_prestop_fenced
         echo "CHANGE MASTER TO or START SLAVE IO_THREAD failed; retrying in 5s"
         sleep 5
@@ -2465,8 +2464,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
           MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
           MASTER_USE_GTID=slave_pos,
           MASTER_CONNECT_RETRY=10;
-        START SLAVE;
-      " 2>/dev/null || true
+      " 2>/dev/null && run_locked_replication_start_sql -e "START SLAVE;" 2>/dev/null || true
     fi
     exit_if_prestop_fenced
     # Step 3: verify CHANGE MASTER TO actually stored config.
@@ -2498,7 +2496,7 @@ else
   # reconcile loop observe the syncer/DCS decision: if another pod is
   # elected primary, this pod can configure replication and publish
   # secondary only after replica health is real.
-  publish_default_pod0_primary
+  publish_default_pod0_primary || exit_if_prestop_fenced
 fi
 
 # Background: clear the semi-sync ACK receiver deadlock when detected.

@@ -32,27 +32,9 @@ SH
   # Run the entire hook under sh. Intercept signals, SQL and the clock.
   prestop() {
     MARIADB_DATADIR="$dir" MARIADB_PRESTOP_TERM_WAIT_SECONDS="$2" \
-      sh -s -- "$1" "${3:-0}" "${4:-}" <<'SH'
+      sh -s -- "$1" "${3:-0}" <<'SH'
 scenario=$1
 sql_delay=$2
-probe_lock() { :; }
-if [ "$3" = no-fence ]; then
-  probe_lock() {
-    # Compete via a new open file description, without inheriting the hook's lock.
-    if (exec 6<&-; exec 6<>"$MARIADB_DATADIR/.replication-op.lock"; flock -n 6); then
-      echo "$1 free" >> "$MARIADB_DATADIR/probes"
-    else
-      echo "$1 busy" >> "$MARIADB_DATADIR/probes"
-    fi
-  }
-  touch() {
-    case "$1" in
-      */.prestop-fence-started) return 1 ;;
-      */.prestop-fence-complete) probe_lock complete ;;
-    esac
-    command touch "$@"
-  }
-fi
 elapsed=0
 exec 3>>"$MARIADB_DATADIR/actions"
 if [ "$scenario" = lock-timeout ]; then
@@ -78,6 +60,7 @@ timeout() {
     "STOP SLAVE;") action=stop ;;
     "SET SESSION sql_log_bin=0; FLUSH ENGINE LOGS; SET SESSION sql_log_bin=1;")
       elapsed=$((elapsed + sql_delay))
+      if [ "$scenario" = release ]; then rm -f "$MARIADB_DATADIR/.prestop-fence-started"; fi
       action=flush ;;
     *) return 0 ;;
   esac
@@ -85,7 +68,9 @@ timeout() {
   [ "$scenario" != fallback ] || [ "$transport" = tcp ]
 }
 pidof() {
-  probe_lock lookup
+  if [ "$scenario" = release ]; then
+    (exec 6<&-; exec 6<>"$MARIADB_DATADIR/.replication-op.lock"; flock -n 6) && echo unlocked >&3
+  fi
   if [ "$scenario" = late ]; then
     touch "$MARIADB_DATADIR/flushed"
     i=0
@@ -108,7 +93,6 @@ sleep() {
   fi
 }
 kill() {
-  probe_lock "$1"
   case "$1" in
     -0)
       [ "$2" = 42 ] || return 1
@@ -134,25 +118,13 @@ lookup
     The file "$dir/.prestop-fence-complete" should be exist
   End
 
-  Context "missing preStop fence"
-    Parameters
-      normal
-      slow
-    End
-    It "holds the lock until mariadbd exits ($1)"
-      When call prestop "$1" 1 0 no-fence
-      The status should be success
-      The output should include "end status=complete"
-      The path "$dir/.prestop-fence-started" should not be exist
-      The contents of file "$dir/probes" should include "lookup busy
--TERM busy
--0 busy"
-      The contents of file "$dir/probes" should not include "-0 free"
-      if [ "$1" = slow ]; then
-        The contents of file "$dir/probes" should include "-KILL busy"
-      fi
-      The contents of file "$dir/probes" should include "complete free"
-    End
+  It "releases the lock after FLUSH before PID lookup even if the fence disappeared"
+    When call prestop release ""
+    The status should be success
+    The output should include "replication-op-lock acquired"
+    The contents of file "$dir/actions" should include "flush socket 5
+unlocked
+lookup"
   End
 
   It "uses TCP only if the socket operation failed"
@@ -251,6 +223,16 @@ $3 -KILL 42"
       The output should equal "mode=666 ${before#* }"
     End
 
+    It "leaves a symlink target's permissions unchanged"
+      touch "$dir/target"
+      chmod 0600 "$dir/target"
+      ln -s target "$dir/.replication-op.lock"
+      When call upgrade_old_lock
+      The status should be success
+      The output should include "mode="
+      Assert test "$(stat -c %a "$dir/target" 2>/dev/null || stat -f %Lp "$dir/target")" = 600
+    End
+
     lock_in_shell() {
       local rc=0
       MARIADB_DATADIR="$dir" "$1" -es -- "$2" <<'SH' || rc=$?
@@ -325,6 +307,7 @@ $before"
       /^mark_replication_pending() {$/,/^}$/p
       /^mark_replication_ready() {$/,/^}$/p
       /^publish_default_pod0_primary() {$/,/^}$/p
+      /^configure_replication_from_primary_service_once() {$/,/^}$/p
       /^keep_replica_pending_until_healthy() {$/,/^}$/p
       /^publish_replica_after_rejoin_ready() {$/,/^}$/p
       /^reconcile_sql_listener_for_syncer_secondary_once() {$/,/^}$/p
@@ -335,14 +318,18 @@ $before"
     publish_with_fault() (
       load_replication_ops
       local failed_marker=$1
-      command touch "$dir/.replication-pending"
+      command touch "$dir/.replication-pending" "$dir/.primary-read-write-ready"
+      echo prior > "$dir/.replication-divergence-pending"
       expose_sql_listener_for_primary_role() { return 0; }
       touch() {
+        if [ "$failed_marker" = fence ] && [ "$1" = "$dir/.sql-listener-ready" ]; then
+          command touch "$dir/.prestop-fence-started"
+        fi
         [ "$1" != "$dir/$failed_marker" ] || return 1
         command touch "$@"
       }
       rm() {
-        [ "$2" != "$dir/$failed_marker" ] || return 1
+        [ "$failed_marker" = .replication-ready ] || [ "$2" != "$dir/$failed_marker" ] || return 1
         command rm "$@"
       }
       publish_default_pod0_primary
@@ -351,11 +338,16 @@ $before"
       .replication-ready
       .sql-listener-ready
       .replication-pending
+      .replication-divergence-pending
+      fence
     End
-    It "fails publication on a file error for $1"
+    It "returns to pending when publication fails on $1"
       When call publish_with_fault "$1"
       The status should equal 1
-      The output should equal ""
+      The output should include "Default pod-0 primary publish failed; entering runtime role reconcile loop"
+      The path "$dir/.replication-ready" should not be exist
+      The path "$dir/.primary-read-write-ready" should not be exist
+      The contents of file "$dir/.replication-divergence-pending" should equal prior
       The file "$dir/.replication-pending" should be exist
     End
   End
@@ -375,6 +367,23 @@ $before"
   It "times out the entrypoint external SQL client and releases the lock"
     When call timed_start
     The status should equal 124
+  End
+
+  Context "entrypoint SQL timeout"
+    Parameters
+      0
+      01
+      invalid
+    End
+    It "defaults invalid entrypoint SQL timeout $1 to ten seconds"
+      load_replication_ops
+      LOCAL=(/bin/echo)
+      MARIADB_REPL_START_SQL_TIMEOUT=$1
+      timeout() { echo "$1"; }
+      When call run_locked_replication_start_sql -e "START SLAVE;"
+      The status should be success
+      The output should equal 10
+    End
   End
 
   await_file() {
@@ -461,14 +470,25 @@ lookup
     The path "$dir/.replication-ready" should not be exist
   End
 
-  slow_member_join() (
-    local pos=$1
+  slow_change_master() (
+    local pos=$1 configure=$2
     (
-      MARIADB_DATADIR=$dir
-      __SOURCED__=1
-      . ../scripts/replication-member-join.sh
-      primary_sql() { echo "0-1-100"; }
-      fail_closed_for_gtid_divergence() { return 1; }
+      if [ "$configure" = setup_replication ]; then
+        MARIADB_DATADIR=$dir
+        __SOURCED__=1
+        . ../scripts/replication-member-join.sh
+        primary_sql() { echo "0-1-100"; }
+        fail_closed_for_gtid_divergence() { return 1; }
+      else
+        load_replication_ops
+        LOCAL=(local_sql)
+        SERVICE_ID=1
+        set_replica_read_only() { return 0; }
+        query_primary_service_server_id() { echo 2; }
+        local_has_user_tables() { return 1; }
+        mariadb() { echo "0-1-100"; }
+        prestop_watchdog_log() { echo "$*"; }
+      fi
       local_sql() {
         case "$*" in
           *"gtid_slave_pos;"*) echo "$pos" ;;
@@ -481,7 +501,7 @@ lookup
         case "$*" in *"START SLAVE"*) echo start-slave >> "$dir/actions" ;; esac
       }
       rc=0
-      setup_replication > "$dir/join" 2>&1 || rc=$?
+      "$configure" > "$dir/join" 2>&1 || rc=$?
       touch "$dir/reconciled"
       exit "$rc"
     ) &
@@ -493,14 +513,16 @@ lookup
     wait "$hook" && [ "$rc" -eq 1 ]
   )
 
-  Context "memberJoin holds the lock beyond the preStop deadline"
+  Context "CHANGE MASTER holds the lock beyond the preStop deadline"
     Parameters
-      change-master-or-start-io-failed ""
-      start-slave-failed "0-1-50"
+      setup_replication "" "phase: change-master-or-start-io-failed"
+      setup_replication "0-1-50" "phase: start-slave-failed"
+      configure_replication_from_primary_service_once "" "runtime-secondary-follow-configure-io-failed"
+      configure_replication_from_primary_service_once "0-1-50" "runtime-secondary-follow-configure-start-failed"
     End
-    It "blocks slow memberJoin after preStop times out and flushes (GTID '$2')"
+    It "blocks START in $1 after preStop times out and flushes (GTID '$2')"
       echo prior-decision > "$dir/.replication-divergence-pending"
-      When call slow_member_join "$2"
+      When call slow_change_master "$2" "$1"
       The status should be success
       The output should include "replication-op-lock timeout budget=1s"
       The file "$dir/lock-busy" should be exist
@@ -510,7 +532,7 @@ flush socket 5
 change-master-done
 lookup
 0 -TERM 41 42"
-      The contents of file "$dir/join" should include "phase: $1"
+      The contents of file "$dir/join" should include "$3"
       The contents of file "$dir/.replication-divergence-pending" should equal prior-decision
       The file "$dir/.prestop-fence-started" should be exist
       The file "$dir/.replication-pending" should be exist

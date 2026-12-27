@@ -258,9 +258,8 @@ Describe "cmpd-replication.yaml semisync startup recovery"
   End
 
   It "restarts the slave IO thread when semisync slave status stays OFF"
-    When call template_contains "STOP SLAVE IO_THREAD; START SLAVE IO_THREAD;"
+    When call function_contains recover_semisync_slave_health_after_rejoin 'run_locked_replication_start_sql -e "STOP SLAVE IO_THREAD;" 2>/dev/null && run_locked_replication_start_sql -e "START SLAVE IO_THREAD;"'
     The status should be success
-    The output should include "START SLAVE IO_THREAD"
   End
 
   It "recovers semisync slave health before publishing replica rejoin readiness"

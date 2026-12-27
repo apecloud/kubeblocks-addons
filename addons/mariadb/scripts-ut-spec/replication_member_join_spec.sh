@@ -103,191 +103,62 @@ SH
     End
   End
 
-  Describe "critical local reads at the production set -e entrypoint"
-    deny_pending_touch() {
-      # chmod alone cannot reproduce a different UID's timestamp restrictions.
-      cat > "$TEST_DIR/touch" <<'SH'
-#!/bin/sh
-if [ "$1" = "$DATA_DIR/.replication-pending" ]; then
-  echo denied > "$DATA_DIR/touch-denied"
-  echo "touch: Permission denied" >&2
-  exit 1
-fi
-exec /usr/bin/touch "$@"
-SH
-      chmod +x "$TEST_DIR/touch"
-      export PATH="$TEST_DIR:$PATH"
-    }
-
-    join_with_read_fault() {
-      local shell=$1 fault=$2 rc=0
-      export MARIADB_CLI="$TEST_DIR/mariadb"
-      export PATH="$TEST_DIR:$PATH"
-      unset __SOURCED__
-      cat > "$MARIADB_CLI" <<'SH'
-#!/bin/sh
-case "$*" in
-  *-h127.0.0.1*) ;;
-  *"@@server_id,"*) printf '2\tprimary\t0\t0-1-8550,0-2-8689\n'; exit 0 ;;
-  *"@@server_id;"*) echo 2; exit 0 ;;
-  *"gtid_binlog_pos;"*) echo "0-2-8689"; exit 0 ;;
-  *) exit 0 ;;
-esac
-
-reply() {
-  if [ "$FAULT" = "$1" ]; then
-    echo "$1" > "$DATA_DIR/injected"
-    exit 124
-  fi
-  echo "$2"
-}
-case "$*" in
-  *"SHOW SLAVE STATUS;"*)
-    if [ -f "$DATA_DIR/checked" ]; then
-      reply recheck configured
-    else
-      touch "$DATA_DIR/checked"
-      reply status configured
-    fi ;;
-  *"Slave_running"*)
-    case "$FAULT" in
-      status|running) reply running "Slave_running ON" ;;
-      *) echo "Slave_running OFF" ;;
-    esac ;;
-  *"@@server_id;"*)
-    case "$FAULT" in
-      empty-id) echo empty-id > "$DATA_DIR/injected" ;;
-      server-id) reply server-id 2 ;;
-      *) echo 1 ;;
-    esac ;;
-  *"gtid_slave_pos;"*) reply position "0-1-8283" ;;
-  *"gtid_strict_mode;"*)
-    if [ -f "$DATA_DIR/errno-1950" ]; then
-      reply after-1950 ON
-    elif [ "$FAULT" = after-1950 ]; then
-      echo OFF
-    else
-      reply strict ON
-    fi ;;
-  *"gtid_binlog_state;"*) reply state "0-1-8551" ;;
-  *"SHOW SLAVE STATUS\\G"*)
-    touch "$DATA_DIR/errno-1950"
-    echo 1950 >> "$DATA_DIR/writes"
-    echo "Last_SQL_Errno: 1950 out-of-order" ;;
-  *"CHANGE MASTER TO"*) echo CHANGE >> "$DATA_DIR/writes" ;;
-  *"START SLAVE"*) echo START >> "$DATA_DIR/writes" ;;
-  *"-e SET GLOBAL read_only"*) echo read_only >> "$DATA_DIR/writes" ;;
-esac
-SH
+  Describe "memberJoin lock boundaries"
+    It "allows a slow local read outside the locked SQL timeout"
+      MARIADB_REPL_START_SQL_TIMEOUT=1
+      MARIADB_CLI="$TEST_DIR/mariadb"
+      printf '%s\n' '#!/bin/sh' 'sleep 2; echo 42' > "$MARIADB_CLI"
       chmod +x "$MARIADB_CLI"
-      : > "$TEST_DIR/writes"
-      case "$fault" in
-        strict|state)
-          # Establish a real divergence decision before the timed-out retry.
-          mkdir -p "$TEST_DIR/mysql"
-          FAULT= "$shell" ../scripts/replication-member-join.sh > "$TEST_DIR/first" 2>&1 || rc=$?
-          [ "$rc" -eq 1 ] && grep -q 'phase: gtid-divergence-fail-closed' "$TEST_DIR/first" || return 98
-          ;;
-        *) echo prior-decision > "$TEST_DIR/.replication-divergence-pending" ;;
-      esac
-      previous=$(cat "$TEST_DIR/.replication-divergence-pending") || return 99
-      touch "$TEST_DIR/.replication-ready"
-      if [ "${3:-}" = foreign ]; then
-        echo existing > "$TEST_DIR/.replication-pending"
-        deny_pending_touch
-      fi
-      FAULT="$fault" "$shell" ../scripts/replication-member-join.sh > "$TEST_DIR/output"
-    }
+      When call local_sql -e "SELECT @@server_id;"
+      The status should be success
+      The output should equal 42
+    End
 
-    Context "pending marker permissions"
-      It "refreshes the timestamp of a writable pending marker"
-        command touch -t 200001010000 "$TEST_DIR/.replication-pending"
-        command touch -t 200001020000 "$TEST_DIR/reference"
-        When call defer_failed_local_read server_id
+    Context "locked SQL timeout"
+      Parameters
+        0
+        01
+        invalid
+      End
+      It "defaults invalid locked SQL timeout $1 to ten seconds"
+        MARIADB_CLI=/bin/echo
+        MARIADB_REPL_START_SQL_TIMEOUT=$1
+        timeout() { echo "$1"; }
+        When call run_locked_member_join_start_sql -e "START SLAVE;"
         The status should be success
-        Assert [ "$TEST_DIR/.replication-pending" -nt "$TEST_DIR/reference" ]
-        The stderr should include "phase: local-state-query-failed"
+        The output should equal 10
       End
+    End
 
-      It "returns failure when no pending marker exists and creation fails"
-        deny_pending_touch
-        When call defer_failed_local_read server_id
-        The status should equal 1
-        The file "$TEST_DIR/touch-denied" should be exist
-        The path "$TEST_DIR/.replication-pending" should not be exist
-        The stderr should equal ""
-      End
-
-      Parameters:matrix
-        dash "$BASH"
-        status server-id recheck position strict state after-1950
-      End
-      It "diagnoses $2 in $1 with another UID's unwritable pending marker"
-        expected_writes=""
-        if [ "$2" = after-1950 ]; then
-          mkdir -p "$TEST_DIR/mysql"
-          # The recheck follows one normal start. No writes may follow errno 1950.
-          expected_writes="CHANGE
-START
-read_only
-1950"
+    It "locks cleanup writes but releases the lock before both diagnostic counts"
+      local_sql() {
+        if (exec 6<&-; exec 6<>"$DATA_DIR/.replication-op.lock"; flock -n 6); then
+          echo free >> "$TEST_DIR/locks"
+        else
+          echo held >> "$TEST_DIR/locks"
         fi
-        When call join_with_read_fault "$1" "$2" foreign
-        The status should equal 1
-        The contents of file "$TEST_DIR/injected" should equal "$2"
-        The file "$TEST_DIR/touch-denied" should be exist
-        The contents of file "$TEST_DIR/writes" should equal "$expected_writes"
-        The path "$TEST_DIR/.replication-ready" should not be exist
-        The contents of file "$TEST_DIR/.replication-pending" should equal existing
-        The contents of file "$TEST_DIR/.replication-divergence-pending" should equal "$previous"
-        The stderr should include "phase: local-state-query-failed"
-        The stderr should include "next-retry-safe: yes"
-        The stderr should not include "touch: Permission denied"
-      End
+      }
+      When call prepare_fresh_replica_for_sql_thread_start ""
+      The status should be success
+      The output should include "Prepared local"
+      The contents of file "$TEST_DIR/locks" should equal "held
+free
+free"
     End
 
-    Parameters:matrix
-      dash "$BASH"
-      status running server-id empty-id recheck position strict state
+    Parameters
+      .replication-pending mark_replication_pending
+      .replication-divergence-pending mark_replication_divergence_pending
     End
-    It "defers $2 failure in $1 without changing replication or losing divergence evidence"
-      When call join_with_read_fault "$1" "$2"
+    It "rejects a failed touch without an existing $1"
+      touch() { return 1; }
+      When call "$2"
       The status should equal 1
-      The contents of file "$TEST_DIR/injected" should equal "$2"
-      The contents of file "$TEST_DIR/writes" should equal ""
-      The path "$TEST_DIR/.replication-ready" should not be exist
-      The file "$TEST_DIR/.replication-pending" should be exist
-      The contents of file "$TEST_DIR/.replication-divergence-pending" should equal "$previous"
-      The stderr should include "phase: local-state-query-failed"
-      The stderr should include "next-retry-safe: yes"
+      The path "$TEST_DIR/$1" should not be exist
     End
   End
 
-  It "preserves divergence evidence if the second GTID check fails after errno 1950"
-    mkdir -p "$TEST_DIR/mysql"
-    echo prior-decision > "$TEST_DIR/.replication-divergence-pending"
-    primary_sql() { echo "0-2-8689"; }
-    local_sql() {
-      case "$*" in
-        *"gtid_slave_pos;"*) echo "0-1-8283" ;;
-        *"gtid_strict_mode;"*) echo OFF; [ ! -f "$TEST_DIR/recheck" ] ;;
-        *"SHOW SLAVE STATUS;"*) echo configured ;;
-      esac
-    }
-    query_slave_status_verbose() {
-      touch "$TEST_DIR/recheck"
-      echo "Last_SQL_Errno: 1950 out-of-order"
-    }
-    When call setup_replication
-    The status should equal 1
-    The output should include "Primary GTID"
-    The stderr should include "phase: local-state-query-failed"
-    The stderr should include "next-retry-safe: yes"
-    The file "$TEST_DIR/.replication-pending" should be exist
-    The contents of file "$TEST_DIR/.replication-divergence-pending" should equal prior-decision
-  End
-
-  Describe "ready publication at the production entrypoint"
+  Describe "marker updates at the production set -e entrypoint"
     publish_join() (
       unset __SOURCED__
       export PATH="$TEST_DIR:$PATH" MARIADB_CLI="$TEST_DIR/mariadb"
@@ -297,6 +168,7 @@ case "$*" in
   *-h127.0.0.1*"@@server_id;"*) echo 1 ;;
   *"@@server_id;"*) echo 2 ;;
   *"gtid_slave_pos;"*) echo "0-1-50" ;;
+  *"CHANGE MASTER TO"*) [ ! -f "$DATA_DIR/deny-change" ] ;;
   *"SHOW SLAVE STATUS;"*) echo configured ;;
   *"SHOW SLAVE STATUS\G"*)
     printf '%s\n' "Slave_IO_Running: Yes" "Slave_SQL_Running: Yes" "Last_IO_Errno: 0" "Last_SQL_Errno: 0" ;;
@@ -311,6 +183,24 @@ SH
       chmod +x "$MARIADB_CLI" "$TEST_DIR/$2"
       "$1" ../scripts/replication-member-join.sh
     )
+
+    Context "pending marker permissions"
+      Parameters
+        dash
+        "${BASH:-bash}"
+      End
+      It "keeps the failure diagnosis when another UID owns pending in $1"
+        touch "$TEST_DIR/deny-change"
+        echo prior > "$TEST_DIR/.replication-divergence-pending"
+        When call publish_join "$1" touch
+        The status should equal 1
+        The output should include "Keeping roleProbe pending"
+        The stderr should include "phase: change-master-failed"
+        The stderr should include "next-retry-safe: no"
+        The contents of file "$TEST_DIR/denied" should include ".replication-pending"
+        The contents of file "$TEST_DIR/.replication-divergence-pending" should equal prior
+      End
+    End
 
     Parameters:matrix
       dash "${BASH:-bash}"
@@ -328,6 +218,7 @@ SH
 
   Describe "preStop fence"
     It "reports failure if preStop races the already-running publication"
+      echo prior > "$TEST_DIR/.replication-divergence-pending"
       is_slave_running() { return 0; }
       touch() {
         command touch "$@"
@@ -338,6 +229,7 @@ SH
       When call main
       The status should equal 1
       The output should include "already configured"
+      The contents of file "$TEST_DIR/.replication-divergence-pending" should equal prior
       The file "$TEST_DIR/.replication-pending" should be exist
       The path "$TEST_DIR/.replication-ready" should not be exist
     End

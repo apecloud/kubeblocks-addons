@@ -81,6 +81,7 @@ EOF
         events="$events ready:$POD0_DCS_BOOTSTRAP_GRACE_UNTIL"
         # Time spent publishing must not consume the grace period.
         now=120
+        return "${ready_rc:-0}"
       }
       mark_replication_pending() {
         events="$events pending:$POD0_DCS_BOOTSTRAP_GRACE_UNTIL"
@@ -89,12 +90,11 @@ EOF
       check_publication() {
         expect_rc 1 pod0_dcs_bootstrap_grace_active || return 1
         publish_default_pod0_primary || return 1
-        expect_rc "$expected_grace_rc" pod0_dcs_bootstrap_grace_active
+        pod0_dcs_bootstrap_grace_active || return 2
       }
 
       It "starts grace from readiness after successful publication"
         publish_rc=0
-        expected_grace_rc=0
         When call check_publication
         The status should be success
         The variable events should equal "default-pod0-primary:0 ready:0"
@@ -102,12 +102,16 @@ EOF
         The output should include "Starting as primary by default"
       End
 
-      It "marks replication pending without starting grace when publication fails"
-        publish_rc=1
-        expected_grace_rc=1
+      Parameters
+        1 0 "default-pod0-primary:0 pending:0"
+        0 1 "default-pod0-primary:0 ready:0 pending:0"
+      End
+      It "keeps grace inactive on expose=$1 ready=$2 failure"
+        publish_rc=$1
+        ready_rc=$2
         When call check_publication
-        The status should be success
-        The variable events should equal "default-pod0-primary:0 pending:0"
+        The status should equal 1
+        The variable events should equal "$3"
         The variable POD0_DCS_BOOTSTRAP_GRACE_UNTIL should equal 0
         The output should include "Default pod-0 primary publish failed"
       End

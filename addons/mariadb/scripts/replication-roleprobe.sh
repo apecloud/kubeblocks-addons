@@ -345,7 +345,7 @@ slave_status_has_kb_health_check_repairable_error() {
 # affected); if STOP/START SLAVE has already converged the next probe tick
 # will observe IO/SQL=Yes and skip this branch entirely.
 secondary_kb_health_check_repair_attempt() {
-  local slave_status mariadb_cli rc
+  local slave_status mariadb_cli _rp_timeout="" rc=0
   [ ! -f "$(prestop_fence_file)" ] || return 0
   slave_status=$(query_slave_status)
   slave_status_has_kb_health_check_repairable_error "${slave_status}" || return 0
@@ -353,14 +353,14 @@ secondary_kb_health_check_repair_attempt() {
     echo "secondary_kb_health_check_repair_attempt: rc=1 reason=no_mariadb_cli" >&2
     return 0
   }
+  if command -v timeout >/dev/null 2>&1; then _rp_timeout="timeout 1"; fi
   acquire_replication_op_lock || return 0
   if [ -f "$(prestop_fence_file)" ]; then
     release_replication_op_lock
     return 0
   fi
   echo "secondary_kb_health_check_repair_attempt: detected 1062/1146 on kubeblocks.kb_health_check, attempting repair" >&2
-  rc=0
-  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
+  ${_rp_timeout} "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
     -P3306 -h127.0.0.1 --connect-timeout=1 -N -s -e "
       STOP SLAVE SQL_THREAD;
       SET SESSION sql_log_bin=0;
@@ -368,9 +368,21 @@ secondary_kb_health_check_repair_attempt() {
       CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check(type INT, check_ts BIGINT, PRIMARY KEY(type));
       DELETE FROM kubeblocks.kb_health_check;
       SET SESSION sql_log_bin=1;
-      START SLAVE SQL_THREAD;
     " >/dev/null 2>&1 6<&- || rc=$?
   release_replication_op_lock
+  if [ "${rc}" -eq 0 ]; then
+    if [ ! -f "$(prestop_fence_file)" ] && acquire_replication_op_lock; then
+      if [ ! -f "$(prestop_fence_file)" ]; then
+        ${_rp_timeout} "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
+          -P3306 -h127.0.0.1 --connect-timeout=1 -N -s -e "START SLAVE SQL_THREAD;" >/dev/null 2>&1 6<&- || rc=$?
+      else
+        rc=1
+      fi
+      release_replication_op_lock
+    else
+      rc=1
+    fi
+  fi
   echo "secondary_kb_health_check_repair_attempt: rc=${rc}" >&2
   return 0
 }
