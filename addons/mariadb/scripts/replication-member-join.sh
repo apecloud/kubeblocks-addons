@@ -514,7 +514,7 @@ replication_member_join_diagnose_not_ready() {
 # A failed read cannot clear an earlier divergence decision.
 defer_failed_local_read() {
   rm -f "${DATA_DIR}/.replication-ready"
-  touch "${DATA_DIR}/.replication-pending"
+  touch "${DATA_DIR}/.replication-pending" 2>/dev/null || [ -f "${DATA_DIR}/.replication-pending" ] || return 1
   replication_member_join_diagnose_not_ready "local-state-query-failed" "  check: $1" "yes"
 }
 

@@ -104,6 +104,21 @@ SH
   End
 
   Describe "critical local reads at the production set -e entrypoint"
+    deny_pending_touch() {
+      # chmod alone cannot reproduce a different UID's timestamp restrictions.
+      cat > "$TEST_DIR/touch" <<'SH'
+#!/bin/sh
+if [ "$1" = "$DATA_DIR/.replication-pending" ]; then
+  echo denied > "$DATA_DIR/touch-denied"
+  echo "touch: Permission denied" >&2
+  exit 1
+fi
+exec /usr/bin/touch "$@"
+SH
+      chmod +x "$TEST_DIR/touch"
+      export PATH="$TEST_DIR:$PATH"
+    }
+
     join_with_read_fault() {
       local shell=$1 fault=$2 rc=0
       export MARIADB_CLI="$TEST_DIR/mariadb" MARIADB_REPL_START_SQL_TIMEOUT=1
@@ -146,8 +161,19 @@ case "$*" in
       *) echo 1 ;;
     esac ;;
   *"gtid_slave_pos;"*) reply position "0-1-8283" ;;
-  *"gtid_strict_mode;"*) reply strict ON ;;
+  *"gtid_strict_mode;"*)
+    if [ -f "$DATA_DIR/errno-1950" ]; then
+      reply after-1950 ON
+    elif [ "$FAULT" = after-1950 ]; then
+      echo OFF
+    else
+      reply strict ON
+    fi ;;
   *"gtid_binlog_state;"*) reply state "0-1-8551" ;;
+  *"SHOW SLAVE STATUS\\G"*)
+    touch "$DATA_DIR/errno-1950"
+    echo 1950 >> "$DATA_DIR/writes"
+    echo "Last_SQL_Errno: 1950 out-of-order" ;;
   *"CHANGE MASTER TO"*) echo CHANGE >> "$DATA_DIR/writes" ;;
   *"START SLAVE"*) echo START >> "$DATA_DIR/writes" ;;
   *"-e SET GLOBAL read_only"*) echo read_only >> "$DATA_DIR/writes" ;;
@@ -166,8 +192,59 @@ SH
       esac
       previous=$(cat "$TEST_DIR/.replication-divergence-pending") || return 99
       touch "$TEST_DIR/.replication-ready"
+      if [ "${3:-}" = foreign ]; then
+        echo existing > "$TEST_DIR/.replication-pending"
+        deny_pending_touch
+      fi
       FAULT="$fault" "$shell" ../scripts/replication-member-join.sh > "$TEST_DIR/output"
     }
+
+    Context "pending marker permissions"
+      It "refreshes the timestamp of a writable pending marker"
+        command touch -t 200001010000 "$TEST_DIR/.replication-pending"
+        command touch -t 200001020000 "$TEST_DIR/reference"
+        When call defer_failed_local_read server_id
+        The status should be success
+        Assert [ "$TEST_DIR/.replication-pending" -nt "$TEST_DIR/reference" ]
+        The stderr should include "phase: local-state-query-failed"
+      End
+
+      It "returns failure when no pending marker exists and creation fails"
+        deny_pending_touch
+        When call defer_failed_local_read server_id
+        The status should equal 1
+        The file "$TEST_DIR/touch-denied" should be exist
+        The path "$TEST_DIR/.replication-pending" should not be exist
+        The stderr should equal ""
+      End
+
+      Parameters:matrix
+        dash "$BASH"
+        status server-id recheck position strict state after-1950
+      End
+      It "diagnoses $2 in $1 with another UID's unwritable pending marker"
+        expected_writes=""
+        if [ "$2" = after-1950 ]; then
+          mkdir -p "$TEST_DIR/mysql"
+          # The recheck follows one normal start. No writes may follow errno 1950.
+          expected_writes="CHANGE
+START
+read_only
+1950"
+        fi
+        When call join_with_read_fault "$1" "$2" foreign
+        The status should equal 1
+        The contents of file "$TEST_DIR/injected" should equal "$2"
+        The file "$TEST_DIR/touch-denied" should be exist
+        The contents of file "$TEST_DIR/writes" should equal "$expected_writes"
+        The path "$TEST_DIR/.replication-ready" should not be exist
+        The contents of file "$TEST_DIR/.replication-pending" should equal existing
+        The contents of file "$TEST_DIR/.replication-divergence-pending" should equal "$previous"
+        The stderr should include "phase: local-state-query-failed"
+        The stderr should include "next-retry-safe: yes"
+        The stderr should not include "touch: Permission denied"
+      End
+    End
 
     Parameters:matrix
       dash "$BASH"
