@@ -94,28 +94,19 @@ get_run_id() {
 }
 
 pod_fqdns_with_candidate() {
-  # VALKEY_POD_FQDN_LIST is rendered into pod environment at pod creation time.
-  # After scale-out, old primary pods can still have a stale list that does not
-  # include the fresh candidate. KB_SWITCHOVER_CANDIDATE_FQDN is injected at
-  # action time, so append it here for targeted switchover bookkeeping.
-  local candidate_fqdn="${1}"
+  # The pod list can omit a new candidate after scale-out or the departing
+  # primary during scale-in. Append missing pods using their action-time FQDNs.
   local result="${VALKEY_POD_FQDN_LIST:-}"
-  if is_empty "${candidate_fqdn}"; then
-    echo "${result}"
-    return 0
-  fi
-
-  local candidate_pod="${candidate_fqdn%%.*}" fqdn pod_fqdns=()
-  IFS=',' read -ra pod_fqdns <<< "${result}"
-  for fqdn in "${pod_fqdns[@]}"; do
-    [ "${fqdn%%.*}" = "${candidate_pod}" ] && echo "${result}" && return 0
+  local extra_fqdn fqdn pod_fqdns=()
+  for extra_fqdn in "$@"; do
+    is_empty "${extra_fqdn}" && continue
+    IFS=',' read -ra pod_fqdns <<< "${result}"
+    for fqdn in "${pod_fqdns[@]}"; do
+      [ "${fqdn%%.*}" = "${extra_fqdn%%.*}" ] && continue 2
+    done
+    result+="${result:+,}${extra_fqdn}"
   done
-
-  if is_empty "${result}"; then
-    echo "${candidate_fqdn}"
-  else
-    echo "${result},${candidate_fqdn}"
-  fi
+  echo "${result}"
 }
 
 # ── Sentinel-based switchover ────────────────────────────────────────────────
@@ -560,16 +551,40 @@ _switchover_targeted() {
     return "$unavailable_rc"
   fi
   if [ "$fail_fast_on_alias" = 1 ] && [ -n "$current_fqdn" ]; then
-    local current_role=""
-    if current_role=$(get_role "$current_fqdn") && [ "$current_role" = slave ]; then
+    local current_role="" peer_fqdn peer_role peer_pods=()
+    if ! current_role=$(get_role "$current_fqdn"); then
+      echo "ERROR: could not verify current primary role on $current_fqdn before bias" >&2
+      return 1
+    fi
+    if [ "$current_role" = slave ]; then
       echo "Old primary $current_fqdn already stepped down; verifying without dispatch"
       wait_for_new_master "" "$current_fqdn" || return $?
       return 0
     fi
+    if [ "$current_role" != master ]; then
+      echo "ERROR: current primary $current_fqdn has unexpected role '$current_role' before bias" >&2
+      return 1
+    fi
+    # A peer may already be promoted while the old primary still reports master.
+    IFS=',' read -ra peer_pods <<< "${VALKEY_POD_FQDN_LIST:-}"
+    for peer_fqdn in "${peer_pods[@]}"; do
+      [ -n "$peer_fqdn" ] && [ "${peer_fqdn%%.*}" != "${current_fqdn%%.*}" ] || continue
+      peer_role=$(get_role "$peer_fqdn") || continue
+      if [ "$peer_role" = master ]; then
+        echo "ERROR: another primary $peer_fqdn detected while $current_fqdn still reports master" >&2
+        return 1
+      fi
+    done
   fi
 
   echo "Biasing Sentinel toward candidate ${candidate_fqdn}..."
-  capture_replica_priorities "$(pod_fqdns_with_candidate "$candidate_fqdn")" "$candidate_fqdn" "$current_fqdn" || return 1
+  local capture_fqdns
+  if [ "$fail_fast_on_alias" = 1 ]; then
+    capture_fqdns=$(pod_fqdns_with_candidate "$candidate_fqdn" "$current_fqdn")
+  else
+    capture_fqdns=$(pod_fqdns_with_candidate "$candidate_fqdn")
+  fi
+  capture_replica_priorities "$capture_fqdns" "$candidate_fqdn" "$current_fqdn" || return 1
   # Priority may have changed since precheck. Check before writing even the old primary.
   if [ "$fail_fast_on_alias" = 1 ]; then
     for i in "${!_orig_prio_fqdns[@]}"; do

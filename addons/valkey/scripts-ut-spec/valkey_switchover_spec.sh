@@ -2043,6 +2043,13 @@ Describe "Valkey Switchover Bash Script Tests"
           if [ "$1" = vk-10.svc ]; then echo master; else echo slave; fi
           return
         fi
+        if [[ $scenario = unreadable-primary || $scenario = two-primaries ]] && grep -q REPLICAS "$calls"; then
+          echo "role $1" >> "$calls"
+          case "$scenario:$1" in
+            unreadable-primary:vk-0.svc) return 1 ;;
+            two-primaries:vk-10.svc) echo master; return ;;
+          esac
+        fi
         case "$1" in
           vk-0.svc) echo "$first_role" ;;
           vk-1.svc)
@@ -2305,6 +2312,36 @@ Describe "Valkey Switchover Bash Script Tests"
           The stdout should include "verifying without dispatch"
           The contents of file "$calls" should eq $'s0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\nverify  vk-0.svc'
         End
+      End
+
+      It "aborts before bias if the current primary role cannot be read after precheck"
+        scenario=unreadable-primary
+        When call switchover_with_sentinel ""
+        The status should eq 1
+        The stderr should include "ERROR: could not verify current primary role on vk-0.svc"
+        The contents of file "$calls" should eq $'s0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\nrole vk-1.svc\nrole vk-0.svc'
+      End
+
+      It "aborts without a second failover while both primaries report master after precheck"
+        scenario=two-primaries
+        When call switchover_with_sentinel ""
+        The status should eq 1
+        The stderr should include "ERROR: another primary vk-10.svc"
+        The stderr should not include "no eligible replica"
+        The contents of file "$calls" should eq $'s0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\nrole vk-1.svc\nrole vk-0.svc\nrole vk-1.svc\nrole vk-10.svc'
+      End
+
+      It "skips an alias and restores the old primary omitted from the scale-in pod list"
+        scenario=duplicate
+        VALKEY_POD_FQDN_LIST=vk-1.svc,vk-10.svc
+        When call switchover_with_sentinel ""
+        The status should be success
+        The stdout should include "mode=coordinated"
+        The stderr should include "multiple replicas"
+        The contents of file "$calls" should not include "SET vk-1.svc"
+        The contents of file "$calls" should include $'SET vk-10.svc 1\nSET vk-0.svc 100\n'
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$calls" should end with $'s0 SENTINEL FAILOVER vk COORDINATED\nverify vk-10.svc vk-0.svc\nSET vk-10.svc 37\nSET vk-0.svc 42'
       End
 
       It "verifies any new master when precheck sees a failover in progress"
