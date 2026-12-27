@@ -78,21 +78,10 @@ API version annotation
 kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
 {{- end }}
 
-{{/* The argument is the statement terminator used by this lifecycle action. */}}
 {{- define "mysql.accountProvisionScript" -}}
 { set +ex; } 2>/dev/null
-mysql_client() {
-  mysql --user="${MYSQL_ROOT_USER}" --password="${MYSQL_ROOT_PASSWORD}" --port=3306 --host=127.0.0.1 "$@"
-}
-
 rest=$KB_ACCOUNT_STATEMENT
 password=${KB_ACCOUNT_PASSWORD-}
-if [[ $rest == *'${KB_ACCOUNT_PASSWORD}'* && $password == *\\* ]]; then
-  sql_mode=$(mysql_client --batch --skip-column-names --execute="SELECT @@SESSION.sql_mode") || exit $?
-  if [[ ,$sql_mode, != *,NO_BACKSLASH_ESCAPES,* ]]; then
-    password=${password//\\/\\\\}
-  fi
-fi
 password=${password//\'/\'\'}
 
 # Expand only chart placeholders. Appended values are never scanned again.
@@ -117,7 +106,9 @@ while [[ -n $rest ]]; do
       rest=${rest#'$'} ;;
   esac
 done
-mysql_client --execute="${statement}{{ . }}"
+[[ $statement == *';' ]] || statement+=';'
+printf '%s\n' "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'NO_BACKSLASH_ESCAPES');" "$statement" |
+  MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" mysql --user="${MYSQL_ROOT_USER}" --port=3306 --host=127.0.0.1
 {{- end }}
 
 {{- define "mysql.spec.common" -}}
@@ -248,7 +239,7 @@ lifecycleActions:
         - bash
         - -c
         - |
-{{ include "mysql.accountProvisionScript" "" | indent 10 }}
+{{ include "mysql.accountProvisionScript" . | indent 10 }}
       targetPodSelector: Role
       matchingKey: primary
   roleProbe:

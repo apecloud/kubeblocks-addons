@@ -166,7 +166,7 @@ accountProvision:
       - bash
       - -c
       - |
-{{ include "mysql.accountProvisionScript" ";" | indent 8 }}
+{{ include "mysql.accountProvisionScript" . | indent 8 }}
     targetPodSelector: Role
     matchingKey: primary
 roleProbe:
@@ -332,7 +332,8 @@ readinessProbe:
       - /bin/bash
       - -c
       - |
-        mysql --user="${MYSQL_ROOT_USER}" --password="${MYSQL_ROOT_PASSWORD}" --port=3306 --host=127.0.0.1 --execute="SELECT 1;"
+        { set +x; } 2>/dev/null
+        MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" mysql --user="${MYSQL_ROOT_USER}" --port=3306 --host=127.0.0.1 --execute="SELECT 1;"
   initialDelaySeconds: 30
   periodSeconds: 5
   timeoutSeconds: 2

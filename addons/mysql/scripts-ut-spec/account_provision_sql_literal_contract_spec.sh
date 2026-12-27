@@ -5,14 +5,14 @@ Describe "MySQL accountProvision SQL literals"
   Skip if "helm not available" helm_not_available
 
   Parameters
-    cmpd-mysql80.yaml ''
-    cmpd-mysql80-orc.yaml ';'
+    cmpd-mysql80.yaml
+    cmpd-mysql80-orc.yaml
   End
 
   run_account_provision() (
     template=$1
     suffix=$2
-    scenario=$3
+    export CREATE_RC=$3
     tmp_dir=$(mktemp -d) || exit 1
     trap 'rm -rf "$tmp_dir"' EXIT
 
@@ -24,44 +24,21 @@ Describe "MySQL accountProvision SQL literals"
 a \'b"&${KB_ACCOUNT_NAME}\
 PASSWORD
     IFS= read -r expected_password <<'SQL'
-a \\''b"&${KB_ACCOUNT_NAME}\\
-SQL
-    MODE=STRICT_TRANS_TABLES
-    PROBE_RC=0
-    CREATE_RC=0
-    case "$scenario" in
-      literal_backslashes)
-        MODE=STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES,ANSI_QUOTES
-        IFS= read -r expected_password <<'SQL'
 a \''b"&${KB_ACCOUNT_NAME}\
 SQL
-        ;;
-      probe_failure) PROBE_RC=37 ;;
-      create_failure) CREATE_RC=42 ;;
-      no_backslash)
-        KB_ACCOUNT_PASSWORD="pa'ss"
-        expected_password="pa''ss"
-        ;;
-    esac
-    export KB_ACCOUNT_PASSWORD MODE PROBE_RC CREATE_RC
+    export KB_ACCOUNT_PASSWORD
     export KB_ACCOUNT_NAME=kbprobe MYSQL_ROOT_USER=root MYSQL_ROOT_PASSWORD='test root'
-    export KB_ACCOUNT_STATEMENT="CREATE USER \${KB_ACCOUNT_NAME} IDENTIFIED BY '\${KB_ACCOUNT_PASSWORD}'; GRANT SELECT ON \${ALL_DB} TO \${KB_ACCOUNT_NAME};"
-    export EXPECTED_SQL="CREATE USER kbprobe IDENTIFIED BY '${expected_password}'; GRANT SELECT ON *.* TO kbprobe;${suffix}"
+    export KB_ACCOUNT_STATEMENT="CREATE USER \${KB_ACCOUNT_NAME} IDENTIFIED BY '\${KB_ACCOUNT_PASSWORD}'; GRANT SELECT ON \${ALL_DB} TO \${KB_ACCOUNT_NAME}${suffix}"
+    export EXPECTED_SQL="SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'NO_BACKSLASH_ESCAPES');
+CREATE USER kbprobe IDENTIFIED BY '${expected_password}'; GRANT SELECT ON *.* TO kbprobe;"
     export CALLS="$tmp_dir/calls"
-    touch "$CALLS"
     cat >"$tmp_dir/mysql" <<'SH'
 #!/bin/sh
-[ "$1" = "--user=$MYSQL_ROOT_USER" ] && [ "$2" = "--password=$MYSQL_ROOT_PASSWORD" ] &&
-  [ "$3" = "--port=3306" ] && [ "$4" = "--host=127.0.0.1" ] || exit 80
-shift 4
-if [ "$1" = "--batch" ]; then
-  echo probe >>"$CALLS"
-  [ "$#" -eq 3 ] && [ "$2" = "--skip-column-names" ] && [ "$3" = "--execute=SELECT @@SESSION.sql_mode" ] || exit 81
-  printf '%s\n' "$MODE"
-  exit "$PROBE_RC"
-fi
 echo create >>"$CALLS"
-[ "$#" -eq 1 ] && [ "$1" = "--execute=$EXPECTED_SQL" ] || exit 82
+[ "$#" -eq 3 ] && [ "$1" = "--user=$MYSQL_ROOT_USER" ] &&
+  [ "$2" = "--port=3306" ] && [ "$3" = "--host=127.0.0.1" ] || exit 80
+[ "$MYSQL_PWD" = "$MYSQL_ROOT_PASSWORD" ] || exit 81
+[ "$(cat)" = "$EXPECTED_SQL" ] || exit 82
 exit "$CREATE_RC"
 SH
     chmod +x "$tmp_dir/mysql"
@@ -73,33 +50,21 @@ SH
     exit "$rc"
   )
 
-  It "doubles backslashes and quotes with backslash escapes enabled in $1"
-    When call run_account_provision "$1" "$2" escaped_backslashes
+  It "doubles only quotes and preserves backslashes in one session in $1"
+    When call run_account_provision "$1" ';' 0
     The status should be success
-    The output should equal 'probe,create'
+    The output should equal 'create'
   End
 
-  It "preserves backslashes under NO_BACKSLASH_ESCAPES in $1"
-    When call run_account_provision "$1" "$2" literal_backslashes
+  It "terminates an unterminated statement in $1"
+    When call run_account_provision "$1" '' 0
     The status should be success
-    The output should equal 'probe,create'
-  End
-
-  It "stops with the probe status on sql_mode lookup failure in $1"
-    When call run_account_provision "$1" "$2" probe_failure
-    The status should equal 37
-    The output should equal 'probe'
+    The output should equal 'create'
   End
 
   It "propagates the provisioning failure in $1"
-    When call run_account_provision "$1" "$2" create_failure
+    When call run_account_provision "$1" ';' 42
     The status should equal 42
-    The output should equal 'probe,create'
-  End
-
-  It "skips the mode lookup for a password without a backslash in $1"
-    When call run_account_provision "$1" "$2" no_backslash
-    The status should be success
     The output should equal 'create'
   End
 End
