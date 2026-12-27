@@ -66,8 +66,10 @@ kubectl get cluster <name> -n <ns> -o jsonpath='{.spec.componentSpecs[0].compone
 
 Set `spec.componentSpecs[0].componentDef` to that exact name in the manifest.
 For `oceanbase-ce-cluster` 1.0.2 or later, pass `--set componentDef=<original-definition>`
-on each upgrade. In both cases, preserve the original `serviceVersion` (chart
-value `version`), storage sizes and current CPU and memory settings.
+on each upgrade and preserve the original values (`-f <original-values.yaml>` or
+`--reuse-values`). Otherwise, values that are not set again, such as `replicas`,
+return to the chart defaults. In both cases, preserve the original `serviceVersion`
+(chart value `version`), storage sizes and current CPU and memory settings.
 Do not roll a pinned cluster back to chart 1.0.1 because it drops `componentDef`.
 
 After upgrading the `oceanbase-ce` addon release, **do not use `helm rollback`
