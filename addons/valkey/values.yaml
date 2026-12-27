@@ -55,8 +55,8 @@ valkeyVersions:
   - major: "9"
     componentDef: "valkey-9"
     sentinelComponentDef: "valkey-sentinel-9"
-    serviceVersion: "9.1.0"
-    defaultImageTag: "9.1.0"
+    serviceVersion: "9.2.2"
+    defaultImageTag: "9.2.2"
     mirrorVersions:
       - version: "9.0.4"
         imageTag: "9.0.4"
