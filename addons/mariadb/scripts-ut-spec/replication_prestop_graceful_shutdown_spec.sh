@@ -304,6 +304,9 @@ $before"
       /^release_replication_op_lock() {$/,/^}$/p
       /^check_replication_fence() {$/,/^}$/p
       /^run_locked_replication_start_sql() {$/,/^}$/p
+      /^query_slave_status_verbose() {$/,/^}$/p
+      /^slave_status_is_healthy() {$/,/^}$/p
+      /^recover_semisync_slave_health_after_rejoin() {$/,/^}$/p
       /^mark_replication_pending() {$/,/^}$/p
       /^mark_replication_ready() {$/,/^}$/p
       /^publish_default_pod0_primary() {$/,/^}$/p
@@ -617,6 +620,96 @@ kill -0 42"
     The output should equal "kill -0 42
 kill -TERM 42
 wait 42"
+  End
+
+  Context "semisync rejoin health recovery"
+    semisync_rejoin_publish() (
+      load_replication_ops
+      SOCK="$dir/mysqld.sock"
+      MARIADB_ROOT_USER=root
+      MARIADB_ROOT_PASSWORD=secret
+      MARIADB_REPL_START_SQL_TIMEOUT=1
+      MARIADB_REPL_OP_LOCK_WAIT_SECONDS=1
+      export dir scenario="$1"
+      cat > "$dir/mariadb" <<'SH'
+#!/bin/sh
+for sql do :; done
+case "$sql" in
+  "SELECT @@global.rpl_semi_sync_slave_enabled;") echo 1 ;;
+  "SHOW STATUS LIKE 'Rpl_semi_sync_slave_status';") echo "Rpl_semi_sync_slave_status OFF" ;;
+  "START SLAVE;") echo Yes > "$dir/io" ;;
+  "STOP SLAVE IO_THREAD;")
+    echo No > "$dir/io"
+    if [ "$scenario" = stop-timeout ]; then exec sleep 3; fi
+    ;;
+  "START SLAVE IO_THREAD;")
+    [ "$scenario" != start-sql-error ] || exit 1
+    if [ "$scenario" != io-unhealthy ]; then echo Yes > "$dir/io"; fi
+    ;;
+  'SHOW SLAVE STATUS\G')
+    echo "Slave_IO_Running: $(cat "$dir/io")"
+    echo "Slave_SQL_Running: Yes"
+    echo "Last_IO_Errno: 0"
+    echo "Last_SQL_Errno: 0"
+    ;;
+esac
+SH
+      chmod +x "$dir/mariadb"
+      export PATH="$dir:$PATH"
+      LOCAL=("$dir/mariadb")
+      sleep() {
+        case "$1" in
+          *[!0-9]*) command sleep "$1" ;;
+          *) SECONDS=$((SECONDS + $1)) ;;
+        esac
+      }
+      if [ "$scenario" = start-lock-busy ]; then
+        # Hand the lock to a competing process between STOP and START.
+        release_replication_op_lock() {
+          exec 6<&-
+          [ "$(cat "$dir/io")" = No ] || return 0
+          (
+            exec 6<>"$dir/.replication-op.lock"
+            flock -n 6 || exit 1
+            touch "$dir/locked"
+            exec sleep 10
+          ) >/dev/null 2>&1 &
+          holder=$!
+          trap 'kill "$holder" 2>/dev/null || :; wait "$holder" || :' EXIT
+          await_file locked
+        }
+      fi
+      keep_replica_pending_until_healthy() { return 0; }
+      set_replica_read_only() { return 0; }
+      expose_sql_listener_for_safe_role() { return 0; }
+      wait_for_replication_healthy() { return 0; }
+      publish_replica_after_rejoin_ready rejoin
+    )
+
+    It "publishes a healthy replica when only semisync stays OFF"
+      rm -f "$dir/.replication-ready"
+      touch "$dir/.replication-pending"
+      When call semisync_rejoin_publish degraded-semisync-off
+      The status should be success
+      The output should include "WARNING: Rpl_semi_sync_slave_status still OFF after IO thread restart"
+      The file "$dir/.replication-ready" should be exist
+      The file "$dir/.sql-listener-ready" should be exist
+      The path "$dir/.replication-pending" should not be exist
+    End
+
+    Parameters
+      stop-timeout
+      start-lock-busy
+      start-sql-error
+      io-unhealthy
+    End
+    It "keeps replication pending on $1"
+      When call semisync_rejoin_publish "$1"
+      The status should equal 1
+      The output should not include "WARNING: Rpl_semi_sync_slave_status still OFF"
+      The file "$dir/.replication-pending" should be exist
+      The path "$dir/.replication-ready" should not be exist
+    End
   End
 
   rebind_during_prestop() (

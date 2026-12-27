@@ -1334,7 +1334,10 @@ recover_semisync_slave_health_after_rejoin() {
   done
 
   echo "Rpl_semi_sync_slave_status=OFF after replication rejoin; restarting IO thread"
-  run_locked_replication_start_sql -e "STOP SLAVE IO_THREAD;" 2>/dev/null && run_locked_replication_start_sql -e "START SLAVE IO_THREAD;" 2>/dev/null || true
+  if ! { run_locked_replication_start_sql -e "STOP SLAVE IO_THREAD;" 2>/dev/null && run_locked_replication_start_sql -e "START SLAVE IO_THREAD;" 2>/dev/null; }; then
+    mark_replication_pending
+    return 1
+  fi
   check_replication_fence || return 1
 
   deadline=$((SECONDS + 15))
@@ -1349,6 +1352,10 @@ recover_semisync_slave_health_after_rejoin() {
     sleep 2
   done
 
+  if ! slave_status_is_healthy "$(query_slave_status_verbose || true)"; then
+    mark_replication_pending
+    return 1
+  fi
   echo "WARNING: Rpl_semi_sync_slave_status still OFF after IO thread restart"
 }
 # alpha.99 (Helen 2026-05-25): removed
