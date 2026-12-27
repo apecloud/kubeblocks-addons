@@ -261,13 +261,16 @@ capture_replica_priorities() {
 
 # Only restore pods we tried to bias. A timed-out SET can still have taken effect.
 restore_replica_priorities() {
-  local i
+  local i rc=0
   [ "${#_biased_indices[@]}" -gt 0 ] || return 0
   echo "Restoring replica-priorities..."
   for i in "${_biased_indices[@]}"; do
-    set_replica_priority "${_orig_prio_fqdns[i]}" "${_orig_prio_values[i]}" ||
+    if ! set_replica_priority "${_orig_prio_fqdns[i]}" "${_orig_prio_values[i]}"; then
       echo "WARNING: failed to restore replica-priority on ${_orig_prio_fqdns[i]}" >&2
+      rc=1
+    fi
   done
+  return "$rc"
 }
 
 # bias_replica_priorities <candidate_fqdn> <csv fqdns> [skipped_pods]
@@ -659,6 +662,7 @@ check_switchover_result() {
 switchover_with_candidate() {
   local candidate_fqdn="$1" fail_fast_on_alias="${2:-0}"
   local current_fqdn="${3:-${KB_SWITCHOVER_CURRENT_FQDN:-}}" skipped_pods="${4:-}"
+  local expected_run_id="${5:-}"
   local unavailable_rc=1 i
   if [ "$fail_fast_on_alias" = 1 ]; then unavailable_rc=3; fi
 
@@ -693,6 +697,10 @@ switchover_with_candidate() {
     echo "ERROR: could not determine candidate run_id on $candidate_fqdn" >&2
     return "$unavailable_rc"
   fi
+  if [ -n "$expected_run_id" ] && [ "$candidate_id" != "$expected_run_id" ]; then
+    echo "WARNING: candidate $candidate_fqdn run_id changed since precheck ($expected_run_id -> $candidate_id); skipping candidate" >&2
+    return "$unavailable_rc"
+  fi
 
   local initial_master
   initial_master=$(valkey_kernel_status) || return 1
@@ -719,14 +727,14 @@ switchover_with_candidate() {
 
   echo "Biasing Sentinel toward candidate ${candidate_fqdn} (candidate=${_candidate_priority}, others=${_other_priority})..."
   if ! bias_replica_priorities "${candidate_fqdn}" "${all_fqdns_csv}" "$skipped_pods"; then
-    restore_replica_priorities
+    restore_replica_priorities || true
     return 1
   fi
 
   local rc=0
   wait_and_execute_targeted_failover "$candidate_fqdn" "$candidate_id" "$fail_fast_on_alias" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    restore_replica_priorities
+    restore_replica_priorities || rc=1
     return "$rc"
   fi
 
@@ -736,7 +744,7 @@ switchover_with_candidate() {
   # instead of the requested candidate.
   rc=0
   check_switchover_result "${candidate_fqdn}" "${initial_master}" "$fail_fast_on_alias" || rc=$?
-  restore_replica_priorities
+  restore_replica_priorities || true
   return "${rc}"
 }
 
@@ -793,7 +801,7 @@ switchover_without_candidate() {
           ;;
         3) echo "WARNING: skipping $fqdn due to a Sentinel alias" >&2 ;;
         0)
-          switchover_with_candidate "$fqdn" 1 "$initial_master" "$skipped_pods" || rc=$?
+          switchover_with_candidate "$fqdn" 1 "$initial_master" "$skipped_pods" "$cand_id" || rc=$?
           [ "$rc" -eq 3 ] || return "$rc"
           ;;
         *) saw_transient=1; continue ;;
