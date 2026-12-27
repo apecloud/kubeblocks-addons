@@ -185,14 +185,14 @@ run_locked_member_join_start_sql() {
 mark_replication_ready() {
   check_replication_fence || return 1
   if [ ! -f "${DATA_DIR}/.replication-ready" ]; then
-    touch "${DATA_DIR}/.replication-ready"
+    touch "${DATA_DIR}/.replication-ready" || return 1
   fi
-  rm -f "${DATA_DIR}/.replication-pending" "${DATA_DIR}/.replication-divergence-pending"
+  rm -f "${DATA_DIR}/.replication-pending" "${DATA_DIR}/.replication-divergence-pending" || return 1
   check_replication_fence || return 1
 }
 
 mark_replication_pending() {
-  rm -f "${DATA_DIR}/.replication-ready" "${DATA_DIR}/.replication-divergence-pending"
+  rm -f "${DATA_DIR}/.replication-ready"
   touch "${DATA_DIR}/.replication-pending"
 }
 

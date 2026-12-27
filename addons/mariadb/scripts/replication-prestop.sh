@@ -141,7 +141,8 @@ wait_mariadbd_exit() {
 }
 
 prestop_log "begin pod=${POD_NAME:-unknown}"
-touch "${DATA_DIR}/.prestop-fence-started" "${DATA_DIR}/.replication-pending" 2>/dev/null || true
+touch "${DATA_DIR}/.prestop-fence-started" 2>/dev/null || true
+touch "${DATA_DIR}/.replication-pending" 2>/dev/null || true
 rm -f "${DATA_DIR}/.replication-ready" 2>/dev/null || true
 # alpha.64 v2 (Jack 10:32 HOLD blocker 2): Tier B preStop
 # required LOCK MUST NOT be silently swallowed by trailing
@@ -201,7 +202,8 @@ flush_sql="SET SESSION sql_log_bin=0; FLUSH ENGINE LOGS; SET SESSION sql_log_bin
 run_sql_with_timeout 5 "socket-flush-engine-logs" "socket" "${flush_sql}" \
   || run_sql_with_timeout 5 "tcp-flush-engine-logs" "tcp" "${flush_sql}" \
   || true
-release_replication_op_lock
+# Without the fence, only the lock prevents a new START during shutdown.
+[ ! -f "${DATA_DIR}/.prestop-fence-started" ] || release_replication_op_lock
 run_sql "socket-state-after-fence" "socket" "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" || true
 
 pids="$(mariadbd_pids)"
@@ -248,11 +250,13 @@ else
       if ! wait_mariadbd_exit 5 ${survivors}; then
         touch "${DATA_DIR}/.prestop-fence-failed" 2>/dev/null || true
         prestop_log "end status=failed"
+        release_replication_op_lock
         exit 0
       fi
     fi
   fi
 fi
 
+release_replication_op_lock
 touch "${DATA_DIR}/.prestop-fence-complete" 2>/dev/null || true
 prestop_log "end status=complete"

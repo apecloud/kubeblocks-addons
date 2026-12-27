@@ -436,9 +436,9 @@ check_replication_fence() {
 }
 mark_replication_ready() {
   check_replication_fence || return 1
-  touch ${DATA_DIR}/.replication-ready
-  touch ${DATA_DIR}/.sql-listener-ready
-  rm -f ${DATA_DIR}/.replication-pending ${DATA_DIR}/.replication-divergence-pending
+  touch ${DATA_DIR}/.replication-ready || return 1
+  touch ${DATA_DIR}/.sql-listener-ready || return 1
+  rm -f ${DATA_DIR}/.replication-pending ${DATA_DIR}/.replication-divergence-pending || return 1
   check_replication_fence || return 1
 }
 mark_replication_divergence_pending() {

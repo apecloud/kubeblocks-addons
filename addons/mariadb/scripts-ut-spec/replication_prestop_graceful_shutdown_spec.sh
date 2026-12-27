@@ -32,9 +32,27 @@ SH
   # Run the entire hook under sh. Intercept signals, SQL and the clock.
   prestop() {
     MARIADB_DATADIR="$dir" MARIADB_PRESTOP_TERM_WAIT_SECONDS="$2" \
-      sh -s -- "$1" "${3:-0}" <<'SH'
+      sh -s -- "$1" "${3:-0}" "${4:-}" <<'SH'
 scenario=$1
 sql_delay=$2
+probe_lock() { :; }
+if [ "$3" = no-fence ]; then
+  probe_lock() {
+    # Compete via a new open file description, without inheriting the hook's lock.
+    if (exec 6<&-; exec 6<>"$MARIADB_DATADIR/.replication-op.lock"; flock -n 6); then
+      echo "$1 free" >> "$MARIADB_DATADIR/probes"
+    else
+      echo "$1 busy" >> "$MARIADB_DATADIR/probes"
+    fi
+  }
+  touch() {
+    case "$1" in
+      */.prestop-fence-started) return 1 ;;
+      */.prestop-fence-complete) probe_lock complete ;;
+    esac
+    command touch "$@"
+  }
+fi
 elapsed=0
 exec 3>>"$MARIADB_DATADIR/actions"
 if [ "$scenario" = lock-timeout ]; then
@@ -67,6 +85,7 @@ timeout() {
   [ "$scenario" != fallback ] || [ "$transport" = tcp ]
 }
 pidof() {
+  probe_lock lookup
   if [ "$scenario" = late ]; then
     touch "$MARIADB_DATADIR/flushed"
     i=0
@@ -89,6 +108,7 @@ sleep() {
   fi
 }
 kill() {
+  probe_lock "$1"
   case "$1" in
     -0)
       [ "$2" = 42 ] || return 1
@@ -112,6 +132,27 @@ flush socket 5
 lookup
 0 -TERM 41 42"
     The file "$dir/.prestop-fence-complete" should be exist
+  End
+
+  Context "missing preStop fence"
+    Parameters
+      normal
+      slow
+    End
+    It "holds the lock until mariadbd exits ($1)"
+      When call prestop "$1" 1 0 no-fence
+      The status should be success
+      The output should include "end status=complete"
+      The path "$dir/.prestop-fence-started" should not be exist
+      The contents of file "$dir/probes" should include "lookup busy
+-TERM busy
+-0 busy"
+      The contents of file "$dir/probes" should not include "-0 free"
+      if [ "$1" = slow ]; then
+        The contents of file "$dir/probes" should include "-KILL busy"
+      fi
+      The contents of file "$dir/probes" should include "complete free"
+    End
   End
 
   It "uses TCP only if the socket operation failed"
@@ -283,11 +324,58 @@ $before"
       /^run_locked_replication_start_sql() {$/,/^}$/p
       /^mark_replication_pending() {$/,/^}$/p
       /^mark_replication_ready() {$/,/^}$/p
+      /^publish_default_pod0_primary() {$/,/^}$/p
       /^keep_replica_pending_until_healthy() {$/,/^}$/p
       /^publish_replica_after_rejoin_ready() {$/,/^}$/p
       /^reconcile_sql_listener_for_syncer_secondary_once() {$/,/^}$/p
     ' ../scripts/replication-entrypoint.sh)"
   }
+
+  Context "entrypoint ready publication"
+    publish_with_fault() (
+      load_replication_ops
+      local failed_marker=$1
+      command touch "$dir/.replication-pending"
+      expose_sql_listener_for_primary_role() { return 0; }
+      touch() {
+        [ "$1" != "$dir/$failed_marker" ] || return 1
+        command touch "$@"
+      }
+      rm() {
+        [ "$2" != "$dir/$failed_marker" ] || return 1
+        command rm "$@"
+      }
+      publish_default_pod0_primary
+    )
+    Parameters
+      .replication-ready
+      .sql-listener-ready
+      .replication-pending
+    End
+    It "fails publication on a file error for $1"
+      When call publish_with_fault "$1"
+      The status should equal 1
+      The output should equal ""
+      The file "$dir/.replication-pending" should be exist
+    End
+  End
+
+  timed_start() (
+    load_replication_ops
+    LOCAL=("$dir/mariadb")
+    printf '%s\n' '#!/bin/sh' 'exec sleep 3' > "${LOCAL[0]}"
+    chmod +x "${LOCAL[0]}"
+    MARIADB_REPL_START_SQL_TIMEOUT=1
+    rc=0
+    run_locked_replication_start_sql -e "START SLAVE;" || rc=$?
+    (acquire_replication_op_lock 1) || exit 98
+    exit "$rc"
+  )
+
+  It "times out the entrypoint external SQL client and releases the lock"
+    When call timed_start
+    The status should equal 124
+  End
 
   await_file() {
     local attempts=250
@@ -411,6 +499,7 @@ lookup
       start-slave-failed "0-1-50"
     End
     It "blocks slow memberJoin after preStop times out and flushes (GTID '$2')"
+      echo prior-decision > "$dir/.replication-divergence-pending"
       When call slow_member_join "$2"
       The status should be success
       The output should include "replication-op-lock timeout budget=1s"
@@ -422,6 +511,7 @@ change-master-done
 lookup
 0 -TERM 41 42"
       The contents of file "$dir/join" should include "phase: $1"
+      The contents of file "$dir/.replication-divergence-pending" should equal prior-decision
       The file "$dir/.prestop-fence-started" should be exist
       The file "$dir/.replication-pending" should be exist
       The path "$dir/.replication-ready" should not be exist

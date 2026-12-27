@@ -121,7 +121,7 @@ SH
 
     join_with_read_fault() {
       local shell=$1 fault=$2 rc=0
-      export MARIADB_CLI="$TEST_DIR/mariadb" MARIADB_REPL_START_SQL_TIMEOUT=1
+      export MARIADB_CLI="$TEST_DIR/mariadb"
       export PATH="$TEST_DIR:$PATH"
       unset __SOURCED__
       cat > "$MARIADB_CLI" <<'SH'
@@ -137,7 +137,7 @@ esac
 reply() {
   if [ "$FAULT" = "$1" ]; then
     echo "$1" > "$DATA_DIR/injected"
-    sleep 3
+    exit 124
   fi
   echo "$2"
 }
@@ -287,6 +287,45 @@ read_only
     The contents of file "$TEST_DIR/.replication-divergence-pending" should equal prior-decision
   End
 
+  Describe "ready publication at the production entrypoint"
+    publish_join() (
+      unset __SOURCED__
+      export PATH="$TEST_DIR:$PATH" MARIADB_CLI="$TEST_DIR/mariadb"
+      cat > "$MARIADB_CLI" <<'SH'
+#!/bin/sh
+case "$*" in
+  *-h127.0.0.1*"@@server_id;"*) echo 1 ;;
+  *"@@server_id;"*) echo 2 ;;
+  *"gtid_slave_pos;"*) echo "0-1-50" ;;
+  *"SHOW SLAVE STATUS;"*) echo configured ;;
+  *"SHOW SLAVE STATUS\G"*)
+    printf '%s\n' "Slave_IO_Running: Yes" "Slave_SQL_Running: Yes" "Last_IO_Errno: 0" "Last_SQL_Errno: 0" ;;
+esac
+SH
+      touch "$TEST_DIR/.replication-pending"
+      cat > "$TEST_DIR/$2" <<'SH'
+#!/bin/sh
+echo "$*" > "$DATA_DIR/denied"
+exit 1
+SH
+      chmod +x "$MARIADB_CLI" "$TEST_DIR/$2"
+      "$1" ../scripts/replication-member-join.sh
+    )
+
+    Parameters:matrix
+      dash "${BASH:-bash}"
+      rm touch
+    End
+    It "rejects a failed $2 during ready publication in $1"
+      When call publish_join "$1" "$2"
+      The status should equal 1
+      The contents of file "$TEST_DIR/denied" should include ".replication-"
+      The file "$TEST_DIR/.replication-pending" should be exist
+      The output should include "Primary GTID"
+      The output should not include "Replication started"
+    End
+  End
+
   Describe "preStop fence"
     It "reports failure if preStop races the already-running publication"
       is_slave_running() { return 0; }
@@ -304,6 +343,7 @@ read_only
     End
 
     It "keeps a fenced member pending before inspecting or starting replication"
+      echo prior-decision > "$TEST_DIR/.replication-divergence-pending"
       touch "$TEST_DIR/.prestop-fence-started"
       local_sql() { touch "$TEST_DIR/sql"; }
       When call main
@@ -311,9 +351,11 @@ read_only
       The path "$TEST_DIR/sql" should not be exist
       The file "$TEST_DIR/.replication-pending" should be exist
       The path "$TEST_DIR/.replication-ready" should not be exist
+      The contents of file "$TEST_DIR/.replication-divergence-pending" should equal prior-decision
     End
 
     It "rejects START when the fence appears during lock acquisition"
+      echo prior-decision > "$TEST_DIR/.replication-divergence-pending"
       try_flock_replication_op_fd() { touch "$TEST_DIR/.prestop-fence-started"; }
       local_sql() { touch "$TEST_DIR/started"; }
       When call run_locked_member_join_start_sql -e "START SLAVE;"
@@ -321,9 +363,11 @@ read_only
       The file "$TEST_DIR/.prestop-fence-started" should be exist
       The path "$TEST_DIR/started" should not be exist
       The file "$TEST_DIR/.replication-pending" should be exist
+      The contents of file "$TEST_DIR/.replication-divergence-pending" should equal prior-decision
     End
 
     It "skips cleanup and SQL thread start when fenced after IO thread start"
+      echo prior-decision > "$TEST_DIR/.replication-divergence-pending"
       primary_sql() { echo "0-1-100"; }
       fail_closed_for_gtid_divergence() { return 1; }
       local_sql() {
@@ -339,6 +383,7 @@ read_only
       The path "$TEST_DIR/unexpected" should not be exist
       The file "$TEST_DIR/.replication-pending" should be exist
       The path "$TEST_DIR/.replication-ready" should not be exist
+      The contents of file "$TEST_DIR/.replication-divergence-pending" should equal prior-decision
     End
   End
 
