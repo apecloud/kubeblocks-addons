@@ -213,8 +213,9 @@ parse_sentinel_master_meta() {
       if (!("down-after-milliseconds" in meta)) meta["down-after-milliseconds"] = 10000
       # Require a healthy master. sentinelSelectReplica allows INFO up to
       # 30000ms old unless the master is s_down, when it allows only 5000ms.
-      if (meta["flags"] != "master" || meta["num-slaves"] !~ /^[1-9][0-9]*$/ ||
-          meta["down-after-milliseconds"] !~ /^[1-9][0-9]*$/) exit 1
+      if (meta["flags"] != "master" ||
+          ("role-reported" in meta && meta["role-reported"] != "master") ||
+          meta["num-slaves"] !~ /^[1-9][0-9]*$/ || meta["down-after-milliseconds"] !~ /^[1-9][0-9]*$/) exit 1
       if (expected_master != "") {
         if (!("runid" in meta) || meta["runid"] !~ /^[[:xdigit:]]+$/) exit 1
         if ("id:" meta["runid"] != "id:" expected_master) exit 2
