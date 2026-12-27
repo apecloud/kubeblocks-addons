@@ -7,6 +7,7 @@ Describe 'ORC member leave'
     fixture=$(mktemp -d)
     export CALLS="$fixture/calls" PATH="$fixture:$PATH"
     export KB_AGENT_POD_NAME=mysql-0 KB_LEAVE_MEMBER_POD_NAME=mysql-1
+    export CLUSTER_COMPONENT_NAME=mysql CLUSTER_NAMESPACE=dev
     export BEFORE='[{"Key":{"Hostname":"mysql-1.mysql-headless","Port":3307}}]'
     export RESPONSE='[]' BEFORE_RC=0 QUERY_RC=0 FORGET_RC=0
     : > "$CALLS"
@@ -35,6 +36,30 @@ CLIENT
     The status should be success
     The stdout should include 'Instance mysql-1 successfully removed'
     The contents of file "$CALLS" should equal $'-c api -path search?s=mysql-1\n-c forget -i mysql-1.mysql-headless:3307\n-c api -path search?s=mysql-1'
+  End
+
+  Describe 'shared Orchestrator'
+    Parameters
+      'mysql-1.mysql-headless.prod.svc.cluster.local'
+      'mysql-1.other-headless.dev.svc.cluster.local'
+    End
+    It 'does not forget the same pod name in another namespace or component'
+      BEFORE='[{"Key":{"Hostname":"'"$1"'","Port":3306}},{"Key":{"Hostname":"mysql-10.mysql-headless.prod.svc.cluster.local","Port":3306}}]'
+      When run bash "$fixture/action"
+      The status should be success
+      The stdout should include 'successfully removed'
+      The contents of file "$CALLS" should equal '-c api -path search?s=mysql-1'
+    End
+  End
+
+  It 'forgets only the local FQDN and accepts the foreign member on readback'
+    BEFORE='[{"Key":{"Hostname":"mysql-1.mysql-headless.prod.svc.cluster.local","Port":3306}},
+             {"Key":{"Hostname":"mysql-1.mysql-headless.dev.svc.cluster.local","Port":3307}}]'
+    RESPONSE='[{"Key":{"Hostname":"mysql-1.mysql-headless.prod.svc.cluster.local","Port":3306}}]'
+    When run bash "$fixture/action"
+    The status should be success
+    The stdout should include 'successfully removed'
+    The contents of file "$CALLS" should equal $'-c api -path search?s=mysql-1\n-c forget -i mysql-1.mysql-headless.dev.svc.cluster.local:3307\n-c api -path search?s=mysql-1'
   End
 
   It 'uses the execution pod on older runtimes without the contract variable'
@@ -118,7 +143,7 @@ CLIENT
   Describe 'present member'
     Parameters
       'mysql-1'
-      'mysql-1.mysql-headless.example.svc'
+      'mysql-1.mysql-headless.dev.svc'
     End
     It 'reports the target still present by short name or FQDN'
       RESPONSE='[{"Key":{"Hostname":"'"$1"'","Port":3307}}]'
@@ -132,7 +157,7 @@ CLIENT
   Describe 'invalid initial lookup'
     Parameters
       '[{"Key":{"Hostname":"   ","Port":3306}}]'
-      '[{"Key":{"Hostname":"mysql-1","Port":3306}},{"Key":{"Hostname":"mysql-1.example","Port":3307}}]'
+      '[{"Key":{"Hostname":"mysql-1","Port":3306}},{"Key":{"Hostname":"mysql-1.mysql-headless","Port":3307}}]'
       '[{"Key":{"Hostname":"mysql-1"}}]'
       '[{"Key":{"Hostname":"mysql-1","Port":"3306"}}]'
       '[{"Key":{"Hostname":"mysql-1","Port":0}}]'

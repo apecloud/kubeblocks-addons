@@ -32,11 +32,20 @@ search_member() {
   local response
   response=$(/scripts/orchestrator-client -c api -path "search?s=$query") ||
     mysql_error "Could not search for ${leave_member} (rc=$?)"
-  jq -sr --arg name "$leave_member" '
+  jq -sr --arg name "$leave_member" --arg component "${CLUSTER_COMPONENT_NAME:-}" \
+      --arg ns "${CLUSTER_NAMESPACE:-}" '
+    # A shared Orchestrator can return the same pod name in multiple namespaces.
+    def local_member:
+      ($name + "." + $component + "-headless") as $host |
+      ($host + "." + $ns) as $qualified |
+      . == $name or
+      ($component != "" and . == $host) or
+      ($component != "" and $ns != "" and
+        (. == $qualified or . == ($qualified + ".svc") or startswith($qualified + ".svc.")));
     if length == 1 and (.[0] | type == "array" and all(.[];
         type == "object" and (.Key | type == "object") and
         (.Key.Hostname | type == "string" and length > 0 and (test("[[:space:]]") | not))))
-    then .[0] | map(.Key | select(.Hostname == $name or (.Hostname | split(".")[0]) == $name))
+    then .[0] | map(.Key | select(.Hostname | local_member))
     else error("invalid member search response") end |
     if length == 0 then empty
     elif length == 1 and (.[0].Port | type == "number" and . == floor and . >= 1 and . <= 65535)
