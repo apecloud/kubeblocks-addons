@@ -299,6 +299,8 @@ function api {
       api_response=$(orc_curl 0 -s "$uri" | jq '.')
       api_call_result=$?
       [ $api_call_result -eq 0 ] && break
+      # A lost reply may mean the instance is already gone. Replaying can forget a fuzzy match.
+      [[ "${path#/}" == forget/* ]] && break
       sleep $sleep_time
     done
   fi

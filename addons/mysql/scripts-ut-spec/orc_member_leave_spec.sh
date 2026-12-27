@@ -7,19 +7,20 @@ Describe 'ORC member leave'
     fixture=$(mktemp -d)
     export CALLS="$fixture/calls" PATH="$fixture:$PATH"
     export KB_AGENT_POD_NAME=mysql-0 KB_LEAVE_MEMBER_POD_NAME=mysql-1
-    export RESPONSE='[]' QUERY_RC=0 FORGET_RC=0
+    export BEFORE='[{"Key":{"Hostname":"mysql-1.mysql-headless","Port":3307}}]'
+    export RESPONSE='[]' BEFORE_RC=0 QUERY_RC=0 FORGET_RC=0
     : > "$CALLS"
-    sed 's|/kubeblocks/orchestrator-client|client|g' ../scripts/orc-member-leave.sh > "$fixture/action"
+    sed 's|/scripts/orchestrator-client|client|g' ../scripts/orc-member-leave.sh > "$fixture/action"
     printf '#!/bin/sh\nexit 0\n' > "$fixture/sleep"
     cat > "$fixture/client" <<'CLIENT'
 #!/bin/bash
 echo "$*" >> "$CALLS"
 case "$2" in
-  forget) exit "$FORGET_RC" ;;
-  clusters) echo business ;;
-  instance|api)
+  forget) touch "$CALLS.written"; exit "$FORGET_RC" ;;
+  api)
+    if [[ ! -e "$CALLS.written" ]]; then printf '%s' "$BEFORE"; exit "$BEFORE_RC"; fi
     if (( QUERY_RC != 0 )); then echo 'query failed' >&2; fi
-    if [[ "$2" == api ]]; then printf '%s' "$RESPONSE"; fi
+    printf '%s' "$RESPONSE"
     exit "$QUERY_RC" ;;
   *) exit 99 ;;
 esac
@@ -33,15 +34,16 @@ CLIENT
     When run bash "$fixture/action"
     The status should be success
     The stdout should include 'Instance mysql-1 successfully removed'
-    The contents of file "$CALLS" should equal $'-c forget -i mysql-1\n-c api -path search?s=mysql-1'
+    The contents of file "$CALLS" should equal $'-c api -path search?s=mysql-1\n-c forget -i mysql-1.mysql-headless:3307\n-c api -path search?s=mysql-1'
   End
 
   It 'uses the execution pod on older runtimes without the contract variable'
     unset KB_LEAVE_MEMBER_POD_NAME
+    BEFORE='[{"Key":{"Hostname":"mysql-0","Port":3306}}]'
     When run bash "$fixture/action"
     The status should be success
     The stdout should include 'Instance mysql-0 successfully removed'
-    The contents of file "$CALLS" should equal $'-c forget -i mysql-0\n-c api -path search?s=mysql-0'
+    The contents of file "$CALLS" should equal $'-c api -path search?s=mysql-0\n-c forget -i mysql-0:3306\n-c api -path search?s=mysql-0'
   End
 
   Describe 'empty target'
@@ -64,6 +66,14 @@ CLIENT
     The status should be failure
     The stderr should include 'member'
     The contents of file "$CALLS" should be blank
+  End
+
+  It 'does not forget when the initial search fails despite a valid response body'
+    export BEFORE_RC=7
+    When run bash "$fixture/action"
+    The status should be failure
+    The stderr should include 'rc=7'
+    The contents of file "$CALLS" should equal '-c api -path search?s=mysql-1'
   End
 
   Describe 'failed query'
@@ -90,6 +100,10 @@ CLIENT
       '[false]'
       '[{"Key":{}}]'
       '[{"Key":{"Hostname":""}}]'
+      '[{"Key":{"Hostname":"   "}}]'
+      '[{"Key":{"Hostname":" mysql-1","Port":3306}}]'
+      '[{"Key":{"Hostname":"mysql-1 ","Port":3306}}]'
+      '[{"Key":{"Hostname":"mysql\t-1","Port":3306}}]'
       'invalid JSON'
     End
     It 'rejects unverifiable search responses'
@@ -107,7 +121,7 @@ CLIENT
       'mysql-1.mysql-headless.example.svc'
     End
     It 'reports the target still present by short name or FQDN'
-      RESPONSE='[{"Key":{"Hostname":"'"$1"'"}}]'
+      RESPONSE='[{"Key":{"Hostname":"'"$1"'","Port":3307}}]'
       When run bash "$fixture/action"
       The status should be failure
       The stderr should include 'mysql-1 still exists'
@@ -115,18 +129,110 @@ CLIENT
     End
   End
 
-  It 'succeeds on retry when only a similarly named member exists'
-    FORGET_RC=1 RESPONSE='[{"Key":{"Hostname":"mysql-10.mysql-headless"}}]'
+  Describe 'invalid initial lookup'
+    Parameters
+      '[{"Key":{"Hostname":"   ","Port":3306}}]'
+      '[{"Key":{"Hostname":"mysql-1","Port":3306}},{"Key":{"Hostname":"mysql-1.example","Port":3307}}]'
+      '[{"Key":{"Hostname":"mysql-1"}}]'
+      '[{"Key":{"Hostname":"mysql-1","Port":"3306"}}]'
+      '[{"Key":{"Hostname":"mysql-1","Port":0}}]'
+      '[{"Key":{"Hostname":"mysql-1","Port":3306.5}}]'
+      '[{"Key":{"Hostname":"mysql-1","Port":65536}}]'
+    End
+    It 'fails without issuing forget'
+      BEFORE=$1
+      When run bash "$fixture/action"
+      The status should be failure
+      The stderr should include 'response'
+      The contents of file "$CALLS" should equal '-c api -path search?s=mysql-1'
+    End
+  End
+
+  It 'accepts a lost forget response only after verifying absence'
+    FORGET_RC=1 RESPONSE='[{"Key":{"Hostname":"mysql-10.mysql-headless","Port":3307}}]'
     When run bash "$fixture/action"
     The status should be success
     The stdout should include 'Instance mysql-1 successfully removed'
+    The contents of file "$CALLS" should include '-c forget -i mysql-1.mysql-headless:3307'
+  End
+
+  retry_leave() {
+    bash "$fixture/action" > "$fixture/first" 2>&1 && return 2
+    bash "$fixture/action"
+  }
+
+  It 'does not forget mysql-10 on retry after the first verification failed'
+    export MEMBERS="$fixture/members"
+    printf '%s\n' mysql-0:3306 mysql-1:3306 mysql-10:3306 > "$MEMBERS"
+    cat > "$fixture/client" <<'CLIENT'
+#!/bin/bash
+if [[ $2 == forget ]]; then
+  key=$4
+  [[ $key == *:* ]] || key+=:3306
+  echo "$key" >> "$CALLS"
+  # Orchestrator v3.2.6 resolves a unique substring on the same port.
+  matches=$(awk -F: -v key="$key" 'BEGIN {split(key,k,":")} index($1,k[1]) && $2==k[2]' "$MEMBERS")
+  [[ -n $matches && $matches != *$'\n'* ]] && key=$matches
+  grep -Fxv "$key" "$MEMBERS" > "$MEMBERS.new"
+  mv "$MEMBERS.new" "$MEMBERS"
+elif [[ -s $CALLS && ! -e $CALLS.failed ]]; then
+  touch "$CALLS.failed"
+  exit 7
+else
+  jq -Rn '[inputs | split(":") | {Key:{Hostname:.[0],Port:(.[1]|tonumber)}}]' < "$MEMBERS"
+fi
+CLIENT
+    When run retry_leave
+    The status should be success
+    The contents of file "$fixture/first" should include 'rc=7'
+    The stdout should include 'successfully removed'
+    The contents of file "$CALLS" should equal 'mysql-1:3306'
+    The contents of file "$MEMBERS" should equal $'mysql-0:3306\nmysql-10:3306'
   End
 
   It 'URL-encodes the search argument'
     KB_LEAVE_MEMBER_POD_NAME='name&query'
+    BEFORE='[]'
     When run bash "$fixture/action"
     The status should be success
     The stdout should include 'successfully removed'
-    The contents of file "$CALLS" should include 'search?s=name%26query'
+    The contents of file "$CALLS" should equal '-c api -path search?s=name%26query'
+  End
+
+  Describe 'chart client retry policy'
+    stub_curl() {
+      export ORCHESTRATOR_API=http://orc:3000
+      ln -s "$(command -v sed)" "$fixture/gsed"
+      cat > "$fixture/curl" <<'CURL'
+#!/bin/bash
+[[ $* == *--head* ]] && exit 0
+echo "${!#}" >> "$CALLS"
+case "${!#}" in
+  */forget/*) if [[ $FAULT == malformed ]]; then echo 'invalid JSON'; else exit 52; fi ;;
+  */search*) [[ $(wc -l < "$CALLS") -gt 1 ]] || exit 52; echo '[]' ;;
+esac
+CURL
+      chmod +x "$fixture/curl"
+    }
+    BeforeEach 'stub_curl'
+
+    It 'still retries a failed search'
+      When run bash ../scripts/orchestrator-client.sh -c api -path 'search?s=mysql-1'
+      The status should be success
+      The stdout should equal '[]'
+      The contents of file "$CALLS" should equal $'http://orc:3000/api/search?s=mysql-1\nhttp://orc:3000/api/search?s=mysql-1'
+    End
+
+    Parameters
+      'disconnect'
+      'malformed'
+    End
+    It 'never replays a forget with an ambiguous response'
+      export FAULT=$1
+      When run bash ../scripts/orchestrator-client.sh -c forget -i mysql-1:3307
+      The status should be failure
+      The stderr should include 'Cannot access orchestrator'
+      The contents of file "$CALLS" should equal 'http://orc:3000/api/forget/mysql-1/3307'
+    End
   End
 End
