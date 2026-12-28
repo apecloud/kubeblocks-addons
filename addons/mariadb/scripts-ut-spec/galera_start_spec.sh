@@ -125,6 +125,49 @@ EOF
   }
 
   Describe "_any_peer_alive()"
+    Context "when a peer status query fails after printing a result"
+      timeout() {
+        if [ "$2" != mariadb ]; then fake_timeout "$@"; return; fi
+        # Only the first query sees the Primary. Later attempts time out.
+        if [ "$first_status" = Primary ] && [ -f "$TEST_DIR/calls" ]; then return 124; fi
+        fake_timeout "$@"
+        return "$probe_rc"
+      }
+
+      Parameters:value 1 124
+      It "keeps a Primary observation when the client exits $1"
+        probe_rc=$1
+        first_status=Primary
+        When call _any_peer_alive
+        The status should be success
+        The variable GALERA_PEER_OBSERVATION should equal primary
+        The output should include "wsrep_cluster_status=Primary"
+      End
+
+      It "discards a non-Primary response and retries when the client exits $1"
+        probe_rc=$1
+        first_status=non-Primary
+        When call _any_peer_alive
+        The status should be success
+        The variable GALERA_PEER_OBSERVATION should equal uncertain
+        The output should include "unreadable after retries"
+        The contents of file "$TEST_DIR/calls" should equal "$(printf 'probe\nprobe\nprobe')"
+      End
+
+      It "joins and keeps the direct grant revoked when a Primary query exits $1"
+        probe_rc=$1
+        first_status=Primary
+        write_grastate 9 1
+        touch "$shutdown"
+        When call restart
+        The status should eq 1
+        The variable GALERA_BOOTSTRAP_CATEGORY should equal direct
+        The output should include "will join existing cluster"
+        The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
+        The contents of file "$pending" should equal "$(record 9 0 1)"
+      End
+    End
+
     It "queries peer wsrep status with TLS disabled"
       timeout() {
         echo "$*" >> "${TEST_DIR}/timeout.args"
@@ -1753,20 +1796,21 @@ CHILD
 
   Describe "main startup order"
     Parameters
-      pod-0 direct    'capture clear watcher bootstrap' 0
-      pod-1 direct    'capture clear watcher bootstrap' 0
-      pod-0 verify    'capture clear recovery watcher bootstrap' 0
-      pod-1 verify    'capture clear recovery watcher bootstrap' 0
-      pod-0 join      'capture clear watcher join' 0
-      pod-1 wait      'capture clear wait watcher join' 0
-      pod-1 wait-fail 'capture clear wait' 1
-      pod-0 clear-fail 'capture clear' 1
-      pod-0 crash     'capture clear' 1
-      pod-1 crash     'capture clear' 1
-      pod-0 uncertain 'capture clear' 1
-      pod-1 uncertain 'capture clear' 1
-      pod-1 revoked   'capture clear' 1
-      pod-1 mismatch  'capture clear recovery' 1
+      pod-0 direct    'clear capture watcher bootstrap' 0
+      pod-1 direct    'clear capture watcher bootstrap' 0
+      pod-0 verify    'clear capture recovery watcher bootstrap' 0
+      pod-1 verify    'clear capture recovery watcher bootstrap' 0
+      pod-0 join      'clear capture watcher join' 0
+      pod-1 wait      'clear capture wait watcher join' 0
+      pod-1 wait-fail 'clear capture wait' 1
+      pod-0 clear-fail 'clear' 1
+      pod-0 capture-fail 'clear capture' 1
+      pod-0 crash     'clear capture' 1
+      pod-1 crash     'clear capture' 1
+      pod-0 uncertain 'clear capture' 1
+      pod-1 uncertain 'clear capture' 1
+      pod-1 revoked   'clear capture' 1
+      pod-1 mismatch  'clear capture recovery' 1
     End
     It "runs $3 for $1 on $2"
       POD_NAME=$1
@@ -1785,7 +1829,8 @@ CHILD
       _capture_prior_graceful_shutdown_evidence() {
         echo capture >> "$order"
         case "$scenario" in
-          direct|clear-fail) GALERA_BOOTSTRAP_CATEGORY=direct; record 9 0 0 > "$pending" ;;
+          capture-fail) return 1 ;;
+          direct) GALERA_BOOTSTRAP_CATEGORY=direct; record 9 0 0 > "$pending" ;;
           verify|uncertain|mismatch) GALERA_BOOTSTRAP_CATEGORY=verify; record 9 1 0 > "$pending" ;;
           revoked) GALERA_BOOTSTRAP_CATEGORY=revoked; record 9 1 1 > "$pending" ;;
           *) GALERA_BOOTSTRAP_CATEGORY=none ;;
@@ -1827,6 +1872,33 @@ CHILD
         The path "$DATA_DIR/.galera-synced" should not be exist
       fi
     End
+  End
+
+  It "prevents roleProbe and memberJoin from reporting a fresh primary after capture fails"
+    write_grastate -1 1
+    record 9 0 0 > "$pending"
+    echo primary > "$DATA_DIR/.galera-role"
+    touch "$DATA_DIR/.galera-synced"
+    setup_data_dir() { :; }
+    _fsync_path() { return 1; }
+    _start_galera_watcher() { touch "$TEST_DIR/started"; }
+    _run_mariadbd() { touch "$TEST_DIR/started"; }
+    start_and_probe() {
+      local scripts="${SHELLSPEC_CWD:?}/addons/mariadb/scripts"
+      start_rc=0 role_rc=0 join_rc=0
+      ( main ) || start_rc=$?
+      role_output=$(sh "$scripts/galera-roleprobe.sh" 2>/dev/null) || role_rc=$?
+      join_output=$(sh "$scripts/galera-member-join.sh" 2>/dev/null) || join_rc=$?
+    }
+    When call start_and_probe
+    The status should be success
+    The stderr should include "could not suspend bootstrap authority"
+    The variable start_rc should eq 1
+    The path "$TEST_DIR/started" should not be exist
+    The variable role_rc should eq 1
+    The variable role_output should not include "primary"
+    The variable join_rc should eq 1
+    The variable join_output should not include "Member join complete"
   End
 
   Describe "wsrep query credentials"

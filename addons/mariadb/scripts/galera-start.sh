@@ -83,13 +83,22 @@ _any_peer_alive() {
       # as "no peer" would let this node bootstrap a SECOND Primary. So we
       # retry briefly, and if the status is still unknown while the port stays
       # open, we conservatively treat the peer as alive (block bootstrap).
-      local cluster_status="" _attempt
+      local cluster_status="" raw_status="" status_rc=0 _key="" _val="" _extra="" _attempt
       for _attempt in 1 2 3; do
-        cluster_status=$(timeout 5 mariadb \
+        cluster_status=""
+        status_rc=0
+        raw_status=$(timeout 5 mariadb \
           -u"${MARIADB_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" \
           -h "${peer}" -P3306 --ssl=0 -N -s \
-          -e "SHOW STATUS LIKE 'wsrep_cluster_status';" 2>/dev/null \
-          | awk '{print $2}') || cluster_status=""
+          -e "SHOW STATUS LIKE 'wsrep_cluster_status';" 2>/dev/null) || status_rc=$?
+        while read -r _key _val _extra; do
+          if [ "${_key}" = "wsrep_cluster_status" ] && [ -n "${_val}" ] && [ -z "${_extra}" ]; then
+            [ "${cluster_status}" = "Primary" ] || cluster_status="${_val}"
+          fi
+        done <<< "${raw_status}"
+        if [ "${status_rc}" -ne 0 ] && [ "${cluster_status}" != "Primary" ]; then
+          cluster_status=""
+        fi
         [ -n "${cluster_status}" ] && break
         sleep 1
       done
@@ -882,8 +891,9 @@ main() {
   trap 'exit 130' INT
   setup_data_dir
   _report_previous_prestop_outcome
-  _capture_prior_graceful_shutdown_evidence || return 1
+  _clear_stale_markers_on_start || return 1
   rm -f "${DATA_DIR}/sst_in_progress" 2>/dev/null || true
+  _capture_prior_graceful_shutdown_evidence || return 1
 
   local cluster_address
   cluster_address=$(build_cluster_address)
@@ -896,7 +906,6 @@ main() {
   # volume snapshot / backup. Remove any stale file left by a previous chart
   # version; do not recreate it.
   remove_stale_galera_sst_auth || return 1
-  _clear_stale_markers_on_start || return 1
 
   local wsrep_args=(
     "--wsrep-cluster-address=${cluster_address}"
