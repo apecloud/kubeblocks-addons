@@ -1,0 +1,13 @@
+suite: RustFS version selection
+release:
+  name: test
+templates:
+  - templates/cluster.yaml
+tests:
+  - it: requests RustFS 1.0.7 when selected
+    set:
+      version: "1.0.7"
+    asserts:
+      - equal:
+          path: spec.componentSpecs[0].serviceVersion
+          value: "1.0.7"

@@ -7,11 +7,12 @@ if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
 fi
 
 Describe "RustFS startup bash script tests"
+  Include ../scripts/pool-validation.sh
   Include ../scripts/startup.sh
 
   validate_with_erasure_set_drive_count() {
     export RUSTFS_ERASURE_SET_DRIVE_COUNT="$1"
-    validate_pool_sizes "$2"
+    validate_pool_sizes "$2" 1.1.0
     status=$?
     unset RUSTFS_ERASURE_SET_DRIVE_COUNT
     return "$status"
@@ -19,7 +20,7 @@ Describe "RustFS startup bash script tests"
 
   validate_with_standard_storage_class() {
     export RUSTFS_STORAGE_CLASS_STANDARD="$1"
-    validate_pool_sizes "$2"
+    validate_pool_sizes "$2" "${3:-1.0.7}"
     status=$?
     unset RUSTFS_STORAGE_CLASS_STANDARD
     return "$status"
@@ -107,67 +108,82 @@ Describe "RustFS startup bash script tests"
   End
 
   Describe "validate_pool_sizes()"
-    It "passes for single pool with 4 drives"
-      When call validate_pool_sizes "4"
-      The status should be success
+    Context "valid layouts"
+      Parameters
+        1.0.7 1
+        1.1.0 1
+        1.1.0 2
+        1.1.0 4
+        1.1.0 2,4
+        1.1.0 3,6,9
+        1.0.7 4,8
+        1.1.0 4,8
+        1.0.7 4,12
+        1.1.0 4,12
+        1.0.7 4,6
+        1.0.7 4,7
+        1.0.7 4,10
+        1.0.7 6,8
+        1.0.7 25,28
+        1.1.0 16,32
+      End
+      It "accepts $2 on $1"
+        When call validate_pool_sizes "$2" "$1"
+        The status should be success
+      End
     End
 
-    It "passes for single pool with 2 drives"
-      When call validate_pool_sizes "2"
-      The status should be success
+    Context "1.1.0 stripe width"
+      Parameters
+        4,6
+        4,7
+        4,10
+        12,15
+      End
+      It "rejects unequal widths for $1"
+        When call validate_pool_sizes "$1" 1.1.0
+        The status should be failure
+        The error should include "erasure stripe width mismatch across storage pools"
+      End
     End
 
-    It "passes for equal-size pools 4,8 (two 4-drive pools)"
-      When call validate_pool_sizes "4,8"
-      The status should be success
+    Context "STANDARD parity"
+      Parameters
+        1.0.7
+        1.1.0
+      End
+      It "reports the second pool parity error first on $1"
+        When call validate_with_standard_storage_class EC:2 4,6 "$1"
+        The status should be failure
+        The error should include "storage class validation failed for pool 1 (2 drives): Standard storage class parity 2 should be less than or equal to 1"
+        The error should not include "width mismatch"
+      End
     End
 
-    It "passes for 4,7 (pool1=4 drives, pool2=3 drives, parity=2, data=1)"
-      When call validate_pool_sizes "4,7"
-      The status should be success
+    Context "single-drive pools"
+      Parameters
+        1.0.7 1,5
+        1.1.0 1,5
+        1.0.7 4,5
+        1.1.0 4,5
+      End
+      It "rejects $2 even with EC:0 on $1"
+        When call validate_with_standard_storage_class EC:0 "$2" "$1"
+        The status should be failure
+        The error should include "single-drive"
+      End
     End
 
-    It "fails for 4,6 (pool2=2 drives, inherited parity=2, data=0)"
-      When call validate_pool_sizes "4,6"
+    It "rejects unknown versions"
+      When call validate_pool_sizes 4 unknown
       The status should be failure
-      The error should include "TooFewDataShards"
+      The error should include "SERVICE_VERSION"
     End
 
-    It "fails for 4,5 (pool2=1 drive, inherited parity=2, data=-1)"
-      When call validate_pool_sizes "4,5"
+    It "propagates local history read failures"
+      When call read_replicas_history /nonexistent/rustfs-history
       The status should be failure
-      The error should include "TooFewDataShards"
-    End
-
-    It "passes for 2,4 (pool1=2 drives parity=1, pool2=2 drives, data=1)"
-      When call validate_pool_sizes "2,4"
-      The status should be success
-    End
-
-    It "passes for 3,6,9 (pool1=3 parity=1, all pools >=2)"
-      When call validate_pool_sizes "3,6,9"
-      The status should be success
-    End
-
-    It "fails for 6,8 (pool1=6 parity=3, pool2=2 drives, data=-1)"
-      When call validate_pool_sizes "6,8"
-      The status should be failure
-      The error should include "TooFewDataShards"
-    End
-
-    It "passes for 1 (single node, parity=0)"
-      When call validate_pool_sizes "1"
-      The status should be success
-    End
-
-    It "passes for 25,28 (pool0 dps=5 parity=2, pool1=3 dps=3, data=1)"
-      When call validate_pool_sizes "25,28"
-      The status should be success
-    End
-
-    It "passes for 16,32 (pool0 dps=16 parity=4, pool1=16 dps=16, data=12)"
-      When call validate_pool_sizes "16,32"
-      The status should be success
+      The error should include "rustfs-history"
     End
 
     It "uses the configured erasure set drive count for every pool"
@@ -183,12 +199,6 @@ Describe "RustFS startup bash script tests"
     It "accepts the leading plus syntax accepted by Rust usize parsing"
       When call validate_with_erasure_set_drive_count "+3" "12,15"
       The status should be success
-    End
-
-    It "fails the same history without the configured erasure set drive count"
-      When call validate_pool_sizes "12,15"
-      The status should be failure
-      The error should include "TooFewDataShards"
     End
 
     It "rejects an erasure set drive count that cannot divide a later pool"
@@ -242,7 +252,7 @@ Describe "RustFS startup bash script tests"
     End
 
     It "accepts zero STANDARD parity"
-      When call validate_with_standard_storage_class "EC:0" "4,5"
+      When call validate_with_standard_storage_class "EC:0" "4,8"
       The status should be success
     End
 
@@ -263,8 +273,7 @@ Describe "RustFS startup bash script tests"
 
     It "treats an empty STANDARD value as default parity"
       When call validate_with_standard_storage_class "" "4,6"
-      The status should be failure
-      The error should include "TooFewDataShards"
+      The status should be success
     End
 
     It "rejects malformed STANDARD storage class values"

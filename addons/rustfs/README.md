@@ -1,24 +1,29 @@
 # RustFS Addon
 
-This chart defines RustFS `1.0.0-beta.10`. The runtime and role-probe images use
-`docker.io/rustfs/rustfs:1.0.0-beta.10`; the init image uses
-`docker.io/apecloud/kubeblocks-tools:1.0.0`.
+The companion `addons-cluster/rustfs` chart creates 4 replicas and sets
+`serviceVersion` to `1.1.0` by default. Pass `--set version=1.0.7` to select
+1.0.7, or `--set-string version=""` to omit the field and let KubeBlocks
+resolve the version from compatible releases. Check the resolved version
+and images in the Component and Pods.
 
-The companion `addons-cluster/rustfs` chart creates 4 replicas. Its Cluster
-does not set `serviceVersion`, so KubeBlocks resolves the version from the
-matching ComponentDefinition and ComponentVersion. Verify the resolved
-serviceVersion and images in the installed Component and Pods.
+The runtime and role probe use `docker.io/rustfs/rustfs:1.1.0` or
+`docker.io/rustfs/rustfs:1.0.7` according to the selected release.
+Both use `docker.io/apecloud/kubeblocks-tools:1.0.0` for initialization.
 
 ## KubeBlocks compatibility
 
-Chart 0.1.2 targets KubeBlocks 1.2 and later and uses `passwordConfig` for
-root password generation. The compatibility annotation describes support for
-the whole addon, not just field availability in the CRD.
+This addon requires KubeBlocks 1.2 or later and uses `passwordConfig` for
+root password generation. The development charts retain versions 0.1.2
+(addon) and 0.1.1 (cluster) until release. The new service version and
+variables are immutable. Test only in an isolated environment without an
+existing `rustfs-0.1.2` ComponentDefinition. Changing namespaces is insufficient.
 
-The chart version and ComponentDefinition name remain `0.1.2` and
-`rustfs-0.1.2`. This chart does not provide an in-place migration for an existing
-definition that still uses `passwordGenerationPolicy`: its `systemAccounts`
-field is immutable, so that installation needs a separate migration plan.
+Support for 1.0.0-beta.10 has been removed. Keep the old package and its
+shared ComponentVersion and scripts in place while migrating data via S3
+to a separate installation. In-place upgrades from beta are unsupported.
+Before upgrading 1.0.7 to 1.1.0, verify that all existing pools have the
+same actual stripe width and effective parity. Switching ComponentDefinitions
+also requires KubeBlocks support for recreating RoleBindings.
 
 ## Scaling Boundary
 
@@ -26,3 +31,20 @@ The ComponentDefinition accepts 1 through 32 replicas, but RustFS distributed
 erasure-coding pools do not support removing nodes. Scale-in is rejected by the
 `memberLeave` action to avoid data loss. Do not interpret `minReplicas: 1` as
 scale-in support.
+
+Each replica adds one drive. A single drive is valid only in standalone
+mode. Each expansion adds a pool of at least two drives. Keep
+`RUSTFS_ERASURE_SET_DRIVE_COUNT` and `RUSTFS_STORAGE_CLASS_STANDARD`
+unchanged after initialization. An explicit set width must divide each
+pool. STANDARD parity cannot exceed half the set width in any pool.
+
+- With automatic layout, 1.0.7 chooses widths independently. Growing from
+  4 to 6 replicas adds a two-drive pool. Growing from 4 to 12 adds one
+  eight-drive set.
+- In 1.1.0 the added drives must form whole sets of the first pool's width.
+  From 4 replicas, 8 and 12 work (one or two more four-drive sets), while
+  6 and 10 fail. With `EC:2`, both versions reject expansion from 4 to 6.
+
+For these rejected layouts the shared history stays unchanged. Existing
+Pods can restart using the old history, while new Pods report the error
+before waiting for DNS. RustFS performs final configuration validation.

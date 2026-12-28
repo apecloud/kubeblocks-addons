@@ -40,6 +40,7 @@ case "$*" in
     case "${KUBECTL_READ_MODE:-success}" in
       success)
         case "${KUBECTL_PATCH_MODE:-success}:$(cat "${KUBECTL_RACE_PHASE_FILE}")" in
+          retry_invalid:1) printf '2\t[4,7]' ;;
           race:1) printf '2\t[4,12]' ;;
           race:2) printf '3\t[4,12]' ;;
           post_patch_race:1) printf '2\t[4,8,12]' ;;
@@ -89,6 +90,10 @@ case "$*" in
     case "${KUBECTL_PATCH_MODE:-success}" in
       success)
         printf '%s' "$*" | sed -n 's/.*"RUSTFS_REPLICAS_HISTORY":"\([^"]*\)".*/\1/p' >"${KUBECTL_PATCHED_VALUE_FILE}"
+        ;;
+      retry_invalid)
+        printf '1\n' >"${KUBECTL_RACE_PHASE_FILE}"
+        exit 44
         ;;
       race)
         case "$*" in
@@ -165,7 +170,16 @@ EOF
     printf '0\n' >"${KUBECTL_RACE_PHASE_FILE}" || return $?
     export KUBECTL_PATCHED_VALUE_FILE="${case_dir}/kubectl.patched-value"
     : >"${KUBECTL_PATCHED_VALUE_FILE}" || return $?
-    export RUSTFS_COMP_REPLICAS=8
+    export RUSTFS_COMP_REPLICAS=8 SERVICE_VERSION=1.1.0 POD_NAME=rustfs-0
+    cp "${SHELLSPEC_CWD}/addons/rustfs/scripts/pool-validation.sh" "${case_dir}/" || return $?
+    sed "s|/rustfs-config/RUSTFS_REPLICAS_HISTORY|${history_file}|" \
+      "${SHELLSPEC_CWD}/addons/rustfs/scripts/startup.sh" >"${case_dir}/startup.sh" || return $?
+    cat >"${mock_bin}/hostname" <<'EOF'
+#!/bin/sh
+echo "$POD_NAME"
+EOF
+    printf '%s\n' '#!/bin/sh' 'exit 0' >"${mock_bin}/getent"
+    chmod +x "${mock_bin}/hostname" "${mock_bin}/getent"
   }
 
   cleanup_case() {
@@ -183,8 +197,138 @@ EOF
       "${SHELLSPEC_SHELL}" "${case_dir}/replicas-history-config.sh"
   }
 
+  patch_count() {
+    grep -c '^patch configmap' "$call_log" || :
+  }
+
   BeforeEach 'setup_case'
   AfterEach 'cleanup_case'
+
+  Context "supported expansions"
+    Parameters
+      1.0.7 8
+      1.1.0 8
+      1.0.7 12
+      1.1.0 12
+      1.0.7 6
+      1.0.7 7
+      1.0.7 10
+    End
+    It "commits and confirms 4 to $2 on $1"
+      export SERVICE_VERSION="$1" RUSTFS_COMP_REPLICAS="$2"
+      When call run_case
+      The status should be success
+      The output should include "updated successfully"
+      The contents of file "$KUBECTL_PATCHED_VALUE_FILE" should eq "[4,$2]"
+      The contents of file "$history_file" should eq "[4,$2]"
+      The result of function patch_count should eq 2
+    End
+  End
+
+  Context "rejected expansions"
+    Parameters
+      1.0.7 EC:2 6 0 '[4]'
+      1.0.7 EC:2 6 4 '[4,6]'
+      1.1.0 EC:2 6 3 '[4]'
+      1.1.0 EC:2 6 5 '[4,6]'
+      1.1.0 '' 6 0 '[4]'
+      1.1.0 '' 6 4 '[4,6]'
+      1.1.0 '' 10 9 '[4,10]'
+      1.0.7 EC:0 5 4 '[4,5]'
+      1.1.0 EC:0 5 4 '[4,5]'
+    End
+    It "leaves [4] unpatched and gives pod $4 history $5 on $1 with STANDARD=$2"
+      export SERVICE_VERSION="$1" RUSTFS_STORAGE_CLASS_STANDARD="$2" RUSTFS_COMP_REPLICAS="$3" POD_NAME="rustfs-$4"
+      When call run_case
+      The status should be success
+      The stderr should include "FATAL"
+      The contents of file "$history_file" should eq "$5"
+      The result of function patch_count should eq 0
+      The file "$KUBECTL_PATCHED_VALUE_FILE" should be empty file
+    End
+  End
+
+  Context "new pod startup"
+    Parameters
+      1.0.7 EC:2 'storage class validation failed for pool 1 (2 drives): Standard storage class parity 2 should be less than or equal to 1'
+      1.1.0 EC:2 'storage class validation failed for pool 1 (2 drives): Standard storage class parity 2 should be less than or equal to 1'
+      1.1.0 '' 'erasure stripe width mismatch across storage pools'
+    End
+    It "rejects 4 to 6 before DNS on $1 with STANDARD=$2"
+      export SERVICE_VERSION="$1" RUSTFS_STORAGE_CLASS_STANDARD="$2" RUSTFS_COMP_REPLICAS=6 POD_NAME=rustfs-4
+      run_case 2>/dev/null || return $?
+      When run /bin/sh "$case_dir/startup.sh"
+      The status should be failure
+      The stderr should include "$3"
+      The output should not include "Waiting for all peer DNS"
+    End
+  End
+
+  It "revalidates the candidate after a conflict changes the last pool size"
+    export SERVICE_VERSION=1.0.7 POD_NAME=rustfs-7
+    When call run_case present success success retry_invalid
+    The status should be success
+    The stderr should include "single-drive"
+    The result of function patch_count should eq 1
+    The contents of file "$history_file" should eq "[4,7,8]"
+  End
+
+  Context "standalone clusters"
+    Parameters
+      1.0.7
+      1.1.0
+    End
+    It "rejects expansion from one drive on $1"
+      export SERVICE_VERSION="$1" RUSTFS_COMP_REPLICAS=5 RUSTFS_STORAGE_CLASS_STANDARD=EC:0
+      When call run_case present success success success '' '[1]'
+      The status should be success
+      The stderr should include "single-drive"
+      The contents of file "$history_file" should eq "[1]"
+      The result of function patch_count should eq 0
+    End
+  End
+
+  It "leaves the history key absent for an invalid first pool"
+    export RUSTFS_COMP_REPLICAS=17
+    When call run_case absent success success success '' ''
+    The status should be success
+    The stderr should include "not divisible"
+    The contents of file "$history_file" should eq "[17]"
+    The contents of file "$call_log" should not include "patch configmap"
+  End
+
+  Context "invalid pod ordinals"
+    Parameters
+      rustfs-unknown
+      rustfs-99999999999999999999999999
+      4
+    End
+    It "fails without patching when the pod ordinal cannot be read from $1"
+      export RUSTFS_COMP_REPLICAS=6 POD_NAME="$1"
+      When call run_case
+      The status should be failure
+      The stderr should include "ordinal"
+      The contents of file "$call_log" should not include "patch configmap"
+      The path "$history_file" should not be exist
+    End
+  End
+
+  It "fails when the rejected candidate cannot be written locally"
+    export RUSTFS_COMP_REPLICAS=6 POD_NAME=rustfs-4
+    rm -rf "$history_dir"
+    When call run_case
+    The status should be failure
+    The stderr should include "Failed to write RUSTFS_REPLICAS_HISTORY"
+    The contents of file "$call_log" should not include "patch configmap"
+  End
+
+  It "fails before patching without a service version"
+    unset SERVICE_VERSION
+    When call run_case
+    The status should be failure
+    The stderr should include "SERVICE_VERSION"
+    The contents of file "$call_log" should not include "patch configmap"
+  End
 
   It "updates ConfigMap history and writes the confirmed value locally"
     When call run_case present success success success
