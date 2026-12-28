@@ -1,7 +1,7 @@
 #!/bin/bash
-# One best-effort pass per data pod start (VALK-23). RESET discards the
-# entire replica and peer view, so even one unaccounted-for replica vetoes
-# cleanup. Never run this from memberLeave or a probe.
+# One best-effort pass per data pod start (VALK-23). RESET only Sentinels
+# with confirmed aliases. Stale down replicas alone never trigger cleanup.
+# Never run this from memberLeave or a probe.
 
 # shellcheck disable=SC2034
 ut_mode="false"
@@ -228,8 +228,8 @@ check_peers() {
   (( ${#seen[@]} == ${#sentinels[@]} - 1 ))
 }
 
-# RESET forgets every entry. Reject the whole view if any replica is
-# unaccounted for. Retry during discovery, but stop on a failed pre-RESET check.
+# RESET forgets every entry. Count non-live replicas down for at least 10s
+# separately from aliases and require them to disappear after RESET.
 read_replicas() {
   local s=$1 name id flags key
   local -A seen=()
@@ -241,8 +241,19 @@ read_replicas() {
     id=${fields[runid]}
     [[ -z ${seen[$name]} && -n $flags ]] || return 1
     seen[$name]=1
-    [[ ,$flags, =~ ,(s_down|disconnected), ]] && return 1
     [[ ,$flags, =~ ,(reconf_[^,]*|promoted), ]] && return 1
+    if [[ ,$flags, =~ ,(s_down|disconnected), ]]; then
+      if [[ -z ${live[$name]} && ,$flags, == *,slave,* && ,$flags, == *,s_down,* &&
+            $flags =~ ^(slave|s_down|disconnected)(,(slave|s_down|disconnected))*$ &&
+            ${fields[role-reported]} == slave &&
+            ( -z $id || ( $id =~ ^[[:xdigit:]]+$ && $id != "$primary_id" ) ) &&
+            ${fields[s-down-time]} =~ ^[0-9]+$ ]] &&
+         (( 10#${fields[s-down-time]} >= 10000 )); then
+        stale_down=1
+        continue
+      fi
+      return 1
+    fi
     if [[ -n ${live[$name]} ]]; then
       [[ -n $id ]] || return 1
       [[ ${live[$name]} == "$id" ]] && continue
@@ -266,6 +277,7 @@ observe() {
   local s
   candidates=()
   ages=()
+  stale_down=0
   verify_master && read_live_replicas && read_sentinel_ids || return 1
   for s in "${sentinels[@]}"; do
     check_peers "$s" || return 1
@@ -299,10 +311,11 @@ wait_stable() {
     sampled=$clock
     if observe; then
       if (( ${#candidates[@]} == 0 )); then
-        log_prune "skip: all replicas match"
-        return 1
-      fi
-      if (( first == 0 )); then
+        if (( stale_down == 0 )); then
+          log_prune "skip: all replicas match"
+          return 1
+        fi
+      elif (( first == 0 )); then
         initial_live=()
         expected=()
         for key in "${!live[@]}"; do initial_live[$key]=${live[$key]}; done
@@ -311,11 +324,10 @@ wait_stable() {
         first=$clock
         pause_for 11 || break
         continue
-      fi
       # Use the end of the first sample and start of the second. A fresh
       # INFO must have arrived across this gap, even with slow queries.
-      if (( sampled - first >= 1100 )) && same_live_set &&
-         same_candidates "$(((sampled - first) * 10))" ""; then
+      elif (( sampled - first >= 1100 )) && same_live_set &&
+           same_candidates "$(((sampled - first) * 10))" ""; then
         return 0
       fi
     fi
@@ -332,8 +344,9 @@ wait_converged() {
   local s=$1
   while pause_for 1; do
     candidates=()
+    stale_down=0
     if read_master "$s" && read_sentinel_ids && check_peers "$s" &&
-       read_replicas "$s" && (( ${#candidates[@]} == 0 )); then
+       read_replicas "$s" && (( ${#candidates[@]} == 0 && stale_down == 0 )); then
       return 0
     fi
   done
@@ -357,6 +370,7 @@ reset_target() {
     fi
     sampled=$clock
     candidates=()
+    stale_down=0
     read_master "$s" || { log_prune "stop: $s primary not confirmed"; return 1; }
     if ! [[ ${fields[last-ok-ping-reply]} =~ ^[0-9]+$ && ${fields[down-after-milliseconds]} =~ ^[0-9]+$ ]] ||
        (( fields[last-ok-ping-reply] >= 2000 || fields[down-after-milliseconds] < 5000 )); then
@@ -416,7 +430,7 @@ prune_targets() {
 prune_main() (
   local master_name=${VALKEY_COMPONENT_NAME:-} primary_host="" primary_port primary_id epoch
   local lease_name="valkey-sentinel-prune-$HOSTNAME" lease_fd lease_pid="" lease_id=""
-  local clock started deadline reply cursor
+  local clock started deadline reply cursor stale_down
   local -a sentinels rows
   local -A fields replica_count owners live live_ids candidates ages initial_live expected
   trap release_lease EXIT
