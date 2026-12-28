@@ -108,7 +108,7 @@ while [[ -n $rest ]]; do
 done
 [[ $statement == *';' ]] || statement+=';'
 printf '%s\n' "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'NO_BACKSLASH_ESCAPES');" "$statement" |
-  MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" mysql --user="${MYSQL_ROOT_USER}" --port=3306 --host=127.0.0.1
+  MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" mysql --user="${MYSQL_ROOT_USER}" --port=3306 --host=127.0.0.1 --binary-mode
 {{- end }}
 
 {{- define "mysql.spec.common" -}}

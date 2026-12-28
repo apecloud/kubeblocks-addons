@@ -47,7 +47,7 @@ Describe "MySQL lifecycle client argv contract"
 [ "$1" = "--user=$MYSQL_ROOT_USER" ] && [ "$2" = "--port=3306" ] &&
   [ "$3" = "--host=127.0.0.1" ] || exit 81
 if [ "$MODE" = account ]; then
-  [ "$#" -eq 3 ] && [ "$(tail -n 1)" = 'SELECT 1;' ] || exit 82
+  [ "$#" -eq 4 ] && [ "$4" = "--binary-mode" ] && [ "$(tail -n 1)" = 'SELECT 1;' ] || exit 82
 else
   [ "$#" -eq 4 ] && [ "$4" = "--execute=SELECT 1;" ] || exit 83
 fi
