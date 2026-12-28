@@ -50,6 +50,101 @@ SH
   Include ../scripts/replication-member-join.sh
 
   Describe "memberJoin SQL execution"
+    check_auth_timeout_args() {
+      unset MYSQL_PWD
+      export PATH="$TEST_DIR:$PATH"
+      MARIADB_CLI="$TEST_DIR/mariadb"
+      cat > "$TEST_DIR/timeout" <<'SH'
+#!/bin/sh
+printf 'argv:[%s]\n' "$@" >> "$DATA_DIR/argv"
+[ "$1" = --foreground ] && shift
+shift
+exec "$@"
+SH
+      cat > "$TEST_DIR/mariadb" <<'SH'
+#!/bin/sh
+echo "$#:${MYSQL_PWD+yes}:${MYSQL_PWD:-}" >> "$DATA_DIR/client"
+SH
+      chmod +x "$TEST_DIR/timeout" "$TEST_DIR/mariadb"
+      for MARIADB_ROOT_PASSWORD in test-only-auth-marker ""; do
+        run_locked_member_join_start_sql -e "START SLAVE;" || return 1
+        [ -z "${MYSQL_PWD+x}" ] || return 1
+      done
+      grep -cFx 'argv:[--foreground]' "$TEST_DIR/argv"
+    }
+
+    It "keeps memberJoin credentials out of timeout argv with and without a password"
+      When call check_auth_timeout_args
+      The status should be success
+      The output should equal 2
+      The contents of file "$TEST_DIR/argv" should not include "test-only-auth-marker"
+      The contents of file "$TEST_DIR/argv" should not include "argv:[-p"
+      The contents of file "$TEST_DIR/argv" should not include "argv:[]"
+      The contents of file "$TEST_DIR/client" should equal "8:yes:test-only-auth-marker
+8::"
+    End
+
+    Context "process-group SIGKILL propagation"
+      foreground_timeout_unavailable() {
+        timeout --foreground 1 true 2>/dev/null && return 1
+        gtimeout --foreground 1 true 2>/dev/null || return 0
+        printf '%s\n' '#!/bin/sh' 'exec gtimeout "$@"' > "$TEST_DIR/timeout"
+        chmod +x "$TEST_DIR/timeout"
+        return 1
+      }
+
+      kill_action_during_start() (
+        unset __SOURCED__ MARIADB_ROLEPROBE_SKIP_DB_READY
+        export PATH="$TEST_DIR:$PATH"
+        touch "$DATA_DIR/.replication-ready" "$DATA_DIR/master.info"
+        cat > "$TEST_DIR/mariadb" <<'SH'
+#!/bin/sh
+case "$*" in
+  *-h127.0.0.1*"@@server_id;"*) echo 1 ;;
+  *"@@server_id;"*) echo 2 ;;
+  *"gtid_slave_pos;"*) echo "0-1-50" ;;
+  *'SHOW SLAVE STATUS\G'*) echo "Last_SQL_Errno: 1062 kubeblocks.kb_health_check" ;;
+  *"START SLAVE"*)
+    touch "$DATA_DIR/in_flight"
+    i=0
+    while [ ! -f "$DATA_DIR/drain_done" ] && [ "$i" -lt 30 ]; do
+      sleep 0.02
+      i=$((i + 1))
+    done
+    if [ -f "$DATA_DIR/drain_done" ]; then touch "$DATA_DIR/post_drain_sql"; fi
+    ;;
+esac
+SH
+        chmod +x "$TEST_DIR/mariadb"
+        perl -e 'setpgrp(0, 0) or die $!; exec @ARGV or die $!' \
+          "${SHELLSPEC_SHELL:-sh}" "../scripts/replication-$1.sh" >/dev/null 2>&1 &
+        pgid=$!
+        i=0
+        while [ ! -f "$DATA_DIR/in_flight" ] && [ "$i" -lt 250 ]; do
+          sleep 0.02
+          i=$((i + 1))
+        done
+        kill -KILL "-$pgid" || exit 1
+        wait "$pgid" 2>/dev/null || :
+        [ -f "$DATA_DIR/in_flight" ] || exit 1
+        (exec 6<>"$DATA_DIR/.replication-op.lock"; flock -n 6) || exit 1
+        touch "$DATA_DIR/drain_done"
+        sleep 0.2
+      )
+
+      Parameters
+        member-join
+        roleprobe
+      End
+      It "prevents $1 from sending START after drain on action SIGKILL"
+        Skip if "GNU timeout unavailable" foreground_timeout_unavailable
+        When call kill_action_during_start "$1"
+        The status should be success
+        The file "$DATA_DIR/drain_done" should be exist
+        The path "$DATA_DIR/post_drain_sql" should not be exist
+      End
+    End
+
     timed_join() {
       MARIADB_REPL_START_SQL_TIMEOUT=1
       MARIADB_CLI="$TEST_DIR/mariadb"
@@ -123,7 +218,7 @@ SH
       It "defaults invalid locked SQL timeout $1 to ten seconds"
         MARIADB_CLI=/bin/echo
         MARIADB_REPL_START_SQL_TIMEOUT=$1
-        timeout() { echo "$1"; }
+        timeout() { [ "${1:-}" = "--foreground" ] && shift; echo "$1"; }
         When call run_locked_member_join_start_sql -e "START SLAVE;"
         The status should be success
         The output should equal 10

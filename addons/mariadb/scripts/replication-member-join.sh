@@ -39,7 +39,12 @@ local_sql() {
   case "$(command -v "${MARIADB_CLI}" 2>/dev/null || true)" in
     /*)
       if [ -n "${_locked_sql_timeout:-}" ] && command -v timeout >/dev/null 2>&1; then
-        timeout "${_locked_sql_timeout}" "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 --connect-timeout=5 -N -s "$@" 6<&-
+        set -- --foreground "${_locked_sql_timeout}" "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" -P3306 -h127.0.0.1 --connect-timeout=5 -N -s "$@"
+        if [ -n "${MARIADB_ROOT_PASSWORD:-}" ]; then
+          MYSQL_PWD="${MARIADB_ROOT_PASSWORD}" timeout "$@" 6<&-
+        else
+          timeout "$@" 6<&-
+        fi
         return $?
       fi
       ;;

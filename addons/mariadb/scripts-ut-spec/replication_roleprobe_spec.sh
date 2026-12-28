@@ -841,6 +841,43 @@ Last_SQL_Error: Could not execute Write_rows event on table kubeblocks.kb_health
       }
       Before "setup_repair_kb_health_check_signature"
 
+      check_rp_timeout_args() {
+        unset MYSQL_PWD
+        export PATH="$TEST_DIR:$PATH"
+        query_slave_status() { echo "$MOCK_MARIADB_SHOW_SLAVE_STATUS_STDOUT"; }
+        cat > "$TEST_DIR/timeout" <<'SH'
+#!/bin/sh
+printf 'argv:[%s]\n' "$@" >> "$DATA_DIR/argv"
+[ "$1" = --foreground ] && shift
+shift
+exec "$@"
+SH
+        cat > "$TEST_DIR/mariadb" <<'SH'
+#!/bin/sh
+echo "$#:${MYSQL_PWD+yes}:${MYSQL_PWD:-}" >> "$DATA_DIR/client"
+SH
+        chmod +x "$TEST_DIR/timeout" "$TEST_DIR/mariadb"
+        for MARIADB_ROOT_PASSWORD in test-only-rp-marker ""; do
+          secondary_kb_health_check_repair_attempt || return 1
+          [ -z "${MYSQL_PWD+x}" ] || return 1
+        done
+        grep -cFx 'argv:[--foreground]' "$TEST_DIR/argv"
+      }
+
+      It "keeps credentials out of timeout argv in both repair stages with and without a password"
+        When call check_rp_timeout_args
+        The status should be success
+        The output should equal 4
+        The stderr should include "rc=0"
+        The contents of file "$TEST_DIR/argv" should not include "test-only-rp-marker"
+        The contents of file "$TEST_DIR/argv" should not include "argv:[-p"
+        The contents of file "$TEST_DIR/argv" should not include "argv:[]"
+        The contents of file "$TEST_DIR/client" should equal "8:yes:test-only-rp-marker
+8:yes:test-only-rp-marker
+8::
+8::"
+      End
+
       probe_with_busy_lock() (
         acquire_replication_op_lock || exit 98
         flock() {
@@ -866,6 +903,7 @@ Last_SQL_Error: Could not execute Write_rows event on table kubeblocks.kb_health
         try_flock_replication_op_fd() { echo lock >> "$TEST_DIR/order"; flock -n 6; }
         release_replication_op_lock() { exec 6<&-; echo unlock >> "$TEST_DIR/order"; }
         timeout() {
+          [ "${1:-}" = "--foreground" ] && shift
           case "$*" in
             *"STOP SLAVE SQL_THREAD;"*) echo "$1 cleanup" >> "$TEST_DIR/order" ;;
             *"START SLAVE SQL_THREAD;"*) echo "$1 start" >> "$TEST_DIR/order" ;;
@@ -910,6 +948,7 @@ unlock"
             flock -n 6
           }
           timeout() {
+            [ "${1:-}" = "--foreground" ] && shift
             shift
             "$@" || return 1
             touch "$TEST_DIR/cleanup"

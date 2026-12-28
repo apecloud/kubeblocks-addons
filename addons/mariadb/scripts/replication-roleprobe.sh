@@ -344,8 +344,24 @@ slave_status_has_kb_health_check_repairable_error() {
 # Idempotent: if the table is already empty the DELETE is a no-op (0 rows
 # affected); if STOP/START SLAVE has already converged the next probe tick
 # will observe IO/SQL=Yes and skip this branch entirely.
+run_roleprobe_repair_sql() {
+  local mariadb_cli="$1" sql="$2"
+  if command -v timeout >/dev/null 2>&1; then
+    set -- --foreground 1 "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" \
+      -P3306 -h127.0.0.1 --connect-timeout=1 -N -s -e "${sql}"
+    if [ -n "${MARIADB_ROOT_PASSWORD:-}" ]; then
+      MYSQL_PWD="${MARIADB_ROOT_PASSWORD}" timeout "$@" >/dev/null 2>&1 6<&-
+    else
+      timeout "$@" >/dev/null 2>&1 6<&-
+    fi
+    return $?
+  fi
+  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
+    -P3306 -h127.0.0.1 --connect-timeout=1 -N -s -e "${sql}" >/dev/null 2>&1 6<&-
+}
+
 secondary_kb_health_check_repair_attempt() {
-  local slave_status mariadb_cli _rp_timeout="" rc=0
+  local slave_status mariadb_cli rc=0
   [ ! -f "$(prestop_fence_file)" ] || return 0
   slave_status=$(query_slave_status)
   slave_status_has_kb_health_check_repairable_error "${slave_status}" || return 0
@@ -353,28 +369,25 @@ secondary_kb_health_check_repair_attempt() {
     echo "secondary_kb_health_check_repair_attempt: rc=1 reason=no_mariadb_cli" >&2
     return 0
   }
-  if command -v timeout >/dev/null 2>&1; then _rp_timeout="timeout 1"; fi
   acquire_replication_op_lock || return 0
   if [ -f "$(prestop_fence_file)" ]; then
     release_replication_op_lock
     return 0
   fi
   echo "secondary_kb_health_check_repair_attempt: detected 1062/1146 on kubeblocks.kb_health_check, attempting repair" >&2
-  ${_rp_timeout} "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
-    -P3306 -h127.0.0.1 --connect-timeout=1 -N -s -e "
+  run_roleprobe_repair_sql "${mariadb_cli}" "
       STOP SLAVE SQL_THREAD;
       SET SESSION sql_log_bin=0;
       CREATE DATABASE IF NOT EXISTS kubeblocks;
       CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check(type INT, check_ts BIGINT, PRIMARY KEY(type));
       DELETE FROM kubeblocks.kb_health_check;
       SET SESSION sql_log_bin=1;
-    " >/dev/null 2>&1 6<&- || rc=$?
+    " || rc=$?
   release_replication_op_lock
   if [ "${rc}" -eq 0 ]; then
     if [ ! -f "$(prestop_fence_file)" ] && acquire_replication_op_lock; then
       if [ ! -f "$(prestop_fence_file)" ]; then
-        ${_rp_timeout} "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
-          -P3306 -h127.0.0.1 --connect-timeout=1 -N -s -e "START SLAVE SQL_THREAD;" >/dev/null 2>&1 6<&- || rc=$?
+        run_roleprobe_repair_sql "${mariadb_cli}" "START SLAVE SQL_THREAD;" || rc=$?
       else
         rc=1
       fi
