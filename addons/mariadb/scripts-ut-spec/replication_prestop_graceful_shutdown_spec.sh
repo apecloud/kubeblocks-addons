@@ -777,6 +777,7 @@ SH
     }
     # Replication starts during the first failed SELECT's retry interval.
     sleep() {
+      if [ -n "${hook:-}" ]; then command sleep "$@"; return; fi
       await_file listening
       touch "$dir/replicating"
       MARIADB_DATADIR="$dir" sh -s -- "$MARIADB_PID" <<'SH' &
@@ -808,12 +809,68 @@ TERM"
     The file "$dir/.prestop-fence-complete" should be exist
   End
 
+  rebind_with_missed_pid() (
+    load_listener_ops
+    unset MARIADB_PID
+    prestop_watchdog_log() { :; }
+    LOCAL=(false)
+    start_mariadbd_process() {
+      (
+        trap 'echo TERM >> "$dir/order"; exit 0' TERM
+        touch "$dir/listening"
+        for ((i=0; i<100; i++)); do sleep 0.02; done
+        touch "$dir/survived_without_term"
+      ) &
+      MARIADB_PID=$!
+      await_file listening
+      MARIADB_DATADIR="$dir" sh -s <<'SH' &
+pidof() { return 1; }
+timeout() {
+  case "$8" in
+    "SET GLOBAL read_only = "*) touch "$DATA_DIR/fencing"; sleep 0.5 ;;
+  esac
+}
+. ../scripts/replication-prestop.sh
+SH
+      hook=$!
+      trap 'if kill -0 "$MARIADB_PID" 2>/dev/null; then
+              touch "$dir/still_alive_at_exit"
+              kill -KILL "$MARIADB_PID" 2>/dev/null || :
+              wait "$MARIADB_PID" 2>/dev/null || :
+            fi
+            wait "$hook"' EXIT
+      await_file fencing
+    }
+    expose_sql_listener_for_safe_role rebind
+  )
+
+  It "stops the child when preStop misses its PID and completes during the wait"
+    When call rebind_with_missed_pid
+    The status should equal 1
+    The output should include "mariadbd pid not found before term"
+    The file "$dir/.prestop-fence-complete" should be exist
+    The path "$dir/survived_without_term" should not be exist
+    The contents of file "$dir/order" should equal "TERM"
+    The path "$dir/still_alive_at_exit" should not be exist
+  End
+
   rebind_during_prestop() (
     load_listener_ops
     MARIADB_PID=42
     prestop_watchdog_log() { echo "$*"; }
     open_ha_startup_gate() { :; }
-    kill() { [ "$1" = -0 ] || echo "kill $*"; }
+    child_alive=yes
+    kill() {
+      if [ "$*" = "-0 43" ]; then [ "$child_alive" = yes ]; return; fi
+      [ "$1" = -0 ] || echo "kill $*"
+    }
+    sleep() {
+      echo "sleep $1"
+      case "$1" in
+        2) touch "$DATA_DIR/.prestop-fence-started" ;;
+        0.2) child_alive=no ;;
+      esac
+    }
     if [ "${2:-}" = startup ]; then
       wait() { echo "wait $1"; }
       start_mariadbd_process() { echo "start $1"; MARIADB_PID=43; }
@@ -821,7 +878,6 @@ TERM"
     elif [ "${2:-}" = ready-after-fence ]; then
       LOCAL=(local_sql)
       local_sql() { [ "$1" = -e ] && [ "$2" = "SELECT 1" ] && [ -f "$DATA_DIR/.prestop-fence-started" ]; }
-      sleep() { echo "sleep $1"; touch "$DATA_DIR/.prestop-fence-started"; }
       wait() { echo "wait $1"; }
       start_mariadbd_process() { echo "start $1"; MARIADB_PID=43; }
       set_fail_closed_read_only() { :; }
@@ -856,7 +912,6 @@ TERM"
     When call rebind_during_prestop "$1" startup
     The status should equal 1
     The output should include "start 0.0.0.0"
-    The output should include "wait 43"
     The output should not include "kill -TERM 43"
     The file "$dir/.replication-pending" should be exist
     The path "$dir/.replication-ready" should not be exist
@@ -869,7 +924,6 @@ TERM"
     The output should include "start 0.0.0.0"
     The output should include "sleep 2"
     The output should include "connection-wait-exit reason=prestop-fence-started"
-    The output should include "wait 43"
     The output should not include "kill -TERM 43"
     The file "$dir/.replication-pending" should be exist
     The path "$dir/.replication-ready" should not be exist

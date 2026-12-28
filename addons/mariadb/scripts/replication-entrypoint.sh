@@ -1685,11 +1685,12 @@ stop_mariadbd_process() {
   prestop_watchdog_log "mariadbd-shutdown-complete label=${label} pid=${mariadbd_pid}"
 }
 wait_or_stop_mariadbd_for_prestop() {
-  if [ -f "${DATA_DIR}/.prestop-fence-complete" ] || [ -f "${DATA_DIR}/.prestop-fence-failed" ]; then
-    stop_mariadbd_process "$1"
-    return 0
-  fi
-  wait "${MARIADB_PID}" 2>/dev/null || true
+  while kill -0 "${MARIADB_PID}" 2>/dev/null &&
+    [ ! -f "${DATA_DIR}/.prestop-fence-complete" ] &&
+    [ ! -f "${DATA_DIR}/.prestop-fence-failed" ]; do
+    sleep 0.2
+  done
+  stop_mariadbd_process "$1"
 }
 expose_sql_listener_for_safe_role() {
   # alpha.64 v2 (Jack 10:32 HOLD blocker 1): Tier B required path.

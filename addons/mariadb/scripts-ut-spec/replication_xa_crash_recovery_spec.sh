@@ -61,7 +61,18 @@ SH
       return 1
     }
     wait_for_internal_local_admin() { echo ready; }
-    kill() { [ "$1" = -0 ] || echo "kill $*"; }
+    child_alive=yes
+    kill() {
+      if [ "$*" = "-0 41" ]; then [ "$child_alive" = yes ]; return; fi
+      [ "$1" = -0 ] || echo "kill $*"
+    }
+    sleep() {
+      if [ "${late_failure:-}" = yes ]; then
+        touch "$DATA_DIR/.prestop-fence-failed"
+      else
+        child_alive=no
+      fi
+    }
     wait() {
       echo "wait $*"
       if [ "$1" = 41 ]; then return 17; fi
@@ -82,10 +93,22 @@ wait 42"
     fenced=yes
     When call bootstrap
     The status should equal 1
-    The output should equal "127.0.0.1 bootstrap-local-only
+    The output should not include "kill -TERM 41"
+    The output should include "kill 42
+wait 42"
+    The file "$DATA_DIR/.replication-pending" should be exist
+  End
+
+  It "stops the child and reaps the watchdog when preStop fails during the wait"
+    fenced=yes
+    late_failure=yes
+    When call bootstrap
+    The status should equal 1
+    The output should include "kill -TERM 41
 wait 41
 kill 42
 wait 42"
+    The file "$DATA_DIR/.prestop-fence-failed" should be exist
     The file "$DATA_DIR/.replication-pending" should be exist
   End
 
