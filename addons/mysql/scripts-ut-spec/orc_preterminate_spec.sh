@@ -176,6 +176,18 @@ CLIENT
     The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -alias business\n-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
   End
 
+  It 'fails if the original cluster remains after its alias is reset'
+    CLUSTER_NAME=db KB_AGENT_POD_NAME=db-mysql-0 CLUSTER_COMPONENT_NAME=db-mysql
+    BEFORE='[{"ClusterName":"db-mysql-1:3306","ClusterAlias":"db"}]'
+    AFTER='[{"ClusterName":"db-mysql-1:3306","ClusterAlias":"db-mysql-1:3306"}]'
+    SEARCH_AFTER='[]'
+    When run bash "$fixture/action"
+    The status should equal 1
+    The stderr should include 'still exists'
+    The stdout should not include 'successfully removed'
+    The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -alias db\n-c api -path clusters-info'
+  End
+
   It 'ignores similar hostnames and other ports on readback'
     SEARCH_AFTER='[{"Key":{"Hostname":"prod-business-mysql-0","Port":3306},"ClusterName":"prod"},
                    {"Key":{"Hostname":"business-mysql-0.other-headless.dev.svc.cluster.local","Port":3306},"ClusterName":"other"},
@@ -361,6 +373,40 @@ CURL
     The stderr should include 'failed'
     The stdout should not include 'successfully removed'
     The contents of file "$CALLS" should equal $'http://fixture/api/clusters-info\nhttp://fixture/api/forget-cluster/business'
+  End
+
+  Describe 'jq 1.6 exit status on empty input'
+    use_jq_16_empty_input() {
+      export REAL_JQ="$(command -v jq)"
+      cat > "$fixture/jq" <<'JQ'
+#!/bin/bash
+if [[ $1 == -e ]]; then
+  input=$(cat)
+  [[ -n "$input" ]] || exit 0
+  exec "$REAL_JQ" "$@" <<< "$input"
+fi
+exec "$REAL_JQ" "$@"
+JQ
+      chmod +x "$fixture/jq"
+    }
+    BeforeEach 'use_jq_16_empty_input'
+
+    It 'verifies a lost write response without repeating the write'
+      STAGE=forget FAULT=lost-response
+      When run bash "$fixture/action"
+      The status should be success
+      The stdout should include 'successfully removed'
+      The contents of file "$CALLS" should equal $'-c api -path clusters-info\n-c forget-cluster -alias business\n-c api -path clusters-info\n-c api -path search?s=business-mysql-0'
+    End
+
+    It 'warns on a transport failure with empty stdout'
+      STAGE=before FAULT=offline
+      When run bash "$fixture/action"
+      The status should be success
+      The stderr should include 'Warning'
+      The stdout should be blank
+      The contents of file "$CALLS" should equal '-c api -path clusters-info'
+    End
   End
 
   Describe 'transport failure'

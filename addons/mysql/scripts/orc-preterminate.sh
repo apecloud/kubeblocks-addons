@@ -36,7 +36,7 @@ run_orchestrator_client() {
 
   # The client uses exit 1 for both transport and server errors.
   # Raw API commands preserve a business error object on stdout.
-  if jq -e 'objects | .Code == "ERROR"' <<< "$response" >/dev/null 2>&1; then
+  if [[ -n "$response" ]] && jq -e 'objects | .Code == "ERROR"' <<< "$response" >/dev/null 2>&1; then
     mysql_error "Orchestrator rejected $* for ${CLUSTER_NAME}"
   fi
   # A lost write response leaves the outcome to the normal readback.
@@ -65,26 +65,35 @@ read_cluster_presence() {
         ($ns == "" or length < 3 or (.[2] == $ns and (length < 4 or .[3] == "svc")))
       else true end;
   '
-  present=$(jq -sr --arg target "${instance_cluster:-$CLUSTER_NAME}" \
+  local match
+  match=$(jq -sr --arg target "${instance_cluster:-$CLUSTER_NAME}" --arg resolved "$resolved_cluster" \
       --arg component "${CLUSTER_COMPONENT_NAME:-}" --arg ns "${CLUSTER_NAMESPACE:-}" "$local_cluster_jq"'
     if length == 1 and (.[0] | type == "array" and all(.[];
         type == "object" and (.ClusterName | valid_cluster) and (.ClusterAlias | type == "string")))
-    then .[0] | map(select(.ClusterName == $target or .ClusterAlias == $target) | .ClusterName) | unique
+    then .[0]
     else error("invalid cluster list") end |
+    # Forget can reset the alias while leaving the original cluster in the list.
+    if $resolved != "" and any(.[]; .ClusterName == $resolved) then [$resolved]
+    else map(select(.ClusterName == $target or .ClusterAlias == $target) | .ClusterName) | unique end |
     . as $matches | map(select(local_cluster)) |
-    if length == 0 then false
-    elif ($matches | length) == 1 then true
-    else null end
+    if length == 0 then "absent"
+    elif ($matches | length) == 1 then "present:" + .[0]
+    else "ambiguous" end
   ' <<< "$response") || {
     [[ $1 == lookup || $forget_uncertain == true ]] && cleanup_unconfirmed
     mysql_error "Invalid Orchestrator cluster list"
   }
   # A shared alias cannot safely identify a target, even with one local match.
-  [[ "$present" != null ]] || cleanup_unconfirmed
-  [[ "$present" == true ]] && return 0
+  [[ "$match" != ambiguous ]] || cleanup_unconfirmed
+  if [[ "$match" == present:* ]]; then
+    present=true
+    if [[ $1 == lookup ]]; then resolved_cluster=${match#present:}; fi
+    return 0
+  fi
+  present=false
   # which-cluster can resolve a missing Pod to a similarly named cluster.
   if [[ -n "${KB_AGENT_POD_NAME:-}" ]]; then
-    local query match
+    local query
     query=$(jq -rn --arg pod "$KB_AGENT_POD_NAME" '$pod | @uri') ||
       mysql_error "Could not encode Orchestrator Pod name"
     run_orchestrator_client -c api -path "search?s=$query"
@@ -120,7 +129,7 @@ read_cluster_presence() {
 }
 
 forget_cluster() {
-  local remaining response present instance_cluster='' forget_uncertain=false
+  local remaining response present instance_cluster='' resolved_cluster='' forget_uncertain=false
   read_cluster_presence lookup
   if [[ "$present" == false ]]; then
     mysql_note "Cluster ${CLUSTER_NAME} already absent from Orchestrator"
