@@ -35,36 +35,6 @@ data_dir() {
 MYSQL_CLIENT_DIR="${MYSQL_CLIENT_DIR:-/tools/mysql-client}"
 MARIADB_INTERNAL_ROOT_USER="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}"
 
-prestop_fence_file() {
-  printf "%s/.prestop-fence-started" "$(data_dir)"
-}
-
-replication_op_lock_file() {
-  printf "%s/.replication-op.lock" "$(data_dir)"
-}
-
-# All four replication scripts lock the same PVC inode. Never unlink it.
-try_flock_replication_op_fd() {
-  flock -n 6
-}
-
-acquire_replication_op_lock() {
-  local _lock_file
-  _lock_file="$(replication_op_lock_file)"
-  [ -e "$_lock_file" ] || (umask 0 && : >> "$_lock_file") 2>/dev/null || true
-  command -v flock >/dev/null 2>&1 || return 1
-  # dash/ash need command to make an open error recoverable.
-  exec 6<&-
-  { command exec 6<>"$_lock_file"; } 2>/dev/null || return 1
-  try_flock_replication_op_fd && return 0
-  exec 6<&-
-  return 1
-}
-
-release_replication_op_lock() {
-  exec 6<&-
-}
-
 ready_file() {
   printf "%s/.replication-ready" "$(data_dir)"
 }
@@ -329,7 +299,8 @@ slave_status_has_kb_health_check_repairable_error() {
 
 # Best-effort repair invoked from the secondary roleProbe path when slave
 # replication is broken specifically by the kb_health_check 1062/1146 signature.
-# Always return 0 so the probe can re-evaluate replication health.
+# Always returns 0 so the probe can re-evaluate replication health afterwards;
+# every attempt is logged with rc so closeout can observe whether repair fired.
 #
 # Critical post-Jack-19:45-review invariant: this function MUST NOT open
 # `@@global.read_only` even briefly. The whole point of the secondary fence
@@ -344,58 +315,34 @@ slave_status_has_kb_health_check_repairable_error() {
 # Idempotent: if the table is already empty the DELETE is a no-op (0 rows
 # affected); if STOP/START SLAVE has already converged the next probe tick
 # will observe IO/SQL=Yes and skip this branch entirely.
-run_roleprobe_repair_sql() {
-  local mariadb_cli="$1" sql="$2"
-  if command -v timeout >/dev/null 2>&1; then
-    set -- --foreground 1 "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" \
-      -P3306 -h127.0.0.1 --connect-timeout=1 -N -s -e "${sql}"
-    if [ -n "${MARIADB_ROOT_PASSWORD:-}" ]; then
-      MYSQL_PWD="${MARIADB_ROOT_PASSWORD}" timeout "$@" >/dev/null 2>&1 6<&-
-    else
-      timeout "$@" >/dev/null 2>&1 6<&-
-    fi
-    return $?
-  fi
-  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
-    -P3306 -h127.0.0.1 --connect-timeout=1 -N -s -e "${sql}" >/dev/null 2>&1 6<&-
-}
-
 secondary_kb_health_check_repair_attempt() {
-  local slave_status mariadb_cli rc=0
-  [ ! -f "$(prestop_fence_file)" ] || return 0
+  local slave_status mariadb_cli rc
   slave_status=$(query_slave_status)
   slave_status_has_kb_health_check_repairable_error "${slave_status}" || return 0
+  echo "secondary_kb_health_check_repair_attempt: detected 1062/1146 on kubeblocks.kb_health_check, attempting repair" >&2
   mariadb_cli=$(resolve_mariadb_cli) || {
     echo "secondary_kb_health_check_repair_attempt: rc=1 reason=no_mariadb_cli" >&2
     return 0
   }
-  acquire_replication_op_lock || return 0
-  if [ -f "$(prestop_fence_file)" ]; then
-    release_replication_op_lock
-    return 0
-  fi
-  echo "secondary_kb_health_check_repair_attempt: detected 1062/1146 on kubeblocks.kb_health_check, attempting repair" >&2
-  run_roleprobe_repair_sql "${mariadb_cli}" "
-      STOP SLAVE SQL_THREAD;
+  # Stop SQL thread so the repair DELETE is not racing the failing apply loop.
+  # Uses kb_internal_root only; never user-facing root.
+  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
+    -P3306 -h127.0.0.1 --connect-timeout=5 -N -s -e "STOP SLAVE SQL_THREAD;" >/dev/null 2>&1 || true
+  # Narrow maintenance DELETE: only the kb_health_check rows. kb_internal_root
+  # holds READ_ONLY ADMIN, so this writes through while @@global.read_only=1
+  # stays untouched. sql_log_bin=0 keeps the DELETE from propagating (the new
+  # primary already has the canonical state).
+  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
+    -P3306 -h127.0.0.1 --connect-timeout=5 -N -s -e "
       SET SESSION sql_log_bin=0;
       CREATE DATABASE IF NOT EXISTS kubeblocks;
       CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check(type INT, check_ts BIGINT, PRIMARY KEY(type));
       DELETE FROM kubeblocks.kb_health_check;
       SET SESSION sql_log_bin=1;
-    " || rc=$?
-  release_replication_op_lock
-  if [ "${rc}" -eq 0 ]; then
-    if [ ! -f "$(prestop_fence_file)" ] && acquire_replication_op_lock; then
-      if [ ! -f "$(prestop_fence_file)" ]; then
-        run_roleprobe_repair_sql "${mariadb_cli}" "START SLAVE SQL_THREAD;" || rc=$?
-      else
-        rc=1
-      fi
-      release_replication_op_lock
-    else
-      rc=1
-    fi
-  fi
+    " >/dev/null 2>&1
+  rc=$?
+  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "${MARIADB_ROOT_PASSWORD:+-p${MARIADB_ROOT_PASSWORD}}" \
+    -P3306 -h127.0.0.1 --connect-timeout=5 -N -s -e "START SLAVE SQL_THREAD;" >/dev/null 2>&1 || true
   echo "secondary_kb_health_check_repair_attempt: rc=${rc}" >&2
   return 0
 }
@@ -661,7 +608,6 @@ attempt_marker_self_heal() {
     return 1
   fi
   reaper_audit_log "cond=7 mariadbd_bind=wildcard rc=continue"
-  [ ! -f "$(prestop_fence_file)" ] || return 1
   if ! touch "$(ready_file)"; then
     reaper_audit_log "fire step=touch_ready rc=fail"
     return 1

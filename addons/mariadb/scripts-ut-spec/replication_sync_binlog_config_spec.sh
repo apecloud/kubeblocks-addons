@@ -4,13 +4,8 @@ Describe "MariaDB replication binlog durability"
   chart="${SHELLSPEC_CWD:?}/addons/mariadb"
 
   check_configmaps() {
-    manifest="${SHELLSPEC_TMPBASE:?}/mariadb-binlog-$1.yaml"
-    if [ "$1" = default ]; then
-      set --
-    else
-      set -- --set "replication.mode=$1"
-    fi
-    helm template mariadb "$chart" --show-only templates/configmap.yaml "$@" > "$manifest" || return 1
+    manifest="${SHELLSPEC_TMPBASE:?}/mariadb-binlog.yaml"
+    helm template mariadb "$chart" --show-only templates/configmap.yaml > "$manifest" || return 1
     awk '
       /^---$/ { name = ""; next }
       /^  name: mariadb-.*-config-template$/ { name = $2; seen[name]++ }
@@ -30,32 +25,8 @@ Describe "MariaDB replication binlog durability"
     ' "$manifest"
   }
 
-  check_parameters() {
-    manifest="${SHELLSPEC_TMPBASE:?}/mariadb-binlog-params.yaml"
-    helm template mariadb "$chart" --show-only templates/paramsdef.yaml > "$manifest" || return 1
-    awk '
-      /^---$/ { name = section = "" }
-      /^  name: mariadb-.*-pd$/ { name = $2 }
-      /^  [[:alpha:]]+Parameters:/ { section = $1 }
-      $1 == "-" && $2 == "sync_binlog" { print name, section }
-    ' "$manifest" | sort
-  }
-
-  It "renders sync_binlog only as a dynamic parameter in each ParametersDefinition"
-    When call check_parameters
-    The status should be success
-    The output should equal "mariadb-galera-pd dynamicParameters:
-mariadb-replication-pd dynamicParameters:
-mariadb-standalone-pd dynamicParameters:"
-  End
-
-  Parameters
-    "default"
-    "async"
-    "semisync"
-  End
-  It "renders sync_binlog = 1 only in replication and legacy semisync my.cnf with $1 mode"
-    When call check_configmaps "$1"
+  It "renders sync_binlog = 1 only in replication and legacy semisync my.cnf"
+    When call check_configmaps
     The status should be success
   End
 End

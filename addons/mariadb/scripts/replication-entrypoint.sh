@@ -38,7 +38,6 @@ chgrp 1000 ${DATA_DIR}/runtime-overrides.d 2>/dev/null || true
 chmod 0770 ${DATA_DIR}/runtime-overrides.d 2>/dev/null || true
 chgrp 1000 ${DATA_DIR}/runtime-overrides.cnf 2>/dev/null || true
 chmod 0660 ${DATA_DIR}/runtime-overrides.cnf 2>/dev/null || true
-[ ! -L "${DATA_DIR}/.replication-op.lock" ] && [ -e "${DATA_DIR}/.replication-op.lock" ] && chmod 0666 "${DATA_DIR}/.replication-op.lock" 2>/dev/null || true
 # alpha.89 v1 commit 13 v2 (Helen 2026-05-20, Jack
 # post-commit-13-v1 install-time write-site requirement
 # msg `696e7b16`) — seed runtime-overrides.d/ from
@@ -429,18 +428,10 @@ mark_replication_pending() {
   rm -f ${DATA_DIR}/.remote-root-fence-role
   touch ${DATA_DIR}/.replication-pending
 }
-check_replication_fence() {
-  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] && return 0
-  mark_replication_pending
-  return 1
-}
 mark_replication_ready() {
-  check_replication_fence || return 1
-  touch ${DATA_DIR}/.replication-ready || return 1
-  touch ${DATA_DIR}/.sql-listener-ready || return 1
-  rm -f ${DATA_DIR}/.replication-pending || return 1
-  check_replication_fence || return 1
-  rm -f ${DATA_DIR}/.replication-divergence-pending || return 1
+  touch ${DATA_DIR}/.replication-ready
+  touch ${DATA_DIR}/.sql-listener-ready
+  rm -f ${DATA_DIR}/.replication-pending ${DATA_DIR}/.replication-divergence-pending
 }
 mark_replication_divergence_pending() {
   mark_replication_pending
@@ -461,7 +452,7 @@ accept_syncer_primary_promotion_from_replica_path() {
   [ "${role}" = "primary" ] || return 1
   prestop_watchdog_log "replica-path-accept-dcs-primary label=${label} action=accept-primary-promotion"
   if expose_sql_listener_for_primary_role "syncer-primary-during-${label}"; then
-    mark_replication_ready || return 1
+    mark_replication_ready
     return 0
   fi
   return 2
@@ -1262,71 +1253,7 @@ slave_status_is_healthy() {
     *) return 1 ;;
   esac
 }
-
-# All four replication scripts lock the same PVC inode. Never unlink it.
-try_flock_replication_op_fd() {
-  flock -n 6
-}
-
-acquire_replication_op_lock() {
-  local _lock_file _limit="$1" _start _now _polls=0
-  _lock_file="${DATA_DIR}/.replication-op.lock"
-  [ -e "$_lock_file" ] || (umask 0 && : >> "$_lock_file") 2>/dev/null || true
-  command -v flock >/dev/null 2>&1 || return 1
-  case "$_limit" in ''|*[!0-9]*|0*) return 1 ;; esac
-  # dash/ash need command to make an open error recoverable.
-  exec 6<&-
-  { command exec 6<>"$_lock_file"; } 2>/dev/null || return 1
-  try_flock_replication_op_fd && return 0
-  _start=$(date +%s 2>/dev/null || true)
-  while [ "$_polls" -lt $((_limit * 10)) ]; do
-    sleep "${MARIADB_REPL_OP_LOCK_POLL_SECONDS:-0.1}" 2>/dev/null || sleep 1
-    _polls=$((_polls + 1))
-    _now=$(date +%s 2>/dev/null || true)
-    case "$_start:$_now" in
-      *[!0-9:]*|:*|*:) ;;
-      *) [ $((_now - _start)) -lt "$_limit" ] || break ;;
-    esac
-    try_flock_replication_op_fd && return 0
-  done
-  exec 6<&-
-  return 1
-}
-
-release_replication_op_lock() {
-  exec 6<&-
-}
-
-run_locked_replication_start_sql() {
-  local rc=0 _sql_timeout="${MARIADB_REPL_START_SQL_TIMEOUT:-10}"
-  case "$_sql_timeout" in ''|*[!0-9]*|0*) _sql_timeout=10 ;; esac
-  check_replication_fence || return 1
-  acquire_replication_op_lock "${MARIADB_REPL_OP_LOCK_WAIT_SECONDS:-15}" || return 1
-  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-    release_replication_op_lock
-    mark_replication_pending
-    return 1
-  fi
-  if [ "$(type -t "${LOCAL[0]}")" = file ] && command -v timeout >/dev/null 2>&1; then
-    local _arg _cmd=("${LOCAL[0]}")
-    for _arg in "${LOCAL[@]:1}"; do
-      case "$_arg" in -p*) continue ;; esac
-      _cmd+=("$_arg")
-    done
-    if [ -n "${MARIADB_ROOT_PASSWORD:-}" ]; then
-      MYSQL_PWD="${MARIADB_ROOT_PASSWORD}" timeout "$_sql_timeout" "${_cmd[@]}" "$@" 6<&- || rc=$?
-    else
-      timeout "$_sql_timeout" "${_cmd[@]}" "$@" 6<&- || rc=$?
-    fi
-  else
-    "${LOCAL[@]}" "$@" 6<&- || rc=$?
-  fi
-  release_replication_op_lock
-  return "$rc"
-}
-
 recover_semisync_slave_health_after_rejoin() {
-  check_replication_fence || return 1
   local semisync_enabled
   semisync_enabled=$("${LOCAL[@]}" -N -s -e \
     "SELECT @@global.rpl_semi_sync_slave_enabled;" 2>/dev/null || echo "0")
@@ -1335,7 +1262,6 @@ recover_semisync_slave_health_after_rejoin() {
   local status deadline
   deadline=$((SECONDS + 10))
   while [ $SECONDS -lt $deadline ]; do
-    check_replication_fence || return 1
     status=$("${LOCAL[@]}" -N -s -e \
       "SHOW STATUS LIKE 'Rpl_semi_sync_slave_status';" 2>/dev/null | awk '{print $2}')
     [ "${status}" = "ON" ] && return 0
@@ -1343,15 +1269,10 @@ recover_semisync_slave_health_after_rejoin() {
   done
 
   echo "Rpl_semi_sync_slave_status=OFF after replication rejoin; restarting IO thread"
-  if ! { run_locked_replication_start_sql -e "STOP SLAVE IO_THREAD;" 2>/dev/null && run_locked_replication_start_sql -e "START SLAVE IO_THREAD;" 2>/dev/null; }; then
-    mark_replication_pending
-    return 1
-  fi
-  check_replication_fence || return 1
+  "${LOCAL[@]}" -e "STOP SLAVE IO_THREAD; START SLAVE IO_THREAD;" 2>/dev/null || true
 
   deadline=$((SECONDS + 15))
   while [ $SECONDS -lt $deadline ]; do
-    check_replication_fence || return 1
     status=$("${LOCAL[@]}" -N -s -e \
       "SHOW STATUS LIKE 'Rpl_semi_sync_slave_status';" 2>/dev/null | awk '{print $2}')
     if [ "${status}" = "ON" ]; then
@@ -1361,10 +1282,6 @@ recover_semisync_slave_health_after_rejoin() {
     sleep 2
   done
 
-  if ! slave_status_is_healthy "$(query_slave_status_verbose || true)"; then
-    mark_replication_pending
-    return 1
-  fi
   echo "WARNING: Rpl_semi_sync_slave_status still OFF after IO thread restart"
 }
 # alpha.99 (Helen 2026-05-25): removed
@@ -1389,7 +1306,6 @@ wait_for_replication_healthy() {
   evidence_file="${DATA_DIR}/log/rejoin-replication-wait.log"
   mkdir -p ${DATA_DIR}/log 2>/dev/null || true
   while true; do
-    check_replication_fence || return 1
     # alpha.77 v3 (Helen TL): if syncer has flipped this pod to
     # primary in DCS (e.g. a switchover OpsRequest just promoted
     # this candidate), exit the secondary-rejoin wait immediately
@@ -1463,8 +1379,7 @@ keep_replica_pending_until_healthy() {
   replica_lock_abort_if_syncer_primary "${label}-pending-after-read-only"
   syncer_primary_rc=$?
   [ "${syncer_primary_rc}" -eq 2 ] && return 2
-  run_locked_replication_start_sql -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
-  check_replication_fence || return 1
+  "${LOCAL[@]}" -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
   lock_local_root_writes "${label}-pending" || rc=1
   replica_lock_abort_if_syncer_primary "${label}-pending-after-local-lock"
   syncer_primary_rc=$?
@@ -1500,12 +1415,10 @@ publish_replica_after_rejoin_ready() {
     prestop_watchdog_log "publish-replica-rejoin label=${label} step=before-expose rc=1 tier=required fail_closed=true"
     return 1
   fi
-  check_replication_fence || return 1
   if ! expose_sql_listener_for_safe_role "${label}"; then
     return 1
   fi
-  run_locked_replication_start_sql -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
-  check_replication_fence || return 1
+  "${LOCAL[@]}" -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
   set_replica_read_only "${label}-after-expose"
   replica_rejoin_rc=$?
   if [ "${replica_rejoin_rc}" -eq 2 ]; then
@@ -1531,9 +1444,8 @@ publish_replica_after_rejoin_ready() {
     lock_local_root_writes "${label}-after-expose-not-healthy" || true # tier=fail-path-defensive
     return 1
   fi
-  check_replication_fence || return 1
-  recover_semisync_slave_health_after_rejoin || return 1
-  mark_replication_ready || return 1
+  recover_semisync_slave_health_after_rejoin
+  mark_replication_ready
   return 0
 }
 # alpha.99 (Helen 2026-05-25): removed
@@ -1549,6 +1461,13 @@ publish_replica_after_rejoin_ready() {
 # the iron-evidence reference. The addon now does not touch
 # kb_health_check at any lifecycle point; syncer owns
 # create/read/write per engines/mariadb/manager.go.
+mariadbd_pids() {
+  if command -v pidof >/dev/null 2>&1; then
+    pidof mariadbd 2>/dev/null || true
+    return
+  fi
+  ps 2>/dev/null | awk '$NF ~ /mariadbd$/ {print $1}'
+}
 pause_syncer_for_prestop() {
   local rc
   [ -x /tools/syncerctl ] || return 0
@@ -1569,6 +1488,22 @@ fence_read_only_for_prestop() {
     -e "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" \
     >> ${DATA_DIR}/log/prestop-watchdog.log 2>&1 || true
 }
+stop_mariadbd_for_prestop() {
+  local pids
+  pids="$(mariadbd_pids | tr '\n' ' ')"
+  if [ -z "${pids}" ]; then
+    prestop_watchdog_log "mariadbd pid not found"
+    return 0
+  fi
+  prestop_watchdog_log "term mariadbd pids=${pids}"
+  kill -TERM ${pids} 2>/dev/null || true
+  sleep 1
+  pids="$(mariadbd_pids | tr '\n' ' ')"
+  if [ -n "${pids}" ]; then
+    prestop_watchdog_log "kill mariadbd pids=${pids}"
+    kill -KILL ${pids} 2>/dev/null || true
+  fi
+}
 wait_for_mariadb_local() {
   until "${LOCAL[@]}" -e "SELECT 1" >/dev/null 2>&1; do
     if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
@@ -1581,10 +1516,6 @@ wait_for_mariadb_local() {
     fi
     sleep 2
   done
-  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-    prestop_watchdog_log "connection-wait-exit reason=prestop-fence-started"
-    return 1
-  fi
 }
 start_mariadbd_process() {
   local bind_address="$1"
@@ -1674,23 +1605,27 @@ start_mariadbd_process() {
 }
 stop_mariadbd_process() {
   local label="$1"
-  local mariadbd_pid="${MARIADB_PID:-}"
-  if [ -z "${mariadbd_pid}" ] || ! kill -0 "${mariadbd_pid}" 2>/dev/null; then
+  local i pids
+  pids="$(mariadbd_pids | tr '\n' ' ')"
+  if [ -z "${pids}" ]; then
     prestop_watchdog_log "stop-mariadbd label=${label} pid-not-found"
     return 0
   fi
-  prestop_watchdog_log "stop-mariadbd label=${label} term pid=${mariadbd_pid}"
-  kill -TERM "${mariadbd_pid}" 2>/dev/null || true
-  wait "${mariadbd_pid}" 2>/dev/null || true
-  prestop_watchdog_log "mariadbd-shutdown-complete label=${label} pid=${mariadbd_pid}"
-}
-wait_or_stop_mariadbd_for_prestop() {
-  while kill -0 "${MARIADB_PID}" 2>/dev/null &&
-    [ ! -f "${DATA_DIR}/.prestop-fence-complete" ] &&
-    [ ! -f "${DATA_DIR}/.prestop-fence-failed" ]; do
-    sleep 0.2
+  prestop_watchdog_log "stop-mariadbd label=${label} term pids=${pids}"
+  kill -TERM ${pids} 2>/dev/null || true
+  i=0
+  while [ "${i}" -lt 15 ]; do
+    pids="$(mariadbd_pids | tr '\n' ' ')"
+    [ -z "${pids}" ] && break
+    sleep 1
+    i=$((i + 1))
   done
-  stop_mariadbd_process "$1"
+  pids="$(mariadbd_pids | tr '\n' ' ')"
+  if [ -n "${pids}" ]; then
+    prestop_watchdog_log "stop-mariadbd label=${label} kill pids=${pids}"
+    kill -KILL ${pids} 2>/dev/null || true
+  fi
+  wait ${MARIADB_PID} 2>/dev/null || true
 }
 expose_sql_listener_for_safe_role() {
   # alpha.64 v2 (Jack 10:32 HOLD blocker 1): Tier B required path.
@@ -1713,18 +1648,8 @@ expose_sql_listener_for_safe_role() {
   mark_replication_pending
   prestop_watchdog_log "sql-listener-expose-begin label=${label}"
   stop_mariadbd_process "sql-listener-${label}"
-  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-    prestop_watchdog_log "skip-sql-listener-expose label=${label} step=after-stop reason=prestop-fence-started"
-    mark_replication_pending
-    return 1
-  fi
   start_mariadbd_process "0.0.0.0" "sql-listener-${label}"
   if ! wait_for_mariadb_local; then
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-      mark_replication_pending
-      wait_or_stop_mariadbd_for_prestop "sql-listener-${label}-prestop"
-      exit 1
-    fi
     wait ${MARIADB_PID}
     exit $?
   fi
@@ -1830,18 +1755,8 @@ expose_sql_listener_for_primary_role() {
   mark_replication_pending
   prestop_watchdog_log "sql-listener-primary-expose-begin label=${label}"
   stop_mariadbd_process "sql-listener-primary-${label}"
-  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-    prestop_watchdog_log "skip-sql-listener-primary-expose label=${label} step=after-stop reason=prestop-fence-started"
-    mark_replication_pending
-    return 1
-  fi
   start_mariadbd_process "0.0.0.0" "sql-listener-primary-${label}"
   if ! wait_for_mariadb_local; then
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-      mark_replication_pending
-      wait_or_stop_mariadbd_for_prestop "sql-listener-primary-${label}-prestop"
-      exit 1
-    fi
     wait ${MARIADB_PID}
     exit $?
   fi
@@ -1884,13 +1799,13 @@ syncer_dcs_leader_configmap_absent() {
   return 1
 }
 publish_default_pod0_primary() {
-  if expose_sql_listener_for_primary_role "default-pod0-primary" && mark_replication_ready; then
+  if expose_sql_listener_for_primary_role "default-pod0-primary"; then
+    mark_replication_ready
     POD0_DCS_BOOTSTRAP_GRACE_UNTIL=$(( $(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS ))
     echo "Starting as primary by default (index=0)"
   else
     mark_replication_pending
     echo "Default pod-0 primary publish failed; entering runtime role reconcile loop"
-    return 1
   fi
 }
 pod0_dcs_bootstrap_grace_active() {
@@ -1939,7 +1854,7 @@ reconcile_sql_listener_for_syncer_primary_once() {
     # (sql_log_bin=0), so repeated reconciliation does not generate
     # orphan replication heartbeat events.
     expose_sql_listener_for_primary_role "syncer-promoted-primary-existing-listener" || return 1
-    mark_replication_ready || return 1
+    mark_replication_ready
     prestop_watchdog_log "runtime-primary-listener-reconcile-repair-complete role=${role}"
     return 0
   fi
@@ -1958,7 +1873,7 @@ reconcile_sql_listener_for_syncer_primary_once() {
   fi
   prestop_watchdog_log "runtime-primary-listener-reconcile-begin role=${role}"
   expose_sql_listener_for_primary_role "syncer-promoted-primary" || return 1
-  mark_replication_ready || return 1
+  mark_replication_ready
   prestop_watchdog_log "runtime-primary-listener-reconcile-complete role=${role}"
 }
 configure_replication_from_primary_service_once() {
@@ -1968,7 +1883,6 @@ configure_replication_from_primary_service_once() {
   # this iteration as a successful follow attempt.
   local label="${1:-runtime-secondary-follow}"
   local primary_sid master_gtid local_gtid slave_status replica_rejoin_rc
-  check_replication_fence || return 1
   mark_replication_pending
   set_replica_read_only "${label}-enter"
   replica_rejoin_rc=$?
@@ -1994,7 +1908,7 @@ configure_replication_from_primary_service_once() {
   local_gtid=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
   prestop_watchdog_log "runtime-secondary-follow-configure-begin label=${label} primary_sid=${primary_sid} service_id=${SERVICE_ID} local_gtid=${local_gtid:-<empty>} primary_gtid=${master_gtid:-<empty>}"
   if [ -z "${local_gtid}" ]; then
-    if ! run_locked_replication_start_sql -e "
+    if ! "${LOCAL[@]}" -e "
       STOP SLAVE;
       CHANGE MASTER TO
         MASTER_HOST='${PRIMARY_HOST}',
@@ -2002,7 +1916,8 @@ configure_replication_from_primary_service_once() {
         MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
         MASTER_USE_GTID=slave_pos,
         MASTER_CONNECT_RETRY=10;
-    " 2>/dev/null || ! run_locked_replication_start_sql -e "START SLAVE IO_THREAD;" 2>/dev/null; then
+      START SLAVE IO_THREAD;
+    " 2>/dev/null; then
       prestop_watchdog_log "runtime-secondary-follow-configure-io-failed label=${label}"
       return 1
     fi
@@ -2016,7 +1931,7 @@ configure_replication_from_primary_service_once() {
     # before-image (because it was last set by replication
     # from this same primary lineage), so START SLAVE
     # SQL_THREAD applies cleanly.
-    if ! run_locked_replication_start_sql -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
+    if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
       # tier=error-recovery: SQL thread start has already failed.
       # mark_replication_pending + best-effort defensive locks +
       # function returns 1.
@@ -2027,7 +1942,7 @@ configure_replication_from_primary_service_once() {
       return 1
     fi
   else
-    if ! run_locked_replication_start_sql -e "
+    if ! "${LOCAL[@]}" -e "
       STOP SLAVE;
       CHANGE MASTER TO
         MASTER_HOST='${PRIMARY_HOST}',
@@ -2035,12 +1950,12 @@ configure_replication_from_primary_service_once() {
         MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
         MASTER_USE_GTID=slave_pos,
         MASTER_CONNECT_RETRY=10;
-    " 2>/dev/null || ! run_locked_replication_start_sql -e "START SLAVE;" 2>/dev/null; then
+      START SLAVE;
+    " 2>/dev/null; then
       prestop_watchdog_log "runtime-secondary-follow-configure-start-failed label=${label}"
       return 1
     fi
   fi
-  check_replication_fence || return 1
   slave_status="$(query_slave_status_verbose || true)"
   if [ -z "${slave_status}" ]; then
     prestop_watchdog_log "runtime-secondary-follow-configure-no-slave-status label=${label}"
@@ -2050,7 +1965,6 @@ configure_replication_from_primary_service_once() {
     prestop_watchdog_log "runtime-secondary-follow-configure-complete label=${label} primary_sid=${primary_sid}"
     return 0
   fi
-  check_replication_fence || return 1
   if local_has_user_tables && fail_closed_for_gtid_divergence; then
     prestop_watchdog_log "runtime-secondary-follow-configure-blocked label=${label} reason=gtid-divergence-after-configure"
     return 1
@@ -2139,8 +2053,7 @@ prestop_fence_watchdog() {
         pause_syncer_for_prestop
       fi
       fence_read_only_for_prestop
-      # The hook owns shutdown after draining replication and flushing redo.
-      kill -0 "${MARIADB_PID}" 2>/dev/null || break
+      stop_mariadbd_for_prestop
       sleep 1
       continue
     fi
@@ -2169,22 +2082,8 @@ start_mariadbd_process "127.0.0.1" "bootstrap-local-only"
 
 # Wait for MariaDB to accept connections
 if ! wait_for_mariadb_local; then
-  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-    mark_replication_pending
-    wait_or_stop_mariadbd_for_prestop "bootstrap-local-only-prestop"
-    if [ -n "${PRESTOP_WATCHDOG_PID:-}" ]; then
-      kill "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
-      wait "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
-    fi
-    exit 1
-  fi
-  bootstrap_rc=0
-  wait "${MARIADB_PID}" || bootstrap_rc=$?
-  if [ -n "${PRESTOP_WATCHDOG_PID:-}" ]; then
-    kill "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
-    wait "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
-  fi
-  exit "${bootstrap_rc}"
+  wait ${MARIADB_PID}
+  exit $?
 fi
 wait_for_internal_local_admin "startup-before-role-decision"
 # tier=startup-defensive: pre-role-decision defensive locks. Role
@@ -2210,13 +2109,6 @@ SLAVE_STATUS=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)
 # role probes first so a promotion cannot race the wait-primary entry lock.
 start_ha_startup_gate_watcher
 
-# The hook owns shutdown. Don't fall through to self-election or rejoin.
-exit_if_prestop_fenced() {
-  check_replication_fence && return 0
-  wait "${MARIADB_PID}"
-  exit 1
-}
-
 if [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; then
   # Primary service routes to us — we are the current primary.
   # Clear any stale slave config and mark initialization as complete.
@@ -2224,7 +2116,7 @@ if [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; then
     wait ${MARIADB_PID}
     exit 1
   fi
-  mark_replication_ready || { wait "${MARIADB_PID}"; exit 1; }
+  mark_replication_ready
   echo "Starting as primary (server_id=${SERVICE_ID})"
 elif [ -n "${SLAVE_STATUS}" ]; then
   # We have existing slave config from a previous run.
@@ -2293,7 +2185,6 @@ elif [ -n "${SLAVE_STATUS}" ]; then
     no_primary_budget="${MARIADB_NO_PRIMARY_RETRY_BUDGET_SECONDS:-180}"
     no_primary_deadline=$((SECONDS + no_primary_budget))
     while [ $SECONDS -lt $no_primary_deadline ]; do
-      exit_if_prestop_fenced
       echo "pod-0 startup: no primary visible yet, polling every 5s for up to ${no_primary_budget}s before deciding (alpha.92 bounded rejoin retry)"
       sleep 5
       PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
@@ -2305,12 +2196,10 @@ elif [ -n "${SLAVE_STATUS}" ]; then
         break
       fi
     done
-    exit_if_prestop_fenced
     if [ -z "${PRIMARY_SID}" ] && ! local_primary_role_published; then
       blocked_self_election_resolved=false
       if block_existing_datadir_self_election_without_primary; then
         while true; do
-          exit_if_prestop_fenced
           reconcile_sql_listener_for_syncer_primary_once || true
           if local_primary_role_published; then
             echo "pod-0 accepted syncer primary promotion after blocked self-election"
@@ -2322,7 +2211,6 @@ elif [ -n "${SLAVE_STATUS}" ]; then
             blocked_self_election_resolved=true
             break
           fi
-          exit_if_prestop_fenced
           if fail_closed_for_gtid_divergence; then
             wait ${MARIADB_PID}
             exit 1
@@ -2332,18 +2220,16 @@ elif [ -n "${SLAVE_STATUS}" ]; then
             blocked_self_election_resolved=true
             break
           fi
-          exit_if_prestop_fenced
           echo "pod-0 startup: blocked self-election, awaiting syncer promotion or primary Service, retrying in 5s."
           sleep 5
         done
       fi
-      exit_if_prestop_fenced
       if [ "${blocked_self_election_resolved}" != "true" ]; then
         if ! expose_sql_listener_for_primary_role "stale-slave-no-primary"; then
           wait ${MARIADB_PID}
           exit 1
         fi
-        mark_replication_ready || { wait "${MARIADB_PID}"; exit 1; }
+        mark_replication_ready
         echo "Starting as primary (pod-0 with stale slave config, no primary found after ${no_primary_budget}s wait)"
       fi
       PRIMARY_SID=""  # signal: resolved locally; do not fall through to rejoin
@@ -2356,7 +2242,6 @@ elif [ -n "${SLAVE_STATUS}" ]; then
   # in the no-primary branch above and should skip rejoin.
   if [ -n "${PRIMARY_SID}" ] && [ "${PRIMARY_SID}" != "${SERVICE_ID}" ]; then
     while true; do
-      exit_if_prestop_fenced
       reconcile_sql_listener_for_syncer_primary_once || true
       if local_primary_role_published; then
         echo "Existing slave config accepted syncer primary promotion"
@@ -2366,7 +2251,6 @@ elif [ -n "${SLAVE_STATUS}" ]; then
         echo "Resumed replication from existing slave config"
         break
       fi
-      exit_if_prestop_fenced
       if fail_closed_for_gtid_divergence; then
         wait ${MARIADB_PID}
         exit 1
@@ -2375,7 +2259,6 @@ elif [ -n "${SLAVE_STATUS}" ]; then
         echo "Reconfigured replication from Primary Service after existing slave runtime status disappeared"
         break
       fi
-      exit_if_prestop_fenced
       echo "Existing slave config is not healthy yet; keeping replication pending and read-only, retrying in 5s."
       sleep 5
     done
@@ -2415,7 +2298,6 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
   lock_local_root_writes "wait-primary-loop-entry" || true # tier=startup-defensive
   _no_primary_iters=0
   while true; do
-    exit_if_prestop_fenced
     # Step 1: find primary (timeout 10 prevents hang if primary unresponsive)
     PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>/dev/null || echo "")
@@ -2447,7 +2329,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null)
     LOCAL_GTID=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
     if [ -z "${LOCAL_GTID}" ]; then
-      if ! run_locked_replication_start_sql -e "
+      if ! "${LOCAL[@]}" -e "
         STOP SLAVE;
         CHANGE MASTER TO
           MASTER_HOST='${PRIMARY_HOST}',
@@ -2455,8 +2337,8 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
           MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
           MASTER_USE_GTID=slave_pos,
           MASTER_CONNECT_RETRY=10;
-      " 2>/dev/null || ! run_locked_replication_start_sql -e "START SLAVE IO_THREAD;" 2>/dev/null; then
-        exit_if_prestop_fenced
+        START SLAVE IO_THREAD;
+      " 2>/dev/null; then
         echo "CHANGE MASTER TO or START SLAVE IO_THREAD failed; retrying in 5s"
         sleep 5
         continue
@@ -2467,8 +2349,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
       # .kb_health_check on local secondary which directly
       # triggered the 1032 cascade documented in cluster
       # mdb-repro-1032 evidence (2026-05-25 08:03Z).
-      if ! run_locked_replication_start_sql -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
-        exit_if_prestop_fenced
+      if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
         # tier=error-recovery: SQL thread start has already failed.
         # mark_replication_pending + best-effort defensive locks +
         # continue retry loop (does NOT publish ready/role).
@@ -2480,7 +2361,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
         continue
       fi
     else
-      run_locked_replication_start_sql -e "
+      "${LOCAL[@]}" -e "
         STOP SLAVE;
         CHANGE MASTER TO
           MASTER_HOST='${PRIMARY_HOST}',
@@ -2488,9 +2369,9 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
           MASTER_PASSWORD='${MARIADB_ROOT_PASSWORD}',
           MASTER_USE_GTID=slave_pos,
           MASTER_CONNECT_RETRY=10;
-      " 2>/dev/null && run_locked_replication_start_sql -e "START SLAVE;" 2>/dev/null || true
+        START SLAVE;
+      " 2>/dev/null || true
     fi
-    exit_if_prestop_fenced
     # Step 3: verify CHANGE MASTER TO actually stored config.
     # If it failed (e.g. auth error, primary briefly unreachable), retry from step 1
     # after a short backoff. Only remove .replication-pending once slave config is
@@ -2501,7 +2382,6 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
         echo "Replication configured from primary ${PRIMARY_HOST} at GTID ${MASTER_GTID}"
         break
       fi
-      exit_if_prestop_fenced
       if fail_closed_for_gtid_divergence; then
         wait ${MARIADB_PID}
         exit 1
@@ -2520,7 +2400,7 @@ else
   # reconcile loop observe the syncer/DCS decision: if another pod is
   # elected primary, this pod can configure replication and publish
   # secondary only after replica health is real.
-  publish_default_pod0_primary || exit_if_prestop_fenced
+  publish_default_pod0_primary
 fi
 
 # Background: clear the semi-sync ACK receiver deadlock when detected.

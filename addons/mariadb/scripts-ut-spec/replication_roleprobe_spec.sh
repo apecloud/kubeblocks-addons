@@ -7,20 +7,6 @@ Describe "replication-roleprobe.sh"
   setup() {
     TEST_DIR=$(mktemp -d)
     TEST_ORIG_PATH="$PATH"
-    if ! command -v flock >/dev/null 2>&1; then
-      cat > "$TEST_DIR/flock" <<'SH'
-#!/bin/sh
-[ "$1" = -n ] || exit 1
-exec python3 -c '
-import errno, fcntl, os, sys
-fd = int(sys.argv[1])
-if (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) == os.O_RDONLY:
-    raise OSError(errno.EBADF, "read-only lock fd")
-fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-' "$2" 2>/dev/null
-SH
-      chmod +x "$TEST_DIR/flock"
-    fi
     export MARIADB_DATADIR="$TEST_DIR"
     export DATA_DIR="$TEST_DIR"
     export SYNCERCTL_BIN="${TEST_DIR}/syncerctl"
@@ -106,22 +92,6 @@ exit "${MOCK_MARIADB_SQL_RC:-0}"
 EOF
     chmod +x "${TEST_DIR}/mariadb"
   }
-
-  Describe "preStop during marker self-heal"
-    It "keeps pending if the fence appears during the final listener check"
-      unset DATA_DIR
-      touch "$TEST_DIR/.replication-pending" "$TEST_DIR/master.info"
-      db_ready() { return 0; }
-      secondary_replication_ready() { return 0; }
-      mariadbd_listen_on_all_interfaces() { touch "$TEST_DIR/.prestop-fence-started"; }
-      When call attempt_marker_self_heal
-      The status should equal 1
-      The file "$TEST_DIR/.prestop-fence-started" should be exist
-      The file "$TEST_DIR/.replication-pending" should be exist
-      The path "$TEST_DIR/.replication-ready" should not be exist
-      The path "$TEST_DIR/.sql-listener-ready" should not be exist
-    End
-  End
 
   Describe "check_role()"
     Context "when syncerctl returns stale secondary but local files say primary"
@@ -840,149 +810,6 @@ Last_SQL_Error: Could not execute Write_rows event on table kubeblocks.kb_health
         make_mariadb_cli
       }
       Before "setup_repair_kb_health_check_signature"
-
-      check_rp_timeout_args() {
-        unset MYSQL_PWD
-        export PATH="$TEST_DIR:$PATH"
-        query_slave_status() { echo "$MOCK_MARIADB_SHOW_SLAVE_STATUS_STDOUT"; }
-        cat > "$TEST_DIR/timeout" <<'SH'
-#!/bin/sh
-printf 'argv:[%s]\n' "$@" >> "$DATA_DIR/argv"
-[ "$1" = --foreground ] && shift
-shift
-exec "$@"
-SH
-        cat > "$TEST_DIR/mariadb" <<'SH'
-#!/bin/sh
-echo "$#:${MYSQL_PWD+yes}:${MYSQL_PWD:-}" >> "$DATA_DIR/client"
-SH
-        chmod +x "$TEST_DIR/timeout" "$TEST_DIR/mariadb"
-        for MARIADB_ROOT_PASSWORD in test-only-rp-marker ""; do
-          secondary_kb_health_check_repair_attempt || return 1
-          [ -z "${MYSQL_PWD+x}" ] || return 1
-        done
-        grep -cFx 'argv:[--foreground]' "$TEST_DIR/argv"
-      }
-
-      It "keeps credentials out of timeout argv in both repair stages with and without a password"
-        When call check_rp_timeout_args
-        The status should be success
-        The output should equal 4
-        The stderr should include "rc=0"
-        The contents of file "$TEST_DIR/argv" should not include "test-only-rp-marker"
-        The contents of file "$TEST_DIR/argv" should not include "argv:[-p"
-        The contents of file "$TEST_DIR/argv" should not include "argv:[]"
-        The contents of file "$TEST_DIR/client" should equal "8:yes:test-only-rp-marker
-8:yes:test-only-rp-marker
-8::
-8::"
-      End
-
-      probe_with_busy_lock() (
-        acquire_replication_op_lock || exit 98
-        flock() {
-          echo "$*" >> "$TEST_DIR/attempts"
-          command flock "$@"
-        }
-        (check_role) 6<&-
-      )
-
-      It "tries the busy lock once without waiting or running repair SQL"
-        unset MARIADB_ROLEPROBE_SKIP_DB_READY
-        touch "$TEST_DIR/.replication-ready" "$TEST_DIR/master.info"
-        When call probe_with_busy_lock
-        The status should equal 1
-        The output should equal initializing
-        The contents of file "$TEST_DIR/attempts" should equal "-n 6"
-        The contents of file "$TEST_DIR/sql_calls" should equal ""
-      End
-
-      It "locks and times out cleanup and START separately before rechecking health"
-        unset MARIADB_ROLEPROBE_SKIP_DB_READY
-        touch "$TEST_DIR/.replication-ready" "$TEST_DIR/master.info"
-        try_flock_replication_op_fd() { echo lock >> "$TEST_DIR/order"; flock -n 6; }
-        release_replication_op_lock() { exec 6<&-; echo unlock >> "$TEST_DIR/order"; }
-        timeout() {
-          [ "${1:-}" = "--foreground" ] && shift
-          case "$*" in
-            *"STOP SLAVE SQL_THREAD;"*) echo "$1 cleanup" >> "$TEST_DIR/order" ;;
-            *"START SLAVE SQL_THREAD;"*) echo "$1 start" >> "$TEST_DIR/order" ;;
-          esac
-          shift
-          "$@"
-        }
-        query_slave_status() {
-          if [ -s "$MOCK_MARIADB_CAPTURE_FILE" ]; then
-            printf '%s\n' 'Slave_IO_Running: Yes' 'Slave_SQL_Running: Yes' 'Last_IO_Errno: 0' 'Last_SQL_Errno: 0'
-          else
-            echo "$MOCK_MARIADB_SHOW_SLAVE_STATUS_STDOUT"
-          fi
-        }
-        When call check_role
-        The status should be success
-        The output should equal secondary
-        The stderr should include "rc=0"
-        The contents of file "$TEST_DIR/sql_calls" should include "START SLAVE SQL_THREAD;"
-        The contents of file "$TEST_DIR/order" should equal "lock
-1 cleanup
-unlock
-lock
-1 start
-unlock"
-      End
-
-      Context "interrupted repair"
-        Parameters
-          timeout 124
-          fence 1
-          busy 1
-          locked-fence 1
-        End
-        It "releases the repair lock and suppresses START on $1"
-          fault=$1
-          try_flock_replication_op_fd() {
-            if [ -f "$TEST_DIR/cleanup" ]; then
-              [ "$fault" != busy ] || return 1
-              if [ "$fault" = locked-fence ]; then touch "$TEST_DIR/.prestop-fence-started"; fi
-            fi
-            flock -n 6
-          }
-          timeout() {
-            [ "${1:-}" = "--foreground" ] && shift
-            shift
-            "$@" || return 1
-            touch "$TEST_DIR/cleanup"
-            case "$fault" in
-              timeout) return 124 ;;
-              fence) touch "$TEST_DIR/.prestop-fence-started" ;;
-            esac
-          }
-          When call secondary_kb_health_check_repair_attempt
-          The status should be success
-          The stderr should include "rc=$2"
-          The contents of file "$TEST_DIR/sql_calls" should include "DELETE FROM kubeblocks.kb_health_check;"
-          The contents of file "$TEST_DIR/sql_calls" should not include "START SLAVE SQL_THREAD;"
-          Assert sh -c 'exec 6<>"$DATA_DIR/.replication-op.lock"; flock -n 6'
-        End
-      End
-
-      It "skips repair altogether when preStop is already fencing"
-        unset DATA_DIR
-        touch "$TEST_DIR/.prestop-fence-started" "$TEST_DIR/.replication-pending"
-        When call secondary_kb_health_check_repair_attempt
-        The status should be success
-        The contents of file "$TEST_DIR/sql_calls" should equal ""
-        The file "$TEST_DIR/.replication-pending" should be exist
-        The path "$TEST_DIR/.replication-ready" should not be exist
-      End
-
-      It "rechecks the fence under lock before STOP, DELETE or START"
-        try_flock_replication_op_fd() { touch "$TEST_DIR/.prestop-fence-started"; }
-        When call secondary_kb_health_check_repair_attempt
-        The status should be success
-        The file "$TEST_DIR/.prestop-fence-started" should be exist
-        The contents of file "$TEST_DIR/sql_calls" should equal ""
-      End
 
       It "fires repair: STOP SLAVE SQL_THREAD, DELETE kb_health_check, START SLAVE SQL_THREAD"
         When call secondary_kb_health_check_repair_attempt
