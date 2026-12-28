@@ -80,32 +80,14 @@ kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
 
 {{- define "mysql.accountProvisionScript" -}}
 { set +ex; } 2>/dev/null
-rest=$KB_ACCOUNT_STATEMENT
+shopt -u patsub_replacement 2>/dev/null || true
 password=${KB_ACCOUNT_PASSWORD-}
 password=${password//\'/\'\'}
 
-# Expand only chart placeholders. Appended values are never scanned again.
-statement=
-while [[ -n $rest ]]; do
-  chunk=${rest%%'$'*}
-  statement+=$chunk
-  rest=${rest#"$chunk"}
-  case "$rest" in
-    '') break ;;
-    '${KB_ACCOUNT_NAME}'*)
-      statement+=$KB_ACCOUNT_NAME
-      rest=${rest#'${KB_ACCOUNT_NAME}'} ;;
-    '${KB_ACCOUNT_PASSWORD}'*)
-      statement+=$password
-      rest=${rest#'${KB_ACCOUNT_PASSWORD}'} ;;
-    '${ALL_DB}'*)
-      statement+='*.*'
-      rest=${rest#'${ALL_DB}'} ;;
-    *)
-      statement+='$'
-      rest=${rest#'$'} ;;
-  esac
-done
+# Insert the password last so placeholder text in it stays literal.
+statement=${KB_ACCOUNT_STATEMENT//'${ALL_DB}'/'*.*'}
+statement=${statement//'${KB_ACCOUNT_NAME}'/"$KB_ACCOUNT_NAME"}
+statement=${statement//'${KB_ACCOUNT_PASSWORD}'/"$password"}
 [[ $statement == *';' ]] || statement+=';'
 printf '%s\n' "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'NO_BACKSLASH_ESCAPES');" "$statement" |
   MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" mysql --user="${MYSQL_ROOT_USER}" --port=3306 --host=127.0.0.1 --binary-mode
