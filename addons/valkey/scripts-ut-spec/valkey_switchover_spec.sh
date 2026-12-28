@@ -912,6 +912,21 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
+    run_with_timeout() {
+      case "$*" in
+        *" --raw SENTINEL MASTER "*)
+          echo "$*" >> "$CLI_LOG"
+          printf 'flags\nmaster\nnum-slaves\n1\n' ;;
+        *" --raw SENTINEL REPLICAS "*)
+          echo "$*" >> "$CLI_LOG"
+          printf 'name\nvalkey-2.h:6379\nflags\nslave\nrunid\nabcd\nslave-priority\n100\nmaster-link-status\nok\nrole-reported\nslave\n' ;;
+        *" --raw INFO replication")
+          "$@" || return 1
+          printf 'slave0:ip=valkey-2.h,port=6379\n' ;;
+        *) "$@" ;;
+      esac
+    }
+
     It "discovers the primary and dispatches when the old primary FQDN is empty"
       KB_SWITCHOVER_CURRENT_FQDN=""
       MOCK_ROLE_OVERRIDES="valkey-0.h=slave,valkey-1.h=master,valkey-2.h=slave"
@@ -940,8 +955,8 @@ Describe "Valkey Switchover Bash Script Tests"
       The value "$(grep -E ' --raw INFO server| FAILOVER ' "$CLI_LOG")" should eq $'--no-auth-warning -h sentinel-0.h -p 26379 --raw INFO server\n--no-auth-warning -h sentinel-0.h -p 26379 SENTINEL FAILOVER mycluster-valkey COORDINATED'
       The stdout should include "verify candidate= primary=valkey-0.h"
       The contents of file "$CLI_LOG" should not include "CONFIG"
-      The contents of file "$CLI_LOG" should not include "SENTINEL REPLICAS"
-      The contents of file "$CLI_LOG" should not include "SENTINEL MASTER"
+      The contents of file "$CLI_LOG" should include "SENTINEL REPLICAS"
+      The contents of file "$CLI_LOG" should include "SENTINEL MASTER"
     End
 
     It "propagates verification failure after an untargeted FAILOVER"
@@ -961,11 +976,11 @@ Describe "Valkey Switchover Bash Script Tests"
         verify_rc=$1
         dispatched=""
         verified=""
-        execute_sentinel_failover() { dispatched="$#:$1"; return 2; }
+        execute_sentinel_failover() { dispatched="$#:$1:$2"; return 2; }
         check_switchover_result() { verified="$#:$1:$2"; return "$verify_rc"; }
         When call switchover_without_candidate
         The status should eq "$verify_rc"
-        The variable dispatched should eq "1:mycluster-valkey"
+        The variable dispatched should eq "2:mycluster-valkey:sentinel-0.h"
         The variable verified should eq "2::valkey-1.h"
       End
     End
@@ -976,7 +991,8 @@ Describe "Valkey Switchover Bash Script Tests"
       check_switchover_result() { echo "unexpected verification"; }
       When call switchover_without_candidate
       The status should be failure
-      The stderr should include "all Sentinel FAILOVER attempts failed"
+      The stderr should include "within 45s"
+      The variable SECONDS should eq 45
       The stdout should eq ""
       The contents of file "$CLI_LOG" should not include "CONFIG"
     End
@@ -989,6 +1005,281 @@ Describe "Valkey Switchover Bash Script Tests"
       The stderr should include "no primary found"
     End
   End
+  Describe "read-only gate for untargeted Sentinel failover"
+    setup_gate() {
+      unset SECONDS VALKEY_CLI_TLS_ARGS SENTINEL_PASSWORD
+      SECONDS=0
+      VALKEY_COMPONENT_NAME=vk
+      SENTINEL_POD_FQDN_LIST=s0
+      VALKEY_POD_FQDN_LIST=vk-0.svc,vk-1.svc,vk-10.svc
+      KB_SWITCHOVER_CURRENT_FQDN=vk-0.svc
+      KB_SWITCHOVER_CANDIDATE_FQDN=""
+      calls="$SHELLSPEC_TMPBASE/untargeted-calls"
+      winner="$SHELLSPEC_TMPBASE/untargeted-winner"
+      : > "$calls"
+      : > "$winner"
+      view=clean clear_at=45 version=9.2.2
+      host1=vk-1.svc port1=6379 name1=vk-1.svc:6379 second=vk-10.svc
+      p1=100 p2=100 offset1=58 offset2=97 runid1=cafe
+    }
+    Before "setup_gate"
+
+    sleep_when_ut_mode_false() { SECONDS=$((SECONDS + $1)); }
+    valkey_role() {
+      local primary=vk-0.svc
+      if [ -s "$winner" ]; then
+        read -r primary < "$winner"
+        echo "verify $1" >> "$calls"
+      fi
+      if [ "$1" = "$primary" ]; then echo master; else echo slave; fi
+    }
+    replica() {
+      printf 'name\n%s\nrunid\n%s\nslave-priority\n%s\nflags\n%s\n' "$1" "$2" "$3" "${4-slave}"
+      printf 'role-reported\nslave\nmaster-link-status\n%s\n' "${5-ok}"
+    }
+    # Only s0 has stale state. Its view converges after the simulated prune.
+    valkey-cli() {
+      local host=$3 snapshot=$view count=2 flags=master
+      local first=$name1 id=$runid1
+      shift 5
+      echo "$host $*" >> "$calls"
+      if [ "$host" = s1 ] || (( SECONDS >= clear_at )); then snapshot=clean; fi
+      if [ "$view" = single ]; then count=1; fi
+      case "$snapshot" in
+        ghost|single|demoted|missing-port|broken-link) first=vk-3.svc:6379 ;;
+        duplicate) id=beef ;;
+      esac
+      case "$*" in
+        "--raw INFO server") sentinel_info "$version" ;;
+        "--raw SENTINEL MASTER vk")
+          case "$snapshot" in
+            switching) flags=master,failover_in_progress; echo "$second" > "$winner" ;;
+            down) flags=s_down,master ;;
+            truncated) count=3 ;;
+          esac
+          printf 'flags\n%s\nnum-slaves\n%s\n' "$flags" "$count" ;;
+        "--raw INFO replication")
+          [ "$host" = vk-0.svc ] || return 1
+          if [ "$view" = demoted ] && (( SECONDS > 0 )); then
+            echo "$second" > "$winner"
+            echo role:slave
+            return
+          fi
+          printf 'role:master\r\nslave0:ip=%s,port=%s,state=online\r\n' "$host1" "$port1"
+          if [ "$view" != single ]; then printf 'slave1:ip=%s,port=6379,state=online\r\n' "$second"; fi
+          case "$snapshot" in
+            error) echo "-NOAUTH Authentication required" ;;
+            roles) echo role:slave ;;
+            missing-port) echo "slave2:ip=vk-3.svc,state=online" ;;
+          esac ;;
+        "--raw SENTINEL REPLICAS vk")
+          case "$snapshot" in
+            disconnected) replica vk-3.svc:6379 "$id" "$p1" slave,disconnected ;;
+            broken-link) replica "$first" "$id" "$p1" slave err ;;
+            sdown) replica vk-3.svc:6379 "" 1 s_down,slave ;;
+            odown) replica vk-3.svc:6379 beef 1 o_down,slave ;;
+            never) replica vk-3.svc:6379 "$id" 0 ;;
+            empty-id) replica "$name1" "" "$p1" ;;
+            empty-flags) replica "$first" "$id" "$p1" "" ;;
+            repeated-field) replica "$first" "$id" "$p1"; printf 'runid\n%s\n' "$id" ;;
+            *) replica "$first" "$id" "$p1" ;;
+          esac
+          if [ "$view" != single ]; then replica "$second:6379" beef "$p2"; fi ;;
+        "SENTINEL FAILOVER vk COORDINATED"|"SENTINEL FAILOVER vk")
+          # Simulate native selection by priority, descending offset, then runid.
+          {
+            case "$snapshot" in
+              sdown|odown|disconnected|never) ;;
+              *) echo "$p1 $offset1 $id ${first%:*}" ;;
+            esac
+            if [ "$view" != single ]; then echo "$p2 $offset2 beef $second"; fi
+          } | awk '$1 > 0' | sort -k1,1n -k2,2nr -k3,3 | awk 'NR == 1 {print $4}' > "$winner"
+          if [ "$view" = unknown ]; then return 124; fi
+          echo OK ;;
+        *) return 1 ;;
+      esac
+    }
+
+    Context "U1 preserves native selection"
+      Parameters
+        equal 9.2.2 100 58 97
+        priority 9.2.2 20 97 58
+        legacy 8.1.8 100 58 97
+      End
+      It "checks $1"
+        version=$2 p2=$3 offset1=$4 offset2=$5
+        When call switchover_without_candidate
+        The status should be success
+        The variable SECONDS should eq 0
+        The stdout should include "vk-10.svc"
+        The contents of file "$winner" should eq vk-10.svc
+        The contents of file "$calls" should end with "verify vk-0.svc"
+        The contents of file "$calls" should not include CONFIG
+        The value "$(grep -c 'INFO replication' "$calls")" should eq 1
+        if [ "$1" = legacy ]; then
+          The stderr should include "mode=legacy"
+          The value "$(grep FAILOVER "$calls")" should eq "s0 SENTINEL FAILOVER vk"
+        else
+          The value "$(grep FAILOVER "$calls")" should eq "s0 SENTINEL FAILOVER vk COORDINATED"
+        fi
+      End
+    End
+
+    It "U2 accepts a new replica missing from the old primary's pod list"
+      VALKEY_POD_FQDN_LIST=vk-0.svc,vk-1.svc
+      second=vk-2.svc offset1=120
+      When call switchover_without_candidate
+      The status should be success
+      The stdout should include "vk-1.svc"
+      The variable SECONDS should eq 0
+      The contents of file "$calls" should not include CONFIG
+      The value "$(grep -c FAILOVER "$calls")" should eq 1
+    End
+
+    Context "U2/U3 waits for prune despite the stale pod list"
+      Parameters:value duplicate ghost disconnected single
+      It "checks $1"
+        view=$1 clear_at=20
+        VALKEY_POD_FQDN_LIST+=,vk-3.svc
+        if [ "$view" = single ]; then VALKEY_POD_FQDN_LIST=vk-0.svc,vk-1.svc; fi
+        When call switchover_without_candidate
+        The status should be success
+        The stdout should include "accepted by s0"
+        The stderr should include "reports aliased replica"
+        The variable SECONDS should eq 20
+        The contents of file "$calls" should not include CONFIG
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+      End
+    End
+
+    Context "U3 immediately dispatches only to the clean Sentinel"
+      Parameters:value ghost down
+      It "checks $1"
+        view=$1 SENTINEL_POD_FQDN_LIST=s0,s1
+        When call switchover_without_candidate
+        The status should be success
+        The stdout should include "accepted by s1"
+        if [ "$view" = ghost ]; then
+          The stderr should include "s0 reports aliased replica"
+        fi
+        The variable SECONDS should eq 0
+        The contents of file "$calls" should not include CONFIG
+        The value "$(grep FAILOVER "$calls")" should eq "s1 SENTINEL FAILOVER vk COORDINATED"
+      End
+    End
+
+    Context "U4/U5 fails closed after 45s"
+      Parameters:value duplicate ghost all-zero
+      It "checks $1"
+        view=$1
+        if [ "$view" = all-zero ]; then p1=0 p2=0; fi
+        When call switchover_without_candidate
+        The status should eq 1
+        The variable SECONDS should eq 45
+        if [ "$view" != all-zero ]; then
+          The stderr should include "WARNING: s0 reports aliased replica"
+          The stderr should include "waiting for Sentinel prune"
+        fi
+        The stderr should include "ERROR: no Sentinel without aliased replicas confirmed and accepted untargeted FAILOVER within 45s"
+        The contents of file "$calls" should not include CONFIG
+        The contents of file "$calls" should not include FAILOVER
+      End
+    End
+
+    Context "U5 broken-link alias can win by offset or runid"
+      Parameters
+        9.2.2 120 cafe
+        8.1.8 120 cafe
+        9.2.2 97 aaaa
+        8.1.8 97 aaaa
+      End
+      It "rejects a persistent alias on $1 (offset $2, runid $3)"
+        view=broken-link version=$1 offset1=$2 runid1=$3
+        When call switchover_without_candidate
+        The status should eq 1
+        The variable SECONDS should eq 45
+        The stderr should include "reports aliased replica vk-3.svc:6379"
+        The stderr should include "within 45s"
+        The contents of file "$calls" should not include CONFIG
+        The contents of file "$calls" should not include FAILOVER
+      End
+    End
+
+    Context "U5 broken-link alias disappears after prune"
+      Parameters:value 9.2.2 8.1.8
+      It "dispatches once after prune on $1"
+        view=broken-link version=$1 offset1=120 clear_at=20
+        When call switchover_without_candidate
+        The status should be success
+        The variable SECONDS should eq 20
+        The stderr should include "reports aliased replica vk-3.svc:6379"
+        The stdout should include "accepted by s0"
+        The contents of file "$winner" should eq vk-1.svc
+        The contents of file "$calls" should not include CONFIG
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+      End
+    End
+
+    Context "U5 handles advertised addresses, ineligible aliases and lost replies"
+      Parameters:value ipv4 ipv6 elb sdown odown never unknown
+      It "checks $1"
+        view=$1
+        case "$view" in
+          ipv4) host1=10.0.0.2 port1=31111 name1=10.0.0.2:31111 ;;
+          ipv6) host1=2001:db8::2 port1=31111 name1="[2001:db8::2]:31111" ;;
+          elb) host1=abc.elb.amazonaws.com name1=abc.elb.amazonaws.com:6379 ;;
+          unknown) SENTINEL_POD_FQDN_LIST=s0,s1 ;;
+        esac
+        When call switchover_without_candidate
+        The status should be success
+        The variable SECONDS should eq 0
+        The stdout should include "vk-10.svc"
+        if [ "$view" = unknown ]; then
+          The stderr should include "outcome unknown"
+        fi
+        The contents of file "$calls" should not include CONFIG
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+      End
+    End
+
+    Context "U5 verifies a concurrent failover without dispatch"
+      Parameters:value switching demoted
+      It "checks $1"
+        view=$1
+        When call switchover_without_candidate
+        The status should be success
+        The stdout should include "vk-10.svc"
+        if [ "$view" = demoted ]; then
+          The stderr should include "aliased replica"
+          The variable SECONDS should eq 1
+        else
+          The contents of file "$calls" should not include "INFO replication"
+        fi
+        The contents of file "$calls" should not include CONFIG
+        The contents of file "$calls" should not include FAILOVER
+      End
+    End
+
+    Context "U5 retries an incomplete snapshot on the next tick"
+      Parameters:value truncated empty-id empty-flags repeated-field error roles missing-port
+      It "checks $1"
+        view=$1 clear_at=1
+        When call switchover_without_candidate
+        The status should be success
+        The stdout should include "accepted by s0"
+        The variable SECONDS should eq 1
+        if [ "$view" = truncated ]; then
+          The stderr should include "reports 3 replicas but lists 2"
+        fi
+        if [ "$view" = missing-port ]; then
+          The stderr should include "aliased replica"
+        fi
+        The contents of file "$calls" should not include CONFIG
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+      End
+    End
+  End
+
 
   It "reads /proc/uptime in centiseconds with monotonic_cs"
     Skip if "/proc/uptime is unavailable" [ ! -e /proc/uptime ]
