@@ -528,7 +528,7 @@ check_sentinel_untargeted_ready() {
         id = rec[r, "runid"]; prio = rec[r, "slave-priority"]; flags = rec[r, "flags"]
         if (("," flags ",") ~ /,(s_down|o_down),/ || prio + 0 == 0) continue
         link = rec[r, "master-link-status"]
-        if (id_count[id] > 1 || (link == "ok" && !(rec[r, "name"] in live_slaves))) {
+        if (id_count[id] > 1 || !(rec[r, "name"] in live_slaves)) {
           printf "WARNING: %s reports aliased replica %s (runid %s); waiting for Sentinel prune\n", sentinel, rec[r, "name"], id > "/dev/stderr"
           exit 1
         }
