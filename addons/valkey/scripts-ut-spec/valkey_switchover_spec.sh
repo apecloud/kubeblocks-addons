@@ -1020,7 +1020,7 @@ Describe "Valkey Switchover Bash Script Tests"
       : > "$winner"
       view=clean clear_at=45 version=9.2.2
       host1=vk-1.svc port1=6379 name1=vk-1.svc:6379 second=vk-10.svc
-      p1=100 p2=100 offset1=58 offset2=97
+      p1=100 p2=100 offset1=58 offset2=97 runid1=cafe
     }
     Before "setup_gate"
 
@@ -1040,10 +1040,15 @@ Describe "Valkey Switchover Bash Script Tests"
     # Only s0 has stale state. Its view converges after the simulated prune.
     valkey-cli() {
       local host=$3 snapshot=$view count=2 flags=master
+      local first=$name1 id=$runid1
       shift 5
       echo "$host $*" >> "$calls"
       if [ "$host" = s1 ] || (( SECONDS >= clear_at )); then snapshot=clean; fi
       if [ "$view" = single ]; then count=1; fi
+      case "$snapshot" in
+        ghost|single|demoted|missing-port|broken-link) first=vk-3.svc:6379 ;;
+        duplicate) id=beef ;;
+      esac
       case "$*" in
         "--raw INFO server") sentinel_info "$version" ;;
         "--raw SENTINEL MASTER vk")
@@ -1069,23 +1074,24 @@ Describe "Valkey Switchover Bash Script Tests"
           esac ;;
         "--raw SENTINEL REPLICAS vk")
           case "$snapshot" in
-            duplicate) replica "$name1" beef "$p1" ;;
-            ghost|single|demoted|missing-port) replica vk-3.svc:6379 cafe "$p1" ;;
-            disconnected) replica vk-3.svc:6379 cafe "$p1" slave,disconnected ;;
-            broken-link) replica vk-3.svc:6379 cafe "$p1" slave err ;;
+            disconnected) replica vk-3.svc:6379 "$id" "$p1" slave,disconnected ;;
+            broken-link) replica "$first" "$id" "$p1" slave err ;;
             sdown) replica vk-3.svc:6379 "" 1 s_down,slave ;;
             odown) replica vk-3.svc:6379 beef 1 o_down,slave ;;
-            never) replica vk-3.svc:6379 cafe 0 ;;
+            never) replica vk-3.svc:6379 "$id" 0 ;;
             empty-id) replica "$name1" "" "$p1" ;;
-            empty-flags) replica "$name1" cafe "$p1" "" ;;
-            repeated-field) replica "$name1" cafe "$p1"; printf 'runid\ncafe\n' ;;
-            *) replica "$name1" cafe "$p1" ;;
+            empty-flags) replica "$first" "$id" "$p1" "" ;;
+            repeated-field) replica "$first" "$id" "$p1"; printf 'runid\n%s\n' "$id" ;;
+            *) replica "$first" "$id" "$p1" ;;
           esac
           if [ "$view" != single ]; then replica "$second:6379" beef "$p2"; fi ;;
         "SENTINEL FAILOVER vk COORDINATED"|"SENTINEL FAILOVER vk")
           # Simulate native selection by priority, descending offset, then runid.
           {
-            echo "$p1 $offset1 cafe vk-1.svc"
+            case "$snapshot" in
+              sdown|odown|disconnected|never) ;;
+              *) echo "$p1 $offset1 $id ${first%:*}" ;;
+            esac
             if [ "$view" != single ]; then echo "$p2 $offset2 beef $second"; fi
           } | awk '$1 > 0' | sort -k1,1n -k2,2nr -k3,3 | awk 'NR == 1 {print $4}' > "$winner"
           if [ "$view" = unknown ]; then return 124; fi
@@ -1180,8 +1186,42 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
+    Context "U5 broken-link alias can win by offset or runid"
+      Parameters
+        9.2.2 120 cafe
+        8.1.8 120 cafe
+        9.2.2 97 aaaa
+        8.1.8 97 aaaa
+      End
+      It "rejects a persistent alias on $1 (offset $2, runid $3)"
+        view=broken-link version=$1 offset1=$2 runid1=$3
+        When call switchover_without_candidate
+        The status should eq 1
+        The variable SECONDS should eq 45
+        The stderr should include "reports aliased replica vk-3.svc:6379"
+        The stderr should include "within 45s"
+        The contents of file "$calls" should not include CONFIG
+        The contents of file "$calls" should not include FAILOVER
+      End
+    End
+
+    Context "U5 broken-link alias disappears after prune"
+      Parameters:value 9.2.2 8.1.8
+      It "dispatches once after prune on $1"
+        view=broken-link version=$1 offset1=120 clear_at=20
+        When call switchover_without_candidate
+        The status should be success
+        The variable SECONDS should eq 20
+        The stderr should include "reports aliased replica vk-3.svc:6379"
+        The stdout should include "accepted by s0"
+        The contents of file "$winner" should eq vk-1.svc
+        The contents of file "$calls" should not include CONFIG
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+      End
+    End
+
     Context "U5 handles advertised addresses, ineligible aliases and lost replies"
-      Parameters:value ipv4 ipv6 elb broken-link sdown odown never unknown
+      Parameters:value ipv4 ipv6 elb sdown odown never unknown
       It "checks $1"
         view=$1
         case "$view" in
