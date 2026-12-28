@@ -6,7 +6,7 @@ metadata:
   labels:
     {{- include "nebula.labels" . | nindent 4 }}
 spec:
-  componentDef: {{ include "nebula-storaged.cmpdName" . }}
+  componentDef: {{ include "nebula-storaged.cmpdRegexpPattern" . | quote }}
   templateName: nebula-storaged-config
   fileName: nebula-storaged.conf
   fileFormatConfig:

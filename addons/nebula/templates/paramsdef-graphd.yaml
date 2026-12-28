@@ -6,7 +6,7 @@ metadata:
   labels:
     {{- include "nebula.labels" . | nindent 4 }}
 spec:
-  componentDef: {{ include "nebula-graphd.cmpdName" . }}
+  componentDef: {{ include "nebula-graphd.cmpdRegexpPattern" . | quote }}
   templateName: nebula-graphd-config
   fileName: nebula-graphd.conf
   fileFormatConfig:
