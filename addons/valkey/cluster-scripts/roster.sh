@@ -474,7 +474,7 @@ slotless_target() {
 # A partial handshake may already have taught the target some of our IDs.
 meet_isolated_node() {
   local via=$1 target=$2 topology=$3 check_empty=${4:-}
-  local raw own target_id endpoint ip port cport size deadline
+  local raw own target_id endpoint ip port cport size deadline src
   if ! raw=$(command_on "$target" CLUSTER NODES) || ! own=$(parse_view "$raw" "" "$target"); then
     classify join-view yes "cannot verify $target"
     return 1
@@ -514,7 +514,12 @@ meet_isolated_node() {
       classify join-meet no "$target contains data"
       return 1
     fi
-    sync_functions "$via" "$target" || return 1
+    src=$(awk '$3=="master" && $5>0 && $6 && $2!="-" {print $2; exit}' <<< "$topology")
+    if [ -z "$src" ]; then
+      classify join-view yes "no healthy slot-owning primary in view of $via"
+      return 1
+    fi
+    sync_functions "$src" "$target" || return 1
   fi
   command_ok "$via" CLUSTER MEET "$ip" "$port" "$cport" || {
     classify join-meet yes "MEET for $target failed on $via"

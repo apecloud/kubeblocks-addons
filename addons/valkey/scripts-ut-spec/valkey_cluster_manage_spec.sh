@@ -38,8 +38,9 @@ Describe "Valkey Cluster formation and shard membership"
   host_resolves() { [ "$1" != "${dns_missing:-}" ]; }
   load_functions() {
     local host
-    for host in a-0.h b-0.h c-0.h; do
-      printf 'library\000body\nchecksum\000\n' > "$sandbox/functions.$host"
+    printf 'library\000body\nchecksum\000\n' > "$sandbox/reference"
+    for host in "${1:-a-0.h}" b-0.h c-0.h; do
+      cp "$sandbox/reference" "$sandbox/functions.$host"
     done
   }
 
@@ -109,7 +110,7 @@ Describe "Valkey Cluster formation and shard membership"
         [[ $# == 4 && $1 == -e && $2 == -x && $3 == FUNCTION && $4 == RESTORE ]] || return 1
         # A successful consumer must not mask a failed DUMP.
         if [ "${function_error:-}" = dump ]; then echo OK; return 0; fi
-        cat > "$sandbox/payload" && cmp -s "$sandbox/payload" "$sandbox/functions.a-0.h" || return 1
+        cat > "$sandbox/payload" && cmp -s "$sandbox/payload" "$sandbox/reference" || return 1
         [ ! -s "$sandbox/functions.$host" ] || return 1
         case "${function_error:-}" in
           restore) return 1 ;;
@@ -632,7 +633,7 @@ move c-0.h SLOTSRANGE 15019 16383 NODE d-0"
     End
   End
 
-  It "streams Functions from the selected observer before MEET and slot migration"
+  It "streams Functions from the first healthy slot owner while the observer sends MEET"
     load_functions
     add_shard d
     bad_info=a-0.h
@@ -640,12 +641,45 @@ move c-0.h SLOTSRANGE 15019 16383 NODE d-0"
     The status should be success
     The contents of file "$sandbox/connections" should include "d-0.h DBSIZE
 d-0.h -e FUNCTION LIST
-b-0.h -e FUNCTION LIST"
-    The contents of file "$sandbox/connections" should include "b-0.h -e -D  FUNCTION DUMP"
+a-0.h -e FUNCTION LIST"
+    The contents of file "$sandbox/connections" should include "a-0.h -e -D  FUNCTION DUMP"
     The contents of file "$changes" should include "restore d-0.h
 meet b-0.h 10.0.0.4 6379 16379 d-0.h
 move a-0.h SLOTSRANGE 4096 5461 NODE d-0"
     The contents of file "$db" should include "d-0 d-0.h 4096 -"
+  End
+
+  It "streams Functions from the promoted primary when the observer is an empty replica"
+    load_functions a-1.h
+    ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h,a-1.h;b=b-0.h"
+    printf 'a a-0.h 0 ar\nar a-1.h 5462 - 0-5461\nb b-0.h 5461 - 5462-10922\nc c-0.h 5461 - 10923-16383\n' > "$db"
+    add_shard d
+    When call post_provision
+    The status should be success
+    The contents of file "$sandbox/connections" should include "d-0.h DBSIZE
+d-0.h -e FUNCTION LIST
+a-1.h -e FUNCTION LIST"
+    The contents of file "$sandbox/connections" should include "a-1.h -e -D  FUNCTION DUMP"
+    The contents of file "$changes" should include "restore d-0.h
+meet a-0.h 10.0.0.4 6379 16379 d-0.h
+move a-1.h SLOTSRANGE 4096 5461 NODE d-0"
+    The contents of file "$db" should include "d-0 d-0.h 4096 -"
+  End
+
+  It "stops before Functions and MEET without a healthy slot-owning primary"
+    add_shard d
+    topology="a a-0.h slave ar 0 1 1 0
+ar a-1.h master - 5462 0 0 0
+b b-0.h master - 0 1 0 0
+c - master - 10922 1 0 0"
+    When call meet_isolated_node a-0.h d-0.h "$topology" empty
+    The status should be failure
+    The stderr should include "phase=join-view retry_safe=yes"
+    The stderr should include "no healthy slot-owning primary in view of a-0.h"
+    The contents of file "$sandbox/connections" should include "d-0.h DBSIZE"
+    The contents of file "$sandbox/connections" should not include "FUNCTION"
+    The contents of file "$sandbox/connections" should not include "CLUSTER MEET"
+    The contents of file "$changes" should eq ""
   End
 
   It "only lists the target's Functions on retry after an unconfirmed MEET"
