@@ -14,6 +14,7 @@ if [ -n "$OB_OBSERVER_BIN" ]; then
 fi
 
 OB_PROC_ROOT="${OB_PROC_ROOT:-/proc}"
+OB_CGROUP_ROOT="${OB_CGROUP_ROOT:-/sys/fs/cgroup}"
 OB_PID_CAPTURE_TIMEOUT_SEC="${OB_PID_CAPTURE_TIMEOUT_SEC:-5}"
 OB_SUPERVISE_INTERVAL_SEC="${OB_SUPERVISE_INTERVAL_SEC:-2}"
 OB_TCP_PROBE_TIMEOUT_SEC="${OB_TCP_PROBE_TIMEOUT_SEC:-3}"
@@ -285,13 +286,47 @@ function start_observer {
     -l "$loglevel" -o "config_additional_dir=${OB_HOME_DIR}/store/etc,${default_configs}"
 }
 
+function build_recovery_resource_optstr {
+  local root="$OB_CGROUP_ROOT" re='^[1-9][0-9]{0,17}$'
+  local quota="" period="" mem="" opts=""
+  if [ -r "$root/cpu.max" ]; then
+    read -r quota period _ < "$root/cpu.max" || true
+  elif [ -r "$root/cpu/cpu.cfs_quota_us" ] && [ -r "$root/cpu/cpu.cfs_period_us" ]; then
+    read -r quota _ < "$root/cpu/cpu.cfs_quota_us" || true
+    read -r period _ < "$root/cpu/cpu.cfs_period_us" || true
+  fi
+
+  if [ -r "$root/memory.max" ]; then
+    read -r mem _ < "$root/memory.max" || true
+  elif [ -r "$root/memory/memory.limit_in_bytes" ]; then
+    read -r mem _ < "$root/memory/memory.limit_in_bytes" || true
+  fi
+
+  if [[ "$quota" =~ $re && "$period" =~ $re ]]; then
+    opts="cpu_count=$(( (quota + period - 1) / period ))"
+  fi
+  if [[ "$mem" =~ $re ]]; then
+    local mem_gb=$(( mem / 1073741824 ))
+    (( mem_gb < 1 )) && mem_gb=1
+    opts="${opts:+$opts,}memory_limit=${mem_gb}G"
+  fi
+  printf '%s' "$opts"
+}
+
 function start_observer_with_exsting_configs {
   if [ -z "$OB_OBSERVER_BIN" ] || [ ! -x "$OB_OBSERVER_BIN" ]; then
     echo "FATAL: observer binary not found" >&2; exit 1
   fi
   echo "Start observer with existing configs"
-  # Start observer w/o any flags
-  $OB_OBSERVER_BIN
+  local optstr
+  optstr="$(build_recovery_resource_optstr)"
+  if [ -n "$optstr" ]; then
+    echo "Applying container resource configs on recovery: $optstr"
+    "$OB_OBSERVER_BIN" -o "$optstr"
+  else
+    # Start observer w/o any flags
+    "$OB_OBSERVER_BIN"
+  fi
 }
 
 function update_root_password {
