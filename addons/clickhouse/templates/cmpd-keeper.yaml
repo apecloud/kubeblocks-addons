@@ -61,10 +61,6 @@ spec:
             containerPort: 9181
           - name: chk-raft
             containerPort: 9234
-          - name: chk-tcp-tls
-            containerPort: 9281
-          - name: chk-raft-tls
-            containerPort: 9444
         volumeMounts:
           - name: data
             mountPath: /bitnami/clickhouse
@@ -109,9 +105,6 @@ spec:
           - name: chk-raft
             targetPort: chk-raft
             port: 9234
-          - name: chk-tcp-tls
-            targetPort: chk-tcp-tls
-            port: 9281
           - name: tcp-secure
             targetPort: tcp-secure
             port: 9440
@@ -160,12 +153,8 @@ spec:
       value: "9181"
     - name: CLICKHOUSE_KEEPER_RAFT_PORT
       value: "9234"
-    - name: CLICKHOUSE_KEEPER_TCP_TLS_PORT
-      value: "9281"
     - name: CLICKHOUSE_TCP_SECURE_PORT
       value: "9440"
-    - name: CLICKHOUSE_KEEPER_RAFT_TLS_PORT
-      value: "9444"
     - name: CLICKHOUSE_METRICS_PORT
       value: "8001"
     - name: SERVICE_PORT

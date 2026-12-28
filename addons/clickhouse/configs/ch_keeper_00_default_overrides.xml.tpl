@@ -23,7 +23,7 @@
   </logger>
   <keeper_server>
       {{- if eq (index $ "TLS_ENABLED") "true" }}
-      <tcp_port_secure replace="replace" from_env="CLICKHOUSE_KEEPER_TCP_TLS_PORT"/>
+      <tcp_port_secure replace="replace" from_env="CLICKHOUSE_KEEPER_TCP_PORT"/>
       <secure>1</secure>
       {{- else }}
       <tcp_port replace="replace" from_env="CLICKHOUSE_KEEPER_TCP_PORT"/>
@@ -38,28 +38,16 @@
           <session_timeout_ms>30000</session_timeout_ms>
           <raft_logs_level>warning</raft_logs_level>
       </coordination_settings>
-      {{- /* Serial updates must preserve the transport of the persisted Raft membership. */}}
-      {{- $raftTLS := eq (index $ "TLS_ENABLED") "true" }}
-      {{- with index $ "cluster" }}
-        {{- with index . "metadata" "annotations" }}
-          {{- if eq (index . "clickhouse.kubeblocks.io/keeper-raft-tls") "false" }}
-            {{- $raftTLS = false }}
-          {{- end }}
-        {{- end }}
-      {{- end }}
+      {{- /* Keeper persists member endpoints across TLS changes. */}}
       <raft_configuration>
-      {{- if $raftTLS }}
+      {{- if eq (index $ "TLS_ENABLED") "true" }}
       <secure>true</secure>
       {{- end }}
       {{- range $id, $host := splitList "," .CH_KEEPER_POD_FQDN_LIST }}
         <server>
           <id>{{ add $id 1 }}</id>
           <hostname>{{ $host }}</hostname>
-          {{- if $raftTLS }}
-          <port replace="replace" from_env="CLICKHOUSE_KEEPER_RAFT_TLS_PORT"/>
-          {{- else }}
           <port replace="replace" from_env="CLICKHOUSE_KEEPER_RAFT_PORT"/>
-          {{- end }}
         </server>
         {{- end }}
       </raft_configuration>

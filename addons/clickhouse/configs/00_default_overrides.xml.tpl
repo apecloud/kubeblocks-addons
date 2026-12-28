@@ -78,11 +78,9 @@
     {{- range $_, $host := splitList "," .CH_KEEPER_POD_FQDN_LIST }}
     <node>
       <host>{{ $host }}</host>
-      {{- if eq (index $ "TLS_ENABLED") "true" }}
-      <port replace="replace" from_env="CLICKHOUSE_KEEPER_TCP_TLS_PORT"/>
-      <secure>1</secure>
-      {{- else }}
       <port replace="replace" from_env="CLICKHOUSE_KEEPER_TCP_PORT"/>
+      {{- if eq (index $ "TLS_ENABLED") "true" }}
+      <secure>1</secure>
       {{- end }}
     </node>
     {{- end }}

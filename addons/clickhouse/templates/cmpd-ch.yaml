@@ -152,8 +152,6 @@ spec:
       value: "9010"
     - name: CLICKHOUSE_KEEPER_TCP_PORT
       value: "9181"
-    - name: CLICKHOUSE_KEEPER_TCP_TLS_PORT
-      value: "9281"
     - name: CLICKHOUSE_TCP_SECURE_PORT
       value: "9440"
     - name: CLICKHOUSE_METRICS_PORT

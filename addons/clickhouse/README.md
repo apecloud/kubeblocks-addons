@@ -23,19 +23,11 @@ There are two key components in the ClickHouse cluster:
 | -------- | ------------------ | ---------------- | ------------- | ------- | ---------- | --------- | ------ | ---------- |
 | cluster  | Yes                | Yes              | Yes           | Yes     | Yes        | Yes       | N/A    | Yes        |
 
-##### Enabling client TLS on an existing plaintext Keeper cluster
+##### Keeper ports and TLS
 
-Before enabling TLS, verify that Keeper uses plaintext Raft on port `9234` in `/keeper/config` and add this annotation to the Cluster. Keep it in place across restarts and scaling operations.
+Keeper uses `9181` for clients and `9234` for Raft peers in both modes. Enabling TLS encrypts both connections. Each listener accepts only the configured protocol. Coordinate the switch across all Keeper peers and clients because a serial rollout can stall while peers use different protocols.
 
-```yaml
-metadata:
-  annotations:
-    clickhouse.kubeblocks.io/keeper-raft-tls: "false"
-```
-
-Keeper clients use TLS on `9281` while peer traffic remains **unencrypted** on `9234`. Restrict access to the Raft port to Keeper peers. A serial restart cannot migrate the Raft transport because existing members retain their addresses in the Raft log. Switching the transport requires a separate coordinated migration.
-
-Without this annotation, TLS continues to enable encrypted Raft on `9444`. Leave the annotation unset for clusters already using encrypted Raft and for new TLS clusters.
+Before upgrading, check the persisted member addresses in `/keeper/config`. Clusters using Raft port `9444` require a separate membership migration before adopting `9234`. Update clients that previously used TLS port `9281` to use TLS on `9181`.
 
 ### Backup and Restore
 
