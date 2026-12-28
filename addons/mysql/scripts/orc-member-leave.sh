@@ -30,7 +30,7 @@ query=$(jq -rn --arg name "$leave_member" '$name | @uri') ||
 # Only a valid search with no exact pod match proves absence.
 search_member() {
   local response
-  response=$(/scripts/orchestrator-client -c api -path "search?s=$query") ||
+  response=$(/orc-scripts/orchestrator-client -c api -path "search?s=$query") ||
     mysql_error "Could not search for ${leave_member} (rc=$?)"
   jq -sr --arg name "$leave_member" --arg component "${CLUSTER_COMPONENT_NAME:-}" \
       --arg ns "${CLUSTER_NAMESPACE:-}" '
@@ -57,7 +57,7 @@ search_member() {
 # Orchestrator can resolve a missing mysql-1 to mysql-10 on a retry.
 instance=$(search_member) || exit 1
 if [[ -n "$instance" ]]; then
-  /scripts/orchestrator-client -c forget -i "$instance" 2>&1 ||
+  /orc-scripts/orchestrator-client -c forget -i "$instance" 2>&1 ||
     mysql_note "Forget command failed, verifying removal"
   sleep 3
   instance=$(search_member) || exit 1

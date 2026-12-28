@@ -290,42 +290,36 @@ function api {
   # echo $uri
   set -o pipefail
 
-  api_call_result=0
-  if [[ -n $request_deadline ]]; then
-    # HTTP 500 can carry an explicit Orchestrator ERROR. Keep its body.
-    api_response=$(orc_curl 0 -s "$uri" | jq '.') || exit 75
-  else
-    for sleep_time in 0.1 0.2 0.5 1 2 2.5 5 0 ; do
-      api_response=$(orc_curl 0 -s "$uri" | jq '.')
-      api_call_result=$?
-      [ $api_call_result -eq 0 ] && break
-      # A lost reply may mean the instance is already gone. Replaying can forget a fuzzy match.
-      [[ "${path#/}" == forget/* ]] && break
-      sleep $sleep_time
-    done
-  fi
-  if [ $api_call_result -ne 0 ] ; then
-    fail_api_access "$leader_api"
-  fi
-
-  if [ "$(echo $api_response | jq -r 'type')" == "array" ] ; then
-    return
-  fi
-  if [ "$(echo $api_response | jq -r 'type')" == "string" ] ; then
-    return
-  fi
-  if [ "$(echo $api_response | jq -r 'has("Code")')" == "false" ] ; then
-    return
-  fi
-  api_details=$(echo $api_response | jq '.Details')
-  if echo $api_response | jq -r '.Code' | grep -q "ERROR" ; then
-    if [ -n "$raw_output" ] ; then
-      echo $api_response
-    else
-      echo $api_response | jq -r '.Message' | tr -d "'" | xargs >&2 echo
-      [ "$api_details" != "null" ] && echo $api_details
+  local reply http_code=
+  for sleep_time in 0.1 0.2 0.5 1 2 2.5 5 0 ; do
+    if reply=$(orc_curl 0 -s -w '\n%{http_code}' "$uri") &&
+       api_response=$(jq '.' <<< "${reply%$'\n'*}"); then
+      http_code=${reply##*$'\n'}
+      break
     fi
-    exit 1
+    [[ -z $request_deadline ]] || exit 75
+    # Replaying forget after a lost reply can remove a different fuzzy match.
+    [[ "${path#/}" == forget/* ]] && break
+    sleep $sleep_time
+  done
+  [[ -n $http_code ]] || fail_api_access "$leader_api"
+
+  # HTTP 500 can carry an explicit Orchestrator ERROR. Keep its body.
+  if jq -e 'objects | has("Code")' <<< "$api_response" >/dev/null; then
+    api_details=$(jq '.Details' <<< "$api_response")
+    if jq -r '.Code' <<< "$api_response" | grep -q "ERROR" ; then
+      if [ -n "$raw_output" ] ; then
+        echo $api_response
+      else
+        echo $api_response | jq -r '.Message' | tr -d "'" | xargs >&2 echo
+        [ "$api_details" != "null" ] && echo $api_details
+      fi
+      exit 1
+    fi
+  fi
+  if [[ $http_code != 2[0-9][0-9] ]]; then
+    [[ -z $request_deadline ]] || exit 75
+    fail_api_access "$leader_api"
   fi
 }
 

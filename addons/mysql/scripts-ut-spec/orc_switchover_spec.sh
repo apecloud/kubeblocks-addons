@@ -68,7 +68,7 @@ esac
 SH
     cat > "$fixture/curl" <<'SH'
 #!/bin/bash
-echo "$*" >> "$fixture/args"
+printf '%s\n' "$*" >> "$fixture/args"
 { printf '<%s>' "$@"; echo; } >> "$fixture/argv"
 url=${!#}
 case "$url" in
@@ -83,6 +83,7 @@ limit=none
 while (( $# )); do
   case "$1" in
     -m) shift; limit=$1 ;;
+    -w) shift; write_out=$1 ;;
     --head) path=HEAD ;;
     -f|--fail) exit 22 ;;
   esac
@@ -167,6 +168,7 @@ case "$path" in
     esac ;;
   *) exit 99 ;;
 esac
+if [[ $write_out == '\n%{http_code}' ]]; then printf '\n200'; fi
 SH
     chmod +x "$fixture/client" "$fixture/curl" "$fixture/date" "$fixture/sleep" "$fixture/orchestrator-client"
   }
@@ -530,7 +532,7 @@ SH
     The status should equal 1
     The stderr should include "Cannot access orchestrator at http://test/api.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
     The value "$(grep -Fxc -- '-s --head http://test/api' "$fixture/args")" should equal 1
-    The value "$(grep -Fxc -- '-s http://test/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306' "$fixture/args")" should equal 8
+    The value "$(grep -Fxc -- '-s -w \n%{http_code} http://test/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306' "$fixture/args")" should equal 8
     The contents of file "$fixture/sleeps" should equal $'0.1\n0.2\n0.5\n1\n2\n2.5\n5\n0'
   End
 
@@ -564,7 +566,7 @@ SH
       The contents of file "$fixture/argv" should equal "$4<--disallow-username-in-url><--version>
 $5${auth}<-s><--head><http://one/api>
 <-m><1>${auth}<-s><-o></dev/null><-w><%{http_code}><http://one/api/leader-check>
-$4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>"
+$4${auth}<-s><-w><\n%{http_code}><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>"
     End
 
     It "stops when the curl capability probe reports an expired deadline"
@@ -581,7 +583,7 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     The status should equal 0
     The stdout should equal "mysql-1:3306"
     The contents of file "$fixture/args" should equal "-m 2 -s --head http://test
--m 7 -s http://test/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+-m 7 -s -w \n%{http_code} http://test/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
   End
 
   It "does not probe after the client deadline"
@@ -709,9 +711,9 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     The stderr should include "rc=0"
     The stdout should include '"OK"'
     The contents of file "$fixture/args" should not include "http://a/api/leader-check"
-    The contents of file "$fixture/args" should include "-m 1 -s http://b/api/master/mysql-0"
+    The contents of file "$fixture/args" should include "-m 1 -s -w \n%{http_code} http://b/api/master/mysql-0"
     The contents of file "$fixture/args" should include "http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
-    The contents of file "$fixture/args" should include "-m 1 -s http://b/api/cluster/instance/mysql-0/3306"
+    The contents of file "$fixture/args" should include "-m 1 -s -w \n%{http_code} http://b/api/cluster/instance/mysql-0/3306"
     The contents of file "$fixture/args" should include "http://b/api/cluster-info/mysql-0"
     The contents of file "$fixture/args" should include "http://b/api/set-cluster-alias/mysql-1%3A3306?alias=business"
   End
@@ -724,7 +726,7 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     The stdout should equal "mysql-1:3306"
     The contents of file "$fixture/args" should equal "-m 2 -s --head http://a/api
 -m 1 -s -o /dev/null -w %{http_code} http://b/api/leader-check
--m 5 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+-m 5 -s -w \n%{http_code} http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
     The contents of file "$fixture/clock" should equal 2
   End
 
@@ -735,7 +737,7 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     The stderr should include "elapsed=2s rc=0"
     The stdout should include '"OK"'
     The value "$(grep -c graceful-master "$fixture/http")" should equal 1
-    The contents of file "$fixture/args" should include "-m 44 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+    The contents of file "$fixture/args" should include "-m 44 -s -w \n%{http_code} http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
     The contents of file "$fixture/calls" should include "2 3 -c api -path cluster/instance/mysql-0/3306"
     The contents of file "$fixture/calls" should include "2 4 -c set-cluster-alias -i mysql-0 -alias business"
   End
@@ -755,7 +757,7 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     The stdout should equal "mysql-1:3306"
     The contents of file "$fixture/args" should equal "-m 2 -s --head http://a/api
 -m 1 -s -o /dev/null -w %{http_code} http://b/api/leader-check
--m 3 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+-m 3 -s -w \n%{http_code} http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
   End
 
   It "discovers b when HEAD succeeds but the leader check on a times out"
@@ -767,7 +769,7 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
     The contents of file "$fixture/args" should equal "-m 2 -s --head http://a/api
 -m 1 -s -o /dev/null -w %{http_code} http://a/api/leader-check
 -m 1 -s -o /dev/null -w %{http_code} http://b/api/leader-check
--m 2 -s http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+-m 2 -s -w \n%{http_code} http://b/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
   End
 
   It "stops before takeover when checking b consumes the remaining budget"
@@ -806,7 +808,7 @@ $4${auth}<-s><http://one/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306>
 -m 1 -s -o /dev/null -w %{http_code} http://b/api/leader-check
 -m 1 -s -o /dev/null -w %{http_code} http://a/api/routed-leader-check
 -m 1 -s -o /dev/null -w %{http_code} http://b/api/routed-leader-check
--s http://$2/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
+-s -w \n%{http_code} http://$2/api/graceful-master-takeover-auto/mysql-0/mysql-1/3306"
     End
   End
 
