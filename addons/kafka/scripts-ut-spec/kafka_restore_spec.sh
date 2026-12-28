@@ -19,6 +19,7 @@ Describe "Kafka topic restore"
       # shellcheck disable=SC2016
       env -i PATH="$PATH" scenario="$1" \
         bash -c '
+          sleep() { echo "sleep $*" >> sleeps; }
           datasafed() {
             echo "datasafed $*" >> calls
             case "$1 $2" in
@@ -42,14 +43,37 @@ Describe "Kafka topic restore"
             echo "kafkactl $*" >> calls
             case "$1 $2" in
               "create topic")
-                if [[ $scenario == exists && $3 == payments ]]; then
+                if [[ $scenario == exists_* && $3 == payments ]]; then
                   echo "failed to create topic: kafka server: Topic with this name already exists" >&2
                   return 1
                 fi
                 if [[ $scenario == create_failure ]]; then
                   echo "failed to create topic: replication factor larger than available brokers" >&2
-                  return 1
-                fi ;;
+                  return 23
+                fi
+                if [[ $3 == orders ]]; then echo "topic created: $3"; fi ;;
+              "describe topic")
+                echo query >> "queries-$3"
+                local attempt count=3 i row="0 0 true 1"
+                attempt=$(grep -c query "queries-$3")
+                if [[ $3 == orders ]]; then
+                  printf "CONFIG VALUE\nretention.ms 60000\n\n"
+                else
+                  count=6
+                  case "$scenario:$attempt" in
+                    delayed:1|exists_delayed:1) echo "topic does not exist" >&2; return 1 ;;
+                    delayed:2|exists_delayed:2|timeout:*) row="0 0 true none" ;;
+                    delayed:3|exists_delayed:3) row="0 -1 false 1" ;;
+                    exists_messages:*) row="0 5 false 1" ;;
+                    exists_expired:*) row="5 5 true 1" ;;
+                    exists_mismatch:*) count=5 ;;
+                  esac
+                fi
+                echo "PARTITION OLDEST_OFFSET NEWEST_OFFSET EMPTY LEADER REPLICAS IN_SYNC_REPLICAS"
+                for ((i = 0; i < count - 1; i++)); do
+                  echo "$i 0 0 true 1 1,2 1,2"
+                done
+                echo "$i $row 1,2 1,2" ;;
               "produce "*) cat > /dev/null; echo "$2" >> produced ;;
               *) return 99 ;;
             esac
@@ -61,7 +85,11 @@ Describe "Kafka topic restore"
   It "creates and restores every topic in the manifest"
     When run run_restore normal
     The status should be success
+    The output should include "topic created: orders"
     The output should include "restoring payments"
+    The contents of file "$dir/queries-orders" should equal "query"
+    The contents of file "$dir/queries-payments" should equal "query"
+    The file "$dir/sleeps" should not be exist
     The contents of file "$dir/produced" should equal "orders
 payments"
     The contents of file "$dir/calls" should include "kafkactl create topic orders --partitions 3 --replication-factor 2"
@@ -86,19 +114,72 @@ payments"
     The contents of file "$dir/calls" should not include "kafkactl"
   End
 
-  It "fails on an existing topic without producing into it"
-    When run run_restore exists
-    The status should be failure
-    The error should include "already exists"
-    The output should include "restoring payments"
-    The contents of file "$dir/produced" should equal "orders"
+  It "reuses an existing empty topic as soon as all partitions are ready"
+    When run run_restore exists_empty
+    The status should be success
+    The output should include "reusing existing empty topic payments"
+    The contents of file "$dir/queries-payments" should equal "query"
+    The file "$dir/sleeps" should not be exist
+    The contents of file "$dir/produced" should equal "orders
+payments"
+  End
+
+  Context "when visibility, leader and offset converge in turn"
+    Parameters
+      delayed
+      exists_delayed
+    End
+    It "waits before producing ($1)"
+      When run run_restore "$1"
+      The status should be success
+      The output should include "restoring payments"
+      The lines of contents of file "$dir/queries-payments" should eq 4
+      The contents of file "$dir/sleeps" should equal "sleep 1
+sleep 1
+sleep 1"
+      The contents of file "$dir/produced" should equal "orders
+payments"
+    End
+  End
+
+  Context "when a leader is missing or the partition count differs"
+    Parameters
+      timeout
+      exists_mismatch
+    End
+    It "stops after 30 attempts without producing to payments ($1)"
+      When run run_restore "$1"
+      The status should equal 1
+      The output should include "restoring payments"
+      The error should include "timed out waiting for topic payments to reach 6 ready partitions"
+      The lines of contents of file "$dir/queries-payments" should eq 30
+      The lines of contents of file "$dir/sleeps" should eq 29
+      The contents of file "$dir/produced" should equal "orders"
+    End
+  End
+
+  Context "when an existing partition has a nonzero newest offset"
+    Parameters
+      exists_messages
+      exists_expired
+    End
+    It "immediately rejects current or expired messages ($1)"
+      When run run_restore "$1"
+      The status should equal 1
+      The error should include "existing topic payments is not empty"
+      The output should include "restoring payments"
+      The contents of file "$dir/queries-payments" should equal "query"
+      The file "$dir/sleeps" should not be exist
+      The contents of file "$dir/produced" should equal "orders"
+    End
   End
 
   It "fails on other create errors without producing"
     When run run_restore create_failure
-    The status should be failure
+    The status should equal 23
     The output should include "restoring orders"
-    The error should include "replication factor"
+    The error should equal "failed to create topic: replication factor larger than available brokers"
+    The contents of file "$dir/calls" should not include "kafkactl describe"
     The file "$dir/produced" should not be exist
   End
 
