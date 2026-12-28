@@ -28,7 +28,8 @@ esac
 [ "$VALKEYCLI_AUTH" = "$EXPECTED_AUTH" ] || exit 98
 if [ "${0##*/}" = timeout ]; then
   echo timeout >> "$AUTH_LOG"
-  [ "$1" = 5 ] || exit 97
+  [ "$1" = 5 ] && [ "$2" = valkey-cli ] || exit 97
+  export TIMED_CLI=1
   shift
   exec "$@"
 fi
@@ -36,6 +37,35 @@ if [ -n "$FAIL_CLI" ]; then
   echo failed >> "$AUTH_LOG"
   echo "diagnostic $VALKEYCLI_AUTH" >&2
   exit 1
+fi
+if [ "$7" = -e ]; then
+  [[ $TIMED_CLI == 1 && $1 == --raw && $2 == --no-auth-warning && $3 == -h &&
+     $5 == -p && $6 == 6379 ]] || exit 96
+  host=$4
+  shift 7
+  if [[ $# == 2 && $1 == FUNCTION && $2 == LIST ]]; then
+    echo "list $host" >> "$AUTH_LOG"
+    case "$host" in
+      b-0.h) exit 0 ;;
+      a-0.h) printf 'library_name\n%s\n' "$VALKEYCLI_AUTH" ;;
+      *) exit 96 ;;
+    esac
+  elif [[ $host == a-0.h && $# == 4 && $1 == -D && -z "$2" && $3 == FUNCTION && $4 == DUMP ]]; then
+    echo dump >> "$AUTH_LOG"
+    cat "$AUTH_LOG.dump"
+  elif [[ $host == b-0.h && $# == 3 && $1 == -x && $2 == FUNCTION && $3 == RESTORE ]]; then
+    cmp -s "$AUTH_LOG.dump" - || exit 95
+    echo restore >> "$AUTH_LOG"
+    if [ "$REPLY_MODE" = reject ]; then
+      echo "diagnostic $VALKEYCLI_AUTH" >&2
+      echo "ERR $VALKEYCLI_AUTH"
+    else
+      echo OK
+    fi
+  else
+    exit 96
+  fi
+  exit $?
 fi
 case " $* " in
   *" -t 2 --cluster create "*) echo cluster >> "$AUTH_LOG"; echo OK ;;
@@ -80,6 +110,40 @@ CLI
     migrate_to_plan a-0.h "$topology" a-0.h a "1 1 b" "$SECONDS"
   }
 
+  traced_sync() {
+    : > "$AUTH_LOG"
+    printf 'lib\000payload\nchecksum\000\n' > "$AUTH_LOG.dump"
+    (set -x; sync_functions a-0.h b-0.h)
+  }
+
+  It "streams binary Functions through four authenticated, time-limited CLI calls"
+    When call traced_sync
+    The status should be success
+    The stdout should eq ""
+    The stderr should not include "$EXPECTED_AUTH"
+    # DUMP and RESTORE run concurrently.
+    The value "$(LC_ALL=C sort "$AUTH_LOG")" should eq "dump
+list a-0.h
+list b-0.h
+restore
+timeout
+timeout
+timeout
+timeout"
+  End
+
+  It "keeps Functions replies and diagnostics out of traces"
+    export REPLY_MODE=reject
+    When call traced_sync
+    The status should be failure
+    The stdout should eq ""
+    The stderr should include "phase=join-meet retry_safe=yes"
+    The stderr should not include "$EXPECTED_AUTH"
+    The contents of file "$AUTH_LOG" should include "restore"
+    The contents of file "$AUTH_LOG" should not include "unsafe"
+    The contents of file "$AUTH_LOG" should not include "$EXPECTED_AUTH"
+  End
+
   It "authenticates probe, readiness, timeout child and cluster manager by environment"
     exercise_calls() {
       probe_cluster_role && echo
@@ -118,6 +182,8 @@ source"
       check_ready && return 1
       command_on a-0.h PING && return 1
       set -x
+      sync_functions a-0.h b-0.h && return 1
+      set -x
       migrate_one && return 1
       cluster_cli create a-0.h:6379 b-0.h:6379 c-0.h:6379 --cluster-yes && return 1
       set +x
@@ -128,9 +194,12 @@ source"
     The stdout should eq ""
     The stderr should include "action=roleProbe phase=query"
     The stderr should include "action=readiness phase=ping"
+    The stderr should include "phase=join-view retry_safe=yes"
     The stderr should include "phase=migrate-read retry_safe=yes"
     The stderr should not include "$EXPECTED_AUTH"
     The contents of file "$AUTH_LOG" should eq "failed
+failed
+timeout
 failed
 timeout
 failed
@@ -165,6 +234,7 @@ failed"
     missing_password() {
       probe_cluster_role && return 1
       command_on a-0.h PING && return 1
+      sync_functions a-0.h b-0.h && return 1
       migrate_one && return 1
       cluster_cli create a-0.h:6379 b-0.h:6379 c-0.h:6379 --cluster-yes && return 1
       return 0
@@ -172,6 +242,7 @@ failed"
     When call missing_password
     The status should be success
     The stdout should eq ""
+    The stderr should include "phase=join-view retry_safe=yes"
     The stderr should include "phase=migrate-read retry_safe=yes"
     The file "$AUTH_LOG" should not be exist
   End

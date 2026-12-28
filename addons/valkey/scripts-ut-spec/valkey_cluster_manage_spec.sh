@@ -36,6 +36,13 @@ Describe "Valkey Cluster formation and shard membership"
   # Stateful CLI double. Persist successful writes even when a command is
   # interrupted, so a second invocation has to re-read the current topology.
   host_resolves() { [ "$1" != "${dns_missing:-}" ]; }
+  load_functions() {
+    local host
+    for host in a-0.h b-0.h c-0.h; do
+      printf 'library\000body\nchecksum\000\n' > "$sandbox/functions.$host"
+    done
+  }
+
   # Apply exactly the requested slot numbers, rejecting wrong sources,
   # repeated targets, overlapping groups and malformed commands.
   apply_groups() {
@@ -90,6 +97,27 @@ Describe "Valkey Cluster formation and shard membership"
       PING) echo PONG ;;
       DBSIZE)
         if [ "$host" = "${nonempty:-}" ]; then echo 1; else echo "${size_reply:-0}"; fi ;;
+      *"FUNCTION LIST")
+        [[ $# == 3 && $1 == -e && $2 == FUNCTION && $3 == LIST ]] || return 1
+        [ "$host" != "${function_error:-}" ] || return 1
+        if [ -s "$sandbox/functions.$host" ]; then echo library; else printf '\r\n'; fi ;;
+      *"FUNCTION DUMP")
+        [[ $# == 5 && $1 == -e && $2 == -D && -z "$3" && $4 == FUNCTION && $5 == DUMP ]] || return 1
+        [ "${function_error:-}" != dump ] || return 1
+        cat "$sandbox/functions.$host" ;;
+      *"FUNCTION RESTORE")
+        [[ $# == 4 && $1 == -e && $2 == -x && $3 == FUNCTION && $4 == RESTORE ]] || return 1
+        # A successful consumer must not mask a failed DUMP.
+        if [ "${function_error:-}" = dump ]; then echo OK; return 0; fi
+        cat > "$sandbox/payload" && cmp -s "$sandbox/payload" "$sandbox/functions.a-0.h" || return 1
+        [ ! -s "$sandbox/functions.$host" ] || return 1
+        case "${function_error:-}" in
+          restore) return 1 ;;
+          reply) echo ERR; return 0 ;;
+        esac
+        mv "$sandbox/payload" "$sandbox/functions.$host" || return 1
+        echo "restore $host" >> "$changes"
+        printf 'OK\r\n' ;;
       "CLUSTER INFO")
         if [ "$host" = "${bad_info:-}" ]; then
           printf 'cluster_state:fail\ncluster_slots_assigned:17000\ncluster_known_nodes:1\n'
@@ -558,7 +586,11 @@ pending 10.0.0.3:6379@16379 handshake - 0 0 0 disconnected"
     The contents of file "$sandbox/connections" should not include "$silent"
     The contents of file "$sandbox/connections" should include "d-0.h CLUSTER NODES
 d-0.h DBSIZE
+d-0.h -e FUNCTION LIST
+a-0.h -e FUNCTION LIST
 a-0.h CLUSTER MEET fd00::4 6380 16380"
+    The contents of file "$sandbox/connections" should not include "FUNCTION DUMP"
+    The contents of file "$sandbox/connections" should not include "FUNCTION RESTORE"
     The contents of file "$changes" should eq "meet a-0.h fd00::4 6380 16380 d-0.h
 move a-0.h SLOTSRANGE 4096 5461 NODE d-0
 move b-0.h SLOTSRANGE 9558 10922 NODE d-0
@@ -596,7 +628,78 @@ move c-0.h SLOTSRANGE 15019 16383 NODE d-0"
       The status should be failure
       The stderr should include "phase=$2 retry_safe=$3"
       The contents of file "$changes" should eq ""
+      The contents of file "$sandbox/connections" should not include "FUNCTION"
     End
+  End
+
+  It "streams Functions from the selected observer before MEET and slot migration"
+    load_functions
+    add_shard d
+    bad_info=a-0.h
+    When call post_provision
+    The status should be success
+    The contents of file "$sandbox/connections" should include "d-0.h DBSIZE
+d-0.h -e FUNCTION LIST
+b-0.h -e FUNCTION LIST"
+    The contents of file "$sandbox/connections" should include "b-0.h -e -D  FUNCTION DUMP"
+    The contents of file "$changes" should include "restore d-0.h
+meet b-0.h 10.0.0.4 6379 16379 d-0.h
+move a-0.h SLOTSRANGE 4096 5461 NODE d-0"
+    The contents of file "$db" should include "d-0 d-0.h 4096 -"
+  End
+
+  It "only lists the target's Functions on retry after an unconfirmed MEET"
+    load_functions
+    add_shard d
+    retry_meet() {
+      unconfirmed=1
+      post_provision && return 1
+      unset unconfirmed
+      post_provision
+    }
+    When call retry_meet
+    The status should be success
+    The stderr should include "phase=join-meet retry_safe=yes"
+    The contents of file "$changes" should include "restore d-0.h
+meet a-0.h 10.0.0.4 6379 16379 d-0.h
+meet a-0.h 10.0.0.4 6379 16379 d-0.h
+move a-0.h"
+    The value "$(grep -c ' FUNCTION ' "$sandbox/connections" || true)" should eq 5
+    The contents of file "$sandbox/connections" should include "d-0.h DBSIZE
+d-0.h -e FUNCTION LIST
+a-0.h CLUSTER MEET"
+  End
+
+  Context "Functions transfer failures"
+    Parameters
+      d-0.h join-view 1
+      a-0.h join-view 2
+      dump join-meet 4
+      restore join-meet 4
+      reply join-meet 4
+    End
+    It "stops before MEET and migration on $1"
+      load_functions
+      add_shard d
+      function_error=$1
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=$2 retry_safe=yes"
+      The value "$(grep -c ' FUNCTION ' "$sandbox/connections" || true)" should eq "$3"
+      The contents of file "$changes" should eq ""
+    End
+  End
+
+  It "leaves Functions to replication when joining a replica"
+    load_functions
+    ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h,a-1.h;b=b-0.h"
+    select_shard a
+    When call post_provision
+    The status should be success
+    The contents of file "$sandbox/connections" should not include "FUNCTION"
+    The contents of file "$sandbox/connections" should include "a-1.h CLUSTER REPLICATE a
+a-0.h CLUSTER NODES
+a-1.h CLUSTER NODES"
   End
 
   It "does not migrate before the observer sees the new primary"
@@ -609,6 +712,7 @@ move c-0.h SLOTSRANGE 15019 16383 NODE d-0"
   End
 
   It "continues after MEET committed, then resharding was interrupted"
+    load_functions
     add_shard d ,d-1.h
     resume() {
       stop_after_meet=1
@@ -623,7 +727,9 @@ move c-0.h SLOTSRANGE 15019 16383 NODE d-0"
     The status should be success
     The stderr should include "phase=join-meet retry_safe=yes"
     The stderr should include "phase=migrate-start retry_safe=yes detail=ERR busy"
-    The contents of file "$changes" should eq "meet a-0.h 10.0.0.4 6379 16379 d-0.h
+    The value "$(grep -c ' FUNCTION ' "$sandbox/connections" || true)" should eq 4
+    The contents of file "$changes" should eq "restore d-0.h
+meet a-0.h 10.0.0.4 6379 16379 d-0.h
 move a-0.h SLOTSRANGE 4096 5461 NODE d-0
 move b-0.h SLOTSRANGE 9558 10922 NODE d-0
 move b-0.h SLOTSRANGE 9558 10922 NODE d-0

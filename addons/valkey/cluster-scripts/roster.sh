@@ -514,6 +514,7 @@ meet_isolated_node() {
       classify join-meet no "$target contains data"
       return 1
     fi
+    sync_functions "$via" "$target" || return 1
   fi
   command_ok "$via" CLUSTER MEET "$ip" "$port" "$cport" || {
     classify join-meet yes "MEET for $target failed on $via"
@@ -528,6 +529,29 @@ meet_isolated_node() {
     sleep 1
   done
   printf '%s\n' "$topology"
+}
+
+# RESTORE is atomic and may already have committed before a MEET retry.
+sync_functions() {
+  set +x
+  local via=$1 target=$2 dst src reply
+  dst=$(command_on "$target" -e FUNCTION LIST) || {
+    classify join-view yes "cannot list functions on $target"
+    return 1
+  }
+  [ -z "${dst%$'\r'}" ] || return 0
+  src=$(command_on "$via" -e FUNCTION LIST) || {
+    classify join-view yes "cannot list functions on $via"
+    return 1
+  }
+  [ -n "${src%$'\r'}" ] || return 0
+
+  # Keep the binary payload out of shell variables and suppress the CLI delimiter.
+  reply=$(set -o pipefail; command_on "$via" -e -D "" FUNCTION DUMP |
+    command_on "$target" -e -x FUNCTION RESTORE) || reply=""
+  [[ "${reply%$'\r'}" == OK ]] && return 0
+  classify join-meet yes "cannot copy functions from $via to $target"
+  return 1
 }
 
 # An interrupted join may have completed MEET. Repair the binding in place.
