@@ -86,7 +86,7 @@ EOF
   # Both probes use the real membership logic. Only the client calls are faked.
   fake_timeout() {
     case "$*" in
-      "-s KILL 60 mariadbd --user=mysql --datadir=$DATA_DIR --wsrep-recover")
+      "-s KILL 60 mariadbd --user=mysql --datadir=$DATA_DIR --wsrep-cluster-address=gcomm:// --wsrep-recover")
         echo recovery >> "$TEST_DIR/calls"
         printf '%s\n' "${recovery-WSREP: Recovered position: $uuid:9}" >&2
         return "${recover_rc:-0}" ;;
@@ -514,7 +514,7 @@ EOF
     Parameters:value 1 124 137
     It "discards partial output on exit $1 and refuses unsafe bootstrap"
       POD_NAME=pod-0
-      write_grastate 7 0
+      write_grastate 7 10
       recover_rc=$1
       recovery="WSREP: Recovered position: $uuid:7"
       When call should_bootstrap
@@ -527,20 +527,19 @@ EOF
   End
 
   Describe "should_bootstrap()"
-    It "refuses pod-0 crash recovery bootstrap when local grastate is not safe"
+    It "allows pod-0 to join without bootstrapping when seqno=7 and safe_to_bootstrap=0"
       POD_NAME="mdb-galera-mariadb-0"
       write_grastate 7 0
       _any_peer_alive() {
         return 1
       }
-      recovery="WSREP: Recovered position: $uuid:7,0-1-42"
 
       When call should_bootstrap
       The status should be failure
-      The output should include "Galera bootstrap refused:"
-      The output should include "wsrep-recover: seqno=7"
+      The output should equal ""
+      The path "$TEST_DIR/calls" should not be exist
       The contents of file "${DATA_DIR}/grastate.dat" should include "safe_to_bootstrap: 0"
-      The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
+      The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
     End
 
     It "defers a safe-marked node when peer reachability is uncertain"
@@ -592,22 +591,19 @@ EOF
       The output should not include "will bootstrap"
     End
 
-    It "refuses pod-0 bootstrap on a hard-crash grastate (seqno=-1, safe_to_bootstrap=0)"
-      # A running node killed by OOM/power-loss/SIGKILL leaves seqno=-1 but
-      # safe_to_bootstrap=0 — indistinguishable from a fresh PVC by seqno
-      # alone. pod-0 must NOT blind-bootstrap possibly-stale data; it defers
-      # to the fail-closed crash-recovery path.
+    It "allows pod-0 to join without bootstrapping after a crash (seqno=-1, safe_to_bootstrap=0)"
+      # Galera needs the returning member to recover the previous Primary view.
       POD_NAME="mdb-galera-mariadb-0"
       write_grastate -1 0
       _any_peer_alive() {
         return 1
       }
-      recovery="WSREP: Recovered position: $uuid:44"
 
       When call should_bootstrap
       The status should be failure
-      The output should include "Galera bootstrap refused:"
-      The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
+      The output should equal ""
+      The path "$TEST_DIR/calls" should not be exist
+      The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
     End
 
     It "prevents non-pod-0 hard-crash (seqno=-1, safe_to_bootstrap=0) bootstrap"
@@ -630,11 +626,13 @@ EOF
       _any_peer_alive() {
         return 1
       }
-      recovery="WSREP: Recovered position: $uuid:7"
+      recovery="WSREP: Recovered position: $uuid:7,0-1-42"
 
       When call should_bootstrap
       The status should be failure
       The output should include "Galera bootstrap refused:"
+      The output should include "wsrep-recover: seqno=7"
+      The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
     End
   End
 

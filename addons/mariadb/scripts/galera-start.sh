@@ -213,7 +213,7 @@ _recovered_position() {
 
 _wsrep_recover_seqno() {
   local position
-  position=$(timeout -s KILL 60 mariadbd --user=mysql --datadir="$DATA_DIR" --wsrep-recover 2>&1 |
+  position=$(timeout -s KILL 60 mariadbd --user=mysql --datadir="$DATA_DIR" --wsrep-cluster-address=gcomm:// --wsrep-recover 2>&1 |
     _recovered_position) || position=""
   position=${position##*:}
   echo "wsrep-recover: seqno=${position:-unknown}"
@@ -221,7 +221,7 @@ _wsrep_recover_seqno() {
 
 _verify_wsrep_recovered_position() {
   local position
-  position=$(timeout -s KILL 60 mariadbd --user=mysql --datadir="$DATA_DIR" --wsrep-recover 2>&1 |
+  position=$(timeout -s KILL 60 mariadbd --user=mysql --datadir="$DATA_DIR" --wsrep-cluster-address=gcomm:// --wsrep-recover 2>&1 |
     _recovered_position) || return 1
   [ "$(_lowercase "${position%:*}")" = "$GRA_UUID" ] &&
     [ "${position##*:}" = "$GRA_SEQNO" ]
@@ -692,7 +692,7 @@ should_bootstrap() {
     # created its marker. Neither file proves that shutdown finished.
     if [ "$GRA_SEQNO" = -1 ] && [ "$GRA_STB" = 1 ]; then
       _refuse_bootstrap "sole Primary crashed; durable position unproven"
-    elif [ "$pod_index" = 0 ] || [ "$GRA_STB" != 0 ]; then
+    elif [ "$GRA_STB" != 0 ]; then
       _wsrep_recover_seqno
       _refuse_bootstrap "latest seqno unknown; unsafe or invalid grastate"
     fi
