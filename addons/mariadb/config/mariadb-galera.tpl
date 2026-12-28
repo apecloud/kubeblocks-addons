@@ -9,21 +9,10 @@ max_connections = 200
 # Galera / wsrep
 wsrep_on = ON
 wsrep_provider = /usr/lib/galera/libgalera_smm.so
-# SST method = rsync (Path 3 bounded experiment per Jack TL ack 21:09 thread
-# /msg=35fc973c). Background: mariabackup-based SST fails on the joiner with
-# `--move-back ... 1 (Operation not permitted)` because mariabackup performs
-# chown(2) on extracted files while running as the unprivileged mysql user
-# (UID 999), and Linux setuid(mysql) drops effective capabilities to 0 even
-# when the container's securityContext.capabilities.add includes CHOWN/FOWNER
-# (those go to bounding set only; ambient set is empty). rsync SST does not
-# perform such chown calls, so it should bypass the EPERM path.
-#
-# Tradeoffs accepted for the bounded experiment:
-# - rsync SST is single-threaded and not encrypted-on-the-wire (vs mariabackup
-#   which supports parallel + TLS). For our test harness this is acceptable;
-#   production rollout requires re-evaluation per Jack's gate.
-# - rsync SST blocks the donor (puts it into Donor/Desynced state) for the
-#   duration of the transfer. Test datasets are small so impact is negligible.
-wsrep_sst_method = rsync
+# mariabackup keeps the donor writable during transfer. Its credentials live
+# only in /run/mariadb-sst/sst.cnf on tmpfs. Keep at least 50% of the PVC free
+# for the joiner's staged backup. Use rsync for rollback and switch to it
+# before each cross-major upgrade (11.4 -> 11.8 -> 12.0).
+wsrep_sst_method = {{ include "mariadb.galera.sst.method.validate" . }}
 wsrep_slave_threads = 4
 wsrep_log_conflicts = ON

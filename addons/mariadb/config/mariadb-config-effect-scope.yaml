@@ -44,6 +44,8 @@ staticParameters:
   - skip_slave_start
   - socket
   - tmpdir
+  # galera-start.sh sets up the memory-backed SST defaults file at startup.
+  - wsrep_sst_method
 
 dynamicParameters:
   - auto_increment_increment

@@ -60,6 +60,15 @@ etcd:
 replication:
   mode: ""
 
+galera:
+  sst:
+    # New clusters use mariabackup. Switch to rsync before a cross-major upgrade.
+    method: mariabackup
+    # Empty uses 15% of the memory limit, rounded down to 8M within 64M..512M.
+    useMemory: ""
+    # Optional positive integer. Empty keeps the upstream single-thread default.
+    backupThreads: ""
+
 ## MySQL Authentication parameters
 auth:
   ## MYSQL_ROOT_HOST
