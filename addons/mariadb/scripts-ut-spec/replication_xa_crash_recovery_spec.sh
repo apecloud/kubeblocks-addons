@@ -50,6 +50,7 @@ SH
     eval "$(sed -n '
       /^mark_replication_pending() {$/,/^}$/p
       /^stop_mariadbd_process() {$/,/^}$/p
+      /^wait_or_stop_mariadbd_for_prestop() {$/,/^}$/p
     ' "$entrypoint")"
     prestop_watchdog_log() { :; }
     start_mariadbd_process() { echo "$*"; MARIADB_PID=41; PRESTOP_WATCHDOG_PID=42; }
@@ -77,7 +78,19 @@ kill 42
 wait 42"
   End
 
-  It "stops the local server and reaps the watchdog if preStop interrupts startup"
+  It "waits for preStop to stop the local server and reaps the watchdog"
+    fenced=yes
+    When call bootstrap
+    The status should equal 1
+    The output should equal "127.0.0.1 bootstrap-local-only
+wait 41
+kill 42
+wait 42"
+    The file "$DATA_DIR/.replication-pending" should be exist
+  End
+
+  It "stops a remaining local server and reaps the watchdog after preStop completes"
+    touch "$DATA_DIR/.prestop-fence-complete"
     fenced=yes
     When call bootstrap
     The status should equal 1

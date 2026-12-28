@@ -1308,7 +1308,16 @@ run_locked_replication_start_sql() {
     return 1
   fi
   if [ "$(type -t "${LOCAL[0]}")" = file ] && command -v timeout >/dev/null 2>&1; then
-    timeout "$_sql_timeout" "${LOCAL[@]}" "$@" 6<&- || rc=$?
+    local _arg _cmd=("${LOCAL[0]}")
+    for _arg in "${LOCAL[@]:1}"; do
+      case "$_arg" in -p*) continue ;; esac
+      _cmd+=("$_arg")
+    done
+    if [ -n "${MARIADB_ROOT_PASSWORD:-}" ]; then
+      MYSQL_PWD="${MARIADB_ROOT_PASSWORD}" timeout "$_sql_timeout" "${_cmd[@]}" "$@" 6<&- || rc=$?
+    else
+      timeout "$_sql_timeout" "${_cmd[@]}" "$@" 6<&- || rc=$?
+    fi
   else
     "${LOCAL[@]}" "$@" 6<&- || rc=$?
   fi
@@ -1675,6 +1684,13 @@ stop_mariadbd_process() {
   wait "${mariadbd_pid}" 2>/dev/null || true
   prestop_watchdog_log "mariadbd-shutdown-complete label=${label} pid=${mariadbd_pid}"
 }
+wait_or_stop_mariadbd_for_prestop() {
+  if [ -f "${DATA_DIR}/.prestop-fence-complete" ] || [ -f "${DATA_DIR}/.prestop-fence-failed" ]; then
+    stop_mariadbd_process "$1"
+    return 0
+  fi
+  wait "${MARIADB_PID}" 2>/dev/null || true
+}
 expose_sql_listener_for_safe_role() {
   # alpha.64 v2 (Jack 10:32 HOLD blocker 1): Tier B required path.
   # touch .sql-listener-ready below is the publish point that lets
@@ -1705,7 +1721,7 @@ expose_sql_listener_for_safe_role() {
   if ! wait_for_mariadb_local; then
     if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
       mark_replication_pending
-      stop_mariadbd_process "sql-listener-${label}-prestop"
+      wait_or_stop_mariadbd_for_prestop "sql-listener-${label}-prestop"
       exit 1
     fi
     wait ${MARIADB_PID}
@@ -1822,7 +1838,7 @@ expose_sql_listener_for_primary_role() {
   if ! wait_for_mariadb_local; then
     if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
       mark_replication_pending
-      stop_mariadbd_process "sql-listener-primary-${label}-prestop"
+      wait_or_stop_mariadbd_for_prestop "sql-listener-primary-${label}-prestop"
       exit 1
     fi
     wait ${MARIADB_PID}
@@ -2154,7 +2170,7 @@ start_mariadbd_process "127.0.0.1" "bootstrap-local-only"
 if ! wait_for_mariadb_local; then
   if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
     mark_replication_pending
-    stop_mariadbd_process "bootstrap-local-only-prestop"
+    wait_or_stop_mariadbd_for_prestop "bootstrap-local-only-prestop"
     if [ -n "${PRESTOP_WATCHDOG_PID:-}" ]; then
       kill "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true
       wait "${PRESTOP_WATCHDOG_PID}" 2>/dev/null || true

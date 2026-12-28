@@ -372,6 +372,39 @@ $before"
     The status should equal 124
   End
 
+  check_entrypoint_timeout_args() (
+    load_replication_ops
+    unset MYSQL_PWD
+    export PATH="$dir:$PATH" DATA_DIR
+    cat > "$dir/timeout" <<'SH'
+#!/bin/sh
+printf 'argv:[%s]\n' "$@" >> "$DATA_DIR/argv"
+shift
+exec "$@"
+SH
+    cat > "$dir/mariadb" <<'SH'
+#!/bin/sh
+echo "$#:${MYSQL_PWD+yes}:${MYSQL_PWD:-}" >> "$DATA_DIR/client"
+SH
+    chmod +x "$dir/timeout" "$dir/mariadb"
+    for MARIADB_ROOT_PASSWORD in test-only-ep-marker ""; do
+      LOCAL=(mariadb -uroot "-p${MARIADB_ROOT_PASSWORD}" -S "$dir/mysql.sock" -N -s)
+      run_locked_replication_start_sql -e "START SLAVE;" || exit 1
+      [ -z "${MYSQL_PWD+x}" ] || exit 1
+    done
+  )
+
+  It "keeps the entrypoint client password out of timeout argv"
+    When call check_entrypoint_timeout_args
+    The status should be success
+    The contents of file "$dir/argv" should include "argv:[START SLAVE;]"
+    The contents of file "$dir/argv" should not include "test-only-ep-marker"
+    The contents of file "$dir/argv" should not include "argv:[-p"
+    The contents of file "$dir/argv" should not include "argv:[]"
+    The contents of file "$dir/client" should equal "7:yes:test-only-ep-marker
+7::"
+  End
+
   Context "entrypoint SQL timeout"
     Parameters
       0
@@ -712,16 +745,72 @@ SH
     End
   End
 
-  rebind_during_prestop() (
+  load_listener_ops() {
     DATA_DIR=$dir
-    MARIADB_PID=42
     eval "$(sed -n '
       /^wait_for_mariadb_local() {$/,/^}$/p
       /^mark_replication_pending() {$/,/^}$/p
       /^stop_mariadbd_process() {$/,/^}$/p
+      /^wait_or_stop_mariadbd_for_prestop() {$/,/^}$/p
       /^expose_sql_listener_for_safe_role() {$/,/^}$/p
       /^expose_sql_listener_for_primary_role() {$/,/^}$/p
     ' ../scripts/replication-entrypoint.sh)"
+  }
+
+  rebind_with_live_prestop() (
+    load_listener_ops
+    unset MARIADB_PID
+    prestop_watchdog_log() { :; }
+    LOCAL=(local_sql)
+    local_sql() { [ -f "$dir/replicating" ]; }
+    start_mariadbd_process() {
+      (
+        trap 'if [ ! -f "$dir/flushed" ]; then touch "$dir/killed_before_drain"; fi
+              echo TERM >> "$dir/order"; exit 0' TERM
+        touch "$dir/listening"
+        for ((i=0; i<250; i++)); do command sleep 0.02; done
+      ) &
+      MARIADB_PID=$!
+      trap 'kill "$MARIADB_PID" 2>/dev/null || :
+            wait "$MARIADB_PID" 2>/dev/null || :
+            if [ -n "${hook:-}" ]; then wait "$hook"; fi' EXIT
+    }
+    # Replication starts during the first failed SELECT's retry interval.
+    sleep() {
+      await_file listening
+      touch "$dir/replicating"
+      MARIADB_DATADIR="$dir" sh -s -- "$MARIADB_PID" <<'SH' &
+server=$1
+pidof() { kill -0 "$server" 2>/dev/null && echo "$server"; }
+timeout() {
+  case "$8" in
+    "SET GLOBAL read_only = "*) touch "$DATA_DIR/fencing"; sleep 0.5 ;;
+    "STOP SLAVE;") echo STOP >> "$DATA_DIR/order" ;;
+    *"FLUSH ENGINE LOGS;"*) echo FLUSH >> "$DATA_DIR/order"; touch "$DATA_DIR/flushed" ;;
+  esac
+}
+. ../scripts/replication-prestop.sh
+SH
+      hook=$!
+      await_file fencing
+    }
+    expose_sql_listener_for_safe_role rebind
+  )
+
+  It "lets preStop drain replication before TERM when SQL becomes ready during rebind"
+    When call rebind_with_live_prestop
+    The status should equal 1
+    The output should include "replication-op-lock acquired"
+    The path "$dir/killed_before_drain" should not be exist
+    The contents of file "$dir/order" should equal "STOP
+FLUSH
+TERM"
+    The file "$dir/.prestop-fence-complete" should be exist
+  End
+
+  rebind_during_prestop() (
+    load_listener_ops
+    MARIADB_PID=42
     prestop_watchdog_log() { echo "$*"; }
     open_ha_startup_gate() { :; }
     kill() { [ "$1" = -0 ] || echo "kill $*"; }
@@ -763,23 +852,34 @@ SH
     The path "$dir/.sql-listener-ready" should not be exist
   End
 
-  It "$1 stops the new child if preStop interrupts listener startup"
+  It "$1 waits for the new child if preStop interrupts listener startup"
     When call rebind_during_prestop "$1" startup
     The status should equal 1
     The output should include "start 0.0.0.0"
-    The output should include "kill -TERM 43
-wait 43"
+    The output should include "wait 43"
+    The output should not include "kill -TERM 43"
     The file "$dir/.replication-pending" should be exist
     The path "$dir/.replication-ready" should not be exist
     The path "$dir/.sql-listener-ready" should not be exist
   End
 
-  It "$1 stops the new child when SQL becomes ready after preStop sets the fence"
+  It "$1 waits when SQL becomes ready after preStop sets the fence"
     When call rebind_during_prestop "$1" ready-after-fence
     The status should equal 1
     The output should include "start 0.0.0.0"
     The output should include "sleep 2"
     The output should include "connection-wait-exit reason=prestop-fence-started"
+    The output should include "wait 43"
+    The output should not include "kill -TERM 43"
+    The file "$dir/.replication-pending" should be exist
+    The path "$dir/.replication-ready" should not be exist
+    The path "$dir/.sql-listener-ready" should not be exist
+  End
+
+  It "$1 stops a remaining child after preStop completes"
+    touch "$dir/.prestop-fence-complete"
+    When call rebind_during_prestop "$1" startup
+    The status should equal 1
     The output should include "kill -TERM 43
 wait 43"
     The file "$dir/.replication-pending" should be exist
