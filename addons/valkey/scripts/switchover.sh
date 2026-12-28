@@ -7,8 +7,8 @@
 # send FAILOVER to that same instance. Match by run_id because advertised
 # addresses (NodePort / LoadBalancer) can differ from pod FQDNs.
 #
-# Without a candidate, screen replicas against Sentinel snapshots before
-# applying the same targeted flow to the first eligible replica.
+# Without a candidate, quarantine only aliased replicas and let Sentinel
+# rank the rest by their original priorities and replication offsets.
 # In both cases choose COORDINATED or plain SENTINEL FAILOVER based on the
 # target Sentinel's valkey_version. Verify both promotion and demotion on
 # the data plane before restoring the original priorities, even on failure.
@@ -175,7 +175,7 @@ pod_fqdns_with_candidate() {
   fi
 
   local candidate_pod="${candidate_fqdn%%.*}"
-  local fqdn pod_fqdns=()
+  local fqdn
   IFS=',' read -ra pod_fqdns <<< "${result}"
   for fqdn in "${pod_fqdns[@]}"; do
     [ "${fqdn%%.*}" = "${candidate_pod}" ] && echo "${result}" && return 0
@@ -261,29 +261,22 @@ capture_replica_priorities() {
 
 # Only restore pods we tried to bias. A timed-out SET can still have taken effect.
 restore_replica_priorities() {
-  local i rc=0
+  local i
   [ "${#_biased_indices[@]}" -gt 0 ] || return 0
   echo "Restoring replica-priorities..."
   for i in "${_biased_indices[@]}"; do
-    if ! set_replica_priority "${_orig_prio_fqdns[i]}" "${_orig_prio_values[i]}"; then
+    set_replica_priority "${_orig_prio_fqdns[i]}" "${_orig_prio_values[i]}" ||
       echo "WARNING: failed to restore replica-priority on ${_orig_prio_fqdns[i]}" >&2
-      rc=1
-    fi
   done
-  return "$rc"
 }
 
-# bias_replica_priorities <candidate_fqdn> <csv fqdns> [skipped_pods]
+# bias_replica_priorities <candidate_fqdn> <csv fqdns>
 # Keep the list argument for callers, but only bias pods with known priorities.
 bias_replica_priorities() {
-  local candidate_fqdn="$1" skipped_pods="${3:-}" i fqdn priority
+  local candidate_fqdn="$1" i fqdn priority
   [ "${#_orig_prio_fqdns[@]}" -gt 0 ] || return 1
   for i in "${!_orig_prio_fqdns[@]}"; do
     fqdn="${_orig_prio_fqdns[i]}"
-    # A skipped replica at priority 1 would tie the chosen candidate.
-    if [[ ",$skipped_pods," == *",$fqdn,"* ]] && [ "${_orig_prio_values[i]}" != 1 ]; then
-      continue
-    fi
     if [ "${fqdn%%.*}" = "${candidate_fqdn%%.*}" ]; then
       if [ "${_orig_prio_values[i]}" = 0 ]; then
         echo "WARNING: candidate $fqdn has replica-priority=0 (never-promote); an explicit targeted switchover overrides it for this operation." >&2
@@ -333,42 +326,26 @@ parse_sentinel_master_meta() {
 }
 
 check_sentinel_priority_ready() {
-  local sentinel="$1" candidate_id="$2" require_bias="${3:-1}" candidate_fqdn="${4:-}"
-  local expected_master_id="${5:-}" ignore_down_priority="${6:-0}"
-  local master meta count down_after replicas
+  local sentinel="$1" candidate_id="$2" master meta count down_after replicas
   sentinel_cli_for "$sentinel"
   master=$(run_with_timeout "${_sentinel_cli[@]}" --raw SENTINEL MASTER "$VALKEY_COMPONENT_NAME" 2>/dev/null) || return 1
-  meta=$(parse_sentinel_master_meta "$master" "$expected_master_id") || return $?
+  meta=$(parse_sentinel_master_meta "$master") || return $?
   read -r count down_after <<< "$meta"
   replicas=$(run_with_timeout "${_sentinel_cli[@]}" --raw SENTINEL REPLICAS "$VALKEY_COMPONENT_NAME" 2>/dev/null) || return 1
 
   # Raw REPLICAS is a flat list of key/value pairs. Only "name" delimits
   # records. Advertised addresses need not resemble the candidate DNS name.
-  awk -v candidate="$candidate_id" -v expected="$count" -v down_after="$down_after" -v sentinel="$sentinel" \
-      -v require_bias="$require_bias" -v candidate_fqdn="$candidate_fqdn" -v ignore_down_priority="$ignore_down_priority" '
+  awk -v candidate="$candidate_id" -v expected="$count" -v down_after="$down_after" -v sentinel="$sentinel" '
     BEGIN {
-      dot = index(candidate_fqdn, ".")
-      cand_domain = dot ? substr(candidate_fqdn, dot) : ""
       # Leave 2s below the Sentinel limits (5 x 1000ms for ping, 3 x 10000ms for INFO).
       max_ping_ms = 3000
       max_info_ms = 28000
     }
-    function valid_replica(    is_candidate, priority, host, prio_ok) {
+    function valid_replica(    is_candidate, priority) {
       if (!("runid" in field)) return 0
       # Count even ineligible matches, regardless of the order of stale entries.
       is_candidate = ("id:" field["runid"] == "id:" candidate)
-      if (is_candidate) {
-        found++
-        # IP reuse can leave just the stale pod name serving the new runid.
-        host = field["name"]
-        sub(/:[0-9]+$/, "", host)
-        if (cand_domain != "" && length(host) > length(cand_domain) &&
-            substr(host, length(host) - length(cand_domain) + 1) == cand_domain &&
-            host != candidate_fqdn) {
-          ghost_alias = 1
-          return 0
-        }
-      }
+      if (is_candidate) found++
       priority = field["slave-priority"]
       if (field["name"] == "" || seen["n:" field["name"]]++ ||
           priority !~ /^[0-9]+$/ || field["flags"] == "" || field["master-link-status"] == "" ||
@@ -377,13 +354,12 @@ check_sentinel_priority_ready() {
 
       if (!is_candidate) {
         # After IP reuse several names can point to the same non-candidate.
-        if (require_bias && !(ignore_down_priority && ("," field["flags"] ",") ~ /,(s_down|o_down),/) && !(priority == 0 || priority > 1)) return 0
+        if (!(priority == 0 || priority > 1)) return 0
         if (field["runid"] == "") return ("," field["flags"] ",") ~ /,(s_down|o_down),/
         return field["runid"] ~ /^[[:xdigit:]]+$/
       }
 
-      prio_ok = require_bias ? (priority == 1) : (priority + 0 > 0)
-      return (prio_ok && field["flags"] == "slave" && field["master-link-status"] == "ok" &&
+      return (priority == 1 && field["flags"] == "slave" && field["master-link-status"] == "ok" &&
               field["info-refresh"] + 0 < down_after && field["info-refresh"] + 0 < max_info_ms &&
               field["last-ping-reply"] + 0 <= max_ping_ms && field["last-ok-ping-reply"] + 0 <= max_ping_ms)
     }
@@ -400,13 +376,8 @@ check_sentinel_priority_ready() {
     }
     END {
       if (records && !fatal && !(NR % 2) && !valid_replica()) bad = 1
-      if (found > 1 || ghost_alias) {
-        if (found > 1) {
-          printf "WARNING: %s lists candidate runid %s on multiple replicas; stale entries need SENTINEL RESET\n", sentinel, candidate > "/dev/stderr"
-        } else {
-          printf "WARNING: %s reports ghost_alias for %s (runid %s)\n", sentinel, candidate_fqdn, candidate > "/dev/stderr"
-        }
-        if (!fatal && !(NR % 2)) exit 3
+      if (found > 1) {
+        printf "WARNING: %s lists candidate runid %s on multiple replicas; stale entries need SENTINEL RESET\n", sentinel, candidate > "/dev/stderr"
       }
       if (fatal || bad || NR % 2) exit 1
       if (records != expected) {
@@ -415,25 +386,7 @@ check_sentinel_priority_ready() {
       }
       if (found != 1) exit 1
     }
-  ' <<< "${replicas//$'\r'/}" || return $?
-}
-
-# A healthy view is necessary, but an alias on any Sentinel vetoes this candidate.
-precheck_untargeted_candidate() {
-  local cand_fqdn="$1" cand_id="$2" sentinel_fqdns=() sentinel rc healthy=0
-  # run_with_timeout should give each read its usual 5s.
-  local target_deadline=""
-  IFS=',' read -ra sentinel_fqdns <<< "$SENTINEL_POD_FQDN_LIST"
-  for sentinel in "${sentinel_fqdns[@]}"; do
-    [ -n "$sentinel" ] || continue
-    rc=0
-    check_sentinel_priority_ready "$sentinel" "$cand_id" 0 "$cand_fqdn" || rc=$?
-    case "$rc" in
-      2|3) return "$rc" ;;
-      0) healthy=$((healthy + 1)) ;;
-    esac
-  done
-  [ "$healthy" -gt 0 ]
+  ' <<< "${replicas//$'\r'/}" || return 1
 }
 
 # redis_version is a compatibility marker. Only a released valkey_version
@@ -538,8 +491,7 @@ monotonic_cs() {
 }
 
 wait_and_execute_targeted_failover() {
-  local candidate="$1" candidate_id="$2" fail_fast_on_alias="${3:-0}" live_id priority sentinel sentinel_fqdns=() rc
-  local expected_master_id="${4:-}"
+  local candidate="$1" candidate_id="$2" live_id priority sentinel sentinel_fqdns=() rc
   local target_deadline=$((SECONDS + 30))
   # Ping age + snapshot and rechecks + dispatch margin: 3000 + 1500 + 500 = 5000ms.
   local snapshot_cs now_cs max_snapshot_age_cs=150
@@ -560,11 +512,7 @@ wait_and_execute_targeted_failover() {
         echo "ERROR: could not read the monotonic clock" >&2
         return 1
       }
-      check_sentinel_priority_ready "$sentinel" "$candidate_id" 1 "$candidate" "$expected_master_id" "$fail_fast_on_alias" || rc=$?
-      if [ "$rc" -eq 3 ] && [ "$fail_fast_on_alias" = 1 ]; then
-        echo "WARNING: Sentinel alias detected after biasing $candidate; skipping candidate" >&2
-        return 3
-      fi
+      check_sentinel_priority_ready "$sentinel" "$candidate_id" || rc=$?
       if [ "$rc" -eq 2 ]; then
         echo "WARNING: failover already in progress on $sentinel; not dispatching, verifying data plane" >&2
         return 0
@@ -602,11 +550,11 @@ wait_and_execute_targeted_failover() {
 
 # ── data-plane verification ──────────────────────────────────────────────────
 
-# check_switchover_result <expected_fqdn> <initial_master_fqdn> [require_unique=0]
+# check_switchover_result <expected_fqdn> <initial_master_fqdn>
 # Wait for the requested candidate (or a unique new primary) to report master
 # and for the old primary to report slave.
 check_switchover_result() {
-  local expected_fqdn="${1}" initial_master="${2}" require_unique="${3:-0}"
+  local expected_fqdn="${1}" initial_master="${2}"
   local max_wait=300 wait_interval=5 remaining
   local deadline=$((SECONDS + max_wait))
   local target_deadline=$deadline fqdn role new_master pod_fqdns=()
@@ -624,19 +572,21 @@ check_switchover_result() {
       role=$(valkey_role "${fqdn}") || continue
       [ "${role}" = "master" ] || continue
 
+      if [ -n "$expected_fqdn" ]; then
+        if [ "${fqdn%%.*}" != "$candidate_pod" ]; then
+          echo "Waiting for ${expected_fqdn} to be promoted (current primary: ${fqdn})..."
+        else
+          new_master="${fqdn}"
+        fi
+        break
+      fi
       if [ -n "$new_master" ]; then
         echo "ERROR: multiple primaries detected: ${new_master} and ${fqdn}" >&2
         return 1
       fi
       new_master="${fqdn}"
-      # Only an explicitly targeted switchover can stop at the first primary.
-      if [ -n "$expected_fqdn" ] && [ "$require_unique" != 1 ]; then break; fi
     done
 
-    if [ -n "$new_master" ] && [ -n "$expected_fqdn" ] && [ "${new_master%%.*}" != "$candidate_pod" ]; then
-      echo "Waiting for ${expected_fqdn} to be promoted (current primary: ${new_master})..."
-      new_master=""
-    fi
     if [ -n "$new_master" ]; then
       (( SECONDS < deadline )) || break
       if [ -n "$initial_master" ] && { ! role=$(valkey_role "$initial_master") || [ "$role" != slave ]; }; then
@@ -666,101 +616,203 @@ check_switchover_result() {
 
 # ── switchover flows ─────────────────────────────────────────────────────────
 
-# Only untargeted selection may skip a candidate (status 3) before dispatch.
 switchover_with_candidate() {
-  local candidate_fqdn="$1" fail_fast_on_alias="${2:-0}"
-  local current_fqdn="${3:-${KB_SWITCHOVER_CURRENT_FQDN:-}}" skipped_pods="${4:-}"
-  local expected_run_id="${5:-}"
-  local unavailable_rc=1 i
-  if [ "$fail_fast_on_alias" = 1 ]; then unavailable_rc=3; fi
+  local candidate_fqdn="${1}"
 
   # Pre-check: the candidate must currently be a slave.  An unreachable
   # candidate aborts too — biasing and failing over blind would just waste the
   # whole budget and leave the topology unverified.
   local candidate_role="" _i
   for _i in 1 2 3; do
-    candidate_role=$(valkey_role "${candidate_fqdn}") || candidate_role=""
+    candidate_role=$(valkey_role "${candidate_fqdn}") || true
     ! is_empty "${candidate_role}" && break
     sleep_when_ut_mode_false 1
   done
   if is_empty "${candidate_role}"; then
     echo "ERROR: could not determine the role of ${candidate_fqdn} after retries — aborting targeted switchover" >&2
-    return "$unavailable_rc"
+    return 1
   fi
   if [ "${candidate_role}" = "master" ]; then
     # A retry can observe the promotion before the old primary has stepped down.
-    if [ -n "$current_fqdn" ] && [ "${current_fqdn%%.*}" != "${candidate_fqdn%%.*}" ]; then
-      check_switchover_result "$candidate_fqdn" "$current_fqdn" "$fail_fast_on_alias" || return $?
+    if [ -n "${KB_SWITCHOVER_CURRENT_FQDN:-}" ] && [ "${KB_SWITCHOVER_CURRENT_FQDN%%.*}" != "${candidate_fqdn%%.*}" ]; then
+      check_switchover_result "$candidate_fqdn" "$KB_SWITCHOVER_CURRENT_FQDN" || return $?
     fi
     echo "Candidate ${candidate_fqdn} is already the primary — switchover target achieved (idempotent)."
     return 0
   fi
   if [ "${candidate_role}" != "slave" ]; then
     echo "ERROR: candidate ${candidate_fqdn} has role='${candidate_role}', expected 'slave' — aborting switchover" >&2
-    return "$unavailable_rc"
+    return 1
   fi
 
   local candidate_id
   if ! candidate_id=$(get_run_id "$candidate_fqdn"); then
     echo "ERROR: could not determine candidate run_id on $candidate_fqdn" >&2
-    return "$unavailable_rc"
-  fi
-  if [ -n "$expected_run_id" ] && [ "$candidate_id" != "$expected_run_id" ]; then
-    echo "WARNING: candidate $candidate_fqdn run_id changed since precheck ($expected_run_id -> $candidate_id); skipping candidate" >&2
-    return "$unavailable_rc"
+    return 1
   fi
 
-  local initial_master expected_master_id=""
+  local initial_master
   initial_master=$(valkey_kernel_status) || return 1
-  if [ "$fail_fast_on_alias" = 1 ] && [ -n "$current_fqdn" ] &&
-    [ "${initial_master%%.*}" != "${current_fqdn%%.*}" ]; then
-    echo "Primary already moved from $current_fqdn to $initial_master; verifying without dispatch"
-    check_switchover_result "" "$current_fqdn" || return $?
-    return 0
-  fi
-  if [ "$fail_fast_on_alias" = 1 ]; then
-    expected_master_id=$(get_run_id "$initial_master" 1) || expected_master_id=""
-  fi
 
   local all_fqdns_csv
   all_fqdns_csv="$(pod_fqdns_with_candidate "${candidate_fqdn}")"
   capture_replica_priorities "$all_fqdns_csv" "$candidate_fqdn" "$initial_master" || return 1
 
-  # Priority may have changed since precheck. Check before writing even the old primary.
-  if [ "$fail_fast_on_alias" = 1 ]; then
-    for i in "${!_orig_prio_fqdns[@]}"; do
-      if [ "${_orig_prio_fqdns[i]%%.*}" = "${candidate_fqdn%%.*}" ] && [ "${_orig_prio_values[i]}" = 0 ]; then
-        echo "WARNING: skipping $candidate_fqdn with replica-priority=0 (never-promote)" >&2
-        return 3
-      fi
-    done
-  fi
-
   echo "Biasing Sentinel toward candidate ${candidate_fqdn} (candidate=${_candidate_priority}, others=${_other_priority})..."
-  if ! bias_replica_priorities "${candidate_fqdn}" "${all_fqdns_csv}" "$skipped_pods"; then
-    restore_replica_priorities || true
+  if ! bias_replica_priorities "${candidate_fqdn}" "${all_fqdns_csv}"; then
+    restore_replica_priorities
     return 1
   fi
 
-  local rc=0
-  wait_and_execute_targeted_failover "$candidate_fqdn" "$candidate_id" "$fail_fast_on_alias" "$expected_master_id" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    restore_replica_priorities || rc=1
-    return "$rc"
+  if ! wait_and_execute_targeted_failover "$candidate_fqdn" "$candidate_id"; then
+    restore_replica_priorities
+    return 1
   fi
 
   # Restore only AFTER the new primary is confirmed: FAILOVER returning OK means
   # the command was accepted, not that the promotion happened.  Equalising the
   # priorities before the promotion would let Sentinel pick by offset/run_id
   # instead of the requested candidate.
-  rc=0
-  if [ "$fail_fast_on_alias" = 1 ]; then
-    check_switchover_result "" "${initial_master}" || rc=$?
-  else
-    check_switchover_result "${candidate_fqdn}" "${initial_master}" "$fail_fast_on_alias" || rc=$?
-  fi
-  restore_replica_priorities || true
+  local rc=0
+  check_switchover_result "${candidate_fqdn}" "${initial_master}" || rc=$?
+  restore_replica_priorities
   return "${rc}"
+}
+
+# Discovery returns aliased live FQDNs. Before dispatch the same snapshot
+# checks must also establish that no alias can win on this Sentinel.
+check_sentinel_untargeted_ready() {
+  local sentinel="$1" expected_master_id="$2" live_replicas_tsv="$3" quarantined_csv="$4" discover_only="${5:-0}"
+  local master meta count down_after replicas
+  sentinel_cli_for "$sentinel"
+  master=$(run_with_timeout "${_sentinel_cli[@]}" --raw SENTINEL MASTER "$VALKEY_COMPONENT_NAME" 2>/dev/null) || return 1
+  meta=$(parse_sentinel_master_meta "$master" "$expected_master_id") || return $?
+  read -r count down_after <<< "$meta"
+  replicas=$(run_with_timeout "${_sentinel_cli[@]}" --raw SENTINEL REPLICAS "$VALKEY_COMPONENT_NAME" 2>/dev/null) || return 1
+
+  LIVE_REPLICAS="$live_replicas_tsv" awk -v sentinel="$sentinel" -v expected="$count" -v down_after="$down_after" \
+      -v master="$expected_master_id" -v quarantine="$quarantined_csv" -v discover="$discover_only" '
+    BEGIN {
+      n = split(ENVIRON["LIVE_REPLICAS"], rows, "\n")
+      for (i = 1; i <= n; i++) {
+        split(rows[i], pod, "\t")
+        fqdn = pod[1]; id = pod[2]
+        live_id[fqdn] = id
+        live_host[id] = fqdn
+        live_count[id]++
+        if (index("," quarantine ",", "," fqdn ",")) quarantined_hosts[fqdn] = quarantined_ids[id] = 1
+      }
+    }
+    NR % 2 { key = $0; next }
+    {
+      if (key == "name") records++
+      if (!records || key !~ /^[a-z][a-z0-9-]*$/ || (records, key) in rec_field ||
+          $0 ~ /^(\(error\) |[-]?(ERR|NOAUTH|NOPERM)( |$))/) { fatal = 1; exit }
+      rec_field[records, key] = $0
+    }
+    END {
+      if (fatal || NR % 2) exit 1
+      for (r = 1; r <= records; r++) {
+        name = rec_field[r, "name"]
+        if (!((r, "runid") in rec_field) || name == "" || seen["n:" name]++) bad = 1
+        id = rec_field[r, "runid"]
+        host = name
+        sub(/:[0-9]+$/, "", host)
+        rec_host[r] = host
+        if (id == "") continue
+        id_count[id]++
+        fqdn = live_host[id]
+        dot = index(fqdn, ".")
+        # A stale pod name may be the only one reporting this live runid.
+        # IPs and external addresses need not match the pod FQDN.
+        if (dot && host != fqdn) {
+          dom = substr(fqdn, dot)
+          if (length(host) > length(dom) && substr(host, length(host) - length(dom) + 1) == dom)
+            has_ghost_alias[fqdn] = 1
+        }
+      }
+      for (fqdn in live_id) {
+        id = live_id[fqdn]
+        if (id_count[id] > 1 || live_count[id] > 1) {
+          printf "WARNING: %s lists candidate runid %s on multiple replicas; stale entries need SENTINEL RESET\n", sentinel, id > "/dev/stderr"
+        } else if (has_ghost_alias[fqdn]) {
+          printf "WARNING: %s reports ghost_alias for %s (runid %s)\n", sentinel, fqdn, id > "/dev/stderr"
+        } else continue
+        aliased[fqdn] = 1
+      }
+      if (records != expected) {
+        printf "WARNING: %s reports %d replicas but lists %d\n", sentinel, expected, records > "/dev/stderr"
+        exit 1
+      }
+      if (bad) exit 1
+      if (discover) {
+        for (fqdn in aliased) print fqdn
+        exit 0
+      }
+
+      for (r = 1; r <= records; r++) {
+        id = rec_field[r, "runid"]
+        prio = rec_field[r, "slave-priority"]
+        flags = rec_field[r, "flags"]; link = rec_field[r, "master-link-status"]
+        info = rec_field[r, "info-refresh"]
+        ping = rec_field[r, "last-ping-reply"]; ok_ping = rec_field[r, "last-ok-ping-reply"]
+        down = ("," flags ",") ~ /,(s_down|o_down),/
+        if (flags == "" || link == "" || prio !~ /^[0-9]+$/ || info !~ /^[0-9]+$/ ||
+            ping !~ /^[0-9]+$/ || ok_ping !~ /^[0-9]+$/ || (id == "" ? !down : id !~ /^[[:xdigit:]]+$/)) exit 1
+        # A disconnected replica can reconnect before its cached priority refreshes.
+        if (down || prio + 0 == 0) continue
+        fqdn = live_host[id]
+        if ("id:" id == "id:" master || rec_field[r, "role-reported"] != "slave" ||
+            id_count[id] > 1 || id in quarantined_ids || rec_host[r] in quarantined_hosts || aliased[fqdn]) exit 1
+        if (fqdn != "" && flags == "slave" && link == "ok" && info + 0 < down_after &&
+            info + 0 < 28000 && ping + 0 <= 3000 && ok_ping + 0 <= 3000) safe_ready++
+      }
+      if (!safe_ready) exit 1
+    }
+  ' <<< "${replicas//$'\r'/}" || return 1
+}
+
+restore_untargeted_quarantine() {
+  local target_deadline=""
+  [ "${#_biased_indices[@]}" -gt 0 ] || return 0
+  local switchover_completed="${1:-0}" i failed=()
+  for i in "${_biased_indices[@]}"; do
+    set_replica_priority "${_orig_prio_fqdns[i]}" "${_orig_prio_values[i]}" ||
+      failed+=("${_orig_prio_fqdns[i]}=${_orig_prio_values[i]}")
+  done
+  if [ "${#failed[@]}" -gt 0 ]; then
+    if [ "$switchover_completed" = 1 ]; then
+      echo "ERROR: switchover completed, but failed to restore quarantined replica-priority on: ${failed[*]}" >&2
+    else
+      echo "ERROR: failed to restore quarantined replica-priority on: ${failed[*]}" >&2
+    fi
+    return 1
+  fi
+  return 0
+}
+
+wait_and_execute_untargeted_failover() {
+  local target_deadline=$((SECONDS + 30))
+  local expected_master_id="$1" live_replicas_tsv="$2" quarantined_csv="$3" sentinel rc sentinel_fqdns=()
+  local _sentinel_ver_fqdns=() _sentinel_ver_modes=() _failover_mode=""
+  IFS=',' read -ra sentinel_fqdns <<< "$SENTINEL_POD_FQDN_LIST"
+  while (( SECONDS < target_deadline )); do
+    for sentinel in "${sentinel_fqdns[@]}"; do
+      (( SECONDS < target_deadline )) || break
+      [ -n "$sentinel" ] || continue
+      sentinel_failover_mode "$sentinel" || continue
+      rc=0
+      check_sentinel_untargeted_ready "$sentinel" "$expected_master_id" "$live_replicas_tsv" "$quarantined_csv" 0 || rc=$?
+      if [ "$rc" -eq 2 ]; then return 0; fi
+      [ "$rc" -eq 0 ] || continue
+      execute_sentinel_failover "$VALKEY_COMPONENT_NAME" "$sentinel" || rc=$?
+      if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then return 0; fi
+    done
+    (( SECONDS < target_deadline )) || break
+    sleep_when_ut_mode_false 1
+  done
+  echo "ERROR: no Sentinel confirmed and accepted untargeted FAILOVER within 30s" >&2
+  return 1
 }
 
 switchover_without_candidate() {
@@ -781,53 +833,100 @@ switchover_without_candidate() {
     return 0
   fi
 
-  local pods=() fqdn role
+  local pods=() replicas=() fqdn role
   IFS=',' read -ra pods <<< "$VALKEY_POD_FQDN_LIST"
-  # The window limits retries only. Always finish the current pass, even
-  # after a slow Sentinel or a late alias during targeted failover.
-  local precheck_deadline=$((SECONDS + 10)) skipped_pods="" saw_transient priority cand_id rc
+  for fqdn in "${pods[@]}"; do
+    [ -n "$fqdn" ] && [ "${fqdn%%.*}" != "${initial_master%%.*}" ] || continue
+    role=$(valkey_role "$fqdn") || continue
+    if [ "$role" = slave ]; then replicas+=("$fqdn"); fi
+  done
+
+  # Capture only live, promotable replicas. A failed read invalidates this pass.
+  local target_deadline="" expected_master_id live_replicas_tsv priority id read_failed
+  expected_master_id=$(get_run_id "$initial_master" 1) || expected_master_id=""
+  local deadline=$((SECONDS + 10))
   while true; do
-    saw_transient=0
-    for fqdn in "${pods[@]}"; do
-      [ -n "$fqdn" ] && [ "${fqdn%%.*}" != "${initial_master%%.*}" ] || continue
-      [[ ",$skipped_pods," != *",$fqdn,"* ]] || continue
-      role=$(valkey_role "$fqdn") || continue
-      [ "$role" = slave ] || continue
+    live_replicas_tsv="" read_failed=0
+    for fqdn in "${replicas[@]}"; do
       if ! priority=$(get_replica_priority "$fqdn") || ! [[ $priority =~ ^(0|[1-9][0-9]*)$ ]]; then
-        saw_transient=1
-        continue
+        read_failed=1
+        break
       fi
       if [ "$priority" = 0 ]; then
         echo "WARNING: skipping $fqdn with replica-priority=0 (never-promote)" >&2
-        skipped_pods+=",$fqdn"
         continue
       fi
-      if ! cand_id=$(get_run_id "$fqdn"); then
-        saw_transient=1
-        continue
-      fi
-
-      rc=0
-      precheck_untargeted_candidate "$fqdn" "$cand_id" || rc=$?
-      case "$rc" in
-        2)
-          check_switchover_result "" "$initial_master" || return $?
-          return 0
-          ;;
-        3) echo "WARNING: skipping $fqdn due to a Sentinel alias" >&2 ;;
-        0)
-          switchover_with_candidate "$fqdn" 1 "$initial_master" "$skipped_pods" "$cand_id" || rc=$?
-          [ "$rc" -eq 3 ] || return "$rc"
-          ;;
-        *) saw_transient=1; continue ;;
-      esac
-      skipped_pods+=",$fqdn"
+      id=$(get_run_id "$fqdn" 1) || { read_failed=1; break; }
+      live_replicas_tsv+="${live_replicas_tsv:+$'\n'}$fqdn"$'\t'"$id"$'\t'"$priority"
     done
-    (( saw_transient && SECONDS < precheck_deadline )) || break
+    (( read_failed && SECONDS < deadline )) || break
     sleep_when_ut_mode_false 1
   done
-  echo "ERROR: no eligible replica for Sentinel failover" >&2
-  return 1
+  if (( read_failed )) || [ -z "$live_replicas_tsv" ]; then
+    echo "ERROR: no eligible replica for Sentinel failover" >&2
+    return 1
+  fi
+
+  # Collect the union of aliases from all complete snapshots before any SET.
+  local sentinel_fqdns=() sentinel aliases="" snapshot complete=0
+  IFS=',' read -ra sentinel_fqdns <<< "$SENTINEL_POD_FQDN_LIST"
+  deadline=$((SECONDS + 10))
+  while true; do
+    for sentinel in "${sentinel_fqdns[@]}"; do
+      [ -n "$sentinel" ] || continue
+      if snapshot=$(check_sentinel_untargeted_ready "$sentinel" "$expected_master_id" "$live_replicas_tsv" "" 1); then
+        complete=1
+        aliases+=",${snapshot//$'\n'/,},"
+      elif [ "$?" -eq 2 ]; then
+        check_switchover_result "" "$initial_master" || return $?
+        return 0
+      fi
+    done
+    (( complete )) && break
+    if (( SECONDS >= deadline )); then
+      echo "ERROR: no eligible replica for Sentinel failover" >&2
+      return 1
+    fi
+    sleep_when_ut_mode_false 1
+  done
+
+  # Walk the live list once so multiple Sentinels cannot cause duplicate writes.
+  local _orig_prio_fqdns=() _orig_prio_values=() _biased_indices=() quarantined_csv="" safe=0 i
+  while IFS=$'\t' read -r fqdn _ priority; do
+    if [[ $aliases == *",$fqdn,"* ]]; then
+      _orig_prio_fqdns+=("$fqdn")
+      _orig_prio_values+=("$priority")
+      quarantined_csv+="${quarantined_csv:+,}$fqdn"
+    else
+      safe=1
+    fi
+  done <<< "$live_replicas_tsv"
+  if (( !safe )); then
+    echo "ERROR: no eligible replica for Sentinel failover" >&2
+    return 1
+  fi
+  for i in "${!_orig_prio_fqdns[@]}"; do
+    # A timed-out SET may already have taken effect.
+    _biased_indices+=("$i")
+    if ! set_replica_priority "${_orig_prio_fqdns[i]}" 0; then
+      restore_untargeted_quarantine 0 || true
+      return 1
+    fi
+  done
+
+  if ! wait_and_execute_untargeted_failover "$expected_master_id" "$live_replicas_tsv" "$quarantined_csv"; then
+    restore_untargeted_quarantine 0 || true
+    return 1
+  fi
+  # FAILOVER is asynchronous. Keep aliases excluded until verification finishes.
+  local verify_rc=0
+  check_switchover_result "" "$initial_master" || verify_rc=$?
+  if [ "$verify_rc" -ne 0 ]; then
+    restore_untargeted_quarantine 0 || true
+    return "$verify_rc"
+  fi
+  restore_untargeted_quarantine 1 || return 1
+  return 0
 }
 
 # This is magic for shellspec ut framework, do not modify!
