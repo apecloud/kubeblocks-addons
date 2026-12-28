@@ -1,18 +1,7 @@
 #!/bin/bash
 
-# Logging functions
-mysql_log() {
-  local text="$*"; if [ "$#" -eq 0 ]; then text="$(cat)"; fi
-  printf '%s\n'  "$text"
-}
-mysql_note() {
-  mysql_log "$@"
-}
-mysql_warn() {
-  mysql_log "$@" >&2
-}
 mysql_error() {
-  mysql_log "$@" >&2
+  printf '%s\n' "$*" >&2
   exit 1
 }
 
@@ -42,13 +31,17 @@ search_member() {
       ($component != "" and . == $host) or
       ($component != "" and $ns != "" and
         (. == $qualified or . == ($qualified + ".svc") or startswith($qualified + ".svc.")));
-    if length == 1 and (.[0] | type == "array" and all(.[];
-        type == "object" and (.Key | type == "object") and
-        (.Key.Hostname | type == "string" and length > 0 and (test("[[:space:]]") | not))))
+    def valid_entry:
+      type == "object" and (.Key | type == "object") and
+      (.Key.Hostname | type == "string" and length > 0 and (test("[[:space:]]") | not));
+    def valid_port:
+      type == "number" and . == floor and . >= 1 and . <= 65535;
+
+    if length == 1 and (.[0] | type == "array" and all(.[]; valid_entry))
     then .[0] | map(.Key | select(.Hostname | local_member))
     else error("invalid member search response") end |
     if length == 0 then empty
-    elif length == 1 and (.[0].Port | type == "number" and . == floor and . >= 1 and . <= 65535)
+    elif length == 1 and (.[0].Port | valid_port)
     then .[0] | "\(.Hostname):\(.Port | floor)"
     else error("ambiguous member or invalid port") end
   ' <<< "$response" || mysql_error "Invalid Orchestrator search response for ${leave_member}"
@@ -58,11 +51,11 @@ search_member() {
 instance=$(search_member) || exit 1
 if [[ -n "$instance" ]]; then
   /orc-scripts/orchestrator-client -c forget -i "$instance" 2>&1 ||
-    mysql_note "Forget command failed, verifying removal"
+    printf '%s\n' "Forget command failed, verifying removal"
   sleep 3
   instance=$(search_member) || exit 1
   if [[ -n "$instance" ]]; then
     mysql_error "Instance ${leave_member} still exists in Orchestrator"
   fi
 fi
-mysql_note "Instance ${leave_member} successfully removed from Orchestrator"
+printf '%s\n' "Instance ${leave_member} successfully removed from Orchestrator"
