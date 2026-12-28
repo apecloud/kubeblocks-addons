@@ -598,6 +598,31 @@ EOF
     End
   End
 
+  It "exits on TERM while waiting for Primary without starting mariadbd"
+    wait_and_stop() {
+      "$BASH" -s -- "$(script_file)" <<'SUPERVISOR'
+__SOURCED__=1 source "$1"
+GALERA_PRIMARY_PEER_WAIT_SECONDS=6
+setup_data_dir() { :; }
+_clear_stale_markers_on_start() { exit 0; }
+should_bootstrap() { return 1; }
+_any_peer_alive() { return 1; }
+_run_mariadbd() { : > "$DATA_DIR/started"; }
+sleep() {
+  # Outside PID 1 even an unhandled TERM can produce status 143.
+  trap -p TERM
+  "$BASH" -c 'kill -TERM "$PPID"'
+}
+main
+SUPERVISOR
+    }
+    When run wait_and_stop
+    The status should eq 143
+    The output should include "Waiting for bootstrap node"
+    The output should include "exit 143"
+    The path "$DATA_DIR/started" should not be exist
+  End
+
   Describe "PID 1 supervisor"
     # Run the fixture in a separate bash so $$ and $PPID are the actual child
     # and supervisor, including on macOS where /proc is unavailable.
@@ -697,6 +722,23 @@ CHILD
       }
     }
     BeforeEach setup_socketless
+
+    It "clears a stale SST marker before the watcher and allows socketless self-heal"
+      start_then_heal() {
+        : > "$DATA_DIR/sst_in_progress"
+        setup_data_dir() { :; }
+        # Stop main before it forks the watcher or calls should_bootstrap.
+        remove_stale_galera_sst_auth() { return 1; }
+        ( main ) && return 1
+        _restart_mariadbd_for_self_heal "mariadbd running without socket" socketless
+      }
+      When call start_then_heal
+      The status should be success
+      The path "$DATA_DIR/sst_in_progress" should not be exist
+      The output should include "SIGKILL"
+      The contents of file "$TEST_DIR/checks" should equal "$(printf 'check\ncheck')"
+      The contents of file "$TEST_DIR/signals" should equal "-KILL 4242"
+    End
 
     It "kills a TERM-immune child directly after two closed checks"
       run_socketless() {
