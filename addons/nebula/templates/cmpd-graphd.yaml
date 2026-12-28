@@ -67,8 +67,8 @@ spec:
                 --user root --password "$1" -e "$2" >/dev/null 2>&1
             }
 
-            if console nebula "ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';" ||
-               console "$NEBULA_ROOT_PASSWORD" "YIELD 1;"; then
+            sql="ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';"
+            if console nebula "$sql" || console "$NEBULA_ROOT_PASSWORD" "$sql"; then
               exit 0
             fi
             echo "root password initialization failed" >&2

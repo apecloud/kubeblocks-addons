@@ -49,11 +49,13 @@ Describe "NebulaGraph graphd postProvision"
 #!/bin/sh
 echo "console output"
 echo "console diagnostic" >&2
-[ "$5" = --user ] && [ "$6" = root ] || exit 1
+[ "$1" = --addr ] && [ "$3" = --port ] &&
+  [ "$5" = --user ] && [ "$6" = root ] &&
+  [ "$7" = --password ] && [ "$9" = -e ] || exit 1
 case "$8:${10}" in
-  "$NEBULA_ROOT_PASSWORD:YIELD 1;")
-    echo probe >> calls
-    [ "$scenario" = initialized ] || [ "$scenario" = noauth ] || [ -f changed ]
+  "$NEBULA_ROOT_PASSWORD:ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';")
+    echo alter-target >> calls
+    [ "$scenario" = initialized ] || [ "$scenario" = noauth_transient ] || [ -f changed ]
     ;;
   "nebula:ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';")
     echo alter >> calls
@@ -77,7 +79,7 @@ SH
     SVC_NAME=graphd SVC_PORT=9669 NEBULA_ROOT_PASSWORD='test&only' scenario="$1" /bin/sh action.sh
   )
 
-  It "initializes root without probing after a successful ALTER"
+  It "initializes root with a single successful ALTER"
     When call run_action initial
     The status should be success
     The stdout should be blank
@@ -90,7 +92,7 @@ SH
     The status should be success
     The stdout should be blank
     The stderr should be blank
-    The contents of file "$fixture/calls" should eq $'alter\nprobe'
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
   End
 
   It "accepts a concurrent change even when ALTER fails"
@@ -98,7 +100,7 @@ SH
     The status should be success
     The stdout should be blank
     The stderr should be blank
-    The contents of file "$fixture/calls" should eq $'alter\nprobe'
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
   End
 
   It "fails when both credentials are denied"
@@ -106,7 +108,15 @@ SH
     The status should eq 1
     The stdout should be blank
     The stderr should eq "root password initialization failed"
-    The contents of file "$fixture/calls" should eq $'alter\nprobe'
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
+  End
+
+  It "retries ALTER after a transient connection failure with authentication disabled"
+    When call run_action noauth_transient
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
   End
 
   It "still runs ALTER when authentication is disabled"
