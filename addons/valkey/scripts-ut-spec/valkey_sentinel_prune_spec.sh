@@ -250,11 +250,12 @@ Describe "Valkey Sentinel pruning on data pod startup"
     replica() {
       printf '%s\r\n' name "$1" runid "$2" flags "${3:-slave}" role-reported "${4:-slave}" \
         master-link-status "${5:-ok}" info-refresh "${6:-100}"
+      if [[ -n ${7:-} ]]; then printf '%s\r\n' s-down-time "$7"; fi
     }
 
     replicas() {
       local name3="$ip3:$port3" alias=valkey-1:6379 id=33 flags=slave role=slave link=ok age=100 id4=44
-      local flags3=slave count
+      local flags3=slave down3="" down_time="" count
       [[ $ip3 == *:* ]] && name3="[$ip3]:$port3"
       if [[ -f $work/reset-$node ]]; then
         if [[ $scenario == timeout ]]; then return 0; fi
@@ -262,6 +263,9 @@ Describe "Valkey Sentinel pruning on data pod startup"
         if [[ $scenario == still_wrong ]]; then id4=33; fi
         replica "$name3" 33
         replica "$ip4:6379" "$id4"
+        if [[ $scenario == still_stale_down && $node == s0 ]]; then
+          replica old:6379 ff s_down,slave,disconnected slave err 100 60000
+        fi
         return
       fi
       case "$scenario" in
@@ -289,9 +293,22 @@ Describe "Valkey Sentinel pruning on data pod startup"
         promoted) replica "$name3" 33 promoted,slave; name3="" ;;
         stale) age=11000 ;;
         changing_id) if ((round % 2 == 0)); then id=44; fi ;;
-        valk21) if ((round < 3)); then flags=slave,s_down; id=ff; link=err; fi ;;
+        valk21) if ((round < 3)); then flags=slave,s_down; id=ff; link=err; down_time=60000; fi ;;
         joining_disconnected) if ((round == 1)); then flags3=slave,disconnected; fi ;;
-        dead) flags=slave,s_down ;;
+        dead) flags=s_down,slave,disconnected; id=ff; link=err; down_time=60000 ;;
+        live_sdown) flags3=s_down,slave,disconnected; down3=60000 ;;
+        live_disconnected) flags3=slave,disconnected ;;
+        mixed) if [[ $node == s2 ]]; then replica old:6379 ff s_down,slave,disconnected slave err 100 10000; fi ;;
+        mixed_all_empty_runid) replica old:6379 "" s_down,slave slave err 100 30000 ;;
+        mixed_first_clean) replica old:6379 ff s_down,slave,disconnected slave err 100 60000 ;;
+        fresh_sdown) replica old:6379 ff s_down,slave,disconnected slave err 100 9999 ;;
+        sdown_no_time) replica old:6379 ff s_down,slave,disconnected slave err 100 ;;
+        mixed_disconnected) replica old:6379 ff slave,disconnected slave err 100 60000 ;;
+        sdown_reconf) replica old:6379 ff s_down,slave,reconf_sent slave err 100 60000 ;;
+        sdown_promoted) replica old:6379 ff s_down,slave,promoted slave err 100 60000 ;;
+        sdown_odown) replica old:6379 ff s_down,o_down,slave,disconnected slave err 100 60000 ;;
+        sdown_master_role) replica old:6379 ff s_down,slave,disconnected master err 100 60000 ;;
+        sdown_primary_id) replica old:6379 aa s_down,slave,disconnected slave err 100 60000 ;;
         disconnected) flags=disconnected,slave ;;
         independent) id=ff ;;
         empty_id) id="" ;;
@@ -307,10 +324,9 @@ Describe "Valkey Sentinel pruning on data pod startup"
             fi
           fi ;;
       esac
-      if [[ -n $name3 ]]; then replica "$name3" 33 "$flags3"; fi
+      if [[ -n $name3 ]]; then replica "$name3" 33 "$flags3" slave ok 100 "$down3"; fi
       if [[ $missing == false ]]; then replica "$ip4:6379" "$id4"; fi
-      if [[ $scenario == mixed && $node == s2 ]]; then replica old:6379 ff slave,s_down; fi
-      if [[ $alias_present == true ]]; then replica "$alias" "$id" "$flags" "$role" "$link" "$age"; fi
+      if [[ $alias_present == true ]]; then replica "$alias" "$id" "$flags" "$role" "$link" "$age" "$down_time"; fi
     }
 
     prune_cli() {
@@ -339,11 +355,16 @@ Describe "Valkey Sentinel pruning on data pod startup"
         missing) missing=true ;;
         discovery) if ((round < 3)); then missing=true; fi ;;
         mixed) if [[ $node == s2 ]]; then n=4; fi ;;
+        mixed_all_empty_runid|mixed_disconnected|fresh_sdown|sdown_*) n=4 ;;
+        mixed_first_clean) n=4; if [[ $node == s0 ]]; then alias_present=false; fi ;;
         clean|misbound) alias_present=false ;;
         first_clean) if [[ $node == s0 ]]; then alias_present=false; fi ;;
       esac
       if [[ $missing == true ]]; then n=2; fi
       if [[ -f $work/reset-$node || $alias_present == false ]]; then n=2; fi
+      if [[ $node == s0 && ( $scenario == mixed_first_clean || ( $scenario == still_stale_down && -f $work/reset-s0 ) ) ]]; then
+        n=3
+      fi
       if [[ $scenario == boundary && -f $work/flushed && $node == s2 ]]; then
         echo "$((elapsed + 100))" > "$work/jump"
       elif [[ ( $scenario == slow_flush || $scenario == boundary ) && -f $work/flushed ]]; then
@@ -416,7 +437,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
     }
 
     Context "stable views"
-      Parameters:value alias nodeport misbound ipv6 local_primary discovery valk21 joining_disconnected count_mismatch takeover delay_once slow_master_once gap_100 gap_101 gap_179
+      Parameters:value alias mixed mixed_all_empty_runid nodeport misbound ipv6 local_primary discovery valk21 joining_disconnected count_mismatch takeover delay_once slow_master_once gap_100 gap_101 gap_179
       It "resets and persists one Sentinel at a time ($1)"
         scenario=$1
         checks=4
@@ -442,18 +463,30 @@ Describe "Valkey Sentinel pruning on data pod startup"
       End
     End
 
-    It "starts at the first Sentinel with a candidate"
-      scenario=first_clean
-      When run prune_main
-      The status should be success
-      The stdout should include "reset s1 converged"
-      The value "$(writes)" should eq "$(printf '%s\n' lease 's1 RESET' 's1 FLUSHCONFIG' 's2 RESET' 's2 FLUSHCONFIG')"
+    Context "Sentinels without candidates"
+      Parameters:value first_clean mixed_first_clean
+      It "starts at the first Sentinel with a candidate ($1)"
+        scenario=$1
+        When run prune_main
+        The status should be success
+        The stdout should include "reset s1 converged"
+        The value "$(writes)" should eq "$(printf '%s\n' lease 's1 RESET' 's1 FLUSHCONFIG' 's2 RESET' 's2 FLUSHCONFIG')"
+      End
     End
 
     Context "persistently unsafe replica views"
       Parameters
-        mixed
         dead
+        fresh_sdown
+        sdown_no_time
+        live_sdown
+        live_disconnected
+        mixed_disconnected
+        sdown_reconf
+        sdown_promoted
+        sdown_odown
+        sdown_master_role
+        sdown_primary_id
         disconnected
         independent
         unknown_member
@@ -571,7 +604,7 @@ Describe "Valkey Sentinel pruning on data pod startup"
     End
 
     Context "failed RESET or convergence"
-      Parameters:value reset_err reset_zero timeout still_wrong changed_epoch lost_peer
+      Parameters:value reset_err reset_zero timeout still_wrong still_stale_down changed_epoch lost_peer
       It "does not flush or reset another Sentinel ($1)"
         scenario=$1
         When run prune_main
