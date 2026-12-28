@@ -123,7 +123,7 @@ command_on() {
 cluster_cli() {
   set +x
   [ -n "${VALKEY_DEFAULT_PASSWORD:-}" ] || return 1
-  # Bound each connection so an unreachable peer cannot stall add-node before MEET.
+  # Bound each connection during initial cluster creation.
   VALKEYCLI_AUTH="$VALKEY_DEFAULT_PASSWORD" valkey-cli --no-auth-warning -t 2 --cluster "$@" 2>/dev/null
 }
 
@@ -463,8 +463,74 @@ forget_stale_replica() {
   printf '%s\n' "$view"
 }
 
-# A failed add-node may have completed MEET. Repair the binding in place
-# after first proving the target is reachable, healthy and slotless.
+# Match by both hostname and ID, refusing duplicates of either.
+slotless_target() {
+  awk -v host="$2" -v id="$3" '
+    $2==host || $1==id {n++; ok=($1==id && $2==host && $5==0 && $6 && !$8)}
+    END {exit !(n==1 && ok)}' <<< "$1"
+}
+
+# Use one authenticated snapshot for identity and the numeric MEET endpoint.
+# A partial handshake may already have taught the target some of our IDs.
+meet_isolated_node() {
+  local via=$1 target=$2 topology=$3 check_empty=${4:-}
+  local raw own target_id endpoint ip port cport size deadline
+  if ! raw=$(command_on "$target" CLUSTER NODES) || ! own=$(parse_view "$raw" "" "$target"); then
+    classify join-view yes "cannot verify $target"
+    return 1
+  fi
+  target_id=$(awk '$7 && $3=="master" && !$5 && $6 && !$8 {print $1}' <<< "$own") || return 1
+  if [ -z "$target_id" ] || ! endpoint=$(LC_ALL=C awk '
+    function is_ip(h,    i, octets) {
+      if (h ~ /:/) return h ~ /^[0-9A-Fa-f:.]+$/ && h !~ /:::/ && split(h, octets, ":") >= 3
+      if (split(h, octets, ".") != 4) return 0
+      for (i=1; i<=4; i++) if (octets[i] !~ /^[0-9]+$/ || octets[i]+0 > 255) return 0
+      return 1
+    }
+    NR==FNR {known[$1]=1; next}
+    NF==0 {next}
+    $3 !~ /(^|,)myself(,|$)/ {
+      if ($3 !~ /(^|,)handshake(,|$)/ && !($1 in known)) exit 1
+      next
+    }
+    {
+      split($2, addr, ",")
+      if (!match(addr[1], /:[0-9]+@[0-9]+$/)) exit 1
+      ip=substr(addr[1], 1, RSTART-1)
+      split(substr(addr[1], RSTART+1), ports, "@")
+      if (!is_ip(ip) || ports[1]<1 || ports[1]>65535 || ports[2]<1 || ports[2]>65535) exit 1
+      print ip, ports[1], ports[2]
+    }' <(printf '%s\n' "$topology") - <<< "$raw"); then
+    classify join-meet yes "unsafe membership or endpoint on $target"
+    return 1
+  fi
+  read -r ip port cport <<< "$endpoint"
+  if [ -n "$check_empty" ]; then
+    if ! size=$(command_on "$target" DBSIZE) || ! [[ "$size" =~ ^[0-9]+$ ]]; then
+      classify join-view yes "cannot check database size on $target"
+      return 1
+    fi
+    if [ "$size" != 0 ]; then
+      classify join-meet no "$target contains data"
+      return 1
+    fi
+  fi
+  command_ok "$via" CLUSTER MEET "$ip" "$port" "$cport" || {
+    classify join-meet yes "MEET for $target failed on $via"
+    return 1
+  }
+  deadline=$((SECONDS + ${MEET_CONFIRM_BUDGET:-5}))
+  until topology=$(read_view "$via") && slotless_target "$topology" "$target" "$target_id"; do
+    if (( SECONDS >= deadline )); then
+      classify join-meet yes "cannot confirm $target via $via"
+      return 1
+    fi
+    sleep 1
+  done
+  printf '%s\n' "$topology"
+}
+
+# An interrupted join may have completed MEET. Repair the binding in place.
 attach_replica() {
   local via=$1 target=$2 master_id=$3 topology own target_id
   topology=$(read_view "$via") || { classify join-view yes "$via is unreadable"; return 1; }
@@ -475,9 +541,7 @@ attach_replica() {
     topology=$(forget_stale_replica "$via" "$target" "$target_id" "$topology" "$own") || return 1
   fi
   if awk -v host="$target" -v id="$target_id" '$2==host || $1==id {exit 1}' <<< "$topology"; then
-    cluster_cli add-node "$target:$SERVICE_PORT" "$via:$SERVICE_PORT" \
-      --cluster-slave --cluster-master-id "$master_id" >/dev/null 2>&1 || true
-    topology=$(read_view "$via") || { classify join-view yes "cannot verify $target"; return 1; }
+    topology=$(meet_isolated_node "$via" "$target" "$topology") || return 1
     check_replica_shards "$topology" "$target" || return 1
     own=$(read_view "$target") || { classify join-view yes "$target is unreadable"; return 1; }
     target_id=$(awk '$7 {print $1}' <<< "$own") || return 1
@@ -485,9 +549,7 @@ attach_replica() {
   check_replica_shards "$own" "$target" || return 1
   if replica_bound "$topology" "$target" "$master_id" "$target_id" &&
      replica_bound "$own" "$target" "$master_id" "$target_id"; then return 0; fi
-  if ! awk -v host="$target" -v id="$target_id" '
-       $2==host || $1==id {n++; ok=($1==id && $2==host && $5==0 && $6 && !$8)}
-       END {exit !(n==1 && ok)}' <<< "$topology" ||
+  if ! slotless_target "$topology" "$target" "$target_id" ||
      ! awk -v host="$target" -v id="$target_id" -v parent="$master_id" '
        $2==host || $1==id {n++; safe=($7 && $1==id && $2==host && $5==0 && $6 && !$8)}
        $1==parent {found=($3=="master" && $5>0 && $6)}

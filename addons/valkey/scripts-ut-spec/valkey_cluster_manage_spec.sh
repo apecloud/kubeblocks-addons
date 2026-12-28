@@ -24,6 +24,7 @@ Describe "Valkey Cluster formation and shard membership"
     # id, announced hostname, slot count, parent, actual ranges
     printf 'a a-0.h 5462 - 0-5461\nb b-0.h 5461 - 5462-10922\nc c-0.h 5461 - 10923-16383\n' > "$db"
     SERVICE_PORT=6379
+    MEET_CONFIRM_BUDGET=0
     ALL_SHARDS_COMPONENT_SHORT_NAMES="b:b,c:c,a:a"
     ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h;b=b-0.h"
     select_shard a
@@ -81,10 +82,14 @@ Describe "Valkey Cluster formation and shard membership"
   command_on() {
     local host=$1
     shift
+    echo "$host $*" >> "$sandbox/connections"
+    # Simulate a stale address that accepts TCP but never replies.
+    if [ "$host" = "${silent:-}" ]; then return 124; fi
     host_resolves "$host" && [ "$host" != "${unreachable:-}" ] || return 1
     case "$*" in
       PING) echo PONG ;;
-      DBSIZE) if [ "$host" = "${nonempty:-}" ]; then echo 1; else echo 0; fi ;;
+      DBSIZE)
+        if [ "$host" = "${nonempty:-}" ]; then echo 1; else echo "${size_reply:-0}"; fi ;;
       "CLUSTER INFO")
         if [ "$host" = "${bad_info:-}" ]; then
           printf 'cluster_state:fail\ncluster_slots_assigned:17000\ncluster_known_nodes:1\n'
@@ -107,9 +112,12 @@ Describe "Valkey Cluster formation and shard membership"
               responder=${fresh_responder:-$host}
             fi
           fi
-          echo "fresh $responder:6379@16379 myself,master - 0 0 0 connected"
-          return
+          echo "$host" > "$sandbox/fresh"
+          echo "${responder%%.*} ${fresh_endpoint:-10.0.0.4:6379@16379},$responder myself,${fresh_state:-master - 0 0 0 connected}"
+          if [ -n "${extra_node:-}" ]; then echo "$extra_node"; fi
+          return 0
         fi
+        if [ -n "${silent:-}" ]; then echo "old $silent:6379@16379 slave,fail b 0 0 9 disconnected"; fi
         if [ -f "$sandbox/pending" ]; then
           if [ -f "$sandbox/polled" ]; then
             read -r source groups < "$sandbox/pending"
@@ -168,6 +176,14 @@ Describe "Valkey Cluster formation and shard membership"
         fi
         awk -v id="$3" '$1!=id' "$db" > "$db.tmp" && mv "$db.tmp" "$db"
         echo OK ;;
+      "CLUSTER MEET "*)
+        local target
+        read -r target < "$sandbox/fresh" || return 1
+        echo "meet $host $3 $4 $5 $target" >> "$changes"
+        if [ -n "${unconfirmed:-}" ]; then echo OK; return; fi
+        printf '%s %s 0 -\n' "${target%%.*}" "$target" >> "$db"
+        [ -z "${stop_after_meet:-}" ] || return 1
+        echo OK ;;
       "CLUSTER REPLICATE "*)
         echo "replicate $host $3" >> "$changes"
         awk -v h="$host" -v p="$3" '$2==h {$4=p} {print}' "$db" > "$db.tmp" && mv "$db.tmp" "$db"
@@ -177,19 +193,14 @@ Describe "Valkey Cluster formation and shard membership"
   }
 
   cluster_cli() {
-    local host parent
     case "$1" in
       create)
         echo "$*" >> "$changes"
         printf 'a a-0.h 5462 - 0-5461\nb b-0.h 5461 - 5462-10922\nc c-0.h 5461 - 10923-16383\n' > "$db" ;;
-      add-node)
-        host="${2%:*}"
-        parent=-
-        if [[ "$*" == *"--cluster-master-id "* ]]; then parent="${!#}"; fi
-        echo "add $host $parent" >> "$changes"
-        printf '%s %s 0 %s\n' "${host%%.*}" "$host" "$parent" >> "$db"
-        [ -z "${stop_after_add:-}" ] || return 1 ;;
-      *) echo "unexpected cluster command: $*" >&2; return 1 ;;
+      *)
+        echo "unexpected cluster command: $*" >> "$changes"
+        if [ -n "${silent:-}" ]; then command_on "$silent" PING; fi
+        return 1 ;;
     esac
     echo OK
   }
@@ -254,7 +265,8 @@ Describe "Valkey Cluster formation and shard membership"
     When call post_provision
     The status should be success
     The contents of file "$changes" should include "create a-0.h:6379 b-0.h:6379 c-0.h:6379"
-    The contents of file "$changes" should include "add a-1.h a"
+    The contents of file "$changes" should include "meet a-0.h 10.0.0.4 6379 16379 a-1.h
+replicate a-1.h a"
     The contents of file "$changes" should not include "b-1.h"
     The contents of file "$changes" should not include "move"
   End
@@ -264,7 +276,8 @@ Describe "Valkey Cluster formation and shard membership"
     CURRENT_SHARD_POD_FQDN_LIST="a-1.h,a-0.h"
     When call post_provision
     The status should be success
-    The contents of file "$changes" should eq "add a-1.h a"
+    The contents of file "$changes" should eq "meet a-0.h 10.0.0.4 6379 16379 a-1.h
+replicate a-1.h a"
   End
 
   It "defers non-coordinator shards before creation"
@@ -392,7 +405,7 @@ create"
     When call post_provision
     The status should be success
     The contents of file "$changes" should not include "create"
-    The contents of file "$changes" should include "add 0-0.h"
+    The contents of file "$changes" should include "meet b-0.h 10.0.0.4 6379 16379 0-0.h"
   End
 
   It "accepts a completed shard after switchover while later shards still await slots"
@@ -435,7 +448,7 @@ create"
       grep -q '^d-0 d-0.h 1366 - 4096-5461$' "$db" || return 1
       select_shard e
       post_provision && return 1
-      grep -q '^add e-' "$changes" && return 1
+      grep -q '^meet .* e-' "$changes" && return 1
       unset interrupt
       select_shard d 2
       post_provision || return 1
@@ -452,8 +465,8 @@ create"
     When call expand_three_pods
     The status should be success
     The stderr should include "holder=d"
-    The contents of file "$changes" should not include "replicate"
-    The contents of file "$changes" should include "add e-2.h e-0"
+    The contents of file "$changes" should include "meet e-0.h 10.0.0.4 6379 16379 e-2.h
+replicate e-2.h e-0"
   End
 
   Context "replacing a replica after PVC deletion"
@@ -477,7 +490,8 @@ create"
       The contents of file "$changes" should eq "forget b-0.h old
 forget c-0.h old
 forget a-0.h old
-add a-1.h a"
+meet a-0.h 10.0.0.4 6379 16379 a-1.h
+replicate a-1.h a"
     End
   End
 
@@ -533,12 +547,73 @@ add a-1.h a"
     The contents of file "$changes" should eq ""
   End
 
-  It "continues after add-node committed, then resharding was interrupted"
+  It "meets a new primary once after a partial handshake without contacting a silent peer"
+    add_shard d
+    silent=10.244.9.9
+    fresh_endpoint=fd00::4:6380@16380
+    extra_node="b 10.0.0.2:6379@16379,b-0.h master - 0 0 9 connected 5462-10922
+pending 10.0.0.3:6379@16379 handshake - 0 0 0 disconnected"
+    When call post_provision
+    The status should be success
+    The contents of file "$sandbox/connections" should not include "$silent"
+    The contents of file "$sandbox/connections" should include "d-0.h CLUSTER NODES
+d-0.h DBSIZE
+a-0.h CLUSTER MEET fd00::4 6380 16380"
+    The contents of file "$changes" should eq "meet a-0.h fd00::4 6380 16380 d-0.h
+move a-0.h SLOTSRANGE 4096 5461 NODE d-0
+move b-0.h SLOTSRANGE 9558 10922 NODE d-0
+move c-0.h SLOTSRANGE 15019 16383 NODE d-0"
+  End
+
+  Context "new primary preflight"
+    Parameters
+      foreign join-meet yes
+      noaddr join-meet yes
+      slots join-meet yes
+      replica join-meet yes
+      failed join-meet yes
+      open join-meet yes
+      nonempty join-meet no
+      malformed-size join-view yes
+      bad-port join-meet yes
+      bad-ip join-meet yes
+    End
+    It "rejects $1 before writing"
+      add_shard d
+      case "$1" in
+        foreign) extra_node="alien 10.0.0.5:6379@16379 master - 0 0 9 connected" ;;
+        noaddr) extra_node="alien :0@0 noaddr - 0 0 9 disconnected" ;;
+        slots) fresh_state="master - 0 0 9 connected 0" ;;
+        replica) fresh_state="slave a 0 0 9 connected" ;;
+        failed) fresh_state="master,fail - 0 0 9 disconnected" ;;
+        open) fresh_state="master - 0 0 9 connected [1-<-a]" ;;
+        nonempty) nonempty=d-0.h ;;
+        malformed-size) size_reply=ERR ;;
+        bad-port) fresh_endpoint=10.0.0.4:6379@65536 ;;
+        bad-ip) fresh_endpoint=d-0.h:6379@16379 ;;
+      esac
+      When call post_provision
+      The status should be failure
+      The stderr should include "phase=$2 retry_safe=$3"
+      The contents of file "$changes" should eq ""
+    End
+  End
+
+  It "does not migrate before the observer sees the new primary"
+    add_shard d
+    unconfirmed=1
+    When call post_provision
+    The status should be failure
+    The stderr should include "phase=join-meet retry_safe=yes"
+    The contents of file "$changes" should eq "meet a-0.h 10.0.0.4 6379 16379 d-0.h"
+  End
+
+  It "continues after MEET committed, then resharding was interrupted"
     add_shard d ,d-1.h
     resume() {
-      stop_after_add=1
+      stop_after_meet=1
       post_provision && return 1
-      unset stop_after_add
+      unset stop_after_meet
       interrupt=1
       post_provision && return 1
       unset interrupt
@@ -546,13 +621,15 @@ add a-1.h a"
     }
     When call resume
     The status should be success
+    The stderr should include "phase=join-meet retry_safe=yes"
     The stderr should include "phase=migrate-start retry_safe=yes detail=ERR busy"
-    The contents of file "$changes" should eq "add d-0.h -
+    The contents of file "$changes" should eq "meet a-0.h 10.0.0.4 6379 16379 d-0.h
 move a-0.h SLOTSRANGE 4096 5461 NODE d-0
 move b-0.h SLOTSRANGE 9558 10922 NODE d-0
 move b-0.h SLOTSRANGE 9558 10922 NODE d-0
 move c-0.h SLOTSRANGE 15019 16383 NODE d-0
-add d-1.h d-0"
+meet d-0.h 10.0.0.4 6379 16379 d-1.h
+replicate d-1.h d-0"
   End
 
   It "polls an already running job and never resends it during the attempt"
@@ -561,7 +638,7 @@ add d-1.h d-0"
     When call post_provision
     The status should be success
     The file "$sandbox/polled" should be exist
-    The contents of file "$changes" should eq "add d-0.h -
+    The contents of file "$changes" should eq "meet a-0.h 10.0.0.4 6379 16379 d-0.h
 move a-0.h SLOTSRANGE 4096 5461 NODE d-0
 move b-0.h SLOTSRANGE 9558 10922 NODE d-0
 move c-0.h SLOTSRANGE 15019 16383 NODE d-0"
@@ -646,7 +723,7 @@ move d-0.h SLOTSRANGE 4096 5461 NODE a SLOTSRANGE 9558 10922 NODE b SLOTSRANGE 1
     When call post_provision
     The status should be failure
     The stderr should include "phase=migrate-read retry_safe=yes"
-    The contents of file "$changes" should eq "add d-0.h -"
+    The contents of file "$changes" should eq "meet b-0.h 10.0.0.4 6379 16379 d-0.h"
   End
 
   It "stops on a synchronous manual migration error"
@@ -655,7 +732,7 @@ move d-0.h SLOTSRANGE 4096 5461 NODE a SLOTSRANGE 9558 10922 NODE b SLOTSRANGE 1
     When call post_provision
     The status should be failure
     The stderr should include "phase=manual-migration retry_safe=no"
-    The contents of file "$changes" should eq "add d-0.h -
+    The contents of file "$changes" should eq "meet a-0.h 10.0.0.4 6379 16379 d-0.h
 move a-0.h SLOTSRANGE 4096 5461 NODE d-0"
   End
 

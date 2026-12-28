@@ -40,13 +40,18 @@ switchover_converged() {
 }
 
 promote_replica() {
-  local candidate=$1 current=$2 deadline
+  local candidate=$1 current=$2 deadline reply
   if switchover_converged "$candidate" "$current"; then return 0; fi
   candidate_replicates_this_shard "$candidate" "$current" verify || return 1
-  command_ok "$candidate" CLUSTER FAILOVER || {
+  # A lost reply can still mean promotion is in progress. Never resend.
+  set +x
+  reply=$(command_on "$candidate" CLUSTER FAILOVER) || reply=${reply:-}
+  reply=${reply%$'\r'}
+  if [[ -n "$reply" && "$reply" != OK ]]; then
+    switchover_converged "$candidate" "$current" && return 0
     classify failover yes "FAILOVER rejected by $candidate"
     return 1
-  }
+  fi
   # The command is asynchronous. Confirm both sides from one fresh view,
   # leaving time within the action timeout for transient command failures.
   deadline=$((SECONDS + ${SWITCHOVER_CONFIRM_BUDGET:-30}))

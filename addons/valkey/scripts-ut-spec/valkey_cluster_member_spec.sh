@@ -21,6 +21,7 @@ Describe "Valkey Cluster member changes and switchover"
     KB_SWITCHOVER_ROLE=primary
     unset KB_SWITCHOVER_CANDIDATE_FQDN
     SWITCHOVER_CONFIRM_BUDGET=0
+    MEET_CONFIRM_BUDGET=0
     echo a-0.h > "$sandbox/primary"
   }
   cleanup_members() { rm -rf "$sandbox"; }
@@ -33,7 +34,7 @@ Describe "Valkey Cluster member changes and switchover"
   replacement_view() {
     local host=$1 id=old flags=master,fail parent=- link=disconnected slots=""
     if [ "$host" = a-1.h ]; then
-      echo 'a-1 a-1.h:6379@16379 myself,master - 0 0 0 connected'
+      echo 'a-1 10.0.0.1:6379@16379,a-1.h myself,master - 0 0 0 connected'
       if [ "$replacement" = joined ]; then echo 'a-0 a-0.h:6379@16379 master - 0 0 9 connected 0-4'; fi
       return 0
     fi
@@ -71,11 +72,17 @@ Describe "Valkey Cluster member changes and switchover"
   command_on() {
     local host=$1 primary fqdn flags link owner slots id
     shift
+    echo "$host $*" >> "$sandbox/connections"
+    if [ "$host" = "${silent:-}" ]; then return 124; fi
     host_resolves "$host" || return 1
     case "$*" in
       PING) echo PONG ;;
       "CLUSTER INFO") printf 'cluster_state:ok\ncluster_slots_assigned:16384\ncluster_known_nodes:4\n' ;;
       "CLUSTER NODES")
+        if [ -f "$sandbox/meeting" ]; then
+          mv "$sandbox/meeting" "$sandbox/met"
+          return 1
+        fi
         if [ -n "${replacement:-}" ] && [ ! -f "$sandbox/met" ]; then
           replacement_view "$host"
           return
@@ -83,8 +90,9 @@ Describe "Valkey Cluster member changes and switchover"
         if [ "$host" = a-1.h ]; then
           host=${responder:-$host}
           if [ -n "${absent:-}" ] && [ ! -f "$sandbox/met" ]; then
-            echo "${host%%.*} 10.0.0.1:6379@16379,$host myself,master - 0 0 0 connected"
-            return
+            echo "${host%%.*} ${fresh_endpoint:-10.0.0.1:6379@16379},$host myself,${fresh_state:-master - 0 0 0 connected}"
+            if [ -n "${extra_node:-}" ]; then echo "$extra_node"; fi
+            return 0
           fi
         fi
         if [ -f "$sandbox/forgot" ] && [ "$host" = b-0.h ]; then
@@ -96,11 +104,14 @@ Describe "Valkey Cluster member changes and switchover"
           esac
         fi
         primary=$(cat "$sandbox/primary")
+        if [ -f "$sandbox/pending" ]; then mv "$sandbox/pending" "$sandbox/primary"; fi
+        if [ -n "${silent:-}" ]; then echo "old $silent:6379@16379 slave,fail b-0 0 0 9 disconnected"; fi
         if [ "$host" = "${duplicate_on:-}" ]; then
           echo "old a-1.h:6379@16379 $duplicate_role,fail $duplicate_parent 0 0 9 disconnected"
         fi
         if [[ "$host" == "${other:-}" || "$host" == "${foreign:-}" ]]; then echo "foreign query" >> "$writes"; fi
         for fqdn in ${pods:-a-0.h a-1.h a-2.h b-0.h}; do
+          if [[ -n "${lagging:-}" && "$host" == a-1.h && "$fqdn" == a-0.h ]]; then continue; fi
           id="${fqdn%%.*}"
           flags=slave
           link=connected
@@ -113,7 +124,11 @@ Describe "Valkey Cluster member changes and switchover"
             a-1.h)
               if [ -n "${absent:-}" ] && [ ! -f "$sandbox/met" ]; then continue; fi
               if [ -f "$sandbox/forgot" ] && [ -z "${residue:-}" ]; then continue; fi
-              if [ -n "${wrong:-}" ] && [ ! -f "$sandbox/repaired" ]; then owner=b-0; fi
+              if [ -f "$sandbox/met" ] && [ ! -f "$sandbox/repaired" ]; then
+                flags=master; owner=-
+                if [ -n "${wrong_id:-}" ]; then id=other; fi
+              fi
+              if [ -n "${wrong:-}" ] && [ ! -f "$sandbox/repaired" ]; then flags=slave; owner=b-0; fi
               if [ -n "${failed:-}" ]; then flags=slave,fail; link=disconnected; fi
               if [ -n "${split:-}" ]; then flags=master; slots=4; owner=-; fi
               if [[ -n "${empty_master:-}" && ( ! -f "$sandbox/repaired" || ( "$host" = a-1.h && -n "${local_lag:-}" ) ) ]]; then
@@ -125,14 +140,24 @@ Describe "Valkey Cluster member changes and switchover"
           echo "$id $fqdn:6379@16379 $flags $owner 0 0 9 $link $slots"
         done ;;
       "CLUSTER MYID") echo "${host%%.*}" ;;
+      "CLUSTER MEET "*)
+        echo "meet $host $3 $4 $5" >> "$writes"
+        touch "$sandbox/${meet_state:-met}"
+        echo OK ;;
       "CLUSTER REPLICATE "*)
         echo "bind $host $3" >> "$writes"
         touch "$sandbox/repaired"
         echo OK ;;
       "CLUSTER FAILOVER")
         echo "promote $host" >> "$writes"
-        if [ -z "${no_promotion:-}" ]; then echo "$host" > "$sandbox/primary"; fi
-        echo OK ;;
+        if [ -z "${no_promotion:-}" ]; then echo "$host" > "$sandbox/${promote_to:-primary}"; fi
+        case "${failover_reply:-ok}" in
+          timeout) return 124 ;;
+          disconnect) return 1 ;;
+          empty) return 0 ;;
+          rejected) echo 'ERR private diagnostic'; return 1 ;;
+          *) printf 'OK\r\n' ;;
+        esac ;;
       "CLUSTER RESET HARD")
         echo "reset $host" >> "$writes"
         echo OK ;;
@@ -157,8 +182,8 @@ Describe "Valkey Cluster member changes and switchover"
     esac
   }
   cluster_cli() {
-    echo "$*" >> "$writes"
-    touch "$sandbox/met"
+    echo "unexpected cluster command: $*" >> "$writes"
+    if [ -n "${silent:-}" ]; then command_on "$silent" PING; fi
     return 1
   }
 
@@ -221,7 +246,8 @@ hex dead.beef:0@0 master,fail,noaddr - 0 0 9 disconnected"
       The status should be success
       The contents of file "$writes" should eq "forget b-0.h old
 forget a-0.h old
-add-node a-1.h:6379 a-0.h:6379 --cluster-slave --cluster-master-id a-0"
+meet a-0.h 10.0.0.1 6379 16379
+bind a-1.h a-0"
     End
   End
   Context "unsafe same-address replacement"
@@ -263,7 +289,7 @@ add-node a-1.h:6379 a-0.h:6379 --cluster-slave --cluster-master-id a-0"
       The status should be failure
       The stderr should include "phase=join-forget retry_safe=yes"
       The contents of file "$writes" should include "forget b-0.h old"
-      The contents of file "$writes" should not include "add-node"
+      The contents of file "$writes" should not include "meet"
     End
   End
 
@@ -330,14 +356,84 @@ new other.h slave a-0 0 1 0 0" a-1.h a-0 new
     The status should be success
     The contents of file "$writes" should eq ""
   End
-  It "rejects a cross-shard parent after add-node partially commits"
+  It "meets and binds a replica after a partial handshake without contacting a silent peer"
+    absent=1
+    silent=10.244.9.9
+    meet_state=meeting
+    MEET_CONFIRM_BUDGET=5
+    extra_node="a-2 10.0.0.2:6379@16379,a-2.h slave a-0 0 0 9 connected
+pending 10.0.0.3:6379@16379 handshake - 0 0 0 disconnected"
+    When call member_join
+    The status should be success
+    The contents of file "$sandbox/connections" should not include "$silent"
+    The contents of file "$sandbox/connections" should not include "DBSIZE"
+    The contents of file "$writes" should eq "meet a-0.h 10.0.0.1 6379 16379
+bind a-1.h a-0"
+  End
+  Context "new replica preflight"
+    Parameters
+      foreign
+      noaddr
+      replica
+      slots
+      failed
+      open
+      empty-ip
+      invalid-ipv4
+      invalid-ipv6
+      hostname
+      zero-port
+      invalid-port
+      invalid-bus
+    End
+    It "refuses $1 before MEET"
+      absent=1
+      case "$1" in
+        foreign) extra_node="other 10.0.0.9:6379@16379 master - 0 0 9 connected" ;;
+        noaddr) extra_node="other :0@0 noaddr - 0 0 9 disconnected" ;;
+        replica) fresh_state="slave a-0 0 0 9 connected" ;;
+        slots) fresh_state="master - 0 0 9 connected 0-4" ;;
+        failed) fresh_state="master,fail - 0 0 9 disconnected" ;;
+        open) fresh_state="master - 0 0 9 connected [1-<-a-0]" ;;
+        empty-ip) fresh_endpoint=:6379@16379 ;;
+        invalid-ipv4) fresh_endpoint=999.0.0.1:6379@16379 ;;
+        invalid-ipv6) fresh_endpoint=fd00:::1:6379@16379 ;;
+        hostname) fresh_endpoint=a-1.h:6379@16379 ;;
+        zero-port) fresh_endpoint=10.0.0.1:0@16379 ;;
+        invalid-port) fresh_endpoint=fd00::1:65536@16379 ;;
+        invalid-bus) fresh_endpoint=10.0.0.1:6379@bus ;;
+      esac
+      When call member_join
+      The status should be failure
+      The stderr should include "phase=join-meet retry_safe=yes"
+      The contents of file "$writes" should eq ""
+    End
+  End
+  It "does not bind a different ID under the target hostname after MEET"
+    absent=1
+    wrong_id=1
+    When call member_join
+    The status should be failure
+    The stderr should include "phase=join-meet retry_safe=yes"
+    The contents of file "$writes" should eq "meet a-0.h 10.0.0.1 6379 16379"
+  End
+  It "defers binding until the replica learns its primary without a second MEET"
+    absent=1
+    lagging=1
+    CURRENT_SHARD_POD_FQDN_LIST=a-2.h,a-0.h,a-1.h
+    fresh_endpoint=fd00::1:6380@16380
+    When call member_join
+    The status should be failure
+    The stderr should include "phase=join-repair retry_safe=yes"
+    The contents of file "$writes" should eq "meet a-2.h fd00::1 6380 16380"
+  End
+  It "rejects a cross-shard parent observed after MEET"
     absent=1
     wrong=1
     When call member_join
     The status should be failure
     The stderr should include "phase=cross-shard"
-    The contents of file "$writes" should include "add-node a-1.h:6379"
-    The contents of file "$writes" should not include "bind"
+    The contents of file "$writes" should eq "meet a-0.h 10.0.0.1 6379 16379"
   End
   It "does not reset a leaving replica that belongs to a foreign primary"
     wrong=1
@@ -528,6 +624,48 @@ reset a-1.h"
     End
   End
 
+  Context "uncertain FAILOVER replies"
+    Parameters:matrix
+      automatic targeted
+      timeout disconnect empty
+      primary pending
+    End
+    It "confirms $1 promotion once after $2 (state=$3)"
+      if [ "$1" = targeted ]; then KB_SWITCHOVER_CANDIDATE_FQDN=a-2.h; fi
+      failover_reply=$2
+      promote_to=$3
+      SWITCHOVER_CONFIRM_BUDGET=5
+      When call switchover
+      The status should be success
+      The contents of file "$writes" should eq "promote ${KB_SWITCHOVER_CANDIDATE_FQDN:-a-1.h}"
+    End
+  End
+  It "times out in confirmation without resending a lost FAILOVER"
+    no_promotion=1
+    failover_reply=timeout
+    When call switchover
+    The status should be failure
+    The stderr should include "phase=failover-confirm retry_safe=yes"
+    The contents of file "$writes" should eq "promote a-1.h"
+  End
+  It "accepts a promotion that already converged despite an engine error"
+    failover_reply=rejected
+    When call switchover
+    The status should be success
+    The contents of file "$writes" should eq "promote a-1.h"
+  End
+  It "fails fast on a rejected FAILOVER that has not converged"
+    failover_reply=rejected
+    promote_to=pending
+    SWITCHOVER_CONFIRM_BUDGET=5
+    When call switchover
+    The status should be failure
+    The stderr should include "phase=failover retry_safe=yes"
+    The stderr should not include "private diagnostic"
+    The contents of file "$sandbox/connections" should include "a-1.h CLUSTER FAILOVER
+a-1.h CLUSTER NODES"
+    The contents of file "$writes" should eq "promote a-1.h"
+  End
   It "chooses the first sorted healthy replica"
     When call switchover
     The status should be success

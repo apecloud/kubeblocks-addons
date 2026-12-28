@@ -66,6 +66,42 @@ Describe "Valkey Cluster chart contract"
     The stdout should include "replicas: 2"
   End
 
+  It "keeps only the ten existing resources and three topologies on an 8-only upgrade"
+    render_eight_only() {
+      local values manifest
+      values=$(jq '{valkeyVersions: [.valkeyVersions[] | select(.major=="8")]}' ../values.yaml) || return 1
+      manifest=$(helm template demo .. -f - <<< "$values") || return 1
+      awk '
+        /^kind:/ {kind=$2}
+        /^  name:/ {
+          sub(/^valkey-scripts-template-[0-9.]+$/, "valkey-scripts-template", $2)
+          name=$2
+          if (kind=="ComponentVersion") versions[name]=1
+          print kind, name
+        }
+        kind=="ComponentVersion" && /^    - compDefs:/ {rules[name]=1}
+        kind=="ComponentVersion" && /^    - name:/ {releases[name]=1}
+        kind=="ClusterDefinition" && /^    - name:/ {print "Topology", $3}
+        END {for (v in versions) if (!rules[v] || !releases[v]) print "empty ComponentVersion", v}
+      ' <<< "$manifest" | LC_ALL=C sort
+    }
+    When call render_eight_only
+    The status should be success
+    The stdout should eq "ActionSet valkey-physical-br
+BackupPolicyTemplate valkey-backup-policy-template
+ClusterDefinition valkey
+ComponentDefinition valkey-8
+ComponentDefinition valkey-sentinel-8
+ComponentVersion valkey
+ComponentVersion valkey-sentinel
+ConfigMap valkey-config-template
+ConfigMap valkey-scripts-template
+ParametersDefinition valkey8-pd
+Topology replication
+Topology replication-8
+Topology standalone"
+  End
+
   It "mirrors all major 9 releases and the configured component service version"
     check_versions() {
       local manifest expected actual version

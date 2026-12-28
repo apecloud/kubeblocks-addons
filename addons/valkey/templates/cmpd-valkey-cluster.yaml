@@ -1,3 +1,4 @@
+{{- if include "valkey.hasClusterMajor" . }}
 {{- range .Values.valkeyVersions }}
 {{- if eq .major "9" }}
 ---
@@ -268,3 +269,4 @@ spec:
 {{- end }}
 ---
 {{ include "valkey.clusterComponentVersion" . }}
+{{- end }}

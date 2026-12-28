@@ -1,3 +1,4 @@
+{{- if include "valkey.hasClusterMajor" . }}
 apiVersion: apps.kubeblocks.io/v1
 kind: ShardingDefinition
 metadata:
@@ -38,3 +39,4 @@ spec:
       retryPolicy:
         maxRetries: 20
         retryIntervalSeconds: 5
+{{- end }}

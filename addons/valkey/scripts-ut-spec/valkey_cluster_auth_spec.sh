@@ -38,7 +38,8 @@ if [ -n "$FAIL_CLI" ]; then
   exit 1
 fi
 case " $* " in
-  *" -t 2 --cluster add-node "*) echo cluster >> "$AUTH_LOG"; echo OK ;;
+  *" -t 2 --cluster create "*) echo cluster >> "$AUTH_LOG"; echo OK ;;
+  *" -h a-0.h "*" CLUSTER MEET 10.0.0.2 6379 16379 "*) echo meet >> "$AUTH_LOG"; echo OK ;;
   *" CLUSTER MIGRATESLOTS "*)
     echo migrate >> "$AUTH_LOG"
     case "$REPLY_MODE" in
@@ -82,7 +83,8 @@ CLI
   It "authenticates probe, readiness, timeout child and cluster manager by environment"
     exercise_calls() {
       probe_cluster_role && echo
-      check_ready && command_on a-0.h PING && cluster_cli add-node b-0.h:6379 a-0.h:6379 && migrate_one
+      check_ready && command_on a-0.h PING && command_ok a-0.h CLUSTER MEET 10.0.0.2 6379 16379 &&
+        cluster_cli create a-0.h:6379 b-0.h:6379 c-0.h:6379 --cluster-yes && migrate_one
     }
     When call exercise_calls
     The status should be success
@@ -95,6 +97,8 @@ ping
 nodes
 timeout
 ping
+timeout
+meet
 cluster
 timeout
 source
@@ -115,7 +119,7 @@ source"
       command_on a-0.h PING && return 1
       set -x
       migrate_one && return 1
-      cluster_cli add-node b-0.h:6379 a-0.h:6379 && return 1
+      cluster_cli create a-0.h:6379 b-0.h:6379 c-0.h:6379 --cluster-yes && return 1
       set +x
       return 0
     }
@@ -162,7 +166,7 @@ failed"
       probe_cluster_role && return 1
       command_on a-0.h PING && return 1
       migrate_one && return 1
-      cluster_cli add-node b-0.h:6379 a-0.h:6379 && return 1
+      cluster_cli create a-0.h:6379 b-0.h:6379 c-0.h:6379 --cluster-yes && return 1
       return 0
     }
     When call missing_password

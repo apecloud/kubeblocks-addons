@@ -219,12 +219,7 @@ drive_shard_completion() {
   if ! awk -v pods=",$list," 'index(pods, "," $2 ",") && $3=="master" {found=1}
      END {exit !found}' <<< "$topology"; then
     first=$(ordinal_zero "$list") || return 1
-    read_view "$first" >/dev/null || { classify join-view yes "cannot verify $first"; return 1; }
-    if ! cluster_cli add-node "$first:$SERVICE_PORT" "$via:$SERVICE_PORT" >/dev/null 2>&1; then
-      classify join-add-node yes "add-node for $first did not finish"
-      return 1
-    fi
-    topology=$(read_view "$via") || { classify join-view yes "cannot verify $first"; return 1; }
+    topology=$(meet_isolated_node "$via" "$first" "$topology" empty) || return 1
   fi
   if ! master=$(shard_master "$topology" "$list") && ! master=$(shard_master "$topology" "$list" empty); then
     classify join-master yes "missing or ambiguous master of $CURRENT_SHARD_COMPONENT_SHORT_NAME"
