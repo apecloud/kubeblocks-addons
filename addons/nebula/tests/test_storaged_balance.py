@@ -52,7 +52,7 @@ class StoragedBalanceTest(unittest.TestCase):
         self.api = Mock()
         self.api.read_namespaced_config_map.return_value.data = {}
 
-    def run_script(self, name, expected):
+    def run_script(self, name, expected, **extra_env):
         self.execute.reset_mock()
         net = Mock()
         net.ConnectionPool.return_value.get_session.return_value.execute = self.execute
@@ -61,7 +61,7 @@ class StoragedBalanceTest(unittest.TestCase):
         k8s.client.V1ConfigMap = SimpleNamespace
         modules = {"nebula3.gclient.net": net, "nebula3.Config": Mock(), "kubernetes": k8s}
         env = {"CLUSTER_NAME": "test", "CLUSTER_NAMESPACE": "ns", "COMPONENT_NAME": "storage",
-               "KB_LEAVE_MEMBER_POD_NAME": "storage-3"}
+               "KB_LEAVE_MEMBER_POD_NAME": "storage-3", **extra_env}
         with patch.dict(sys.modules, modules), patch.dict(os.environ, env, clear=True), \
                 patch("time.sleep"), self.assertLogs(), self.assertRaises(SystemExit) as exit_info:
             runpy.run_path(str(SCRIPTS / name), run_name="__main__")
@@ -92,17 +92,26 @@ class StoragedBalanceTest(unittest.TestCase):
         self.responses["show hosts"] = result(*self.hosts[1:])
         self.assertEqual(self.run_script("member-leave.py", 0), ["SHOW SPACES", "show hosts"])
 
+    def test_reject_four_to_two_or_invalid_target_before_remove(self):
+        self.hosts[3] = ("s2", 9779, "ONLINE")
+        self.responses["show hosts"] = result(*self.hosts)
+        for target in ("2", "invalid"):
+            with self.subTest(target=target):
+                queries = self.run_script("member-leave.py", 1, STORAGED_COMPONENT_REPLICAS=target)
+                self.assertNotIn(REMOVE, queries)
+                self.api.patch_namespaced_config_map.assert_not_called()
+
     def test_four_to_three_submits_once_and_polls_on_retry(self):
         self.hosts[3] = ("s2", 9779, "ONLINE")
         self.responses["show hosts"] = result(*self.hosts)
-        queries = self.run_script("member-leave.py", 1)
+        queries = self.run_script("member-leave.py", 1, STORAGED_COMPONENT_REPLICAS="3")
         saved = self.api.patch_namespaced_config_map.call_args.args[2].data
         state = json.loads(json.loads(saved["member-leave"])[TARGET])
         self.assertEqual(state["a"], {"job_id": 1, "status": "RUNNING"})
 
         self.api.read_namespaced_config_map.return_value.data = saved
         self.responses["use a;SHOW JOB 1"] = job("FINISHED")
-        queries += self.run_script("member-leave.py", 0)
+        queries += self.run_script("member-leave.py", 0, STORAGED_COMPONENT_REPLICAS="3")
         self.assertEqual(queries.count("DESCRIBE SPACE a"), 1)
         self.assertEqual(queries.count(REMOVE), 1)
         self.assertEqual(queries.count("use a;SHOW JOB 1"), 2)

@@ -194,6 +194,14 @@ def remove_storage_host(graphd_host, graphd_port, user, password, pod_fqdn,host_
         # 提交首个REMOVE前检查所有待提交的space，已有作业继续轮询。
         pending = [space for space in spaces
                    if get_job_info(host_member_leave_info, space).get("status") in (None, "", "REMOVED")]
+        # 一次缩容可能移除多个仍在线的节点。
+        target_replicas = os.getenv("STORAGED_COMPONENT_REPLICAS")
+        if target_replicas:
+            try:
+                remaining_online = min(remaining_online, int(target_replicas))
+            except ValueError:
+                logging.error("STORAGED_COMPONENT_REPLICAS 不是合法整数")
+                return False
         if not check_replica_factors(nebula_client, pending, remaining_online):
             return False
 
