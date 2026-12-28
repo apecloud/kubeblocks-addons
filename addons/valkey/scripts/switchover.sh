@@ -762,7 +762,7 @@ check_sentinel_untargeted_ready() {
         # A disconnected replica can reconnect before its cached priority refreshes.
         if (down || prio + 0 == 0) continue
         fqdn = live_host[id]
-        if ("id:" id == "id:" master || rec_field[r, "role-reported"] != "slave" ||
+        if (fqdn == "" || "id:" id == "id:" master || rec_field[r, "role-reported"] != "slave" ||
             id_count[id] > 1 || id in quarantined_ids || rec_host[r] in quarantined_hosts || aliased[fqdn]) exit 1
         if (fqdn != "" && flags == "slave" && link == "ok" && info + 0 < down_after &&
             info + 0 < 28000 && ping + 0 <= 3000 && ok_ping + 0 <= 3000) safe_ready++
