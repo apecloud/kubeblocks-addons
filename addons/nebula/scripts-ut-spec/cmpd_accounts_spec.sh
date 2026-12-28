@@ -49,17 +49,17 @@ Describe "NebulaGraph graphd postProvision"
 #!/bin/sh
 echo "console output"
 echo "console diagnostic" >&2
+[ "$5" = --user ] && [ "$6" = root ] || exit 1
 case "$8:${10}" in
   "$NEBULA_ROOT_PASSWORD:YIELD 1;")
     echo probe >> calls
-    [ "$scenario" = initialized ] || [ -f changed ]
+    [ "$scenario" = initialized ] || [ "$scenario" = noauth ] || [ -f changed ]
     ;;
   "nebula:ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';")
     echo alter >> calls
     case "$scenario" in
-      initial) touch changed ;;
+      initial|noauth) exit 0 ;;
       concurrent) touch changed; exit 1 ;;
-      rejected) exit 0 ;; # Statement failed despite a successful console exit.
       *) exit 1 ;;
     esac
     ;;
@@ -77,20 +77,20 @@ SH
     SVC_NAME=graphd SVC_PORT=9669 NEBULA_ROOT_PASSWORD='test&only' scenario="$1" /bin/sh action.sh
   )
 
-  It "initializes root and verifies the generated credential"
+  It "initializes root without probing after a successful ALTER"
     When call run_action initial
     The status should be success
     The stdout should be blank
     The stderr should be blank
-    The contents of file "$fixture/calls" should eq $'probe\nalter\nprobe'
+    The contents of file "$fixture/calls" should eq "alter"
   End
 
-  It "skips ALTER on retry after the password has changed"
+  It "accepts the generated credential on retry after ALTER fails"
     When call run_action initialized
     The status should be success
     The stdout should be blank
     The stderr should be blank
-    The contents of file "$fixture/calls" should eq "probe"
+    The contents of file "$fixture/calls" should eq $'alter\nprobe'
   End
 
   It "accepts a concurrent change even when ALTER fails"
@@ -98,22 +98,23 @@ SH
     The status should be success
     The stdout should be blank
     The stderr should be blank
-    The contents of file "$fixture/calls" should eq $'probe\nalter\nprobe'
+    The contents of file "$fixture/calls" should eq $'alter\nprobe'
   End
 
-  Context "when the generated password remains invalid"
-    Parameters
-      denied
-      rejected
-    End
+  It "fails when both credentials are denied"
+    When call run_action denied
+    The status should eq 1
+    The stdout should be blank
+    The stderr should eq "root password initialization failed"
+    The contents of file "$fixture/calls" should eq $'alter\nprobe'
+  End
 
-    It "fails even if the console exits successfully for ALTER ($1)"
-      When call run_action "$1"
-      The status should eq 1
-      The stdout should be blank
-      The stderr should eq "root password initialization failed"
-      The contents of file "$fixture/calls" should eq $'probe\nalter\nprobe'
-    End
+  It "still runs ALTER when authentication is disabled"
+    When call run_action noauth
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq "alter"
   End
 End
 

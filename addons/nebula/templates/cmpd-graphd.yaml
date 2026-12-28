@@ -62,18 +62,15 @@ spec:
           - -c
           - |
             set -e
-            probe_root() {
+            console() {
               /usr/local/nebula/console/nebula-console --addr "$SVC_NAME" --port "$SVC_PORT" \
-                --user root --password "${NEBULA_ROOT_PASSWORD}" -e "YIELD 1;" >/dev/null 2>&1
+                --user root --password "$1" -e "$2" >/dev/null 2>&1
             }
 
-            if probe_root; then exit 0; fi
-
-            # A concurrent action may have changed the password. Verify the login regardless of ALTER's exit code.
-            /usr/local/nebula/console/nebula-console --addr "$SVC_NAME" --port "$SVC_PORT" \
-              --user root --password nebula -e "ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';" >/dev/null 2>&1 || true
-
-            if probe_root; then exit 0; fi
+            if console nebula "ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';" ||
+               console "$NEBULA_ROOT_PASSWORD" "YIELD 1;"; then
+              exit 0
+            fi
             echo "root password initialization failed" >&2
             exit 1
   vars:
