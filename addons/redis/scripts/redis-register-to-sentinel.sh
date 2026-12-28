@@ -117,7 +117,7 @@ construct_sentinel_sub_command() {
   sentinel_cli_cmd=()
   case $command in
     "monitor")
-      sentinel_cli_cmd=(SENTINEL monitor "$master_name" "$redis_primary_host" "$redis_primary_port" 2)
+      sentinel_cli_cmd=(SENTINEL monitor "$master_name" "$redis_primary_host" "$redis_primary_port" "$sentinel_quorum")
       ;;
     "down-after-milliseconds")
       sentinel_cli_cmd=(SENTINEL set "$master_name" down-after-milliseconds 20000)
@@ -296,6 +296,7 @@ register_to_sentinel() {
     call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" "${sentinel_cli_cmd[@]}" || exit 1
   else
     echo "Sentinel is already monitoring $master_name at $master_addr. Skipping monitor registration."
+    call_func_with_retry 3 5 execute_sentinel_sub_command "$sentinel_host" "$sentinel_port" SENTINEL set "$master_name" quorum "$sentinel_quorum" || exit 1
   fi
   #configure the Redis primary with Sentinel
   sentinel_configure_commands=("down-after-milliseconds" "failover-timeout" "parallel-syncs" "auth-pass")
@@ -376,6 +377,8 @@ register_to_sentinel_wrapper() {
     master_name="$CUSTOM_SENTINEL_MASTER_NAME"
   fi
   sentinel_pod_fqdn_list=($(split "$SENTINEL_POD_FQDN_LIST" ","))
+  # Count all configured Sentinels even when rebuilding just one pod.
+  local sentinel_quorum=$(( ${#sentinel_pod_fqdn_list[@]} / 2 + 1 ))
   for sentinel_pod_fqdn in "${sentinel_pod_fqdn_list[@]}"; do
     if [[ -n $REBUILD_SENTINEL_POD_NAME && "$sentinel_pod_fqdn" != "$REBUILD_SENTINEL_POD_NAME."* ]]; then
       continue
