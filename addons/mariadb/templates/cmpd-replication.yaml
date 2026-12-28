@@ -211,6 +211,7 @@ spec:
             name: mariadb
           - containerPort: 3601
             name: ha
+        {{- include "mariadb.container.readinessProbe" . | nindent 8 }}
         env:
           # syncer DB engine reads KB_SERVICE_* for the root/poll DB
           # credentials. KB_SERVICE_USER stays bound to MARIADB_ROOT_USER

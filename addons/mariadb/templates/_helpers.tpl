@@ -1237,3 +1237,19 @@ Exporter container
     - name: DATA_SOURCE_NAME
       value: "$(MARIADB_ROOT_USER):$(MARIADB_ROOT_PASSWORD)@(localhost:3306)/"
 {{- end -}}
+
+{{- define "mariadb.container.readinessProbe" -}}
+readinessProbe:
+  exec:
+    command:
+      - /bin/sh
+      - -c
+      - |
+        cat /proc/net/tcp /proc/net/tcp6 2>/dev/null |
+          awk '$4 == "0A" && $2 ~ /:0CEA$/ { found = 1; exit 0 } END { exit !found }'
+  initialDelaySeconds: 5
+  periodSeconds: 5
+  timeoutSeconds: 2
+  successThreshold: 1
+  failureThreshold: 3
+{{- end -}}
