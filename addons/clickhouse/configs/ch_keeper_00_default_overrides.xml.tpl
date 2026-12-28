@@ -38,15 +38,24 @@
           <session_timeout_ms>30000</session_timeout_ms>
           <raft_logs_level>warning</raft_logs_level>
       </coordination_settings>
+      {{- /* Serial updates must preserve the transport of the persisted Raft membership. */}}
+      {{- $raftTLS := eq (index $ "TLS_ENABLED") "true" }}
+      {{- with index $ "cluster" }}
+        {{- with index . "metadata" "annotations" }}
+          {{- if eq (index . "clickhouse.kubeblocks.io/keeper-raft-tls") "false" }}
+            {{- $raftTLS = false }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
       <raft_configuration>
-      {{- if eq (index $ "TLS_ENABLED") "true" }}
+      {{- if $raftTLS }}
       <secure>true</secure>
       {{- end }}
       {{- range $id, $host := splitList "," .CH_KEEPER_POD_FQDN_LIST }}
         <server>
           <id>{{ add $id 1 }}</id>
           <hostname>{{ $host }}</hostname>
-          {{- if eq (index $ "TLS_ENABLED") "true" }}
+          {{- if $raftTLS }}
           <port replace="replace" from_env="CLICKHOUSE_KEEPER_RAFT_TLS_PORT"/>
           {{- else }}
           <port replace="replace" from_env="CLICKHOUSE_KEEPER_RAFT_PORT"/>

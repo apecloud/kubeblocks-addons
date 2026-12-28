@@ -4,10 +4,6 @@ source /scripts/common.sh
 
 new_member_fqdn="$KB_JOIN_MEMBER_POD_FQDN"
 new_member_name="$KB_JOIN_MEMBER_POD_NAME"
-keeper_raft_port=${CLICKHOUSE_KEEPER_RAFT_PORT:-9234}
-if [[ "${TLS_ENABLED:-false}" == "true" ]]; then
-  keeper_raft_port=${CLICKHOUSE_KEEPER_RAFT_TLS_PORT:-9444}
-fi
 
 # 1. Find leader from existing members
 leader_fqdn=$(find_leader "$CH_KEEPER_POD_FQDN_LIST")
@@ -29,6 +25,12 @@ if echo "$config" | grep -q "$new_member_fqdn"; then
 fi
 
 # 4. Add member and verify join with retry
+# The client TLS setting can differ from the persisted Raft transport.
+keeper_raft_port=$(awk -F';' '/^server\.[0-9]+=/ {sub(/^.*:/, "", $1); print $1}' <<<"$config" | sort -u)
+if [[ ! "$keeper_raft_port" =~ ^[0-9]+$ ]] || (( keeper_raft_port < 1 || keeper_raft_port > 65535 )); then
+	echo "ERROR: Expected one common Raft port in Keeper membership" >&2
+	exit 1
+fi
 new_server_config="server.${server_id}=${new_member_fqdn}:${keeper_raft_port};participant;1"
 
 retry_keeper_operation \
