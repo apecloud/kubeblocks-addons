@@ -6,7 +6,7 @@
       "title": "Version",
       "description": "Valkey service version.",
       "type": "string",
-      "default": "9.0.0"
+      "default": "9.2.2"
     },
     "mode": {
       "title": "Mode",

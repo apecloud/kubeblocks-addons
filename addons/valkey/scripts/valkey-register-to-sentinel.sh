@@ -160,7 +160,7 @@ register_to_one_sentinel() {
     SENTINEL set "${master_name}" failover-timeout 60000 || return 1
   budget_require "$BUDGET_SET" "sentinel set parallel-syncs" || return 1
   call_func_with_retry 3 2 execute_sentinel_cmd "${sentinel_fqdn}" \
-    SENTINEL set "${master_name}" parallel-syncs 1 || return 1
+    SENTINEL set "${master_name}" parallel-syncs 4 || return 1
 
   # Data node auth
   if ! is_empty "${VALKEY_DEFAULT_PASSWORD}"; then

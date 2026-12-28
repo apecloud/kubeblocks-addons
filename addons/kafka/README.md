@@ -11,7 +11,8 @@ Apache Kafka is a distributed streaming platform designed to build real-time pip
 
 | Topology | Horizontal<br/>scaling | Vertical <br/>scaling | Expand<br/>volume | Restart   | Stop/Start | Configure | Expose | Switchover |
 |----------|------------------------|-----------------------|-------------------|-----------|------------|-----------|--------|------------|
-| Combined/Separated | Yes          | Yes                   | Yes               | Yes       | Yes        | Yes       | Yes    | N/A   |
+| Combined | No (scaling stalls)    | Yes                   | Yes               | Yes       | Yes        | Yes       | Yes    | N/A   |
+| Separated | Broker only           | Yes                   | Yes               | Yes       | Yes        | Yes       | Yes    | N/A   |
 
 - Combine Mode: KRaft (Controller) and Broker components are combined in the same pod.
 - Separated Mode: KRaft (Controller) and Broker components are deployed in different pods.
@@ -276,14 +277,17 @@ When the cluster creation is done, refer to a secret named `$(CLUSTER_NAME)$-kaf
 ### Horizontal scaling
 
 > [!IMPORTANT]
-> As per the Kafka documentation, the number of KRaft replicas should be odd to avoid split-brain scenarios.
-> Make sure the number of KRaft replicas, i.e. Controller replicas,  is always odd after Horizontal Scaling, either in Separated or Combined mode.
+> This addon uses a static KRaft voter set. Choose the replica counts for `kafka-combine` and
+> `kafka-controller` when you create the cluster. Neither component supports online horizontal scaling.
+> Only `kafka-broker` in a separated cluster supports online scale-out and scale-in.
 
 #### Scale-out
 
-> **Warning**: Combined KRaft mode (`kafka-combine`) does **not** support online horizontal scale-out for serviceVersion 3.3.2. Adding a combined node requires the Kafka controller quorum membership and per-broker metadata view to converge; this addon does not implement that workflow yet. The `memberJoin` action will reject combined-mode scale-out. Use separated topology and scale broker-only components when you need online broker scale-out.
+> [!WARNING]
+> For `kafka-combine`, KubeBlocks may have already created and started a new Pod when `memberJoin` fails.
+> Scale-out stalls and the Component reports a `MemberJoin` failure event.
 
-Horizontal scaling out the broker-only `kafka-broker` component in cluster `kafka-separated-cluster` by adding ONE more replica:
+This example adds one replica to `kafka-broker` in `kafka-separated-cluster`.
 
 ```yaml
 # cat examples/kafka/scale-out.yaml
@@ -320,9 +324,11 @@ kubectl describe -n demo ops kafka-broker-scale-out
 
 #### Scale-in
 
-> **Warning**: Combined KRaft mode (`kafka-combine`) does **not** support scale-in. The `memberLeave` action will reject the request because quorum voter removal is not yet implemented — scaling in a combined node that is both broker and controller would break the KRaft quorum. Only broker-only components support scale-in.
+> [!WARNING]
+> For `kafka-combine`, `memberLeave` fails and scale-in stalls. KubeBlocks leaves the Pod in place
+> and reports a `MemberLeave` failure event on the Component.
 
-The following example scales in a **broker-only** component in a **separated-topology** cluster. Combined mode clusters reject online scale-in and scale-out; use separated topology when online horizontal scaling is required.
+This example removes one replica from `kafka-broker` in `kafka-separated-cluster`.
 
 ```yaml
 # cat examples/kafka/scale-in.yaml
@@ -346,9 +352,8 @@ kubectl apply -f examples/kafka/scale-in.yaml
 
 #### Scale-in/out using Cluster API
 
-Alternatively, you can update the `replicas` field in the `spec.componentSpecs.replicas` section to your desired non-zero number.
-
-> **Note**: For combined KRaft mode (`kafka-combine`), online scale-out and scale-in are both rejected by lifecycle actions because quorum voter add/remove convergence is not implemented in this addon. Use separated topology and scale broker-only components for online horizontal scaling.
+In a separated cluster, set `spec.componentSpecs[].replicas` for `kafka-broker` to the desired non-zero count.
+Changing `kafka-combine` replicas directly also stalls the operation after the Cluster spec changes.
 
 ```yaml
 # snippet of cluster-separated.yaml — broker-only example
@@ -362,6 +367,27 @@ spec:
     - name: kafka-broker
       replicas: 1 # Set the number of replicas to your desired number
 ```
+
+#### Recover from an accidental change to `kafka-combine` replicas
+
+A scaling OpsRequest stays `Running` while the operation is stalled. If you set `spec.timeoutSeconds`,
+the request becomes `Aborted` when the timeout expires. The Cluster spec keeps the requested replica count.
+
+Undo the change promptly, before restarting any combined Pods.
+
+- If the OpsRequest is `Running`, set `spec.cancel: true` on it. KubeBlocks restores `replicas`,
+  `offlineInstances` and `instances` together.
+- If the OpsRequest is `Aborted`, restore the original `spec.componentSpecs[].replicas` for
+  `kafka-combine`. If the request specified instances to take offline (for example, via
+  `scaleIn.onlineInstancesToOffline`) or instance templates, also restore `offlineInstances` and `instances`.
+  Read the original values from the OpsRequest's `status.lastConfiguration.components.kafka-combine`.
+  Copy `replicas` and `offlineInstances` to the same fields on the Cluster component and
+  `instanceTemplates` to `instances`. A missing field means the original value was empty.
+  Clear the corresponding field on the Cluster.
+- If you edited the Cluster directly, restore every field you changed.
+
+Restoring only `replicas` leaves any changes to `offlineInstances` in place. KubeBlocks may then
+recreate Pods whose ordinals no longer match the original KRaft voter IDs.
 
 ### Vertical scaling
 

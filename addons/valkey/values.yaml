@@ -64,7 +64,7 @@
     },
     {
       "componentDef": "valkey-9",
-      "defaultImageTag": "9.0.0",
+      "defaultImageTag": "9.2.2",
       "major": "9",
       "mirrorVersions": [
         {
@@ -93,7 +93,7 @@
         }
       ],
       "sentinelComponentDef": "valkey-sentinel-9",
-      "serviceVersion": "9.0.0"
+      "serviceVersion": "9.2.2"
     }
   ]
 }

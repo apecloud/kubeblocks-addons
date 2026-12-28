@@ -211,6 +211,7 @@ spec:
             name: mariadb
           - containerPort: 3601
             name: ha
+        {{- include "mariadb.container.readinessProbe" . | nindent 8 }}
         env:
           # syncer DB engine reads KB_SERVICE_* for the root/poll DB
           # credentials. KB_SERVICE_USER stays bound to MARIADB_ROOT_USER
@@ -313,6 +314,9 @@ spec:
             value: "$(MARIADB_ROOT_PASSWORD)"
           - name: KB_SERVICE_CHARACTER_TYPE
             value: mariadb
+          # Keep the syncer/entrypoint handshake file inside the container, off the PVC.
+          - name: KB_MARIADB_HA_STARTUP_GATE_FILE
+            value: "/tmp/.syncer-ha-ready"
           - name: CLUSTER_DOMAIN
             value: {{ .Values.clusterDomain | quote }}
           - name: MARIADB_ROOT_HOST

@@ -5,7 +5,7 @@ function save_backup_status() {
 
     # This function runs in an if condition, so errexit cannot guard these calls.
     # shellcheck disable=SC2086
-    res=$(/br log status --task-name=pitr --pd "$PD_ADDRESS" $EXTRA_ARGS) || return 1
+    res=$(/br log status --task-name=pitr --pd "$PD_ADDRESS" $BR_EXTRA_ARGS) || return 1
     start_time=$(awk -F': ' '/^[[:space:]]*start:/ && !seen++ {print $2}' <<< "$res") || return 1
     checkpoint_time=$(awk -F': ' '/^[[:space:]]*checkpoint\[global\]:/ && !seen++ {print $2}' <<< "$res") || return 1
     checkpoint_time=${checkpoint_time%%;*}
@@ -40,8 +40,8 @@ function handle_stop() {
     save_backup_status || true
     # shellcheck disable=SC2086
     /br log stop --task-name=pitr --pd "$PD_ADDRESS" \
-        --storage "s3://$BUCKET$DP_BACKUP_BASE_PATH?access-key=$ACCESS_KEY_ID&secret-access-key=$SECRET_ACCESS_KEY" \
-        --s3.endpoint "$ENDPOINT" $EXTRA_ARGS || rc=$?
+        --storage "$(buildStorageURL "$DP_BACKUP_BASE_PATH")" \
+        --s3.endpoint "$ENDPOINT" $BR_EXTRA_ARGS || rc=$?
     exit "$rc"
 }
 
@@ -50,7 +50,7 @@ function main() {
     if ! save_backup_status_with_retry; then
         # shellcheck disable=SC2086
         /br log start --task-name=pitr --pd "$PD_ADDRESS" \
-            --storage "s3://$BUCKET$DP_BACKUP_BASE_PATH?access-key=$ACCESS_KEY_ID&secret-access-key=$SECRET_ACCESS_KEY" \
+            --storage "$(buildStorageURL "$DP_BACKUP_BASE_PATH")" \
             --s3.endpoint "$ENDPOINT" $BR_EXTRA_ARGS || return 1
     fi
 

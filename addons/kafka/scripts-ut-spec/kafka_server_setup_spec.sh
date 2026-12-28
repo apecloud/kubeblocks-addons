@@ -179,6 +179,18 @@ Describe "Kafka Server Setup Script Tests"
       The stderr should include "Failed to get current pod"
     End
 
+    It "keeps quorum-state file when a combined node restarts"
+      KAFKA_CFG_PROCESS_ROLES="broker,controller"
+      KAFKA_CFG_METADATA_LOG_DIR="$kafka_cfg_dir/log"
+      mkdir -p "$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0"
+      touch "$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0/quorum-state"
+      When run set_cfg_metadata
+      The status should be failure
+      The stderr should include "Failed to get current pod"
+      The output should not include "Removing quorum-state"
+      The file "$KAFKA_CFG_METADATA_LOG_DIR/__cluster_metadata-0/quorum-state" should be exist
+    End
+
     It "sets advertised.listeners for broker role"
       KAFKA_CFG_PROCESS_ROLES="broker"
       MY_POD_NAME="kafka-broker-0"
