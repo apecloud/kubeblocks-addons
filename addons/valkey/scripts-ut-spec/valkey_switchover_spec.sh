@@ -2024,8 +2024,13 @@ Describe "Valkey Switchover Bash Script Tests"
     }
     get_role() {
       local primary=vk-0.svc
+      if [ "$read_error" = role ] && [ "$1" = vk-1.svc ]; then
+        echo "probe $1" >> "$calls"
+        if [ "$(grep -c '^probe vk-1.svc$' "$calls")" -eq 1 ]; then return 1; fi
+      fi
       if [ -s "$winner" ]; then
         read -r primary < "$winner"
+        if [ "$primary" = vk-3.svc ]; then primary=vk-1.svc; fi
         echo "role $1" >> "$calls"
       fi
       if [ "$1" = "$primary" ]; then echo master; else echo slave; fi
@@ -2066,8 +2071,10 @@ Describe "Valkey Switchover Bash Script Tests"
     }
     # Sentinel skips priority zero, then sorts by priority, descending offset and runid.
     elect() {
+      local name1=vk-1.svc
+      if [ "$view" = ghost ]; then name1=vk-3.svc; fi
       {
-        echo "$p1 $offset1 cafe vk-1.svc"
+        echo "$p1 $offset1 cafe $name1"
         if [ -n "$p2" ]; then echo "$p2 58 face vk-2.svc"; fi
         echo "$p10 $offset10 beef vk-10.svc"
       } | awk '$1 > 0' | sort -k1,1n -k2,2nr -k3,3 | awk 'NR == 1 {print $4}' > "$winner"
@@ -2121,6 +2128,8 @@ Describe "Valkey Switchover Bash Script Tests"
     }
     valkey-cli() {
       local host=$3 snapshot=$view
+      # Both REPLICAS and the election see Sentinel's cached priority until refresh.
+      if [ "$view" = stale-priority ] && (( SECONDS == 0 )); then local p1=100; fi
       shift 5
       echo "$host $*" >> "$calls"
       if [ "$view" = mixed ] && [ "$host" = s1 ]; then snapshot=duplicate; fi
@@ -2308,6 +2317,32 @@ Describe "Valkey Switchover Bash Script Tests"
         The status should be success
         The stdout should include "New primary confirmed: vk-10.svc"
         The contents of file "$calls" should not include "SET"
+      End
+    End
+
+    Context "T5 unknown active runid"
+      It "blocks a ghost when the replica role probe fails once"
+        view=ghost read_error=role offset1=120
+        When call switchover_with_sentinel ""
+        The status should eq 1
+        The stdout should eq ""
+        The stderr should include "within 30s"
+        The variable SECONDS should eq 30
+        The contents of file "$calls" should not include "SET"
+        The contents of file "$calls" should not include "FAILOVER"
+        The contents of file "$winner" should eq ""
+      End
+
+      It "waits for Sentinel to refresh a never-promote replica's priority"
+        view=stale-priority p1=0 offset1=120
+        When call switchover_with_sentinel ""
+        The status should be success
+        The stdout should include "New primary confirmed: vk-10.svc"
+        The stderr should include "skipping vk-1.svc with replica-priority=0 (never-promote)"
+        The variable SECONDS should eq 1
+        The contents of file "$calls" should not include "SET"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$winner" should eq "vk-10.svc"
       End
     End
 
