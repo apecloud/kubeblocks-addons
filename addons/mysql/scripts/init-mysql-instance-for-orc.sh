@@ -24,16 +24,25 @@ mysql_error() {
 create_mysql_user() {
   mysql_note "Create MySQL User and Grant Permissions..."
 
-  mysql -P 3306 -u "$MYSQL_ROOT_USER" -p"$MYSQL_ROOT_PASSWORD" << EOF || mysql_error "Failed to create MySQL user for Orchestrator."
+  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -P 3306 -u "$MYSQL_ROOT_USER" << EOF || mysql_error "Failed to create MySQL user for Orchestrator."
 set SQL_LOG_BIN=off;
 CREATE USER IF NOT EXISTS '$ORC_TOPOLOGY_USER'@'%' IDENTIFIED BY '$ORC_TOPOLOGY_PASSWORD';
-ALTER USER '$ORC_TOPOLOGY_USER'@'%' IDENTIFIED BY '$ORC_TOPOLOGY_PASSWORD';
 GRANT SUPER, PROCESS, REPLICATION SLAVE, REPLICATION CLIENT, RELOAD ON *.* TO '$ORC_TOPOLOGY_USER'@'%';
 GRANT SELECT ON mysql.slave_master_info TO '$ORC_TOPOLOGY_USER'@'%';
 GRANT DROP ON _pseudo_gtid_.* to '$ORC_TOPOLOGY_USER'@'%';
 FLUSH PRIVILEGES;
 set SQL_LOG_BIN=on;
 EOF
+
+  # Reapplying a working password can violate MySQL password history.
+  if ! MYSQL_PWD="$ORC_TOPOLOGY_PASSWORD" mysql -P 3306 -u "$ORC_TOPOLOGY_USER" -e "SELECT 1;" </dev/null >/dev/null 2>&1; then
+    MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -P 3306 -u "$MYSQL_ROOT_USER" << EOF || mysql_error "Failed to update MySQL user password for Orchestrator."
+set SQL_LOG_BIN=off;
+ALTER USER '$ORC_TOPOLOGY_USER'@'%' IDENTIFIED BY '$ORC_TOPOLOGY_PASSWORD';
+FLUSH PRIVILEGES;
+set SQL_LOG_BIN=on;
+EOF
+  fi
 
   mysql_note "Create MySQL User and Grant Permissions completed."
 }
@@ -211,23 +220,15 @@ resolve_cluster_master() {
 # A failed master lookup cannot distinguish a missing cluster from an ORC error.
 find_cluster_master() {
   local response cluster peers peer master
-  local component=${CLUSTER_COMPONENT_NAME:-} ns=${CLUSTER_NAMESPACE:-}
   [[ -n "${CLUSTER_NAME//[[:space:]]/}" ]] || return 1
 
   response=$(orc_client -c api -path clusters-info) || return 1
-  cluster=$(jq -sr --arg alias "$CLUSTER_NAME" --arg component "$component" --arg ns "$ns" '
-    def local_cluster:
-      split(":")[0] | split(".") |
-      if (.[1] // "" | endswith("-headless")) then
-        ($component == "" or .[1] == ($component + "-headless")) and
-        ($ns == "" or length < 3 or .[2] == $ns)
-      else true end;
+  cluster=$(jq -sr --arg alias "$CLUSTER_NAME" '
     if length == 1 and (.[0] | type == "array" and all(.[];
       type == "object" and (.ClusterName | type == "string" and length > 0) and
       (.ClusterAlias | type == "string")))
     then .[0] else error("Invalid clusters-info response") end |
-    map(select(.ClusterAlias == $alias or .ClusterName == $alias) |
-        .ClusterName | select(local_cluster)) | unique |
+    map(select(.ClusterAlias == $alias or .ClusterName == $alias) | .ClusterName) | unique |
     if length > 1 or any(.[]; test("\\A[A-Za-z0-9._-]+:[1-9][0-9]*\\z") | not)
     then error("Invalid or ambiguous cluster") else .[] end
   ' <<< "$response") || return 1
@@ -248,18 +249,12 @@ find_cluster_master() {
     [[ -n $peer ]] || continue
     [[ $peer =~ ^[A-Za-z0-9._-]+$ ]] || return 1
     response=$(orc_client -c api -path "search?s=$peer") || return 1
-    cluster=$(jq -sr --arg peer "$peer" --arg component "$component" --arg ns "$ns" '
-      def local_host:
-        . == $peer or (split(".") |
-          .[0] == $peer and (.[1] // "" | endswith("-headless")) and
-          ($component == "" or .[1] == ($component + "-headless")) and
-          ($ns == "" or length < 3 or .[2] == $ns) and
-          (length < 4 or .[3] == "svc"));
+    cluster=$(jq -sr --arg peer "$peer" '
       if length == 1 and (.[0] | type == "array" and all(.[];
         type == "object" and (.Key | type == "object") and
         (.Key.Hostname | type == "string" and length > 0)))
       then .[0] else error("Invalid search response") end |
-      map(select(.Key.Hostname | local_host) | .ClusterName) | unique |
+      map(select(.Key.Hostname | (. == $peer or startswith($peer + "."))) | .ClusterName) | unique |
       if length > 1 or any(.[]; type != "string" or (test("\\A[A-Za-z0-9._-]+:[1-9][0-9]*\\z") | not))
       then error("Missing or ambiguous peer cluster") else .[] end
     ' <<< "$response") || return 1

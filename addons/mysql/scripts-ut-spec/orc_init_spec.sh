@@ -5,15 +5,19 @@
 Describe 'MySQL Orchestrator initialization'
   setup() {
     fixture=$(mktemp -d)
-    export PATH="$fixture:$PATH" CALLS="$fixture/calls" SQL="$fixture/sql"
+    export PATH="$fixture:$PATH" CALLS="$fixture/calls" SQL="$fixture/sql" PROBES="$fixture/probes"
     export ORCHESTRATOR_API=http://orc:3000 ORC_ENDPOINTS=orc:3000
-    export CLUSTER_NAME=business CLUSTER_COMPONENT_NAME=mysql CLUSTER_NAMESPACE=dev
+    export CLUSTER_NAME=business
+    export MYSQL_ROOT_USER=root MYSQL_ROOT_PASSWORD=test-root
+    export ORC_TOPOLOGY_USER=monitor ORC_TOPOLOGY_PASSWORD=test-monitor
+    export PROBE_FAIL=0 ALTER_FAIL=0
     export POD_NAME=mysql-0 MYSQL_POD_FQDN_LIST=mysql-0,mysql-1
     export CLUSTERS='[]' PEERS='[]' MASTER=mysql-1:3306 ROUND=0
     export FAULT_PATH= STATUS=200 BODY= RETRY= SQL_FAIL=0
     unset ORC_CLIENT_REQUEST_TIMEOUT
     : > "$CALLS"
     : > "$SQL"
+    : > "$PROBES"
     ln -s "$(command -v sed)" "$fixture/gsed"
     cp ../scripts/orchestrator-client.sh "$fixture/client"
     sed 's|/scripts/orchestrator-client|client|g' ../scripts/init-mysql-instance-for-orc.sh > "$fixture/init"
@@ -25,10 +29,27 @@ sleep() {
   ROUND=$((ROUND + 1))
 }
 mysql() {
-  local sql
+  local sql arg
+  if [[ "$*" == *'-e SELECT 1;'* ]]; then
+    for arg in "$@"; do
+      case "$arg" in
+        -h*|--host|--host=*|--protocol=tcp|--protocol=TCP) exit 99 ;;
+      esac
+    done
+    [[ " $* " == *" -u $ORC_TOPOLOGY_USER "* && $MYSQL_PWD == "$ORC_TOPOLOGY_PASSWORD" ]] || exit 99
+    echo probe >> "$PROBES"
+    return "$PROBE_FAIL"
+  fi
   sql=$(cat)
   case "$sql" in
-    *'CREATE USER IF NOT EXISTS'*) echo create >> "$SQL"; return "$SQL_FAIL" ;;
+    *'CREATE USER IF NOT EXISTS'*)
+      [[ $sql != *'ALTER USER'* && $MYSQL_PWD == "$MYSQL_ROOT_PASSWORD" ]] || exit 99
+      echo create >> "$SQL"
+      return "$SQL_FAIL" ;;
+    *'ALTER USER'*)
+      [[ $MYSQL_PWD == "$MYSQL_ROOT_PASSWORD" ]] || exit 99
+      echo alter >> "$SQL"
+      return "$ALTER_FAIL" ;;
     *'RESET SLAVE'*) echo reset >> "$SQL" ;;
     *'CHANGE MASTER TO'*) sed -n "s/^MASTER_HOST='\([^']*\)',/change \1/p" <<< "$sql" >> "$SQL" ;;
     *) exit 99 ;;
@@ -150,37 +171,28 @@ CURL
     The contents of file "$SQL" should equal $'create\nchange mysql-0'
   End
 
-  It 'ignores unrelated aliases, substring matches and foreign headless names'
-    CLUSTERS='[{"ClusterAlias":"prod-business","ClusterName":"unrelated"},{"ClusterAlias":"business","ClusterName":"mysql-0.mysql-headless.prod.svc:3306"}]'
-    PEERS='[{"Key":{"Hostname":"mysql-10"}},{"Key":{"Hostname":"prod-mysql-0"}},{"Key":{"Hostname":"mysql-0.mysql-headless.prod.svc"}},{"Key":{"Hostname":"mysql-1.other-headless.dev.svc"}}]'
+  It 'ignores unrelated aliases and substring matches'
+    CLUSTERS='[{"ClusterAlias":"prod-business","ClusterName":"unrelated"}]'
+    PEERS='[{"Key":{"Hostname":"mysql-10"}},{"Key":{"Hostname":"prod-mysql-0"}},{"Key":{"Hostname":"mysql-0-extra"}}]'
     When run bash "$fixture/init" find_cluster_master
     The status should equal 2
     The stdout should be blank
     The contents of file "$CALLS" should equal $'clusters-info\nsearch?s=mysql-0\nsearch?s=mysql-1'
   End
 
-  It 'filters foreign aliases before counting local matches'
-    CLUSTERS='[{"ClusterAlias":"business","ClusterName":"mysql-0.mysql-headless.prod.svc:3306"},{"ClusterAlias":"business","ClusterName":"mysql-1.mysql-headless.dev.svc:3306"}]'
-    When run bash "$fixture/init" find_cluster_master
-    The status should be success
-    The stdout should equal 'mysql-1:3306'
-    The contents of file "$CALLS" should equal $'clusters-info\nmaster/mysql-1.mysql-headless.dev.svc:3306'
-  End
-
   Describe 'missing alias after takeover'
     Parameters
-      'mysql-0' mysql dev 200
-      'mysql-0.mysql-headless' '' dev 200
-      'mysql-0.mysql-headless.dev.svc.cluster.local' mysql '' 500
+      'mysql-0' 200
+      'mysql-0.mysql-headless' 200
+      'mysql-0.mysql-headless.dev.svc.cluster.local' 500
     End
     It 'uses the peer topology even when repairing the alias fails'
-      CLUSTER_COMPONENT_NAME=$2 CLUSTER_NAMESPACE=$3
       PEERS='[{"Key":{"Hostname":"'"$1"'"},"ClusterName":"mysql-0:3306"}]'
-      FAULT_PATH='set-cluster-alias/mysql-1%3A3306?alias=business' STATUS=$4 BODY='{"Code":"OK"}'
+      FAULT_PATH='set-cluster-alias/mysql-1%3A3306?alias=business' STATUS=$2 BODY='{"Code":"OK"}'
       When run bash "$fixture/init" setup_master_slave
       The status should be success
       The stdout should include 'Master info: mysql-1:3306'
-      if [[ $4 == 500 ]]; then
+      if [[ $2 == 500 ]]; then
         The stderr should include 'Could not repair cluster alias'
       else
         The stderr should include 'OK'
@@ -205,5 +217,33 @@ CURL
     The stdout should not include 'This instance is the master'
     The stderr should include 'Failed to create MySQL user for Orchestrator'
     The contents of file "$SQL" should equal create
+    The contents of file "$PROBES" should be blank
+  End
+
+  It 'skips ALTER USER when the monitoring credentials work over the local socket'
+    When run bash "$fixture/init" create_mysql_user
+    The status should be success
+    The stdout should include 'Grant Permissions completed'
+    The contents of file "$PROBES" should equal probe
+    The contents of file "$SQL" should equal create
+  End
+
+  It 'updates the monitoring password only after a failed login'
+    PROBE_FAIL=1
+    When run bash "$fixture/init" create_mysql_user
+    The status should be success
+    The stdout should include 'Grant Permissions completed'
+    The contents of file "$PROBES" should equal probe
+    The contents of file "$SQL" should equal $'create\nalter'
+  End
+
+  It 'fails initialization if updating the monitoring password fails'
+    POD_NAME=mysql-1 CLUSTERS=$registered PROBE_FAIL=1 ALTER_FAIL=1
+    When run bash "$fixture/init" setup_master_slave
+    The status should equal 1
+    The stdout should not include 'This instance is the master'
+    The stderr should include 'Failed to update MySQL user password for Orchestrator'
+    The contents of file "$PROBES" should equal probe
+    The contents of file "$SQL" should equal $'create\nalter'
   End
 End
