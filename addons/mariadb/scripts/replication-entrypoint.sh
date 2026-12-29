@@ -1379,6 +1379,7 @@ keep_replica_pending_until_healthy() {
   replica_lock_abort_if_syncer_primary "${label}-pending-after-read-only"
   syncer_primary_rc=$?
   [ "${syncer_primary_rc}" -eq 2 ] && return 2
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   "${LOCAL[@]}" -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
   lock_local_root_writes "${label}-pending" || rc=1
   replica_lock_abort_if_syncer_primary "${label}-pending-after-local-lock"
@@ -1867,6 +1868,7 @@ configure_replication_from_primary_service_once() {
   # this iteration as a successful follow attempt.
   local label="${1:-runtime-secondary-follow}"
   local primary_sid master_gtid local_gtid slave_status replica_rejoin_rc
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   mark_replication_pending
   set_replica_read_only "${label}-enter"
   replica_rejoin_rc=$?
@@ -1891,6 +1893,7 @@ configure_replication_from_primary_service_once() {
     -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null || echo "")
   local_gtid=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
   prestop_watchdog_log "runtime-secondary-follow-configure-begin label=${label} primary_sid=${primary_sid} service_id=${SERVICE_ID} local_gtid=${local_gtid:-<empty>} primary_gtid=${master_gtid:-<empty>}"
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   if [ -z "${local_gtid}" ]; then
     if ! "${LOCAL[@]}" -e "
       STOP SLAVE;

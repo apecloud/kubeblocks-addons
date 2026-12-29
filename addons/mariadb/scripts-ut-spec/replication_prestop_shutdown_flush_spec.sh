@@ -18,6 +18,60 @@ Describe "MariaDB replication shutdown"
     The output should not include "kill -KILL"
   End
 
+  fenced_rejoin() {
+    bash -s "$scripts/replication-entrypoint.sh" <<'BASH'
+DATA_DIR=$(mktemp -d) || exit 1
+trap 'rm -rf "$DATA_DIR"' EXIT
+LOG="$DATA_DIR/calls"
+fence="$DATA_DIR/.prestop-fence-started"
+SERVICE_ID=1 PRIMARY_HOST=primary-svc MARIADB_ROOT_USER=root MARIADB_ROOT_PASSWORD=pass
+LOCAL=(fake_local)
+eval "$(sed -n '
+  /^keep_replica_pending_until_healthy() {$/,/^}$/p
+  /^configure_replication_from_primary_service_once() {$/,/^}$/p
+' "$1")"
+
+record() { echo "$1" >> "$LOG"; }
+mark_replication_pending() { record pending; }
+set_replica_read_only() { record read_only; }
+query_primary_service_server_id() { echo 2; }
+local_has_user_tables() { return 1; }
+mariadb() { record mariadb; }
+prestop_watchdog_log() { :; }
+query_slave_status_verbose() { :; }
+replica_lock_abort_if_syncer_primary() { return 0; }
+lock_remote_root_writes() { return 0; }
+set_fail_closed_read_only() { touch "$fence"; }
+lock_local_root_writes() { record lock_local_root_writes; }
+wait_for_replication_healthy() { record wait_for_replication_healthy; }
+fake_local() {
+  record "$2"
+  if [ "$2" = "SELECT @@global.gtid_slave_pos;" ]; then touch "$fence"; fi
+}
+
+touch "$fence"
+configure_replication_from_primary_service_once test
+[ "$?" -eq 1 ] && [ ! -s "$LOG" ] || exit 11
+
+rm "$fence"
+: > "$LOG"
+configure_replication_from_primary_service_once test
+[ "$?" -eq 1 ] && [ -f "$fence" ] || exit 12
+grep -Eq 'CHANGE MASTER|START SLAVE' "$LOG" && exit 12
+
+rm "$fence"
+: > "$LOG"
+keep_replica_pending_until_healthy test
+[ "$?" -eq 1 ] && [ -f "$fence" ] || exit 13
+! grep -Eq 'START SLAVE|lock_local_root_writes|wait_for_replication_healthy' "$LOG"
+BASH
+  }
+
+  It "stops replica rejoin when preStop starts before or during reconciliation"
+    When call fenced_rejoin
+    The status should be success
+  End
+
   Context "preStop"
     setup() {
       TEST_DIR=$(mktemp -d)
