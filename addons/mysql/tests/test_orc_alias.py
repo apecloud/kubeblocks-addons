@@ -40,7 +40,11 @@ class AliasTests(unittest.TestCase):
 
     def test_alias_lookup_does_not_repair_healthy_alias(self):
         result = self.run_shell('init-mysql-instance-for-orc.sh', 'find_cluster_master', '''
-if [[ "$*" == '-c which-cluster-master -alias business' ]]; then echo mysql-1:3306; else exit 99; fi
+case "$*" in
+  '-c api -path clusters-info') echo '[{"ClusterAlias":"business","ClusterName":"mysql-1:3306"}]';;
+  '-c which-cluster-master -i mysql-1:3306') echo mysql-1:3306;;
+  *) exit 99;;
+esac
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), 'mysql-1:3306')
@@ -51,9 +55,10 @@ mysql() { echo 'UNEXPECTED SQL' >&2; exit 99; }
 find_cluster_master
 ''', '''
 case "$*" in
-  '-c which-cluster-master -alias business') echo 'invalid result'; exit 1;;
-  '-c which-cluster-master -i mysql-0') echo mysql-1:3306;;
-  '-c set-cluster-alias -i mysql-0 -alias business') echo REPAIRED;;
+  '-c api -path clusters-info') echo '[]';;
+  '-c api -path search?s=mysql-0') echo '[{"Key":{"Hostname":"mysql-0"},"ClusterName":"mysql-0:3306"}]';;
+  '-c which-cluster-master -i mysql-0:3306') echo mysql-1:3306;;
+  '-c set-cluster-alias -i mysql-1:3306 -alias business') echo REPAIRED;;
   *) exit 99;;
 esac
 ''')
@@ -64,7 +69,7 @@ esac
 
     def test_missing_peer_and_null_alias_are_not_primary(self):
         result = self.run_shell('init-mysql-instance-for-orc.sh', 'find_cluster_master', '''
-if [[ "$*" == *'-alias business' ]]; then echo null; else exit 1; fi
+if [[ "$*" == '-c api -path clusters-info' ]]; then echo null; else exit 1; fi
 ''')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, '')
@@ -72,7 +77,10 @@ if [[ "$*" == *'-alias business' ]]; then echo null; else exit 1; fi
     def test_peer_lookup_survives_alias_repair_failure(self):
         result = self.run_shell('init-mysql-instance-for-orc.sh', 'find_cluster_master', '''
 case "$*" in
-  '-c which-cluster-master -i mysql-1') echo mysql-1:3306;;
+  '-c api -path clusters-info'|'-c api -path search?s=mysql-0') echo '[]';;
+  '-c api -path search?s=mysql-1') echo '[{"Key":{"Hostname":"mysql-1"},"ClusterName":"mysql-1:3306"}]';;
+  '-c which-cluster-master -i mysql-1:3306') echo mysql-1:3306;;
+  '-c set-cluster-alias -i mysql-1:3306 -alias business') exit 1;;
   *) exit 1;;
 esac
 ''')
@@ -124,7 +132,8 @@ change_master() { :; }
 setup_master_slave
 """, """
 case "$*" in
-  '-c which-cluster-master -alias business') echo mysql-1:3306;;
+  '-c api -path clusters-info') echo '[{"ClusterAlias":"business","ClusterName":"mysql-1:3306"}]';;
+  '-c which-cluster-master -i mysql-1:3306') echo mysql-1:3306;;
   '-c which-cluster -i mysql-2') [[ -f "$TEST_STATE" ]] && echo mysql-1:3306;;
   '-c discover -i mysql-2') touch "$TEST_STATE";;
   *) exit 99;;
