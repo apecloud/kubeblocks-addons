@@ -78,6 +78,21 @@ API version annotation
 kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
 {{- end }}
 
+{{- define "mysql.accountProvisionScript" -}}
+{ set +ex; } 2>/dev/null
+shopt -u patsub_replacement 2>/dev/null || true
+password=${KB_ACCOUNT_PASSWORD-}
+password=${password//\'/\'\'}
+
+# Insert the password last so placeholder text in it stays literal.
+statement=${KB_ACCOUNT_STATEMENT//'${ALL_DB}'/'*.*'}
+statement=${statement//'${KB_ACCOUNT_NAME}'/"$KB_ACCOUNT_NAME"}
+statement=${statement//'${KB_ACCOUNT_PASSWORD}'/"$password"}
+[[ $statement == *';' ]] || statement+=';'
+printf '%s\n' "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'NO_BACKSLASH_ESCAPES');" "$statement" |
+  MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" mysql --user="${MYSQL_ROOT_USER}" --port=3306 --host=127.0.0.1 --binary-mode
+{{- end }}
+
 {{- define "mysql.spec.common" -}}
 provider: kubeblocks
 serviceKind: mysql
@@ -206,21 +221,7 @@ lifecycleActions:
         - bash
         - -c
         - |
-          set -ex
-          ALL_DB='*.*'
-          # Suppress xtrace AND errexit so the password-bearing expansion is not echoed
-          # to pod stderr. KB_ACCOUNT_STATEMENT itself contains CREATE USER ... IDENTIFIED
-          # BY '<password>' (account password), and the mysql -p${MYSQL_ROOT_PASSWORD}
-          # invocation contains the root password; both would land in `kubectl logs` if
-          # xtrace stayed on. errexit is suppressed too so accountProvision failure can be
-          # captured explicitly via $? -- if it stayed on, set -e would exit before the
-          # rc-save line on any non-zero result.
-          { previous_state=$(set +o); set +ex; } 2>/dev/null
-          eval statement=\"${KB_ACCOUNT_STATEMENT}\"
-          mysql -u${MYSQL_ROOT_USER} -p${MYSQL_ROOT_PASSWORD} -P3306 -h127.0.0.1 -e "${statement}"
-          mysql_rc=$?
-          eval "$previous_state"
-          exit $mysql_rc
+{{ include "mysql.accountProvisionScript" . | indent 10 }}
       targetPodSelector: Role
       matchingKey: primary
   roleProbe:
