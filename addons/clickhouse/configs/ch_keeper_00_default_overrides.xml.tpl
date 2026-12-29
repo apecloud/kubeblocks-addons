@@ -38,12 +38,10 @@
           <session_timeout_ms>30000</session_timeout_ms>
           <raft_logs_level>warning</raft_logs_level>
       </coordination_settings>
-      {{- /* Keeper persists member endpoints across TLS changes. */}}
       <raft_configuration>
-      {{- if eq (index $ "TLS_ENABLED") "true" }}
-      <secure>true</secure>
-      {{- end }}
-      {{- range $id, $host := splitList "," .CH_KEEPER_POD_FQDN_LIST }}
+        {{- /* Peers must speak the same Raft protocol throughout a serial client TLS rollout. */}}
+        <secure>false</secure>
+        {{- range $id, $host := splitList "," .CH_KEEPER_POD_FQDN_LIST }}
         <server>
           <id>{{ add $id 1 }}</id>
           <hostname>{{ $host }}</hostname>

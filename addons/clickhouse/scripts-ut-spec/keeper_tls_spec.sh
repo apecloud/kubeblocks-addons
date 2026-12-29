@@ -23,11 +23,12 @@ Describe 'Keeper ports and TLS'
       listeners = keeper.elements.to_a.select { |p| %w[tcp_port tcp_port_secure].include?(p.name) }
       puts listeners.map { |p| [p.name, p.attributes["from_env"]].join("=") }.join(",")
       raft = keeper.elements["raft_configuration"]
-      puts raft.elements["secure"]&.text || "false"
+      puts raft.get_elements("secure").map(&:text).join(",")
       puts raft.get_elements("server/port").map { |p| p.attributes["from_env"] }.join(",")
       nodes = REXML::Document.new(data.fetch("client")).root.get_elements("zookeeper/node")
       puts nodes.map { |n| n.elements["port"].attributes["from_env"] }.join(",")
       puts nodes.map { |n| n.elements["secure"]&.text || "0" }.join(",")
+      puts keeper.elements["secure"]&.text || "0"
     '
   )
 
@@ -35,14 +36,15 @@ Describe 'Keeper ports and TLS'
     false tcp_port 0
     true tcp_port_secure 1
   End
-  It "keeps the client and Raft ports stable with TLS=$1"
+  It "keeps Raft plaintext and both ports stable with client TLS=$1"
     When call render_keeper "$1"
     The status should be success
     The line 1 should eq "$2=CLICKHOUSE_KEEPER_TCP_PORT"
-    The line 2 should eq "$1"
+    The line 2 should eq 'false'
     The line 3 should eq 'CLICKHOUSE_KEEPER_RAFT_PORT,CLICKHOUSE_KEEPER_RAFT_PORT,CLICKHOUSE_KEEPER_RAFT_PORT'
     The line 4 should eq 'CLICKHOUSE_KEEPER_TCP_PORT,CLICKHOUSE_KEEPER_TCP_PORT,CLICKHOUSE_KEEPER_TCP_PORT'
     The line 5 should eq "$3,$3,$3"
+    The line 6 should eq "$3"
   End
 End
 
