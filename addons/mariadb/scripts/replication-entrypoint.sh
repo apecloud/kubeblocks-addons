@@ -1918,6 +1918,7 @@ configure_replication_from_primary_service_once() {
     # before-image (because it was last set by replication
     # from this same primary lineage), so START SLAVE
     # SQL_THREAD applies cleanly.
+    [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
     if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
       # tier=error-recovery: SQL thread start has already failed.
       # mark_replication_pending + best-effort defensive locks +
@@ -2337,6 +2338,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
       # .kb_health_check on local secondary which directly
       # triggered the 1032 cascade documented in cluster
       # mdb-repro-1032 evidence (2026-05-25 08:03Z).
+      if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
       if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
         # tier=error-recovery: SQL thread start has already failed.
         # mark_replication_pending + best-effort defensive locks +

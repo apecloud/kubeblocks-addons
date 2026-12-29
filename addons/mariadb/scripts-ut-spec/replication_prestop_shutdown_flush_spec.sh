@@ -46,7 +46,9 @@ lock_local_root_writes() { record lock_local_root_writes; }
 wait_for_replication_healthy() { record wait_for_replication_healthy; }
 fake_local() {
   record "$2"
-  if [ "$2" = "SELECT @@global.gtid_slave_pos;" ]; then touch "$fence"; fi
+  case "$scenario:$2" in
+    "query:SELECT @@global.gtid_slave_pos;"|io_sql:*"START SLAVE IO_THREAD;"*) touch "$fence" ;;
+  esac
 }
 
 touch "$fence"
@@ -55,9 +57,18 @@ configure_replication_from_primary_service_once test
 
 rm "$fence"
 : > "$LOG"
+scenario=query
 configure_replication_from_primary_service_once test
 [ "$?" -eq 1 ] && [ -f "$fence" ] || exit 12
 grep -Eq 'CHANGE MASTER|START SLAVE' "$LOG" && exit 12
+
+rm "$fence"
+: > "$LOG"
+scenario=io_sql
+configure_replication_from_primary_service_once test
+[ "$?" -eq 1 ] && [ -f "$fence" ] || exit 14
+grep -q 'START SLAVE IO_THREAD;' "$LOG" || exit 14
+grep -q 'START SLAVE SQL_THREAD;' "$LOG" && exit 14
 
 rm "$fence"
 : > "$LOG"
@@ -101,6 +112,7 @@ fake_local() {
   echo "$2" >> "$LOG"
   case "$2" in
     "SELECT @@global.gtid_slave_pos;") if [ "$scenario" = query ]; then touch "$fence"; fi ;;
+    *"START SLAVE IO_THREAD;"*) if [ "$scenario" = io_sql ]; then touch "$fence"; fi ;;
     "SHOW SLAVE STATUS;") echo configured ;;
   esac
 }
@@ -112,7 +124,7 @@ publish_replica_after_rejoin_ready() {
 }
 
 failed=0
-for scenario in entry query publish; do
+for scenario in entry query io_sql publish; do
   rm -f "$fence"
   : > "$LOG"
   rc=0
@@ -126,6 +138,8 @@ for scenario in entry query publish; do
     case "$scenario" in
       entry) [ ! -s "$LOG" ] && continue ;;
       query) ! grep -Eq 'CHANGE MASTER|START SLAVE' "$LOG" && continue ;;
+      io_sql) grep -q 'START SLAVE IO_THREAD;' "$LOG" &&
+        ! grep -Eq 'START SLAVE SQL_THREAD;|^publish$' "$LOG" && continue ;;
       publish) grep -q '^publish$' "$LOG" && [ "$(grep -c 'CHANGE MASTER' "$LOG")" -eq 1 ] &&
         [ "$(grep -c primary-query "$LOG")" -eq 1 ] && continue ;;
     esac
@@ -206,6 +220,111 @@ SH
       PATH="$TEST_DIR/bin:$PATH" MARIADB_DATADIR="$TEST_DIR" FAIL_SQL="$1" \
         /bin/sh "$scripts/replication-prestop.sh"
     }
+
+    # Reap each child immediately so pidof never reports a zombie after KILL.
+    mock_mariadbd() {
+      if [ "$2" = ignore ]; then
+        /bin/sh -c 'trap "" TERM; echo $$ > "$1"; exec /bin/sleep 30' sh "$1" &
+      else
+        /bin/sh -s -- "$1" "$2" "$3" <<'SH' &
+termed=0
+trap 'echo "TERM$3" >> "$EVENT_LOG"; termed=1' TERM
+echo $$ > "$1"
+# Bound the wait even if a regression skips both TERM and KILL.
+attempts=1500
+while [ "$attempts" -gt 0 ]; do
+  read -r tick < "$TICKS"
+  if [ "$termed" = 1 ] && [ "$tick" -ge "$2" ]; then exit 0; fi
+  attempts=$((attempts - 1))
+  /bin/sleep 0.02
+done
+exit 1
+SH
+      fi
+      status=0
+      wait "$!" 2>/dev/null || status=$?
+      rm "$1"
+      return "$status"
+    }
+
+    # Each argument after the initial tick and delay is an exit tick or "ignore".
+    prestop_with_pids() {
+      export TICKS="$TEST_DIR/ticks" TICK_DELAY="$2"
+      echo "$1" > "$TICKS"
+      shift 2
+      cat > "$TEST_DIR/bin/sleep" <<'SH'
+#!/bin/sh
+read -r n < "$TICKS"
+echo "$((n + 1))" > "$TICKS.tmp" && mv "$TICKS.tmp" "$TICKS"
+exec /bin/sleep "$TICK_DELAY"
+SH
+      cat > "$TEST_DIR/bin/pidof" <<'SH'
+#!/bin/sh
+read -r n < "$TICKS"
+if [ "$n" -lt 0 ]; then echo 0 > "$TICKS"; exit 1; fi
+for i in 1 2 3; do
+  file="$MARIADB_DATADIR/$i.pid"
+  if [ "$n" -ge "$(((i - 1) * 10))" ] && [ -s "$file" ]; then cat "$file"; fi
+done
+SH
+      expected=0 failures=0
+      if [ "$1" = ignore ]; then expected=137; fi
+      wrappers="" targets="" index=0
+      for finish in "$@"; do
+        index=$((index + 1))
+        file="$TEST_DIR/$index.pid"
+        mock_mariadbd "$file" "$finish" "$index" &
+        wrappers="$wrappers $!"
+        attempts=100
+        until [ -s "$file" ]; do
+          [ "$attempts" -gt 0 ] || return 1
+          attempts=$((attempts - 1))
+          /bin/sleep 0.01
+        done
+        targets="$targets $(cat "$file")"
+      done
+      prestop none || failures=1
+      for wrapper in $wrappers; do
+        status=0
+        wait "$wrapper" || status=$?
+        echo "child exit=$status"
+        [ "$status" -eq "$expected" ] || failures=1
+      done
+      log="$TEST_DIR/log/prestop-fence.log"
+      [ "$(grep -c 'term mariadbd pids=' "$log")" -eq "$#" ] || return 1
+      for target in $targets; do
+        grep -Eq "term mariadbd pids=$target( |$)" "$log" || return 1
+      done
+      [ "$failures" -eq 0 ]
+    }
+
+    It "sends TERM to mariadbd first seen in the wait loop"
+      When call prestop_with_pids -1 0.05 0
+      The status should be success
+      The output should include "mariadbd pid not found before term"
+      The output should include "term mariadbd pids="
+      The output should not include "kill mariadbd"
+      The output should include "end status=complete"
+      The file "$TEST_DIR/.prestop-fence-complete" should be exist
+    End
+
+    It "extends the grace period for a replacement mariadbd"
+      When call prestop_with_pids 0 0.05 10 18
+      The status should be success
+      The contents of file "$EVENT_LOG" should include "TERM2"
+      The output should not include "kill mariadbd"
+      The output should include "end status=complete"
+      The file "$TEST_DIR/.prestop-fence-complete" should be exist
+    End
+
+    It "caps the TERM wait at 30 seconds even as new processes appear"
+      When call prestop_with_pids 0 0.02 ignore ignore ignore
+      The status should be success
+      The output should include "mariadbd still running after 30s"
+      The output should include "kill mariadbd pids="
+      The output should include "end status=complete"
+      The file "$TEST_DIR/.prestop-fence-complete" should be exist
+    End
 
     It "fences, stops IO before SQL and flushes locally before TERM"
       When call prestop none

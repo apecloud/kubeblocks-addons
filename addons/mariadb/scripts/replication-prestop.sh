@@ -79,17 +79,41 @@ mariadbd_pids() {
 }
 wait_mariadbd_exit() {
   limit="$1"
+  max_wait="${2:-${limit}}"
+  term_new="${3:-0}"
+  termed_pids="${4:-}"
   i=0
-  while [ "${i}" -lt "${limit}" ]; do
+  deadline="${limit}"
+  while [ "${i}" -lt "${deadline}" ]; do
     pids="$(mariadbd_pids | tr '\n' ' ')"
     if [ -z "${pids}" ]; then
       prestop_log "mariadbd exited after ${i}s"
       return 0
     fi
+    if [ "${term_new}" = "1" ]; then
+      new_pids=""
+      for pid in ${pids}; do
+        case " ${termed_pids} " in
+          *" ${pid} "*) ;;
+          *)
+            new_pids="${new_pids:+${new_pids} }${pid}"
+            termed_pids="${termed_pids:+${termed_pids} }${pid}"
+            ;;
+        esac
+      done
+      if [ -n "${new_pids}" ]; then
+        prestop_log "term mariadbd pids=${new_pids}"
+        kill -TERM ${new_pids} 2>/dev/null || true
+        deadline=$((i + limit))
+        if [ "${deadline}" -gt "${max_wait}" ]; then
+          deadline="${max_wait}"
+        fi
+      fi
+    fi
     sleep 1
     i=$((i + 1))
   done
-  prestop_log "mariadbd still running after ${limit}s pids=${pids}"
+  prestop_log "mariadbd still running after ${deadline}s pids=${pids}"
   return 1
 }
 
@@ -140,15 +164,19 @@ run_sql "socket-flush-engine-logs" "socket" "FLUSH LOCAL ENGINE LOGS;" \
   || true
 run_sql "socket-state-after-fence" "socket" "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" || true
 
+termed_pids=""
 pids="$(mariadbd_pids | tr '\n' ' ')"
 if [ -n "${pids}" ]; then
   prestop_log "term mariadbd pids=${pids}"
   kill -TERM ${pids} 2>/dev/null || true
+  for pid in ${pids}; do
+    termed_pids="${termed_pids:+${termed_pids} }${pid}"
+  done
 else
   prestop_log "mariadbd pid not found before term"
 fi
 
-if ! wait_mariadbd_exit 15; then
+if ! wait_mariadbd_exit 15 30 1 "${termed_pids}"; then
   pids="$(mariadbd_pids | tr '\n' ' ')"
   if [ -n "${pids}" ]; then
     prestop_log "kill mariadbd pids=${pids}"
