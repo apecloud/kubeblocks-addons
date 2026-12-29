@@ -445,7 +445,7 @@
 
 	traceOn?: bool & true | false | *true
 
-	traceTopicEnablez?: bool & true | false | *false
+	traceTopicEnable?: bool & true | false | *false
 
 	transactionCheckInterval?: int | *60000
 

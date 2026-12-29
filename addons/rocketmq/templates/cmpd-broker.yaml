@@ -23,16 +23,13 @@ spec:
       reconfigure:
         exec:
           container: rocketmq-broker
+          image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:{{ .Values.image.tag }}
           command:
-            - /bin/bash
+            - /bin/sh
             - -c
             - |
               set -eu
-
-              export NAMESRV_ADDR="${ALL_NAMESRV_FQDN//,/:${NAMESRV_PORT};}:${NAMESRV_PORT}"
-              export PATH="$PATH:/opt/java/openjdk/bin"
-              /home/rocketmq/rocketmq-"${ROCKETMQ_VERSION}"/bin/mqadmin \
-                updateBrokerConfig -b "127.0.0.1:${BROKER_PORT}" -k "$1" -v "$2"
+              exec /scripts/update-broker-parameter.sh "$@"
             - --
     - name: {{ include "rocketmq.jxm-exporter.configurationTemplate" . }}
       template: {{ include "rocketmq.jxm-exporter.configurationTemplate" . }}
