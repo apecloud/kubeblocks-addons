@@ -16,7 +16,7 @@ spec:
       volumeName: postgresql-config
       defaultMode: 0444
       externalManaged: true
-      {{- include "vanilla-postgresql.config.reconfigureAction" . | nindent 6 }}
+      {{- include "vanilla-postgresql.config.reconfigureAction" (dict "execImage" (include "vanilla-postgresql15.pgImage" .)) | nindent 6 }}
   scripts:
     - name: vanilla-postgresql-scripts
       template: {{ include "vanilla-postgresql.scriptsTemplate" . }}
@@ -49,7 +49,7 @@ spec:
       volumeName: postgresql-config
       defaultMode: 0444
       externalManaged: true
-      {{- include "vanilla-postgresql.config.reconfigureAction" . | nindent 6 }}
+      {{- include "vanilla-postgresql.config.reconfigureAction" (dict "execImage" (include "supabase15.pgImage" .)) | nindent 6 }}
   scripts:
     - name: vanilla-postgresql-scripts
       template: {{ include "vanilla-postgresql.scriptsTemplate" . }}
