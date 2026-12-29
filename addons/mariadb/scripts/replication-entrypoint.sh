@@ -1488,22 +1488,6 @@ fence_read_only_for_prestop() {
     -e "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" \
     >> ${DATA_DIR}/log/prestop-watchdog.log 2>&1 || true
 }
-stop_mariadbd_for_prestop() {
-  local pids
-  pids="$(mariadbd_pids | tr '\n' ' ')"
-  if [ -z "${pids}" ]; then
-    prestop_watchdog_log "mariadbd pid not found"
-    return 0
-  fi
-  prestop_watchdog_log "term mariadbd pids=${pids}"
-  kill -TERM ${pids} 2>/dev/null || true
-  sleep 1
-  pids="$(mariadbd_pids | tr '\n' ' ')"
-  if [ -n "${pids}" ]; then
-    prestop_watchdog_log "kill mariadbd pids=${pids}"
-    kill -KILL ${pids} 2>/dev/null || true
-  fi
-}
 wait_for_mariadb_local() {
   until "${LOCAL[@]}" -e "SELECT 1" >/dev/null 2>&1; do
     if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
@@ -2053,7 +2037,6 @@ prestop_fence_watchdog() {
         pause_syncer_for_prestop
       fi
       fence_read_only_for_prestop
-      stop_mariadbd_for_prestop
       sleep 1
       continue
     fi
