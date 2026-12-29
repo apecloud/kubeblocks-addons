@@ -433,6 +433,56 @@ EOF
       The output should include "grastate.dat: safe_to_bootstrap=1"
     End
 
+    Context "grastate field validation"
+      Context "unreachable peers after graceful shutdown"
+        Parameters
+          7 1:0
+          7:0 1
+        End
+        It "refuses bootstrap with seqno=$1 and safe_to_bootstrap=$2 despite a graceful shutdown"
+          POD_NAME="mdb-galera-mariadb-0"
+          GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
+          write_grastate "$1" "$2"
+          timeout() { return 124; }
+          mariadbd() { :; }
+
+          When call should_bootstrap
+          The status should be failure
+          The output should include "Refusing automatic Galera crash recovery bootstrap"
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
+        End
+      End
+
+      It "refuses ordinary join with safe_to_bootstrap=0:1"
+        write_grastate 7 0:1
+        _any_peer_alive() { return 1; }
+        mariadbd() { :; }
+
+        When call should_bootstrap
+        The status should be failure
+        The output should include "Refusing automatic Galera crash recovery bootstrap"
+        The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
+      End
+
+      It "accepts spaces and tabs around bootstrap values"
+        printf 'seqno:\t 7 \t\nsafe_to_bootstrap:\t 1 \t\n' > "${DATA_DIR}/grastate.dat"
+        _any_peer_alive() { return 1; }
+
+        When call should_bootstrap
+        The status should be success
+        The output should include "will bootstrap"
+      End
+
+      It "accepts spaces and tabs around ordinary join values"
+        printf 'seqno:\t -1 \t\nsafe_to_bootstrap:\t 0 \t\n' > "${DATA_DIR}/grastate.dat"
+        _any_peer_alive() { return 1; }
+
+        When call should_bootstrap
+        The status should be failure
+        The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
+      End
+    End
+
     Context "sole Primary crash"
       Parameters:value 0 1
       It "refuses pod-$1 bootstrap after a sole Primary crash (-1/1)"

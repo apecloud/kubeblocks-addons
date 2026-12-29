@@ -163,11 +163,11 @@ _wsrep_recover_seqno() {
 }
 
 _grastate_seqno() {
-  awk -F: '/^seqno:/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }' "${DATA_DIR}/grastate.dat"
+  sed -nE 's/^seqno:[[:space:]]*(-1|[0-9]+)[[:space:]]*$/\1/p' "${DATA_DIR}/grastate.dat"
 }
 
 _grastate_stb() {
-  awk -F: '/^safe_to_bootstrap:/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }' "${DATA_DIR}/grastate.dat"
+  sed -nE 's/^safe_to_bootstrap:[[:space:]]*([01])[[:space:]]*$/\1/p' "${DATA_DIR}/grastate.dat"
 }
 
 _mariadbd_pids() {
