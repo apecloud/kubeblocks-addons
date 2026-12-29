@@ -144,6 +144,7 @@ case "${!#}" in
   */set-cluster-alias/mysql-1%3A3306?alias=business%20name) echo '{"Code":"OK"}';;
   *) echo '{"Code":"ERROR","Message":"unexpected URL"}';;
 esac
+printf '\n200'
 """)
             curl.chmod(0o755)
             result = subprocess.run(['bash', str(SCRIPTS / 'orchestrator-client.sh'),
