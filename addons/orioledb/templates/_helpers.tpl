@@ -110,6 +110,7 @@ orioledb-reload-tools-script
 reconfigure:
   exec:
     container: orioledb
+    image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:{{ .Values.image.tag }}
     targetPodSelector: All
     command:
       - /bin/sh
@@ -117,7 +118,22 @@ reconfigure:
       - |
         set -eu
 
-        /scripts/update-parameter.sh "$1" "$2"
+        if [ ! -x /kb-scripts/update-parameter.sh ]; then
+          prefix=""
+          if [ "$#" -ge 1 ] && [ -n "$1" ] && [ "${#1}" -le 128 ]; then
+            case "$1" in
+              [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_]*)
+                case "$1" in
+                  *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-]*) ;;
+                  *) prefix="$1: " ;;
+                esac
+                ;;
+            esac
+          fi
+          printf '%sreconfigure script is unavailable\n' "$prefix" >&2
+          exit 1
+        fi
+        /kb-scripts/update-parameter.sh "$@"
       - --
 {{- end -}}
 
