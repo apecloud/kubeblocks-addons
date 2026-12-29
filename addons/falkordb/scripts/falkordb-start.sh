@@ -252,15 +252,23 @@ init_or_get_primary_from_redis_sentinel() {
   local master_name="${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}"
   local quorum=$((${#sentinels[@]} / 2 + 1)) attempt=0 stable_polls=0
   # poll_sentinels sets these per-round results in the caller.
-  local decision absent max_epoch best_votes
+  local decision absent max_epoch best_votes seen_positive_epoch=false
 
   while (( attempt < sentinel_max_attempts )); do
     attempt=$((attempt + 1))
     poll_sentinels
+    if (( max_epoch > 0 )); then
+      seen_positive_epoch=true
+    fi
     case "$decision" in
       initialize)
-        get_default_initialize_primary_node
-        return 0
+        if [[ $seen_positive_epoch == false ]]; then
+          get_default_initialize_primary_node
+          if ! check_current_pod_is_primary >/dev/null || ! peer_has_active_primary; then
+            return 0
+          fi
+        fi
+        stable_polls=0
         ;;
       replica)
         echo "Following Sentinel primary $primary:$primary_port."

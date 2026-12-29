@@ -454,7 +454,7 @@ Describe "FalkorDB Start Bash Script Tests"
       run_redis_cli() {
         if [[ $1 == REDIS_DEFAULT_PASSWORD ]]; then
           # The local server has not started yet.
-          [[ $2 == db-1.db-headless.ns && "$3 $4 $5" == "6379 INFO replication" ]] || return 1
+          [[ $2 != "$CURRENT_POD_NAME."* && "$3 $4 $5" == "6379 INFO replication" ]] || return 1
           printf 'role:%s\r\n' "$peer_role"
           return
         fi
@@ -530,6 +530,38 @@ Describe "FalkorDB Start Bash Script Tests"
           The variable round should eq "$2"
           The contents of file "$redis_real_conf" should eq ""
         End
+      End
+
+      It "refuses to initialize after observing a positive epoch in an earlier poll"
+        views=("new absent absent" "timeout absent absent")
+        peer_role=slave
+        When run build_replicaof_config
+        The status should eq 1
+        The stdout should include "attempts=3 quorum=2 absent=2 max_epoch=-1 best_votes=0"
+        The stdout should not include "default primary node"
+        The contents of file "$redis_real_conf" should eq ""
+      End
+
+      It "refuses to initialize the default primary while a peer is master"
+        views=("absent absent absent")
+        peer_role=master
+        When run build_replicaof_config
+        The status should eq 1
+        The stdout should include "still reports role:master"
+        The stdout should include "attempts=3 quorum=2 absent=3"
+        The contents of file "$redis_real_conf" should eq ""
+      End
+
+      It "starts a replica immediately when the default primary is already running"
+        CURRENT_POD_NAME=db-1
+        CURRENT_POD_IP=10.0.0.2
+        views=("absent absent absent")
+        peer_role=master
+        When call build_replicaof_config
+        The status should be success
+        The variable round should eq 1
+        The stdout should not include "still reports role:master"
+        The contents of file "$redis_real_conf" should eq "replicaof db-0.db-headless.ns 6379"
       End
 
       It "allows a single Sentinel to recover on stable subjective down"
