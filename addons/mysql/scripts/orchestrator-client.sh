@@ -40,6 +40,14 @@
 #   orchestrator-client -c register-candidate -i candidate.host.com:3306 --promotion-rule=prefer
 #   orchestrator-client -c recover -i failed.host.com:3306
 
+# Switchover opts into one attempt per API call. All requests in this
+# invocation (including discovery and authentication) share this deadline.
+request_deadline=
+if [[ -n "$ORC_CLIENT_REQUEST_TIMEOUT" ]]; then
+  [[ $ORC_CLIENT_REQUEST_TIMEOUT =~ ^[0-9]+$ ]] || exit 75
+  request_deadline=$((SECONDS + 10#$ORC_CLIENT_REQUEST_TIMEOUT))
+fi
+
 # /etc/profile.d/orchestrator-client.sh is for you to set any environment.
 # In particular, you will want to set ORCHESTRATOR_API
 myname=$(basename $0)
@@ -145,7 +153,7 @@ function universal_sed {
 }
 
 function fail {
-  message="$myname[$$]: $1"
+  message="${myname}[$$]: $1"
   >&2 echo "$message"
   exit 1
 }
@@ -158,26 +166,23 @@ function check_requirements {
   which jq   > /dev/null 2>&1 || fail "cannot find jq"
 }
 
-function get_curl_auth_params {
-  local requires_auth=""
-
-  if [[ "${basic_auth}" != ":" ]]; then
-    requires_auth="--basic --user "${basic_auth}""
-
-    curl --help 2>&1 | fgrep -q 'disallow-username-in-url' && \
-      requires_auth+=" --disallow-username-in-url"
+# A zero cap uses the remaining request budget, or no timeout in default mode.
+# Let the caller decide whether a transport error should stop discovery.
+function orc_curl {
+  local cap=$1 left
+  local -a timeout_args=()
+  shift
+  if [[ -n $request_deadline ]]; then
+    left=$((request_deadline - SECONDS))
+    (( left > 0 )) || return 75
+    if (( cap == 0 || cap > left )); then
+      cap=$left
+    fi
   fi
-
-  if [[ -n "${headers_auth}" ]]; then
-    requires_auth+=" -H "${headers_auth}""
+  if (( cap > 0 )); then
+    timeout_args=(-m "$cap")
   fi
-
-  # Test API access
-  curl "${requires_auth}" -s --head "${orchestrator_api}" 2>&1 | fgrep -q "$unauthorized_401" && \
-    echo "$unauthorized_401" && \
-    return
-
-  echo "${requires_auth}"
+  curl "${timeout_args[@]}" "${curl_auth[@]}" "$@"
 }
 
 function assert_nonempty {
@@ -208,63 +213,76 @@ function to_hostport {
 }
 
 function normalize_orchestrator_api {
-  api="${1:-$orchestrator_api}"
+  local api="${1:-$orchestrator_api}"
   api=${api%/}
   if [[ ! $api == *"/api" ]]; then
     api=${api%/}
     api="$api/api"
   fi
-  echo $api
+  echo "$api"
 }
 
+function check_leader {
+  local status rc=0
+  status=$(orc_curl 1 -s -o /dev/null -w "%{http_code}" "$1") || rc=$?
+  (( rc != 75 )) || exit 75
+  (( rc == 0 )) && [[ $status == 200 ]]
+}
+
+function fail_api_access {
+  local address=$1
+  if [[ $orchestrator_api == *@* ]]; then
+    # Userinfo can occur without a scheme or span space-delimited fields.
+    address='<redacted>'
+  fi
+  fail "Cannot access orchestrator at ${address}.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
+}
 
 function detect_leader_api {
-  # $orchestrator_api may be a single URI (e.g. "http://orchestrator.service/api")
-  # - in which case we just normalize the URL
-  # or it may be a space delimited list, such as "http://host1:3000/api http://host2:3000/api http://host3:3000/api "
-  # - in which case we figure out which of the URLs is the leader
-  # Prevent leaking passwords if the URL has credentials like: http://<user>:<password>@host:3000/api
-  local curl_auth_params="$(get_curl_auth_params)"
+  local headers rc=0 head_cap=0 i start=0 check api
+  local -a apis
+  read -r -a apis <<< "$orchestrator_api"
 
-  if [ "${curl_auth_params}" == "$unauthorized_401" ] ; then
-    santised_api=$(echo "${orchestrator_api}" | sed -e 's|:[^:^@^ ]*@|:<REMOVED>@|g')
-    fail "Cannot access orchestrator at ${santised_api}.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
+  # Check credentials once. An unreachable first node may have healthy peers.
+  if [[ -n $request_deadline ]]; then
+    head_cap=2
+  fi
+  headers=$(orc_curl "$head_cap" -s --head "${apis[0]}") || rc=$?
+  (( rc != 75 )) || exit 75
+  if [[ $headers == *"$unauthorized_401"* ]]; then
+    fail_api_access "$orchestrator_api"
   fi
 
-  leader_api=
-  apis=($orchestrator_api)
-  if [ ${#apis[@]} -eq 1 ] ; then
-    leader_api="$(normalize_orchestrator_api $orchestrator_api)"
-    return
-  fi
-  for api in ${apis[@]} ; do
-    api=$(normalize_orchestrator_api $api)
-    leader_check=$(curl ${curl_auth_params} -m 1 -s -o /dev/null -w "%{http_code}" "${api}/leader-check")
-    if [ "$leader_check" == "200" ] ; then
-      leader_api="$api"
-      return
-    fi
-  done
-  # Cannot find leader directly. Maybe our config is wrong. But, perhaps one of the nodes can route us?
-  for api in ${apis[@]} ; do
-    api=$(normalize_orchestrator_api $api)
-    leader_check=$(curl ${curl_auth_params} -m 1 -s -o /dev/null -w "%{http_code}" "${api}/routed-leader-check")
-    if [ "$leader_check" == "200" ] ; then
-      leader_api="$api"
-      return
-    fi
+  # The first normalized endpoint is also the fallback if no leader responds.
+  for i in "${!apis[@]}"; do
+    apis[i]=$(normalize_orchestrator_api "${apis[i]}")
   done
   leader_api=${apis[0]}
+  if (( ${#apis[@]} == 1 )); then
+    return
+  fi
+
+  # Leave the remaining budget for peers if the first endpoint was unreachable.
+  if (( rc != 0 )); then
+    start=1
+  fi
+  for check in leader-check routed-leader-check; do
+    for (( i = start; i < ${#apis[@]}; i++ )); do
+      api=${apis[i]}
+      if check_leader "$api/$check"; then
+        leader_api=$api
+        return
+      fi
+    done
+  done
 }
 
 function urlencode {
   uri="$1"
-  echo "$uri" | jq -s -R -r @uri | tr -d '\n'
+  printf '%s' "$uri" | jq -s -R -r @uri | tr -d '\n'
 }
 
 function api {
-  local curl_auth_params="$(get_curl_auth_params)"
-
   path="$1"
   raw_output="${2:-}"
 
@@ -273,18 +291,19 @@ function api {
   set -o pipefail
 
   api_call_result=0
-  if [[ ${curl_auth_params} != "401 Unauthorized" ]]; then
+  if [[ -n $request_deadline ]]; then
+    # HTTP 500 can carry an explicit Orchestrator ERROR. Keep its body.
+    api_response=$(orc_curl 0 -s "$uri" | jq '.') || exit 75
+  else
     for sleep_time in 0.1 0.2 0.5 1 2 2.5 5 0 ; do
-      api_response=$(curl ${curl_auth_params} -s "$uri" | jq '.')
+      api_response=$(orc_curl 0 -s "$uri" | jq '.')
       api_call_result=$?
       [ $api_call_result -eq 0 ] && break
       sleep $sleep_time
     done
-  else
-    api_call_result=1
   fi
   if [ $api_call_result -ne 0 ] ; then
-    fail "Cannot access orchestrator at ${leader_api}.  Check ORCHESTRATOR_API is configured correctly and orchestrator is running"
+    fail_api_access "$leader_api"
   fi
 
   if [ "$(echo $api_response | jq -r 'type')" == "array" ] ; then
@@ -314,6 +333,13 @@ function print_response {
 
 function print_details {
   echo $api_details
+}
+
+# An extraction error leaves the outcome unknown. Explicit Orchestrator
+# errors have already exited with status 1 in api().
+function extraction_failed {
+  [[ -z $request_deadline ]] || exit 75
+  return "$1"
 }
 
 function filter_key {
@@ -538,16 +564,41 @@ function which_cluster_alias {
   print_response | jq -r '.ClusterAlias'
 }
 
+# Persist the override against the current topology identity, not the old primary.
+function set_cluster_alias {
+  assert_nonempty "instance" "$instance"
+  assert_nonempty "alias" "$alias"
+  api "cluster-info/$instance"
+  local cluster_name encoded_name encoded_alias
+  cluster_name=$(print_response | jq -r '.ClusterName // empty') || extraction_failed "$?"
+  if [[ -n $request_deadline && -z $cluster_name ]]; then
+    exit 75
+  fi
+  assert_nonempty "cluster name" "$cluster_name"
+  if [[ -n $ORC_CLIENT_EXPECTED_CLUSTER && $cluster_name != "$ORC_CLIENT_EXPECTED_CLUSTER" ]]; then
+    [[ -z $request_deadline ]] || exit 76
+    fail "Cluster identity mismatch: expected ${ORC_CLIENT_EXPECTED_CLUSTER}, got ${cluster_name}"
+  fi
+  encoded_name=$(urlencode "$cluster_name") || extraction_failed "$?"
+  encoded_alias=$(urlencode "$alias") || extraction_failed "$?"
+  api "set-cluster-alias/$encoded_name?alias=$encoded_alias"
+  print_response | jq -e '.Code == "OK"' >/dev/null || {
+    [[ -z $request_deadline ]] || exit 75
+    fail "Could not persist cluster alias"
+  }
+  print_response
+}
+
 function which_cluster_master {
   assert_nonempty "instance|alias" "${alias:-$instance}"
   api "master/${alias:-$instance}"
-  print_response | jq -r '.ClusterName'
+  print_response | jq -r '.ClusterName' || extraction_failed "$?"
 }
 
 function which_cluster_instances {
   assert_nonempty "instance|alias" "${alias:-$instance}"
   api "cluster/${alias:-$instance}"
-  print_response | filter_keys | print_key
+  print_response | filter_keys | print_key || extraction_failed "$?"
 }
 
 function all_clusters_masters {
@@ -822,7 +873,12 @@ function graceful_master_takeover_auto {
     # Explicit destination (designated master) given
     api "graceful-master-takeover-auto/${alias:-$instance}/${destination_hostport}"
   fi
-  print_details | jq '.SuccessorKey' | print_key
+  if [[ -n $request_deadline ]]; then
+    [[ -n $api_response ]] &&
+      jq -e '.Code=="OK" and (.Details.SuccessorKey.Hostname // "") != ""' \
+        <<< "$api_response" >/dev/null || exit 75
+  fi
+  print_details | jq '.SuccessorKey' | print_key || extraction_failed "$?"
 }
 
 function force_master_failover {
@@ -936,6 +992,7 @@ function run_command {
     "which-broken-replicas") which_broken_replicas ;;           # Output the fully-qualified hostname:port list of broken replicas of a given instance
     "which-cluster-instances") which_cluster_instances ;;       # Output the list of instances participating in same cluster as given instance
     "which-cluster") which_cluster ;;                           # Output the name of the cluster an instance belongs to, or error if unknown to orchestrator
+    "set-cluster-alias") set_cluster_alias ;;                   # Persist the alias for the cluster containing the instance
     "which-cluster-alias") which_cluster_alias ;;               # Output the alias of the cluster an instance belongs to, or error if unknown to orchestrator
     "which-cluster-master") which_cluster_master ;;             # Output the name of a writable master in given cluster
     "all-clusters-masters") all_clusters_masters ;;             # List of writeable masters, one per cluster
@@ -1039,7 +1096,20 @@ function run_command {
 }
 
 function main {
-
+  local -a curl_auth=()
+  local rc=0
+  if [[ $basic_auth != ":" ]]; then
+    # Probe option support before adding credentials. Default help omits this option.
+    orc_curl 0 --disallow-username-in-url --version >/dev/null 2>&1 || rc=$?
+    (( rc != 75 )) || exit 75
+    curl_auth=(--basic --user "$basic_auth")
+    if (( rc == 0 )); then
+      curl_auth+=(--disallow-username-in-url)
+    fi
+  fi
+  if [[ -n $headers_auth ]]; then
+    curl_auth+=(-H "$headers_auth")
+  fi
   detect_leader_api
 
   instance_hostport=$(to_hostport $instance)

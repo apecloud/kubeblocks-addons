@@ -360,10 +360,17 @@ start_valkey_server() {
   exec valkey-server "${CONF_RUNTIME}"
 }
 
+start_sentinel_prune_once() {
+  if [[ -n "${SENTINEL_COMPONENT_NAME:-}" && -n "${SENTINEL_POD_FQDN_LIST:-}" ]]; then
+    timeout 300 /scripts/valkey-sentinel-prune.sh &
+  fi
+}
+
 # This is magic for shellspec ut framework, do not modify!
 ${__SOURCED__:+false} : || return 0
 
 # ── main ────────────────────────────────────────────────────────────────
 load_common_library
 build_valkey_conf
+start_sentinel_prune_once
 start_valkey_server

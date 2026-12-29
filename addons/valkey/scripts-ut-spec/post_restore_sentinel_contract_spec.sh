@@ -160,6 +160,34 @@ Describe "post-restore-sentinel behavioral tests"
   }
   BeforeAll "init"
 
+  It "rebuilds the restored monitor with four parallel syncs"
+    cli_log="$SHELLSPEC_TMPBASE/restore-registration.log"
+    sentinel_fqdn_list=(sentinel-0.h.ns.svc)
+    expected_sentinel_count=1
+    primary_fqdn=valkey-0.h.ns.svc
+    data_port=6379
+    master_name=mycluster-valkey
+    unset DP_DB_PASSWORD
+    # shellcheck disable=SC2329
+    valkey-cli() {
+      echo "$*" >> "$cli_log"
+      case "$*" in
+        *" PING") echo PONG ;;
+        *" SENTINEL get-master-addr-by-name "*) echo "(nil)" ;;
+        *" SENTINEL monitor "*|*" SENTINEL set "*) echo OK ;;
+        *) return 1 ;;
+      esac
+    }
+    sentinel_cli_base=(valkey-cli)
+    When call register_sentinels_with_credentials
+    The status should be success
+    The stdout should include "Sentinel registration completed with 1 configured"
+    The contents of file "$cli_log" should include "SENTINEL monitor mycluster-valkey valkey-0.h.ns.svc 6379 1"
+    The contents of file "$cli_log" should include "SENTINEL set mycluster-valkey down-after-milliseconds 20000"
+    The contents of file "$cli_log" should include "SENTINEL set mycluster-valkey failover-timeout 60000"
+    The contents of file "$cli_log" should include "SENTINEL set mycluster-valkey parallel-syncs 4"
+  End
+
   Describe "verify_replication_converged()"
     It "succeeds when the primary is master with all expected replicas attached"
       primary_fqdn="valkey-0.h.ns.svc"

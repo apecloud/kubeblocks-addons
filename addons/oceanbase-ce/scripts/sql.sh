@@ -14,30 +14,34 @@
 
 OB_MYSQL_BIN=${OB_MYSQL_BIN:-}
 if [ -z "$OB_MYSQL_BIN" ]; then
-  if command -v mysql &>/dev/null; then
-    OB_MYSQL_BIN="mysql"
-  elif [ -x "/kb_tools/obtools" ]; then
-    OB_MYSQL_BIN="/kb_tools/obtools"
-  fi
+  for _ob_client in mysql /usr/bin/mysql obclient /u01/obclient/bin/obclient /kb_tools/obtools; do
+    if command -v "$_ob_client" >/dev/null 2>&1; then
+      OB_MYSQL_BIN="$_ob_client"
+      break
+    fi
+  done
+  unset _ob_client
 fi
 
 function _ob_sql {
   local host="$1" user="$2" port="$3" passwd="$4" db="$5" query="$6" batch="${7:-}"
-  if [ "$OB_MYSQL_BIN" = "mysql" ]; then
+  if [ -z "$OB_MYSQL_BIN" ]; then
+    echo "FATAL: No MySQL client available (mysql, obclient or /kb_tools/obtools)" >&2
+    return 1
+  fi
+
+  if [ "${OB_MYSQL_BIN##*/}" != "obtools" ]; then
     local args=(-h"$host" -u"$user" -P"$port" -A)
     [ -n "$passwd" ] && args+=(-p"$passwd")
     [ -n "$db" ] && args+=(-D"$db")
     [ -n "$batch" ] && args+=(-B)
-    mysql "${args[@]}" -e "$query"
-  elif [ "$OB_MYSQL_BIN" = "/kb_tools/obtools" ]; then
+    "$OB_MYSQL_BIN" "${args[@]}" -e "$query"
+  else
     local clean_query="${query%\\G}"
     local args=(--host "$host" -u "$user" -P "$port")
     [ -n "$passwd" ] && args+=(-p "$passwd")
     [ -n "$db" ] && args+=(-D "$db")
-    /kb_tools/obtools execute "${args[@]}" -e "$clean_query"
-  else
-    echo "FATAL: No MySQL client available (mysql or /kb_tools/obtools)" >&2
-    return 1
+    "$OB_MYSQL_BIN" execute "${args[@]}" -e "$clean_query"
   fi
 }
 
