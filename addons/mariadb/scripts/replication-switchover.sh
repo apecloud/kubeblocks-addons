@@ -1213,6 +1213,7 @@ rollback_current_primary_switchover_guard() {
     failed=1
   fi
   if ! unfence_local_remote_root_for_primary "${host_list}"; then
+    rm -f "${DATA_DIR}/.primary-read-write-ready"
     log_switchover_error "Switchover rollback failed: could not restore current primary remote root grants"
     failed=1
   fi
@@ -1221,6 +1222,7 @@ rollback_current_primary_switchover_guard() {
     failed=1
   fi
   if ! remote_root_has_explicit_primary_grant "${host_list}"; then
+    rm -f "${DATA_DIR}/.primary-read-write-ready"
     log_switchover_error "Switchover rollback failed: current primary remote root grants do not match explicit primary grant contract"
     failed=1
   fi

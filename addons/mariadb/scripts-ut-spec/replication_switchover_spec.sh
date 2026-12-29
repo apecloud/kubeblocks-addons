@@ -1455,6 +1455,11 @@ EOF
       cat > "${TEST_DIR}/mariadb" <<'EOF'
 #!/bin/sh
 echo "$@" >> "${MOCK_UNFENCE_CALLS}"
+case "${MOCK_ROLLBACK:-}:$*" in
+  disconnect:*"REVOKE ALL PRIVILEGES"*"GRANT SELECT"*)
+    echo "Lost connection after REVOKE, before GRANT" >&2
+    exit 1 ;;
+esac
 exit 0
 EOF
       chmod +x "${TEST_DIR}/mariadb"
@@ -1487,6 +1492,47 @@ EOF
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "GRANT ${SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY}, BINLOG ADMIN ON *.* TO 'root'@'127.0.0.1'"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "GRANT ${SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY} ON *.* TO 'root'@'%'"
       The output should include "host=% unfence_apply_rc=0"
+    End
+
+    Describe "primary listener reconciliation after rollback"
+      enumerate_user_facing_root_hosts() { echo "%"; }
+      set_local_read_only() { :; }
+      local_read_only_is() { :; }
+      _verify_host_has_explicit_primary_grant() { [ "$MOCK_ROLLBACK" != verify ]; }
+      query_local_syncer_role() { echo primary; }
+      mariadbd_listen_on_all_interfaces() { return 0; }
+      prestop_watchdog_log() { :; }
+      mark_replication_ready() { :; }
+      expose_sql_listener_for_primary_role() { repairs="${repairs}$1"; }
+
+      rollback_then_reconcile() {
+        export MOCK_ROLLBACK="$1"
+        touch "$DATA_DIR/.sql-listener-ready" "$DATA_DIR/.primary-read-write-ready"
+        printf '%s' primary > "$DATA_DIR/.remote-root-fence-role"
+        rollback_rc=0
+        rollback_current_primary_switchover_guard >/dev/null 2>&1 || rollback_rc=$?
+        repairs=""
+        eval "$(sed -n '/^reconcile_sql_listener_for_syncer_primary_once() {$/,/^}$/p' ../scripts/replication-entrypoint.sh)"
+        reconcile_sql_listener_for_syncer_primary_once
+      }
+
+      Parameters
+        "disconnect" 1 "syncer-promoted-primary-existing-listener"
+        "verify" 1 "syncer-promoted-primary-existing-listener"
+        "success" 0 ""
+      End
+      It "checks write readiness and the next repair after rollback ($1)"
+        When call rollback_then_reconcile "$1"
+        The status should be success
+        The variable rollback_rc should equal "$2"
+        The contents of file "$DATA_DIR/.remote-root-fence-role" should eq "primary"
+        if [ "$2" = 0 ]; then
+          The file "$DATA_DIR/.primary-read-write-ready" should be exist
+        else
+          The path "$DATA_DIR/.primary-read-write-ready" should not be exist
+        fi
+        The variable repairs should equal "$3"
+      End
     End
 
     It "alpha.62 v1 grant body invariant: SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY contains all 5 core write privs (strong-bind with verifier)"
