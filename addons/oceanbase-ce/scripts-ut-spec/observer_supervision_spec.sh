@@ -81,7 +81,11 @@ Describe "OceanBase CE observer supervision"
       return 1
     }
     sleep() {
-      [ "$1" = 2 ] && [ ! -f "$work/slept" ] || exit 2
+      if [ "$1" != 2 ] || [ -f "$work/slept" ]; then
+        touch "$work/unexpected_sleep"
+        echo "State: Z" > "$OB_PROC_ROOT/42/status"
+        exit 2
+      fi
       touch "$work/slept"
       echo "State: Z" > "$OB_PROC_ROOT/42/status"
     }
@@ -107,6 +111,7 @@ Describe "OceanBase CE observer supervision"
     It "clears readiness and exits once during $1 ($2)"
       When run run_stage "$1" "$2"
       The status should eq 1
+      The file "$work/unexpected_sleep" should not be exist
       The file "$OB_READY_FLAG_FILE" should not be exist
       The stderr should include "ERROR: observer exited or failed during stage [$1]; check /home/admin/workdir/log/observer.log.wf for details"
       The output should not include "Add the server to zone successfully"

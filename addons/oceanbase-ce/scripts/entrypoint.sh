@@ -13,6 +13,7 @@
 #
 source /scripts/bootstrap.sh
 remove_ready_flag
+trap 'handle_shutdown_signal' TERM INT
 
 RECOVERING="$(is_recovering)"
 echo "Recovering: $RECOVERING"
