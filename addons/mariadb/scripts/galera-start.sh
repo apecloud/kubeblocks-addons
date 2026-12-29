@@ -600,7 +600,8 @@ ensure_sst_user_once() {
 main() {
   trap 'exit 143' TERM
   trap 'exit 130' INT
-  rm -rf "${DATA_DIR}/sst_in_progress" "${DATA_DIR}/.sst" 2>/dev/null || true
+  rm -f "${DATA_DIR}/sst_in_progress" 2>/dev/null || true
+  rm -rf "${DATA_DIR}/.sst" 2>/dev/null || true
   setup_data_dir
   _report_previous_prestop_outcome
   _capture_prior_graceful_shutdown_evidence

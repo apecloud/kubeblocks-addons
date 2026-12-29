@@ -748,6 +748,27 @@ CHILD
       The contents of file "$TEST_DIR/signals" should equal "-KILL 4242"
     End
 
+    It "preserves a database named sst_in_progress and clears .sst before data directory setup"
+      start_with_database() {
+        mkdir -p "$DATA_DIR/sst_in_progress" "$DATA_DIR/.sst"
+        : > "$DATA_DIR/sst_in_progress/db.opt"
+        echo partial > "$DATA_DIR/.sst/partial.ibd"
+        setup_data_dir() {
+          if [ -f "$DATA_DIR/sst_in_progress/db.opt" ] && [ ! -e "$DATA_DIR/.sst" ]; then
+            : > "$TEST_DIR/preserved_before_setup"
+          fi
+        }
+        remove_stale_galera_sst_auth() { return 1; }
+        ( main ) && return 1
+        return 0
+      }
+      When call start_with_database
+      The status should be success
+      The path "$TEST_DIR/preserved_before_setup" should be exist
+      The path "$DATA_DIR/sst_in_progress/db.opt" should be exist
+      The path "$DATA_DIR/.sst" should not be exist
+    End
+
     It "kills a TERM-immune child directly after two closed checks"
       run_socketless() {
         local child rc=0
