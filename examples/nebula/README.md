@@ -124,6 +124,21 @@ Start the stopped cluster
 kubectl apply -f examples/nebula/start.yaml
 ```
 
+### Restore (BR)
+
+On KubeBlocks 1.2 or later, include this parameter in the restore OpsRequest
+so that graphd, metad, and storaged all enter restore mode.
+
+```yaml
+spec:
+  restore:
+    parameters:
+      - name: dataprotection.kubeblocks.io/source-target-name
+        value: graphd
+```
+
+Without this parameter, the restore fails and the postReady Job reports the missing setting.
+
 ### Delete
 
 If you want to delete the cluster and all its resource, you can modify the termination policy and then delete the cluster
