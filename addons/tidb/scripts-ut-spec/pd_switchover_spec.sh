@@ -24,8 +24,8 @@ Describe "PD switchover"
             *" member")
                 echo "$*" > "$query"
                 if [[ -n ${query_error:-} ]]; then
-                    echo "$query_error" >&2
-                    return 1
+                    echo "$query_error"
+                    return 0
                 fi
                 if [[ -s $actions ]]; then
                     current=${after_action-$current}
@@ -106,7 +106,7 @@ Describe "PD switchover"
 
     It "fails without waiting or resigning when the entry query fails"
         KB_SWITCHOVER_CANDIDATE_NAME=""
-        query_error="tls: failed to verify certificate"
+        query_error="Failed to get pd members: tls: failed to verify certificate"
         waited=false
         When call run_pd_switchover
         The status should be failure

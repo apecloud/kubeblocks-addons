@@ -8,8 +8,13 @@ pd_ctl() {
 }
 
 read_pd_leader() {
-    pd_ctl member |
-        jq -er '.leader.name | select(type == "string" and length > 0)' 2>/dev/null
+    local members
+    # pd-ctl can print errors to stdout and exit zero. A valid election gap yields no name.
+    if ! members=$(pd_ctl member) ||
+        ! jq -r '.leader.name | select(type == "string" and length > 0)' <<< "$members" 2>/dev/null; then
+        [[ -z $members ]] || printf '%s\n' "$members" >&2
+        return 1
+    fi
 }
 
 switchover_complete() {
