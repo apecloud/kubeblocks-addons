@@ -219,15 +219,17 @@ GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.* TO 'kb_sst'@'localhost
 
   Describe "entrypoint"
     start_node() {
-      # Stop the forked watcher before it touches the host socket.
-      _clear_stale_markers_on_start() { exit 0; }
+      # Stop the forked watcher after its first tick without touching a host socket.
+      local main_depth=$((BASH_SUBSHELL + 1))
+      mariadb() { return 1; }
+      sleep() { if [ "${BASH_SUBSHELL:-0}" -gt "$main_depth" ]; then exit 0; fi; }
       printf '%s\n' '#!/bin/bash' \
         '[ "$1" = mariadbd ] || exit 3' \
         'printf "%s\n" "$@" > "$TEST_DIR/args"' > "$TEST_DIR/docker-entrypoint.sh"
       chmod +x "$TEST_DIR/docker-entrypoint.sh"
       export PATH="$TEST_DIR:$PATH"
       echo "--wsrep_sst_method=$1" > "$TEST_DIR/mysqld"
-      ( main ) >/dev/null || return 1
+      ( trap 'wait' EXIT; main ) >/dev/null || return 1
       sed -n '2p' "$TEST_DIR/args"
     }
 

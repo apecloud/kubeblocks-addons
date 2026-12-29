@@ -62,12 +62,14 @@ EOF
   }
 
   Describe "_any_peer_alive()"
-    It "queries peer wsrep status with TLS disabled"
+    It "queries peers with TLS disabled and the password only in MYSQL_PWD"
       timeout() {
         echo "$*" >> "${TEST_DIR}/timeout.args"
         case "$*" in
           *" bash -c "*) return 0 ;;
-          *" mariadb "*) printf "wsrep_cluster_status\tPrimary\n"; return 0 ;;
+          *" mariadb "*)
+            [ "${MYSQL_PWD:-}" = "$MARIADB_ROOT_PASSWORD" ] || return 1
+            printf "wsrep_cluster_status\tPrimary\n"; return 0 ;;
         esac
         return 1
       }
@@ -77,6 +79,8 @@ EOF
       The output should include "wsrep_cluster_status=Primary"
       The contents of file "${TEST_DIR}/timeout.args" should include "--ssl=0"
       The contents of file "${TEST_DIR}/timeout.args" should include "-P3306"
+      The contents of file "$TEST_DIR/timeout.args" should not include "-p"
+      The contents of file "$TEST_DIR/timeout.args" should not include "$MARIADB_ROOT_PASSWORD"
     End
 
     It "treats a port-open-but-unqueryable peer as possibly-alive (fail closed against split-brain)"
@@ -97,11 +101,14 @@ EOF
       The output should include "unreadable after retries"
     End
 
-    It "skips a peer that gives a clean non-Primary answer"
+    It "probes a duplicated non-Primary peer only once"
+      PEER_FQDNS=peer-a,peer-a
       timeout() {
         case "$*" in
           *" bash -c "*) return 0 ;;
-          *" mariadb "*) printf "wsrep_cluster_status\tnon-Primary\n"; return 0 ;;
+          *" mariadb "*"-h peer-a "*)
+            echo peer-a >> "$TEST_DIR/probes"
+            printf "wsrep_cluster_status\tnon-Primary\n"; return 0 ;;
         esac
         return 1
       }
@@ -109,6 +116,28 @@ EOF
       When call _any_peer_alive
       The status should be failure
       The output should include "not Primary, skipping"
+      The contents of file "$TEST_DIR/probes" should equal "peer-a"
+    End
+
+    Context "failed status queries"
+      Parameters
+        Primary primary
+        non-Primary uncertain
+      End
+      It "classifies $1 from a timed-out status query as $2"
+        reported=$1
+        timeout() {
+          [ "$2" = bash ] && return 0
+          printf "wsrep_cluster_status\t%s\n" "$reported"
+          return 124
+        }
+        sleep() { :; }
+
+        When call _any_peer_alive
+        The status should be success
+        The variable GALERA_PEER_OBSERVATION should equal "$2"
+        The output should not equal ""
+      End
     End
 
     It "treats a TCP timeout as uncertain instead of proof that the peer is absent"
@@ -316,22 +345,19 @@ EOF
   End
 
   Describe "should_bootstrap()"
-    It "refuses pod-0 crash recovery bootstrap when local grastate is not safe"
-      POD_NAME="mdb-galera-mariadb-0"
-      write_grastate 7 0
-      _any_peer_alive() {
-        return 1
-      }
-      mariadbd() {
-        printf "WSREP: Recovered position: 631a68d0-7697-11f1-923e-42be04dfa95f:7\n"
-      }
+    Context "safe_to_bootstrap=0"
+      Parameters:value 7 -1
+      It "allows pod-0 to join without bootstrapping with seqno=$1 and safe_to_bootstrap=0"
+        POD_NAME="mdb-galera-mariadb-0"
+        write_grastate "$1" 0
+        _any_peer_alive() { return 1; }
 
-      When call should_bootstrap
-      The status should be failure
-      The output should include "Refusing automatic Galera crash recovery bootstrap"
-      The output should include "wsrep-recover: seqno=7"
-      The contents of file "${DATA_DIR}/grastate.dat" should include "safe_to_bootstrap: 0"
-      The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
+        When call should_bootstrap
+        The status should be failure
+        The output should equal ""
+        The contents of file "${DATA_DIR}/grastate.dat" should include "safe_to_bootstrap: 0"
+        The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
+      End
     End
 
     It "allows pod-0 bootstrap when grastate is already safe"
@@ -407,44 +433,96 @@ EOF
       The output should include "grastate.dat: safe_to_bootstrap=1"
     End
 
-    It "keeps fresh (seqno=-1, safe_to_bootstrap=1) bootstrap single-owner on pod-0"
-      POD_NAME="mdb-galera-mariadb-0"
-      write_grastate -1 1
-      _any_peer_alive() {
-        return 1
-      }
+    Context "grastate field validation"
+      Context "unreachable peers after graceful shutdown"
+        Parameters
+          7 1:0
+          7:0 1
+        End
+        It "refuses bootstrap with seqno=$1 and safe_to_bootstrap=$2 despite a graceful shutdown"
+          POD_NAME="mdb-galera-mariadb-0"
+          GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
+          write_grastate "$1" "$2"
+          timeout() { return 124; }
+          mariadbd() { :; }
 
-      When call should_bootstrap
-      The status should be success
-      The output should include "Fresh grastate.dat seqno=-1 safe_to_bootstrap=1, pod-0 will bootstrap"
+          When call should_bootstrap
+          The status should be failure
+          The output should include "Refusing automatic Galera crash recovery bootstrap"
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
+        End
+      End
+
+      Context "missing whitespace after a field colon"
+        Parameters
+          "seqno:7"  "safe_to_bootstrap: 1"
+          "seqno: 7" "safe_to_bootstrap:1"
+          "seqno: 7" "safe_to_bootstrap:0"
+        End
+        It "defers startup with $1 and $2"
+          POD_NAME="mdb-galera-mariadb-0"
+          GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
+          printf '%s\n' "$1" "$2" > "${DATA_DIR}/grastate.dat"
+          timeout() { return 124; }
+          mariadbd() { :; }
+
+          When call should_bootstrap
+          The status should be failure
+          The output should include "Refusing automatic Galera crash recovery bootstrap"
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
+        End
+      End
+
+      It "refuses ordinary join with safe_to_bootstrap=0:1"
+        write_grastate 7 0:1
+        _any_peer_alive() { return 1; }
+        mariadbd() { :; }
+
+        When call should_bootstrap
+        The status should be failure
+        The output should include "Refusing automatic Galera crash recovery bootstrap"
+        The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
+      End
+
+      It "accepts spaces and tabs around bootstrap values"
+        printf 'seqno:\t 7 \t\nsafe_to_bootstrap:\t 1 \t\n' > "${DATA_DIR}/grastate.dat"
+        _any_peer_alive() { return 1; }
+
+        When call should_bootstrap
+        The status should be success
+        The output should include "will bootstrap"
+      End
+
+      It "accepts spaces and tabs around ordinary join values"
+        printf 'seqno:\t -1 \t\nsafe_to_bootstrap:\t 0 \t\n' > "${DATA_DIR}/grastate.dat"
+        _any_peer_alive() { return 1; }
+
+        When call should_bootstrap
+        The status should be failure
+        The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
+      End
     End
 
-    It "prevents non-pod-0 fresh (seqno=-1, safe_to_bootstrap=1) bootstrap"
-      POD_NAME="mdb-galera-mariadb-1"
-      write_grastate -1 1
-      _any_peer_alive() {
-        return 1
-      }
+    Context "sole Primary crash"
+      Parameters:value 0 1
+      It "refuses pod-$1 bootstrap after a sole Primary crash (-1/1)"
+        POD_NAME="mdb-galera-mariadb-$1"
+        write_grastate -1 1
+        _any_peer_alive() { return 1; }
+        mariadbd() { :; }
 
-      When call should_bootstrap
-      The status should be failure
-      The output should include "Fresh grastate.dat seqno=-1 safe_to_bootstrap=1"
-      The output should include "will wait for pod-0 bootstrap"
+        When call should_bootstrap
+        The status should be failure
+        The output should include "Refusing automatic Galera crash recovery bootstrap"
+        The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
+      End
     End
 
-    It "refuses pod-0 bootstrap on a hard-crash grastate (seqno=-1, safe_to_bootstrap=0)"
-      # A running node killed by OOM/power-loss/SIGKILL leaves seqno=-1 but
-      # safe_to_bootstrap=0 — indistinguishable from a fresh PVC by seqno
-      # alone. pod-0 must NOT blind-bootstrap possibly-stale data; it defers
-      # to the fail-closed crash-recovery path.
-      POD_NAME="mdb-galera-mariadb-0"
-      write_grastate -1 0
-      _any_peer_alive() {
-        return 1
-      }
-      mariadbd() {
-        printf "WSREP: Recovered position: 631a68d0-7697-11f1-923e-42be04dfa95f:44\n"
-      }
+    It "refuses -1/1 with a prior shutdown marker and uncertain peers"
+      write_grastate -1 1
+      GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
+      timeout() { return 124; }
+      mariadbd() { :; }
 
       When call should_bootstrap
       The status should be failure
@@ -473,12 +551,15 @@ EOF
         return 1
       }
       mariadbd() {
+        echo "$*" > "$TEST_DIR/recover.args"
         printf "WSREP: Recovered position: 631a68d0-7697-11f1-923e-42be04dfa95f:7\n"
       }
 
       When call should_bootstrap
       The status should be failure
       The output should include "Refusing automatic Galera crash recovery bootstrap"
+      The output should include "wsrep-recover: seqno=7"
+      The contents of file "$TEST_DIR/recover.args" should include "--user=mysql --datadir=$DATA_DIR --wsrep-cluster-address=gcomm:// --wsrep-recover"
     End
   End
 
@@ -598,17 +679,53 @@ EOF
     End
   End
 
+  It "starts pod-0 as a joiner when safe_to_bootstrap=0"
+    POD_NAME=mdb-galera-mariadb-0
+    write_grastate -1 0
+    start_joiner() {
+      "$BASH" -s -- "$(script_file)" <<'JOINER'
+__SOURCED__=1 source "$1"
+setup_data_dir() { :; }
+_any_peer_alive() { return 1; }
+sleep() { if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then exit 0; fi; }
+_run_mariadbd() { wait; echo "$*" > "$DATA_DIR/args"; }
+main
+JOINER
+    }
+    When run start_joiner
+    The status should be success
+    The output should include "Joining Galera cluster"
+    The contents of file "$DATA_DIR/args" should include "--wsrep-cluster-address=gcomm://mdb-galera-mariadb-0"
+    The contents of file "$DATA_DIR/args" should not include "--wsrep-new-cluster"
+  End
+
+  It "clears stale probe markers before shutdown evidence capture fails"
+    touch "$DATA_DIR/.galera-role" "$DATA_DIR/.galera-synced" "$DATA_DIR/.galera-shutting-down"
+    When run "$BASH" -c '
+      __SOURCED__=1 source "$1"
+      setup_data_dir() { :; }
+      mv() { return 1; }
+      main
+    ' bash "$(script_file)"
+    The status should be failure
+    The stderr should include "could not promote graceful-shutdown marker"
+    The path "$DATA_DIR/.galera-role" should not be exist
+    The path "$DATA_DIR/.galera-synced" should not be exist
+    The path "$DATA_DIR/.galera-shutting-down" should be exist
+  End
+
   It "exits on TERM while waiting for Primary without starting mariadbd"
     wait_and_stop() {
       "$BASH" -s -- "$(script_file)" <<'SUPERVISOR'
 __SOURCED__=1 source "$1"
 GALERA_PRIMARY_PEER_WAIT_SECONDS=6
 setup_data_dir() { :; }
-_clear_stale_markers_on_start() { exit 0; }
 should_bootstrap() { return 1; }
 _any_peer_alive() { return 1; }
 _run_mariadbd() { : > "$DATA_DIR/started"; }
 sleep() {
+  if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then exit 0; fi
+  wait
   # Outside PID 1 even an unhandled TERM can produce status 143.
   trap -p TERM
   "$BASH" -c 'kill -TERM "$PPID"'
@@ -1149,18 +1266,20 @@ CHILD
       MARIADB_SST_PASSWORD=testonly
       id() { echo 999; }
       chown() { :; }
-      _clear_stale_markers_on_start() { exit 0; }
       my_print_defaults() { echo "--wsrep_sst_method=mariabackup"; }
       start_with_legacy_file() {
+        local main_depth=$((BASH_SUBSHELL + 1))
+        mariadb() { return 1; }
+        sleep() { if [ "${BASH_SUBSHELL:-0}" -gt "$main_depth" ]; then exit 0; fi; }
         touch "$GALERA_CONF_FILE"
         echo "wsrep_sst_auth=stale" > "$DATA_DIR/.galera-sst-auth.cnf"
         export PATH="$TEST_DIR:$PATH" TEST_DIR
         printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$@" > "$TEST_DIR/args"' > "$TEST_DIR/docker-entrypoint.sh"
         chmod +x "$TEST_DIR/docker-entrypoint.sh"
-        ( main ) >/dev/null || return 1
+        ( trap 'wait' EXIT; main ) >/dev/null || return 1
         [ "$(sed -n '1p' "$TEST_DIR/args")" = mariadbd ] || return 1
         [ "$(sed -n '2p' "$TEST_DIR/args")" = "--defaults-extra-file=$SST_RUN_DIR/sst.cnf" ] || return 1
-        find "$DATA_DIR" -type f -exec grep -l wsrep_sst_auth {} +
+        find "$DATA_DIR" -type f -exec grep -l wsrep_sst_auth {} \;
       }
       When call start_with_legacy_file
       The status should be success

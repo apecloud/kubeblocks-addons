@@ -15,8 +15,28 @@
       "default": "replication",
       "enum": [
         "standalone",
-        "replication"
+        "replication",
+        "cluster"
       ]
+    },
+    "cluster": {
+      "title": "Cluster (sharding) mode",
+      "type": "object",
+      "properties": {
+        "shards": {
+          "title": "Shards",
+          "type": "integer",
+          "default": 3,
+          "minimum": 3,
+          "maximum": 32
+        },
+        "replicas": {
+          "title": "Replicas per shard",
+          "type": "integer",
+          "default": 2,
+          "enum": [1, 2, 3, 4, 5]
+        }
+      }
     },
     "replicas": {
       "title": "Replicas",

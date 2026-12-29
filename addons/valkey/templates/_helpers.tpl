@@ -97,3 +97,23 @@ reconfigure:
   retryPolicy:
     maxRetries: 10
 {{- end -}}
+
+{{- define "valkey.hasClusterMajor" -}}
+{{- $enabled := "" -}}
+{{- range .Values.valkeyVersions -}}
+{{- if eq .major "9" -}}{{- $enabled = "true" -}}{{- end -}}
+{{- end -}}
+{{- $enabled -}}
+{{- end -}}
+
+{{- define "valkey.clusterConfigTemplate" -}}
+valkey-cluster-config-template
+{{- end -}}
+
+{{- define "valkey.clusterScriptsTemplate" -}}
+valkey-cluster-scripts-template-{{ .Chart.Version }}
+{{- end -}}
+
+{{- define "valkeyCluster.cmpdRegexpPattern" -}}
+^valkey-cluster-[0-9]+$
+{{- end -}}

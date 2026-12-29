@@ -23,8 +23,10 @@ Describe "StarRocks FE memberLeave"
     cat > "${fixture_dir}/bin/mysql" <<'MYSQL_MOCK'
 #!/usr/bin/env bash
 frontend() {
-  printf '%s\t%s\t%s\t8030\t9030\t9020\t%s\t12345\ttrue\ttrue\t10\t2026-07-15 00:00:00\ttrue\t\t2026-07-15 00:00:00\t3.3.0\n' \
-    "$1" "$2" "$3" "$4"
+  local is_helper=true
+  [ "$4" = "OBSERVER" ] && is_helper=false
+  printf '%s\t%s\t%s\t8030\t9030\t9020\t%s\t12345\ttrue\ttrue\t10\t2026-07-15 00:00:00\t%s\t\t2026-07-15 00:00:00\t3.3.0\n' \
+    "$1" "$2" "$3" "$4" "${is_helper}"
 }
 case " $* " in
   *" SHOW FRONTENDS "*)
@@ -36,7 +38,7 @@ case " $* " in
     printf '%s' "$*" > "${fixture_dir}/last-query-args"
     altered="false"
     transferred="false"
-    [ -f "${fixture_dir}/alter-count" ] && altered="true"
+    [ -f "${fixture_dir}/alter-succeeded" ] && altered="true"
     [ -f "${fixture_dir}/java-count" ] && transferred="true"
     case "${SCENARIO}" in
       query_fail) echo "access denied for secret-value" >&2; exit 42 ;;
@@ -60,11 +62,13 @@ case " $* " in
         frontend "fe-0" "starrocks-fe-0.starrocks-fe-headless" "9010" "LEADER"
         frontend "fe-20" "starrocks-fe-20.starrocks-fe-headless" "9010" "FOLLOWER"
         ;;
-      non_leader_removed|alter_fail)
+      non_leader_removed|alter_fail|observer_removed|observer_alter_fail)
         frontend "fe-0" "starrocks-fe-0.starrocks-fe-headless" "9010" "LEADER"
         frontend "fe-1" "starrocks-fe-1.starrocks-fe-headless" "9010" "FOLLOWER"
         if [ "${altered}" = "false" ]; then
-          frontend "fe-2" "starrocks-fe-2.starrocks-fe-headless" "9010" "FOLLOWER"
+          role="FOLLOWER"
+          [[ "${SCENARIO}" == observer_* ]] && role="OBSERVER"
+          frontend "fe-2" "starrocks-fe-2.starrocks-fe-headless" "9010" "${role}"
         fi
         ;;
       discovery_absent_leader_present)
@@ -120,7 +124,14 @@ case " $* " in
         frontend "fe-1" "starrocks-fe-1.starrocks-fe-headless" "9010" "FOLLOWER"
         frontend "fe-2" "starrocks-fe-2.starrocks-fe-headless" "9010" "LEADER"
         ;;
-      leader_identity_change)
+      leader_only_observer)
+        frontend "fe-2" "starrocks-fe-2.starrocks-fe-headless" "9010" "LEADER"
+        frontend "fe-3" "starrocks-fe-3.starrocks-fe-headless" "9010" "OBSERVER"
+        ;;
+      leader_identity_change|leader_with_observer)
+        if [ "${SCENARIO}" = "leader_with_observer" ]; then
+          frontend "fe-3" "starrocks-fe-3.starrocks-fe-headless" "9010" "OBSERVER"
+        fi
         if [ "${transferred}" = "false" ]; then
           frontend "fe-0" "starrocks-fe-0.starrocks-fe-headless" "9010" "FOLLOWER"
           frontend "fe-1" "starrocks-fe-1.starrocks-fe-headless" "9010" "FOLLOWER"
@@ -146,16 +157,17 @@ case " $* " in
       *) echo "unknown scenario ${SCENARIO}:${count}" >&2; exit 99 ;;
     esac
     ;;
-  *" ALTER SYSTEM DROP FOLLOWER "*)
+  *" ALTER SYSTEM DROP FOLLOWER "*|*" ALTER SYSTEM DROP OBSERVER "*)
     count_file="${fixture_dir}/alter-count"
     count=0
     [ -f "${count_file}" ] && count=$(cat "${count_file}")
     printf '%s' "$((count + 1))" > "${count_file}"
     printf '%s' "$*" > "${fixture_dir}/alter-args"
-    if [ "${SCENARIO}" = "alter_fail" ]; then
+    if [ "${SCENARIO}" = "alter_fail" ] || [ "${SCENARIO}" = "observer_alter_fail" ]; then
       echo "ALTER rejected for secret-value" >&2
       exit 43
     fi
+    : > "${fixture_dir}/alter-succeeded"
     ;;
   *) echo "unexpected mysql arguments" >&2; exit 98 ;;
 esac
@@ -166,6 +178,7 @@ count_file="${fixture_dir}/java-count"
 count=0
 [ -f "${count_file}" ] && count=$(cat "${count_file}")
 printf '%s' "$((count + 1))" > "${count_file}"
+printf '%s' "$*" > "${fixture_dir}/java-args"
 if [ "${SCENARIO}" = "leader_transfer_fail" ]; then
   echo "transfer rejected for secret-value" >&2
   exit 44
@@ -198,18 +211,24 @@ TIMEOUT_MOCK
     # shellcheck source=../scripts/fe-member-leave.sh
     . "${script}"
     set +e
+    if [ "${1:-}" = "replay" ]; then
+      member_leave || return 1
+    fi
     member_leave
     rc=$?
     alter_count=0
     query_count=0
     java_count=0
     alter_args=""
+    java_args=""
     last_query_args=""
     [ -f "${fixture_dir}/alter-count" ] && alter_count=$(cat "${fixture_dir}/alter-count")
     [ -f "${fixture_dir}/query-count" ] && query_count=$(cat "${fixture_dir}/query-count")
     [ -f "${fixture_dir}/java-count" ] && java_count=$(cat "${fixture_dir}/java-count")
     [ -f "${fixture_dir}/alter-args" ] && alter_args=$(cat "${fixture_dir}/alter-args")
+    [ -f "${fixture_dir}/java-args" ] && java_args=$(cat "${fixture_dir}/java-args")
     [ -f "${fixture_dir}/last-query-args" ] && last_query_args=$(cat "${fixture_dir}/last-query-args")
+    printf 'JAVA_ARGS=%s\n' "${java_args}"
     printf 'ALTER_COUNT=%s\nQUERY_COUNT=%s\nJAVA_COUNT=%s\nALTER_ARGS=%s\nLAST_QUERY_ARGS=%s\nTARGET_MATCH_COUNT=%s\nLEAVE_ENDPOINT=%s:%s\n' \
       "${alter_count}" "${query_count}" "${java_count}" "${alter_args}" "${last_query_args}" \
       "${TARGET_MATCH_COUNT:-}" "${LEAVE_HOST:-}" "${LEAVE_PORT:-}"
@@ -267,6 +286,40 @@ TIMEOUT_MOCK
     The stdout should include "member leave completed"
     The stdout should include "ALTER_COUNT=1"
     The stdout should include "QUERY_COUNT=3"
+  End
+
+  It "drops an observer and verifies its absence on the leader"
+    SCENARIO="observer_removed"
+    When call run_member_leave
+    The status should be success
+    The stdout should include "-e ALTER SYSTEM DROP OBSERVER 'starrocks-fe-2.starrocks-fe-headless:9010';"
+    The stdout should include "membership convergence proved"
+    The stdout should include "member leave completed"
+    The stdout should include "QUERY_COUNT=3"
+    The stdout should include "ALTER_COUNT=1"
+    The stdout should include "JAVA_COUNT=0"
+  End
+
+  It "replays an observer leave without repeating DROP OBSERVER"
+    SCENARIO="observer_removed"
+    When call run_member_leave replay
+    The status should be success
+    The stdout should include "-e ALTER SYSTEM DROP OBSERVER 'starrocks-fe-2.starrocks-fe-headless:9010';"
+    The stdout should include "already removed"
+    The stdout should include "QUERY_COUNT=5"
+    The stdout should include "ALTER_COUNT=1"
+    The stdout should include "JAVA_COUNT=0"
+  End
+
+  It "replays a follower leave without repeating DROP FOLLOWER"
+    SCENARIO="non_leader_removed"
+    When call run_member_leave replay
+    The status should be success
+    The stdout should include "-e ALTER SYSTEM DROP FOLLOWER 'starrocks-fe-2.starrocks-fe-headless:9010';"
+    The stdout should include "already removed"
+    The stdout should include "QUERY_COUNT=5"
+    The stdout should include "ALTER_COUNT=1"
+    The stdout should include "JAVA_COUNT=0"
   End
 
   It "returns success without ALTER when the member is already absent"
@@ -389,6 +442,30 @@ TIMEOUT_MOCK
     The stdout should include "QUERY_COUNT=5"
   End
 
+  It "transfers leadership using only followers when an observer is present"
+    SCENARIO="leader_with_observer"
+    When call run_member_leave
+    The status should be success
+    The stdout should include "-helperHosts starrocks-fe-0.starrocks-fe-headless:9010,starrocks-fe-1.starrocks-fe-headless:9010 -groupName"
+    The stdout should include "-transferMaster -force fe-0,fe-1 5000"
+    The stdout should not include "fe-3"
+    The stdout should include "-e ALTER SYSTEM DROP FOLLOWER 'starrocks-fe-2.new-headless:9011';"
+    The stdout should include "QUERY_COUNT=5"
+    The stdout should include "JAVA_COUNT=1"
+    The stdout should include "ALTER_COUNT=1"
+  End
+
+  It "refuses leader transfer when only an observer would remain"
+    SCENARIO="leader_only_observer"
+    When call run_member_leave
+    The status should be failure
+    The stderr should include "phase=leader-transfer-candidates-empty"
+    The stderr should include "retry_safe=false"
+    The stdout should include "QUERY_COUNT=2"
+    The stdout should include "JAVA_COUNT=0"
+    The stdout should include "ALTER_COUNT=0"
+  End
+
   It "fails closed when SHOW FRONTENDS has not converged on a leader"
     SCENARIO="no_leader"
     When call run_member_leave
@@ -444,6 +521,23 @@ TIMEOUT_MOCK
     The stderr should include "rc=43"
     The stderr should include "retry_safe=false"
     The stderr should not include "secret-value"
+    The stdout should not include "member leave completed"
+  End
+
+  It "redacts a rejected DROP OBSERVER without retrying as a follower"
+    SCENARIO="observer_alter_fail"
+    When call run_member_leave
+    The status should be failure
+    The stderr should include "phase=drop-observer-rejected"
+    The stderr should include "rc=43"
+    The stderr should include "retry_safe=false"
+    The stderr should include "ALTER rejected for <redacted>"
+    The stderr should not include "secret-value"
+    The stdout should not include "secret-value"
+    The stdout should include "-e ALTER SYSTEM DROP OBSERVER 'starrocks-fe-2.starrocks-fe-headless:9010';"
+    The stdout should include "ALTER_COUNT=1"
+    The stdout should include "QUERY_COUNT=2"
+    The stdout should include "JAVA_COUNT=0"
     The stdout should not include "member leave completed"
   End
 
