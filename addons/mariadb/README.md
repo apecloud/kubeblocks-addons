@@ -250,11 +250,14 @@ can cause a donor with a 512Mi limit to run out of memory during consecutive
 physical SSTs. Use MariaDB `11.4.6` or later (default `11.4.10`) or set the
 container memory limit to at least 1Gi.
 
-To change the `kb_sst` password, update `password` in the
-`<cluster>-<comp>-account-kb-sst` Secret and restart all Galera pods one at a
-time. Online rotation via `secretRefRevision` is unsupported. Passwords must
-not contain whitespace, control characters, `#`, `;`, `\`, `'`, `"` or backticks
-(`` ` ``).
+For controller-generated `kb_sst` accounts only (without an external
+`secretRef`), change the password by updating `password` in the
+`<cluster>-<comp>-account-kb-sst` Secret and restarting all Galera pods one at
+a time. External `secretRef` supports initial injection only: password rotation
+(including `secretRefRevision`) is unsupported, and do not manually edit the
+derived Secret because the controller overwrites it from the external source.
+Passwords must not contain whitespace, control characters, `#`, `;`, `\`, `'`,
+`"` or backticks (`` ` ``).
 
 ### Migrate an existing rsync cluster
 
