@@ -46,6 +46,24 @@ Describe "Valkey Switchover Bash Script Tests"
     esac
   }
 
+  sentinel_tilt_info() {
+    local state=0
+    case "$1" in
+      s0) state=${tilt_s0:-0} ;;
+      s1) state=${tilt_s1:-0} ;;
+    esac
+    case "$state" in
+      timeout) return 124 ;;
+      partial) printf 'sentinel_tilt:0\r\n'; return 1 ;;
+      denied) printf 'sentinel_tilt:0\r\n-NOAUTH Authentication required.\r\n' ;;
+      empty) return 0 ;;
+      missing) printf '# Sentinel\r\nsentinel_masters:1\r\n' ;;
+      duplicate) printf 'sentinel_tilt:0\r\nsentinel_tilt:0\r\n' ;;
+      mixed) printf 'sentinel_tilt:1\r\nsentinel_tilt:0\r\n' ;;
+      *) printf '# Sentinel\r\nsentinel_tilt:%s\r\n' "$state" ;;
+    esac
+  }
+
   Describe "parse_sentinel_failover_mode()"
     Context "with a protocol error"
       Parameters:value "(error) unknown" ERR -NOAUTH NOPERM -LOADING BUSY MASTERDOWN
@@ -922,6 +940,10 @@ Describe "Valkey Switchover Bash Script Tests"
           if [ "$scenario" = at-limit ]; then advance_clock 200; fi
           if [ "$host" = s0 ]; then sentinel_info "$version"; else sentinel_info 9.2.2; fi
           ;;
+        *" --raw INFO sentinel")
+          if [ "$scenario" = at-limit ]; then advance_clock 200; fi
+          sentinel_tilt_info "$host"
+          ;;
         *" --raw SENTINEL MASTER vk")
           case "$host" in
             s-down) reply="${master_reply/master/s_down,master,disconnected}" ;;
@@ -964,6 +986,7 @@ Describe "Valkey Switchover Bash Script Tests"
       case "$scenario" in
         converge) peer="${peer%$'\n'1}"$'\n100'; scenario="" ;;
         slow-first) scenario="" ;;
+        recover-tilt) tilt_s0=0; scenario="" ;;
         recover-probe) version=9.2.2; scenario="" ;;
         slow-always) SECONDS=$((SECONDS + 15)) ;;
         restart) scenario=restarted ;;
@@ -1006,7 +1029,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The contents of file "$calls" should end with $'vk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
       End
 
-      It "excludes a 2s version probe from the 1500ms snapshot limit"
+      It "excludes 2s version and TILT probes from the 1500ms snapshot limit"
         scenario=at-limit
         When call switchover_with_sentinel vk-1.svc
         The status should be success
@@ -1027,6 +1050,37 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
+    Context "targeted TILT check"
+      Parameters:value 1 2 00 timeout partial denied empty missing duplicate mixed
+      It "skips s0 before reading its view ($1)"
+        SENTINEL_POD_FQDN_LIST=s0,s1
+        tilt_s0=$1
+        When call switchover_with_sentinel vk-1.svc
+        The status should be success
+        The stdout should include "FAILOVER accepted by s1"
+        if [[ "$1" = 1 || "$1" = 2 || "$1" = 00 ]]; then
+          The stderr should include "s0 is in TILT"
+        else
+          The stderr should eq ""
+        fi
+        The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel'
+        The value "$(grep FAILOVER "$calls")" should eq "s1 SENTINEL FAILOVER vk COORDINATED"
+      End
+    End
+
+    It "rechecks TILT with cached versions when only s0 recovers on the next pass"
+      SENTINEL_POD_FQDN_LIST=s0,s1
+      tilt_s0=1 tilt_s1=1
+      scenario=recover-tilt
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should include "FAILOVER accepted by s0"
+      The stderr should include "s0 is in TILT"
+      The stderr should include "s1 is in TILT"
+      The value "$(grep '^s[01] --raw INFO' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel\ns1 --raw INFO server\ns1 --raw INFO sentinel\ns0 --raw INFO sentinel'
+      The value "$(grep FAILOVER "$calls")" should eq "s0 SENTINEL FAILOVER vk COORDINATED"
+    End
+
     Context "targeted failover with a 9.2.2 data node"
       Context "with a fixed Sentinel version"
         Parameters:value 9.0.5 9.0.9 9.1.1 9.1.5 9.2.2 10.0.0
@@ -1036,7 +1090,7 @@ Describe "Valkey Switchover Bash Script Tests"
           The status should be success
           The stdout should include "Sentinel FAILOVER accepted by s0 (mode=coordinated)"
           The stderr should eq ""
-          The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED'
+          The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED'
         End
       End
 
@@ -1048,7 +1102,7 @@ Describe "Valkey Switchover Bash Script Tests"
           The status should be success
           The stdout should include "Sentinel FAILOVER accepted by s0 (mode=legacy)"
           The stderr should eq "WARNING: Sentinel FAILOVER mode=legacy: acknowledged writes during switchover are bounded by async replication RPO"
-          The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk'
+          The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk'
         End
       End
 
@@ -1413,7 +1467,7 @@ Describe "Valkey Switchover Bash Script Tests"
       The status should be failure
       The stdout should include "Biasing"
       The stderr should include "candidate"
-      The contents of file "$calls" should include $'sleep 1\nvk-1.svc --raw INFO server\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk'
+      The contents of file "$calls" should include $'sleep 1\nvk-1.svc --raw INFO server\ns0 --raw INFO sentinel\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL REPLICAS vk'
       The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
       The contents of file "$sends" should eq ""
     End
@@ -1510,6 +1564,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stderr should include "30s"
         The contents of file "$calls" should include "timeout 5 valkey-cli -h s0 probe"
         The contents of file "$calls" should include "timeout 3 valkey-cli --no-auth-warning -h s5 -p 26379 --raw INFO server"
+        The contents of file "$calls" should include "timeout 3 valkey-cli --no-auth-warning -h s5 -p 26379 --raw INFO sentinel"
         The contents of file "$calls" should include "timeout 3 valkey-cli -h s5 probe"
         The contents of file "$calls" should not include "s6 probe"
         The contents of file "$calls" should include "vk-1.svc CONFIG SET replica-priority 25"
@@ -1534,7 +1589,7 @@ Describe "Valkey Switchover Bash Script Tests"
         check_sentinel_priority_ready() { return 0; }
         sentinel_cli_for() {
           _sentinel_cli=(valkey-cli -h "$1")
-          if grep -q '^s0 --raw INFO server' "$calls"; then
+          if grep -q '^s0 --raw INFO sentinel' "$calls"; then
             echo "dispatch guard" >> "$calls"
             SECONDS=$((SECONDS + 30))
           fi
@@ -1939,6 +1994,7 @@ Describe "Valkey Switchover Bash Script Tests"
         echo "$host $*" >> "$calls"
         case "$*" in
           "--raw INFO server") sentinel_info 9.2.2 ;;
+          "--raw INFO sentinel") sentinel_tilt_info "$host" ;;
           "--raw SENTINEL MASTER vk") printf 'flags\nmaster\nnum-slaves\n1\n' ;;
           "--raw INFO replication") printf 'role:master\nslave0:ip=vk-2.svc,port=6379\n' ;;
           "--raw SENTINEL REPLICAS vk") printf 'name\nvk-2.svc:6379\nflags\nslave\nrunid\nabcd\nslave-priority\n100\nmaster-link-status\nok\nrole-reported\nslave\n' ;;
@@ -1980,11 +2036,12 @@ Describe "Valkey Switchover Bash Script Tests"
           When call switchover_with_sentinel ""
           The status should be success
           The stdout should eq "Sentinel FAILOVER accepted by s0 (mode=coordinated)"
-          The contents of file "$calls" should eq "$expected_probe"$'s0 --raw INFO server\ns0 --raw SENTINEL MASTER vk\n'"$primary"$' --raw INFO replication\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\nverify'
+          The contents of file "$calls" should eq "$expected_probe"$'s0 --raw INFO server\ns0 --raw INFO sentinel\ns0 --raw SENTINEL MASTER vk\n'"$primary"$' --raw INFO replication\ns0 --raw SENTINEL REPLICAS vk\ns0 SENTINEL FAILOVER vk COORDINATED\nverify'
         End
       End
     End
 
+    check_sentinel_not_tilted() { return 0; }
     sentinel_failover_mode() { return 0; }
     check_sentinel_untargeted_ready() { return 0; }
 
@@ -2092,6 +2149,7 @@ Describe "Valkey Switchover Bash Script Tests"
       esac
       case "$*" in
         "--raw INFO server") sentinel_info "$version" ;;
+        "--raw INFO sentinel") sentinel_tilt_info "$host" ;;
         "--raw SENTINEL MASTER vk")
           case "$snapshot" in
             switching) flags=master,failover_in_progress; echo "$second" > "$winner" ;;
@@ -2191,6 +2249,37 @@ Describe "Valkey Switchover Bash Script Tests"
         The contents of file "$calls" should not include CONFIG
         The value "$(grep -c FAILOVER "$calls")" should eq 1
       End
+    End
+
+    Context "untargeted TILT check"
+      Parameters:value 1 2 00 timeout partial denied empty missing duplicate mixed
+      It "skips s0 before reading its view ($1)"
+        SENTINEL_POD_FQDN_LIST=s0,s1
+        tilt_s0=$1
+        When call switchover_with_sentinel ""
+        The status should be success
+        The stdout should include "FAILOVER accepted by s1"
+        if [[ "$1" = 1 || "$1" = 2 || "$1" = 00 ]]; then
+          The stderr should include "s0 is in TILT"
+        else
+          The stderr should eq ""
+        fi
+        The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel'
+        The value "$(grep FAILOVER "$calls")" should eq "s1 SENTINEL FAILOVER vk COORDINATED"
+      End
+    End
+
+    It "rechecks TILT with cached versions when only s0 recovers on the next pass"
+      SENTINEL_POD_FQDN_LIST=s0,s1
+      tilt_s0=1 tilt_s1=1
+      sleep_when_ut_mode_false() { SECONDS=$((SECONDS + $1)); tilt_s0=0; }
+      When call switchover_with_sentinel ""
+      The status should be success
+      The stdout should include "FAILOVER accepted by s0"
+      The stderr should include "s0 is in TILT"
+      The stderr should include "s1 is in TILT"
+      The value "$(grep '^s[01] --raw INFO' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel\ns1 --raw INFO server\ns1 --raw INFO sentinel\ns0 --raw INFO sentinel'
+      The value "$(grep FAILOVER "$calls")" should eq "s0 SENTINEL FAILOVER vk COORDINATED"
     End
 
     Context "U3 immediately dispatches only to the clean Sentinel"

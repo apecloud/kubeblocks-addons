@@ -326,6 +326,24 @@ sentinel_failover_mode() {
   _sentinel_ver_modes+=("$_failover_mode")
 }
 
+# A Sentinel can accept FAILOVER in TILT without advancing it. Probe on every pass.
+check_sentinel_not_tilted() {
+  local info
+  sentinel_cli_for "$1"
+  info=$(run_with_timeout "${_sentinel_cli[@]}" --raw INFO sentinel 2>/dev/null) || return 1
+  awk -v host="$1" '
+    { sub(/\r$/, "") }
+    /^(\(error\) |[-]?(ERR|NOAUTH|NOPERM|LOADING|BUSY|MASTERDOWN)( |$))/ { bad = 1 }
+    /^sentinel_tilt:/ { matches++; field = $0 }
+    END {
+      if (bad || matches != 1) exit 1
+      if (field == "sentinel_tilt:0") exit 0
+      print "WARNING: Sentinel " host " is in TILT, skipping"
+      exit 1
+    }
+  ' <<< "$info" >&2
+}
+
 # Return 0 if accepted, 1 if rejected or never sent, 2 if unknown or in progress.
 execute_sentinel_failover() {
   # Check the deadline before dispatch and allow the full 5s for the reply.
@@ -395,6 +413,7 @@ wait_and_execute_targeted_failover() {
     for sentinel in "${sentinel_fqdns[@]}"; do
       (( SECONDS < target_deadline )) || break
       sentinel_failover_mode "$sentinel" || continue
+      check_sentinel_not_tilted "$sentinel" || continue
       rc=0
       snapshot_cs=$(monotonic_cs) || {
         echo "ERROR: could not read the monotonic clock" >&2
@@ -557,6 +576,7 @@ wait_and_execute_untargeted_failover() {
       (( SECONDS < target_deadline )) || break 2
       [ -n "$sentinel" ] || continue
       sentinel_failover_mode "$sentinel" || continue
+      check_sentinel_not_tilted "$sentinel" || continue
       rc=0
       check_sentinel_untargeted_ready "$sentinel" "$primary_fqdn" || rc=$?
       [ "$rc" -eq 2 ] && return 0
