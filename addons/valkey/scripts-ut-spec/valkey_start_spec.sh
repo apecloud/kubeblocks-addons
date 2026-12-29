@@ -14,6 +14,7 @@ generate_common_library $common_library_file
 Describe "Valkey Start Bash Script Tests"
   Include $common_library_file
   Include ../scripts/valkey-start.sh
+  loaded_options=$-
 
   init() {
     # Override file paths to local test paths (avoid writing to /etc/valkey or /data)
@@ -208,6 +209,74 @@ Describe "Valkey Start Bash Script Tests"
         unset SERVICE_PORT
       }
       After "teardown"
+
+      Context "with password authentication outside unit test mode"
+        setup_password() {
+          ut_mode="false"
+          VALKEY_DEFAULT_PASSWORD="valk35-test-$$"
+          bg_stderr="${SHELLSPEC_TMPBASE}/self-heal.stderr"
+          probe="${SHELLSPEC_TMPBASE}/self-heal.probe"
+        }
+        Before "setup_password"
+
+        cleanup_password() {
+          ut_mode="true"
+          unset VALKEY_DEFAULT_PASSWORD
+          rm -f "${bg_stderr}" "${probe}"
+        }
+        After "cleanup_password"
+
+        It "keeps xtrace off after loading and writing masterauth"
+          When call build_replicaof_config
+          opts=$-
+          set +x
+          The variable loaded_options should not include "x"
+          The status should be success
+          The stderr should include "no replicaof directive needed"
+          The contents of file "${CONF_RUNTIME}" should include "masterauth ${VALKEY_DEFAULT_PASSWORD}"
+          The variable opts should not include "x"
+        End
+
+        It "keeps xtrace off after building ACL entries"
+          When call build_acl_entries
+          opts=$-
+          set +x
+          The status should be success
+          The variable opts should not include "x"
+        End
+
+        run_self_heal() {
+          build_valkey_conf || return 1
+          conf_options=$-
+          # shellcheck source=/dev/null
+          source ../scripts/valkey-self-heal.sh
+          CASCADE_REMOTE_TIMEOUT_SECONDS=0
+          valkey-cli() {
+            touch "${probe}"
+            echo "role:master"
+          }
+          # Skip the initial delay and stop after one maintenance round.
+          local started=false
+          sleep() {
+            if ${started}; then exit 0; fi
+            started=true
+          }
+          self_heal_maintenance_loop 2>"${bg_stderr}" &
+          wait "$!"
+        }
+
+        It "keeps xtrace off after configuration and passwords out of background stderr"
+          When call run_self_heal
+          set +x
+          The status should be success
+          The stderr should include "no replicaof directive needed"
+          The variable conf_options should not include "x"
+          The file "${probe}" should be exist
+          The contents of file "${bg_stderr}" should include "self-heal daemon starting"
+          The contents of file "${bg_stderr}" should not include "${VALKEY_DEFAULT_PASSWORD}"
+          The contents of file "${bg_stderr}" should not include "+ is_empty"
+        End
+      End
 
       It "writes no replicaof directive (this pod is primary)"
         When call build_replicaof_config
