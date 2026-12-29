@@ -95,17 +95,12 @@ spec:
       reconfigure:
         exec:
           container: broker
+          image: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.images.v4_0_6.broker.repository }}:4.0.6
           command:
             - /bin/sh
             - -c
             - |
-              set -eu
-
-              cd /pulsar 2>/dev/null || cd /opt/pulsar
-              client_conf="$(pwd)/conf/client.conf"
-
-              env PULSAR_CLIENT_CONF="$client_conf" \
-                bin/pulsar-admin brokers update-dynamic-config --config "$1" --value "$2"
+              PULSAR_BROKER_MAJOR=4 exec /kb-scripts/reconfigure-broker.sh "$@"
             - --
   scripts:
     - name: pulsar-scripts
