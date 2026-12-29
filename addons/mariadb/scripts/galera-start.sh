@@ -4,8 +4,6 @@ set -eo pipefail
 DATA_DIR="${DATA_DIR:-/var/lib/mysql}"
 GALERA_CONF_FILE="${GALERA_CONF_FILE:-/etc/mysql/conf.d/my.cnf}"
 SST_RUN_DIR="${SST_RUN_DIR:-/run/mariadb-sst}"
-GALERA_CGROUP_V2_MEM_MAX="${GALERA_CGROUP_V2_MEM_MAX:-/sys/fs/cgroup/memory.max}"
-GALERA_CGROUP_V1_MEM_LIMIT="${GALERA_CGROUP_V1_MEM_LIMIT:-/sys/fs/cgroup/memory/memory.limit_in_bytes}"
 
 # Build wsrep_cluster_address from PEER_FQDNS (comma-separated FQDNs injected by KubeBlocks)
 build_cluster_address() {
@@ -522,6 +520,7 @@ _galera_cnf_value() {
       eq = index($0, "=")
       name = substr($0, 3, eq - 3)
       gsub(/_/, "-", name)
+      if (key == "wsrep-sst-method") name = tolower(name)
       sub(/^loose-/, "", name)
       if (name == key) value = substr($0, eq + 1)
     }
@@ -535,35 +534,6 @@ resolve_effective_sst_method() {
   printf '%s\n' "${method:-rsync}"
 }
 
-_cnf_has_option() {
-  local value
-  value=$(_galera_cnf_value "$@") || return 2
-  [ -n "$value" ]
-}
-
-compute_sst_use_memory() {
-  if [ -n "${GALERA_SST_USE_MEMORY:-}" ]; then
-    [[ "$GALERA_SST_USE_MEMORY" =~ ^[1-9][0-9]*[KkMmGg]?$ ]] || return 1
-    printf '%s\n' "$GALERA_SST_USE_MEMORY"
-    return
-  fi
-
-  local file limit limit_mib target_mib
-  for file in "$GALERA_CGROUP_V2_MEM_MAX" "$GALERA_CGROUP_V1_MEM_LIMIT"; do
-    [ -r "$file" ] || continue
-    limit=$(cat "$file") || continue
-    # Ignore "max" and v1 unlimited sentinels before doing signed arithmetic.
-    [[ "$limit" =~ ^[1-9][0-9]{0,15}$ ]] && [ "$limit" -lt 1125899906842624 ] || continue
-    limit_mib=$((limit / 1048576))
-    target_mib=$((limit_mib * 15 / 100 / 8 * 8))
-    if [ "$target_mib" -lt 64 ]; then target_mib=64; fi
-    if [ "$target_mib" -gt 512 ]; then target_mib=512; fi
-    printf '%sM\n' "$target_mib"
-    return
-  done
-  echo 128M
-}
-
 # Keep the INI and SQL interpretations of the credentials identical.
 _validate_sst_credentials() (
   LC_ALL=C
@@ -575,9 +545,7 @@ _validate_sst_credentials() (
 )
 
 _ensure_sst_run_dir() {
-  # The initdb hook needs write access to the directory to unlink its SQL.
-  # Mode 0711 lets kbagent stat the reconciliation marker without listing files.
-  mkdir -p "$SST_RUN_DIR" && chmod 0711 "$SST_RUN_DIR" || return 1
+  mkdir -p "$SST_RUN_DIR" && chmod 0700 "$SST_RUN_DIR" || return 1
   if [ "$(id -u)" = 0 ]; then chown mysql:mysql "$SST_RUN_DIR" || return 1; fi
 }
 
@@ -591,151 +559,42 @@ _write_sst_file() (
   if [ "$(id -u)" = 0 ]; then chown mysql:mysql "$file" || return 1; fi
 )
 
-_sql_escape() {
-  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/''/g"
-}
-
-_sst_user_sql() {
-  local user password account
-  user=$(_sql_escape "$MARIADB_SST_USER") || return 1
-  password=$(_sql_escape "$MARIADB_SST_PASSWORD") || return 1
-  account="'$user'@'localhost'"
-  printf '%s\n' \
-    "CREATE USER IF NOT EXISTS $account IDENTIFIED BY '$password';" \
-    "ALTER USER $account IDENTIFIED BY '$password';" \
-    "ALTER USER $account ACCOUNT UNLOCK;" \
-    "GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.* TO $account;" \
-    "FLUSH PRIVILEGES;"
-}
-
-prepare_sst_initdb_sql() {
-  local file="$SST_RUN_DIR/init-sst-user.sql" sql
-  if [ -d "$DATA_DIR/mysql" ] || [ -z "${MARIADB_SST_USER:-}" ] || [ -z "${MARIADB_SST_PASSWORD:-}" ]; then
-    rm -f "$file"
-    return
-  fi
-  _validate_sst_credentials && _ensure_sst_run_dir || return 1
-  sql=$(_sst_user_sql) || return 1
-  _write_sst_file "$file" \
-    "SET SESSION sql_log_bin=0;" \
-    "SET SESSION sql_log_off=1;" \
-    "SET SESSION slow_query_log=0;" \
-    "$sql" \
-    "SET SESSION slow_query_log=DEFAULT;" \
-    "SET SESSION sql_log_off=0;" \
-    "SET SESSION sql_log_bin=1;"
-}
-
 generate_sst_cnf() {
-  local memory threads="${GALERA_SST_BACKUP_THREADS:-}"
-  local options=()
   _validate_sst_credentials || return 1
-  if [ -n "$threads" ]; then [[ "$threads" =~ ^[1-9][0-9]*$ ]] || return 1; fi
   _ensure_sst_run_dir || return 1
-
-  # Match the groups read by wsrep_sst_mariabackup. An extra file takes
-  # precedence over my.cnf, so only supply options the operator left unset.
-  _cnf_has_option cpat sst || {
-    [ "$?" = 1 ] || return 1
-    # Keep upstream exclusions, probe and shutdown markers, and non-database
-    # directories on the flat PVC. GNU find's Emacs regex needs a literal \+.
-    options+=('cpat = .*\.pem$\|.*galera\.cache$\|.*sst_in_progress$\|.*\.sst$\|.*gvwstate\.dat$\|.*grastate\.dat$\|.*\.err$\|.*\.log$\|.*RPM_UPGRADE_MARKER$\|.*RPM_UPGRADE_HISTORY$\|.*/\.galera-role$\|.*/\.galera-role\.tmp$\|.*/\.galera-synced$\|.*/\.galera-shutting-down$\|.*/\.galera-bootstrap-pending$\|.*/lost\+found$\|.*/log$\|.*/binlog$\|.*/tmp$')
-  }
-  _cnf_has_option use-memory sst xtrabackup mariabackup || {
-    [ "$?" = 1 ] || return 1
-    memory=$(compute_sst_use_memory) || return 1
-    options+=("use-memory = $memory")
-  }
-  _cnf_has_option backup-threads mysqld server mariadb mariadbd galera sst xtrabackup mariabackup || {
-    [ "$?" = 1 ] || return 1
-    if [ -n "$threads" ]; then options+=("backup-threads = $threads"); fi
-  }
-  local lines=('[mysqld]' "wsrep_sst_auth = $MARIADB_SST_USER:$MARIADB_SST_PASSWORD")
-  if [ "${#options[@]}" -gt 0 ]; then lines+=('[sst]' "${options[@]}"); fi
-  _write_sst_file "$SST_RUN_DIR/sst.cnf" "${lines[@]}"
+  # Keep upstream exclusions, probe/shutdown markers, and flat PVC non-database
+  # directories. GNU find's Emacs regex needs a literal \+.
+  _write_sst_file "$SST_RUN_DIR/sst.cnf" \
+    '[mysqld]' \
+    "wsrep_sst_auth = $MARIADB_SST_USER:$MARIADB_SST_PASSWORD" \
+    '[sst]' \
+    'cpat = .*\.pem$\|.*/galera\.cache$\|.*/sst_in_progress$\|.*\.sst$\|.*/gvwstate\.dat$\|.*/grastate\.dat$\|.*\.err$\|.*\.log$\|.*/RPM_UPGRADE_MARKER$\|.*/RPM_UPGRADE_HISTORY$\|.*/\.galera-role$\|.*/\.galera-role\.tmp$\|.*/\.galera-synced$\|.*/\.galera-shutting-down$\|.*/\.galera-bootstrap-pending$\|.*/lost\+found$\|.*/log$\|.*/binlog$\|.*/tmp$'
 }
 
-remove_stale_memory_sst_cnf() {
-  # An emptyDir survives container restarts, including a switch back to rsync.
-  local file="$SST_RUN_DIR/sst.cnf"
-  [ -e "$file" ] || [ -L "$file" ] || return 0
-  rm -f "$file" && [ ! -e "$file" ] && [ ! -L "$file" ]
-}
-
-prepare_sst_reconcile_marker() {
-  local file="$SST_RUN_DIR/.sst-user-reconciling"
-  if [ -z "${MARIADB_SST_USER:-}" ] || [ -z "${MARIADB_SST_PASSWORD:-}" ]; then
-    rm -f "$file"
-    return 0
-  fi
-  _ensure_sst_run_dir && : > "$file"
-}
-
-_sst_user_grants_ok() {
-  MYSQL_PWD="$MARIADB_SST_PASSWORD" timeout 2 mariadb --protocol=socket -S "$1" \
-    -u"$MARIADB_SST_USER" -N -s -e "SHOW GRANTS FOR CURRENT_USER();" 2>/dev/null |
-    awk -v user="$MARIADB_SST_USER" '
-      function matches(q, target, pos, nextchar) {
-        target = " ON *.* TO " q user q "@" q "localhost" q
-        pos = index($0, target)
-        if (!pos) return 0
-        nextchar = substr($0, pos + length(target), 1)
-        return nextchar == "" || nextchar == " "
-      }
-      /^GRANT / && (matches("`") || matches("\047") || matches("\"")) {
-        grants = substr($0, 7, index($0, " ON *.* TO ") - 7)
-        if (grants ~ /(^|, *)RELOAD(,|$)/ && grants ~ /(^|, *)PROCESS(,|$)/ &&
-            grants ~ /(^|, *)LOCK TABLES(,|$)/ && grants ~ /(^|, *)BINLOG MONITOR(,|$)/) ok = 1
-      }
-      END { exit !ok }'
-}
-
-# One step per Primary/Synced tick. Return 0 when ready, 1 to retry, 2 to stop.
+# Reconcile local kb_sst@localhost once after Primary/Synced; non-zero retries next tick.
 ensure_sst_user_once() {
-  local sock="${1:-/run/mysqld/mysqld.sock}" sql backoff
-  local max_attempts="${GALERA_SST_USER_MAX_ATTEMPTS:-5}"
+  local sock="${1:-/run/mysqld/mysqld.sock}" account
   if [ -z "${MARIADB_SST_USER:-}" ] || [ -z "${MARIADB_SST_PASSWORD:-}" ]; then
-    rm -f "$SST_RUN_DIR/.sst-user-reconciling"
     return 0
   fi
   if ! _validate_sst_credentials; then
-    echo "Galera watcher: WARNING: invalid SST credentials; stopping automatic retries." >&2
-    rm -f "$SST_RUN_DIR/.sst-user-reconciling"
-    return 2
+    echo "Galera watcher: WARNING: invalid SST credentials." >&2
+    return 1
   fi
 
-  SST_USER_TICK=$(( ${SST_USER_TICK:-0} + 1 ))
-  SST_USER_ATTEMPTS="${SST_USER_ATTEMPTS:-0}"
-  [ "$SST_USER_TICK" -ge "${SST_USER_NEXT_TICK:-0}" ] || return 1
-  if _sst_user_grants_ok "$sock"; then
-    rm -f "$SST_RUN_DIR/.sst-user-reconciling"
-    return 0
-  fi
-
-  # Budget at most three 2s socket calls. Keep passwords out of galera.cache,
-  # the binlog, general and slow query logs by reconciling locally per pod.
-  sql=$(_sst_user_sql) || return 1
+  account="'${MARIADB_SST_USER}'@'localhost'"
+  # Keep passwords out of galera.cache, the binlog, general and slow query logs
+  # by reconciling locally per pod.
   printf '%s\n' \
     "SET SESSION wsrep_on=OFF;" \
     "SET SESSION sql_log_bin=0;" \
     "SET SESSION sql_log_off=1;" \
     "SET SESSION slow_query_log=0;" \
-    "$sql" | MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout 2 mariadb \
-    --protocol=socket --skip-print-query-on-error -S "$sock" -u"${MARIADB_ROOT_USER:-root}" 2>/dev/null || true
-  if _sst_user_grants_ok "$sock"; then
-    rm -f "$SST_RUN_DIR/.sst-user-reconciling"
-    return 0
-  fi
-
-  SST_USER_ATTEMPTS=$((SST_USER_ATTEMPTS + 1))
-  if [ "$SST_USER_ATTEMPTS" -ge "$max_attempts" ]; then
-    echo "Galera watcher: WARNING: failed to reconcile local SST account after $SST_USER_ATTEMPTS attempts; stopping automatic retries." >&2
-    rm -f "$SST_RUN_DIR/.sst-user-reconciling"
-    return 2
-  fi
-  backoff=$((SST_USER_ATTEMPTS >= 4 ? 8 : 1 << (SST_USER_ATTEMPTS - 1)))
-  SST_USER_NEXT_TICK=$((SST_USER_TICK + backoff))
-  return 1
+    "CREATE USER IF NOT EXISTS $account IDENTIFIED BY '${MARIADB_SST_PASSWORD}';" \
+    "ALTER USER $account IDENTIFIED BY '${MARIADB_SST_PASSWORD}';" \
+    "GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.* TO $account;" | \
+    MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout 2 mariadb \
+    --protocol=socket -S "$sock" -u"${MARIADB_ROOT_USER:-root}" 2>/dev/null
 }
 
 main() {
@@ -754,7 +613,6 @@ main() {
   remove_stale_galera_sst_auth || return 1
   local effective_sst_method wsrep_args
   effective_sst_method=$(resolve_effective_sst_method) || return 1
-  prepare_sst_initdb_sql || return 1
   if [ "$effective_sst_method" = mariabackup ]; then
     generate_sst_cnf || return 1
     # Keep the donor from backing up non-database directories as empty schemas.
@@ -766,10 +624,8 @@ main() {
       "--ignore-db-dirs=tmp"
     )
   else
-    remove_stale_memory_sst_cnf || return 1
     wsrep_args=()
   fi
-  prepare_sst_reconcile_marker || return 1
 
   wsrep_args+=(
     "--wsrep-cluster-address=${cluster_address}"
@@ -815,9 +671,6 @@ main() {
     SOCK=/run/mysqld/mysqld.sock
     SYNCED_ONCE=0
     SST_USER_ENSURED=0
-    SST_USER_TICK=0
-    SST_USER_NEXT_TICK=0
-    SST_USER_ATTEMPTS=0
     NON_PRIMARY_COUNT=0
     NON_PRIMARY_THRESHOLD=30  # 30 × 3s = 90s
     NO_SOCKET_COUNT=0
@@ -854,13 +707,8 @@ main() {
         touch "${DATA_DIR}/.galera-synced"
         chown mysql:mysql "${DATA_DIR}/.galera-synced" 2>/dev/null || true
         # Reconcile after a restore and prepare existing rsync clusters for migration.
-        if [ "$SST_USER_ENSURED" = 0 ]; then
-          sst_rc=0
-          ensure_sst_user_once "$SOCK" || sst_rc=$?
-          case "$sst_rc" in
-            0) SST_USER_ENSURED=1; unset MARIADB_SST_PASSWORD ;;
-            2) SST_USER_ENSURED=-1; unset MARIADB_SST_PASSWORD ;;
-          esac
+        if [ "$SST_USER_ENSURED" = 0 ] && ensure_sst_user_once "$SOCK"; then
+          SST_USER_ENSURED=1
         fi
         if [ "${SYNCED_ONCE}" = "0" ]; then
           SYNCED_ONCE=1
@@ -906,7 +754,6 @@ main() {
     done
   ) &
 
-  unset MARIADB_SST_PASSWORD
   local bootstrap_mode=0
   if should_bootstrap; then
     bootstrap_mode=1

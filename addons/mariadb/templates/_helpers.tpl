@@ -34,42 +34,6 @@ affected.
 {{- $mode -}}
 {{- end -}}
 
-{{- define "mariadb.galera.sst.method.validate" -}}
-{{- $sst := (.Values.galera | default dict).sst | default dict -}}
-{{- $method := "mariabackup" -}}
-{{- if hasKey $sst "method" -}}
-  {{- $method = $sst.method -}}
-{{- end -}}
-{{- if not (has $method (list "mariabackup" "rsync")) -}}
-  {{- fail "invalid galera.sst.method, expected mariabackup or rsync" -}}
-{{- end -}}
-{{- if .galeraLegacyRsync -}}rsync{{- else -}}{{ $method }}{{- end -}}
-{{- end -}}
-
-{{- define "mariadb.galera.sst.useMemory.validate" -}}
-{{- $sst := (.Values.galera | default dict).sst | default dict -}}
-{{- $raw := get $sst "useMemory" -}}
-{{- if not (kindIs "invalid" $raw) -}}
-  {{- $value := printf "%v" $raw -}}
-  {{- if and (ne $value "") (not (regexMatch "^[1-9][0-9]*[KkMmGg]?$" $value)) -}}
-    {{- fail "invalid galera.sst.useMemory, expected a positive size such as 256M" -}}
-  {{- end -}}
-  {{- $value -}}
-{{- end -}}
-{{- end -}}
-
-{{- define "mariadb.galera.sst.backupThreads.validate" -}}
-{{- $sst := (.Values.galera | default dict).sst | default dict -}}
-{{- $raw := get $sst "backupThreads" -}}
-{{- if not (kindIs "invalid" $raw) -}}
-  {{- $value := printf "%v" $raw -}}
-  {{- if and (ne $value "") (not (regexMatch "^[1-9][0-9]*$" $value)) -}}
-    {{- fail "invalid galera.sst.backupThreads, expected a positive integer" -}}
-  {{- end -}}
-  {{- $value -}}
-{{- end -}}
-{{- end -}}
-
 {{/*
 Selector labels
 */}}
@@ -1134,8 +1098,6 @@ systemAccounts:
       letterCase: MixedCases
   - name: kb_sst
     initAccount: true
-    statement:
-      update: update
     passwordConfig:
       length: 32
       numDigits: 8

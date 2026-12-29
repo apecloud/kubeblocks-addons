@@ -102,13 +102,7 @@ spec:
         componentVarRef:
           replicas: Required
   lifecycleActions:
-    accountProvision:
-      exec:
-        container: mariadb
-        command:
-          - /bin/sh
-          - /scripts/galera-account-provision.sh
-        targetPodSelector: All
+    {{- include "mariadb.lifecycleActions.accountProvision" . | nindent 4 }}
     roleProbe:
       periodSeconds: {{ .Values.roleProbe.periodSeconds }}
       timeoutSeconds: 5
@@ -171,10 +165,6 @@ spec:
             mountPath: /scripts
           - name: sst-run
             mountPath: /run/mariadb-sst
-          - name: scripts
-            mountPath: /docker-entrypoint-initdb.d/10-galera-sst-user.sh
-            subPath: galera-init-sst-user.sh
-            readOnly: true
         ports:
           - containerPort: 3306
             name: mariadb
@@ -186,10 +176,6 @@ spec:
             name: sst
         {{- include "mariadb.container.readinessProbe" . | nindent 8 }}
         env:
-          - name: GALERA_SST_USE_MEMORY
-            value: {{ include "mariadb.galera.sst.useMemory.validate" . | quote }}
-          - name: GALERA_SST_BACKUP_THREADS
-            value: {{ include "mariadb.galera.sst.backupThreads.validate" . | quote }}
           - name: MARIADB_ROOT_HOST
             value: {{ .Values.auth.rootHost | default "%" | quote }}
           - name: POD_NAME
