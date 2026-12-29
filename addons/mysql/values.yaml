@@ -95,7 +95,7 @@ metrics:
     registry: ""
     repository: apecloud/mysqld-exporter
     tag: 0.15.1
-    pullPolicy: IfNotPresent
+    pullPolicy: ""
 
   logLevel: "info"
 
