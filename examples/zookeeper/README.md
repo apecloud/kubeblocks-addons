@@ -244,24 +244,10 @@ spec:
       replicas: 3
 ```
 
-### [Reconfigure](configure.yaml)
+### Reconfigure
 
-Configure parameters with the specified components in the cluster:
-
-```bash
-kubectl apply -f examples/zookeeper/configure.yaml
-```
-
-`syncLimit` is a configuration parameter that defines the maximum number of ticks a Zookeeper follower can lag behind the leader before it's considered out of sync and must resync with the leader.
-
-In this example updates `syncLimit` to `10` (default to `5` ticks). Increase it for slower networks or larger clusters, and decrease for tighter consistency requirements. Its common range: 2-10 ticks.
-
-To verify the changes, you may log into an Zookeeper instance to check the configuration changes:
-
-```bash
-# 2181 is the clientPort
-echo "conf" | nc localhost 2181
-```
+In open-source KubeBlocks, the ZooKeeper Addon does not support changing static `zoo.cfg` parameters such as `syncLimit` through a `Reconfiguring` OpsRequest.
+`HorizontalScaling` automatically manages the `server.N` membership entries in `zoo.cfg.dynamic`. See [Horizontal scaling](#horizontal-scaling).
 
 ### [Backup](backup.yaml)
 
