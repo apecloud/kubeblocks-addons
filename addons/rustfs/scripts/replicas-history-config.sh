@@ -140,7 +140,7 @@ write_local_history() {
 
 write_rejected_history() {
   # Existing Pods must still be able to restart with the committed layout.
-  # New Pods get the candidate locally so startup reports why it failed.
+  # Fail init for new Pods and invalid first pools.
   if [ -n "$1" ]; then
     pod=$(hostname) || return 1
     ordinal=${pod##*-}
@@ -153,7 +153,7 @@ write_rejected_history() {
       return $?
     fi
   fi
-  write_local_history "$2"
+  return 1
 }
 
 update_configmap_and_sync_to_local_file() {
@@ -187,7 +187,7 @@ update_configmap_and_sync_to_local_file() {
     if [ "$new" != "[$cur]" ]; then
       candidate=${new#\[}
       if ! validate_pool_sizes "${candidate%\]}" "$SERVICE_VERSION"; then
-        write_rejected_history "$cur" "$new"
+        write_rejected_history "$cur"
         return $?
       fi
     fi

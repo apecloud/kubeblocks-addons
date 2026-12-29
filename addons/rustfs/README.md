@@ -54,6 +54,7 @@ drive and 1 otherwise. Explicit `EC:0` stays zero.
 With STANDARD or RRS set to `EC:2`, both versions reject expansion from
 4 to 6 because the new two-drive pool allows only one parity drive.
 
-For these rejected layouts the shared history stays unchanged. Existing
-Pods can restart using the old history, while new Pods report the error
-before waiting for DNS. RustFS performs final configuration validation.
+Rejected layouts leave the shared history unchanged. Existing Pods can
+restart with the committed history. New Pods fail during init if an
+expansion is rejected or the first pool is invalid. Check the init logs
+with `kubectl logs <pod> -c init`. RustFS performs final configuration validation.
