@@ -83,14 +83,7 @@ spec:
       reconfigure:
         exec:
           container: pd
-          command:
-            - /bin/sh
-            - -c
-            - |
-              set -eu
-
-              /pd-ctl config set "$1" "$2"
-            - --
+          command: ["/scripts/update-pd-config.sh"]
         targetPodSelector: Role
         matchingKey: leader
   roles:
