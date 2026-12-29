@@ -123,15 +123,16 @@ def get_host_state(nebula_client, pod_fqdn):
         logging.error("获取hosts失败:" + hosts_result.error_msg())
         return None, 0
     host_present = False
-    remaining_online = 0
+    target_hosts = {name.strip() for name in os.getenv("STORAGED_POD_FQDNS", "").split(",") if name.strip()}
+    online_targets = set()
     for row in hosts_result.rows():
         if row.values:  # 检查是否有值
             host = str(row.values[0].get_sVal(), "utf-8")
             if host == pod_fqdn:
                 host_present = True
-            elif host != "Total" and row.values[2].get_sVal() == b"ONLINE":
-                remaining_online += 1
-    return host_present, remaining_online
+            elif host in target_hosts and row.values[2].get_sVal() == b"ONLINE":
+                online_targets.add(host)
+    return host_present, len(online_targets)
 
 def check_replica_factors(nebula_client, spaces, remaining_online):
     for space in spaces:
@@ -194,14 +195,6 @@ def remove_storage_host(graphd_host, graphd_port, user, password, pod_fqdn,host_
         # 提交首个REMOVE前检查所有待提交的space，已有作业继续轮询。
         pending = [space for space in spaces
                    if get_job_info(host_member_leave_info, space).get("status") in (None, "", "REMOVED")]
-        # 一次缩容可能移除多个仍在线的节点。
-        target_replicas = os.getenv("STORAGED_COMPONENT_REPLICAS")
-        if target_replicas:
-            try:
-                remaining_online = min(remaining_online, int(target_replicas))
-            except ValueError:
-                logging.error("STORAGED_COMPONENT_REPLICAS 不是合法整数")
-                return False
         if not check_replica_factors(nebula_client, pending, remaining_online):
             return False
 
