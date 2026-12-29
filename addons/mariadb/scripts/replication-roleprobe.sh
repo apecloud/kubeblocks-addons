@@ -223,7 +223,7 @@ apply_remote_root_fence() {
       ALTER USER '${user}'@'${host}' IDENTIFIED BY '${password}';
       ALTER USER '${user}'@'${host}' ACCOUNT UNLOCK;
       REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${user}'@'${host}';
-      GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN ON *.* TO '${user}'@'${host}';
+      GRANT SELECT, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT, SLAVE MONITOR, REPLICATION MASTER ADMIN ON *.* TO '${user}'@'${host}';
       FLUSH PRIVILEGES;
       SET SESSION sql_log_bin=1;
     "
@@ -242,7 +242,7 @@ apply_remote_root_fence() {
       ALTER USER '${user}'@'${host}' IDENTIFIED BY '${password}';
       ALTER USER '${user}'@'${host}' ACCOUNT UNLOCK;
       REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${user}'@'${host}';
-      GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, PROCESS, REFERENCES, INDEX, ALTER, SHOW DATABASES, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER, CREATE USER ON *.* TO '${user}'@'${host}' WITH GRANT OPTION;
+      GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, PROCESS, REFERENCES, INDEX, ALTER, SHOW DATABASES, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, SLAVE MONITOR, REPLICATION MASTER ADMIN, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER, CREATE USER ON *.* TO '${user}'@'${host}' WITH GRANT OPTION;
       FLUSH PRIVILEGES;
       SET SESSION sql_log_bin=1;
     "
@@ -255,7 +255,6 @@ apply_remote_root_fence() {
     # via its own grant chain) instead of relying on user-facing root having
     # bypass.
     local_sql_best_effort -e "SET SESSION sql_log_bin=0; GRANT BINLOG MONITOR ON *.* TO '${user}'@'${host}'; SET SESSION sql_log_bin=1;"
-    local_sql_best_effort -e "SET SESSION sql_log_bin=0; GRANT SLAVE MONITOR ON *.* TO '${user}'@'${host}'; SET SESSION sql_log_bin=1;"
     printf "%s" "${role}" > "${marker}" 2>/dev/null || true
     return 0
   fi

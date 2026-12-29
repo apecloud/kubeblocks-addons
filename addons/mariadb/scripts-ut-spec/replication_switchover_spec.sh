@@ -1466,17 +1466,27 @@ EOF
       The status should be success
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'root'@'%'"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "ON *.* TO 'root'@'%' WITH GRANT OPTION"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should include "SLAVE MONITOR"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "INSERT"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "UPDATE"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "DELETE"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "CREATE"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "DROP"
       The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT ALL PRIVILEGES ON *.*"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT SUPER"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT READ_ONLY ADMIN"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT BINLOG ADMIN"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT CONNECTION ADMIN"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "SUPER"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "READ_ONLY ADMIN"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "BINLOG ADMIN"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "CONNECTION ADMIN"
       The output should include "unfence_local_remote_root_for_primary: host=% unfence_apply_rc=0"
+    End
+
+    It "restores BINLOG ADMIN only for local hosts during the same rollback"
+      When call unfence_local_remote_root_for_primary "$(printf '%s\n' localhost 127.0.0.1 '%')"
+      The status should be success
+      The contents of file "${MOCK_UNFENCE_CALLS}" should include "GRANT ${SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY}, BINLOG ADMIN ON *.* TO 'root'@'localhost'"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should include "GRANT ${SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY}, BINLOG ADMIN ON *.* TO 'root'@'127.0.0.1'"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should include "GRANT ${SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY} ON *.* TO 'root'@'%'"
+      The output should include "host=% unfence_apply_rc=0"
     End
 
     It "alpha.62 v1 grant body invariant: SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY contains all 5 core write privs (strong-bind with verifier)"
