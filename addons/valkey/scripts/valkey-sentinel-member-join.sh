@@ -303,7 +303,7 @@ recover_registered_valkey_servers() {
   master_quorum=$(calculate_sentinel_monitor_quorum) || return 1
 
   if ! register_master_to_sentinel "${master_name}" "${master_ip}" "${master_port}" \
-        "${master_quorum}" "20000" "60000" "1"; then
+        "${master_quorum}" "20000" "60000" "4"; then
     echo "register master ${master_name} failed" >&2
     return 1
   fi

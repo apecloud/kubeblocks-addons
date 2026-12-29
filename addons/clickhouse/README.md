@@ -23,6 +23,14 @@ There are two key components in the ClickHouse cluster:
 | -------- | ------------------ | ---------------- | ------------- | ------- | ---------- | --------- | ------ | ---------- |
 | cluster  | Yes                | Yes              | Yes           | Yes     | Yes        | No        | N/A    | Yes        |
 
+##### Keeper ports and TLS
+
+Keeper clients use `9181` for plaintext and `9281` for TLS. **Raft defaults to plaintext on `9234` even when client TLS is enabled.** Restrict access to the Raft port to Keeper peers using network policies.
+
+The Helm value `keeperRaftTLSEnabled` defaults to `false` and sets `KEEPER_RAFT_TLS_ENABLE` in both Keeper component definitions. For encrypted Raft on `9444`, set `--set keeperRaftTLSEnabled=true` and enable TLS on the Keeper component so it receives certificates. With component TLS disabled, Raft uses plaintext on `9234` regardless of the flag.
+
+Before upgrading, check `keeper_server.raft_configuration.secure` and the persisted addresses in `/keeper/config`. For existing encrypted peers on `9444`, keep both settings enabled to preserve their protocol and port. **Do not change the Raft protocol or port during a serial rollout.** Peers using different protocols cannot form a quorum together. Coordinate the migration and update persisted membership when changing ports.
+
 ### Backup and Restore
 
 | Feature            | Method            | Description                                                                           |
