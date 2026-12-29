@@ -75,6 +75,8 @@ spec:
             containerPort: 8001
           - name: http
             containerPort: 8123
+          - name: https
+            containerPort: 8443
           - name: tcp
             containerPort: 9000
           - name: tcp-mysql
@@ -83,6 +85,10 @@ spec:
             containerPort: 9005
           - name: http-intersrv
             containerPort: 9009
+          - name: https-intersrv
+            containerPort: 9010
+          - name: tcp-secure
+            containerPort: 9440
         volumeMounts:
           - name: data
             mountPath: /bitnami/clickhouse
@@ -149,6 +155,8 @@ spec:
       value: "false"
     - name: CLICKHOUSE_HTTP_PORT
       value: "8123"
+    - name: CLICKHOUSE_HTTPS_PORT
+      value: "8443"
     - name: CLICKHOUSE_TCP_PORT
       value: "9000"
     - name: CLICKHOUSE_MYSQL_PORT
@@ -157,8 +165,14 @@ spec:
       value: "9005"
     - name: CLICKHOUSE_INTERSERVER_HTTP_PORT
       value: "9009"
+    - name: CLICKHOUSE_INTERSERVER_HTTPS_PORT
+      value: "9010"
     - name: CLICKHOUSE_KEEPER_TCP_PORT
       value: "9181"
+    - name: CLICKHOUSE_KEEPER_TCP_TLS_PORT
+      value: "9281"
+    - name: CLICKHOUSE_TCP_SECURE_PORT
+      value: "9440"
     - name: CLICKHOUSE_METRICS_PORT
       value: "8001"
     - name: SERVICE_PORT
@@ -248,6 +262,9 @@ spec:
           - name: http
             targetPort: http
             port: 8123
+          - name: https
+            targetPort: https
+            port: 8443
           - name: tcp
             targetPort: tcp
             port: 9000
@@ -260,6 +277,12 @@ spec:
           - name: http-intersrv
             targetPort: http-intersrv
             port: 9009
+          - name: https-intersrv
+            targetPort: https-intersrv
+            port: 9010
+          - name: tcp-secure
+            targetPort: tcp-secure
+            port: 9440
   serviceRefDeclarations:
     # Primary ZooKeeper cluster. When referenced, it replaces ClickHouse Keeper
     # as the default <zookeeper> for replicated tables.

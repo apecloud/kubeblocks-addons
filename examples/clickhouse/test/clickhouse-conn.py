@@ -2,8 +2,7 @@ import clickhouse_connect
 from clickhouse_connect.driver.exceptions import ClickHouseError
 
 CLICKHOUSE_HOST = 'localhost'
-CLICKHOUSE_PORT = 8123
-CLICKHOUSE_SECURE = False  # Set to True for HTTPS on the same port.
+CLICKHOUSE_PORT = 8123 # for http port, use 8443 when TLS is enabled
 CLICKHOUSE_USER = 'admin'
 CLICKHOUSE_PASSWORD = 'password123'
 CLICKHOUSE_DATABASE = 'default'
@@ -12,7 +11,6 @@ try:
   client = clickhouse_connect.get_client(
           host=CLICKHOUSE_HOST,
           port=CLICKHOUSE_PORT,
-          secure=CLICKHOUSE_SECURE,
           user=CLICKHOUSE_USER,
           password=CLICKHOUSE_PASSWORD,
           database=CLICKHOUSE_DATABASE

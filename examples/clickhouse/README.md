@@ -181,10 +181,10 @@ issuer:    # set issuer information
   name: KubeBlocks
 ```
 
-TLS changes the protocol on the existing ports. Use `--secure` on Native port `9000` and `https://` on HTTP port `8123`. Interserver HTTPS uses `9009`.
+To connect to the ClickHouse server, you can use the following command:
 
 ```bash
-clickhouse-client --host <clickhouse-endpoint> --port 9000 --secure --user admin --password
+clickhouse-client --host <clickhouse-endpoint>  --port 9440 --secure  --user admin --password
 ```
 
 

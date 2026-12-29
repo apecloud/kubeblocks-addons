@@ -6,6 +6,8 @@ export CLICKHOUSE_PORT="${CLICKHOUSE_TCP_PORT:-9000}"
 export CLICKHOUSE_HOST="${CLICKHOUSE_HOST:-localhost}"
 export CLICKHOUSE_KEEPER_PORT="${CLICKHOUSE_KEEPER_TCP_PORT:-9181}"
 if [[ "${TLS_ENABLED:-false}" == "true" ]]; then
+	export CLICKHOUSE_PORT="${CLICKHOUSE_TCP_SECURE_PORT:-9440}"
+	export CLICKHOUSE_KEEPER_PORT="${CLICKHOUSE_KEEPER_TCP_TLS_PORT:-9281}"
 	export CLICKHOUSE_TLS_CA="${TLS_MOUNT_PATH}/ca.pem"
 	export CLICKHOUSE_TLS_CERT="${TLS_MOUNT_PATH}/cert.pem"
 	export CLICKHOUSE_TLS_KEY="${TLS_MOUNT_PATH}/key.pem"
@@ -15,9 +17,6 @@ function ch_query() {
 	local host="$1"
 	local query="$2"
 	local ch_args=(--user "${CLICKHOUSE_ADMIN_USER}" --password "${CLICKHOUSE_ADMIN_PASSWORD}" --host "${host}" --port "$CLICKHOUSE_PORT" --connect_timeout=5)
-	if [[ "${TLS_ENABLED:-false}" == "true" ]]; then
-		ch_args+=(--secure)
-	fi
 	clickhouse-client "${ch_args[@]}" --query "$query"
 }
 

@@ -39,38 +39,39 @@ Describe 'Keeper ports and TLS'
       peer = server.elements["remote_servers/default/shard/replica"]
       puts [peer.elements["port"].attributes["from_env"], peer.elements["secure"]&.text || "0"].join(",")
       cli = REXML::Document.new(data.fetch("cli")).root
-      puts [cli.elements["port"].attributes["from_env"], cli.elements["secure"]&.text || "false"].join(",")
+      puts [cli.elements["port"]&.attributes&.fetch("from_env") || "default", cli.elements["secure"]&.text || "false"].join(",")
     '
   )
 
   Parameters
-    false tcp_port 0 http
-    true tcp_port_secure 1 https
+    false tcp_port 0 http HTTP CLICKHOUSE_TCP_PORT CLICKHOUSE_KEEPER_TCP_PORT default
+    true tcp_port_secure 1 https HTTPS CLICKHOUSE_TCP_SECURE_PORT CLICKHOUSE_KEEPER_TCP_TLS_PORT CLICKHOUSE_TCP_SECURE_PORT
   End
-  It "keeps Raft plaintext and both ports stable with client TLS=$1"
+  It "keeps Raft plaintext and selects matching client ports with TLS=$1"
+    listeners="${4}_port=CLICKHOUSE_${5}_PORT,interserver_${4}_port=CLICKHOUSE_INTERSERVER_${5}_PORT,$2=$6"
     When call render_keeper "$1"
     The status should be success
-    The line 1 should eq "$2=CLICKHOUSE_KEEPER_TCP_PORT"
+    The line 1 should eq "$2=$7"
     The line 2 should eq 'false'
     The line 3 should eq 'CLICKHOUSE_KEEPER_RAFT_PORT,CLICKHOUSE_KEEPER_RAFT_PORT,CLICKHOUSE_KEEPER_RAFT_PORT'
-    The line 4 should eq 'CLICKHOUSE_KEEPER_TCP_PORT,CLICKHOUSE_KEEPER_TCP_PORT,CLICKHOUSE_KEEPER_TCP_PORT'
+    The line 4 should eq "$7,$7,$7"
     The line 5 should eq "$3,$3,$3"
     The line 6 should eq "$3"
-    The line 7 should eq "${4}_port=CLICKHOUSE_HTTP_PORT,interserver_${4}_port=CLICKHOUSE_INTERSERVER_HTTP_PORT,$2=CLICKHOUSE_TCP_PORT"
-    The line 8 should eq "${4}_port=CLICKHOUSE_HTTP_PORT,interserver_${4}_port=CLICKHOUSE_INTERSERVER_HTTP_PORT,$2=CLICKHOUSE_TCP_PORT"
-    The line 9 should eq "CLICKHOUSE_TCP_PORT,$3"
-    The line 10 should eq "CLICKHOUSE_TCP_PORT,$1"
+    The line 7 should eq "$listeners"
+    The line 8 should eq "$listeners"
+    The line 9 should eq "$6,$3"
+    The line 10 should eq "$8,$1"
   End
 End
 
 Describe 'Keeper role probe'
   Parameters
-    false
-    true
+    false 9181
+    true 9281
   End
-  It "probes port 9181 with TLS=$1"
+  It "probes port $2 with TLS=$1"
     When run bash -c 'TLS_ENABLED=$1; source ../scripts/common.sh; echo "$CLICKHOUSE_KEEPER_PORT"' bash "$1"
-    The output should eq 9181
+    The output should eq "$2"
     The status should be success
   End
 End

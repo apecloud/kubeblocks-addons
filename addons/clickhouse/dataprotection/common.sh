@@ -439,9 +439,9 @@ function set_clickhouse_backup_config_env() {
 	export CLICKHOUSE_HOST="${DP_DB_HOST}"
 	export CLICKHOUSE_USERNAME="${CLICKHOUSE_ADMIN_USER}"
 	export CLICKHOUSE_PASSWORD="${CLICKHOUSE_ADMIN_PASSWORD}"
-	export CLICKHOUSE_PORT="${CLICKHOUSE_TCP_PORT:-${CLICKHOUSE_PORT:-9000}}"
 	if [[ "${TLS_ENABLED:-false}" == "true" ]]; then
 		export CLICKHOUSE_SECURE=true
+		export CLICKHOUSE_PORT="${CLICKHOUSE_TCP_SECURE_PORT:-9440}"
 		export CLICKHOUSE_TLS_CA="/etc/pki/tls/ca.pem"
 		export CLICKHOUSE_TLS_CERT="/etc/pki/tls/cert.pem"
 		export CLICKHOUSE_TLS_KEY="/etc/pki/tls/key.pem"

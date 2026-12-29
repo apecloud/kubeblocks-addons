@@ -25,11 +25,11 @@ There are two key components in the ClickHouse cluster:
 
 ##### Keeper ports and TLS
 
-Enabling TLS encrypts client connections to Keeper on `9181`. **Keeper peers always exchange Raft traffic in plaintext on `9234`, even when TLS is enabled.** Restrict access to `9234` to Keeper peers using network policies. This configuration is unsuitable for deployments that require encryption between Keeper peers.
+Keeper clients use `9181` for plaintext and `9281` for TLS. **Keeper peers always exchange Raft traffic in plaintext on `9234`, even when TLS is enabled.** Restrict access to `9234` to Keeper peers using network policies. This configuration is unsuitable for deployments that require encryption between Keeper peers.
 
 Keeping the Raft protocol and member addresses stable lets peers communicate during a serial client TLS rollout. Each client listener accepts only one protocol at a time. Clients may need to reconnect during the transition.
 
-Before upgrading, check `keeper_server.raft_configuration.secure` and the persisted addresses in `/keeper/config`. **Do not perform a serial upgrade from encrypted Raft**, even on `9234`. Switching Raft to plaintext requires a coordinated migration. Clusters using `9444` also require a membership migration. Update clients that previously used TLS port `9281` to use TLS on `9181`.
+Before upgrading, check `keeper_server.raft_configuration.secure` and the persisted addresses in `/keeper/config`. **Do not perform a serial upgrade from encrypted Raft**, even on `9234`. Switching Raft to plaintext requires a coordinated migration. Clusters using `9444` also require a membership migration.
 
 ### Backup and Restore
 
@@ -529,12 +529,10 @@ issuer:    # set issuer information
   name: KubeBlocks
 ```
 
-TLS changes the protocol on the existing ports. Use `--secure` on Native port `9000` and `https://` on HTTP port `8123`. Interserver HTTPS uses `9009`.
-
-When upgrading an existing TLS deployment, migrate clients and network rules from `9440`, `8443` and `9010` to `9000`, `8123` and `9009` respectively. Coordinate the rollout because peers on different ports or protocols may temporarily lose connectivity.
+To connect to the ClickHouse server, you can use the following command:
 
 ```bash
-clickhouse-client --host <clickhouse-endpoint> --port 9000 --secure --user admin --password
+clickhouse-client --host <clickhouse-endpoint>  --port 9440 --secure  --user admin --password
 ```
 
 
