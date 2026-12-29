@@ -530,7 +530,7 @@ _galera_cnf_value() {
 
 resolve_effective_sst_method() {
   local method
-  method=$(_galera_cnf_value wsrep-sst-method mysqld server mariadb mariadbd galera) || return 1
+  method=$(_galera_cnf_value wsrep-sst-method --mysqld) || return 1
   printf '%s\n' "${method:-rsync}"
 }
 
@@ -600,10 +600,10 @@ ensure_sst_user_once() {
 main() {
   trap 'exit 143' TERM
   trap 'exit 130' INT
+  rm -rf "${DATA_DIR}/sst_in_progress" "${DATA_DIR}/.sst" 2>/dev/null || true
   setup_data_dir
   _report_previous_prestop_outcome
   _capture_prior_graceful_shutdown_evidence
-  rm -f "${DATA_DIR}/sst_in_progress" 2>/dev/null || true
 
   local cluster_address
   cluster_address=$(build_cluster_address)

@@ -723,10 +723,16 @@ CHILD
     }
     BeforeEach setup_socketless
 
-    It "clears a stale SST marker before the watcher and allows socketless self-heal"
+    It "clears stale SST files before data directory setup and allows socketless self-heal"
       start_then_heal() {
         : > "$DATA_DIR/sst_in_progress"
-        setup_data_dir() { :; }
+        mkdir "$DATA_DIR/.sst"
+        echo partial > "$DATA_DIR/.sst/partial.ibd"
+        setup_data_dir() {
+          if [ ! -e "$DATA_DIR/sst_in_progress" ] && [ ! -e "$DATA_DIR/.sst" ]; then
+            : > "$TEST_DIR/cleaned_before_setup"
+          fi
+        }
         # Stop main before it forks the watcher or calls should_bootstrap.
         remove_stale_galera_sst_auth() { return 1; }
         ( main ) && return 1
@@ -734,7 +740,9 @@ CHILD
       }
       When call start_then_heal
       The status should be success
+      The path "$TEST_DIR/cleaned_before_setup" should be exist
       The path "$DATA_DIR/sst_in_progress" should not be exist
+      The path "$DATA_DIR/.sst" should not be exist
       The output should include "SIGKILL"
       The contents of file "$TEST_DIR/checks" should equal "$(printf 'check\ncheck')"
       The contents of file "$TEST_DIR/signals" should equal "-KILL 4242"

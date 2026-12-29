@@ -21,9 +21,13 @@ Describe "Galera state snapshot transfer"
   id() { echo 999; }
   chown() { printf '%s\n' "$*" >> "$TEST_DIR/owners"; }
   my_print_defaults() {
+    printf '%s\n' "$*" > "$TEST_DIR/my_print_defaults.args"
     [ "$1" = "--defaults-file=$GALERA_CONF_FILE" ] || return 1
     shift
     [ "$*" != "${FAIL_GROUPS:-}" ] || return 1
+    if [ "$*" = "--mysqld" ]; then
+      set -- mysqld server mysqld-11.4 mariadb mariadb-11.4 mariadbd mariadbd-11.4 client-server galera
+    fi
     local group
     for group in "$@"; do
       if [ -f "$TEST_DIR/$group" ]; then cat "$TEST_DIR/$group"; fi
@@ -32,25 +36,34 @@ Describe "Galera state snapshot transfer"
 
   Describe "effective method"
     Context "server option groups"
-      Parameters:value mysqld server mariadb mariadbd galera
+      Parameters:value mysqld server mysqld-11.4 mariadb mariadb-11.4 mariadbd mariadbd-11.4 client-server galera
       It "reads the SST method from [$1]"
         echo --wsrep_sst_method=mariabackup > "$TEST_DIR/$1"
         When call resolve_effective_sst_method
         The status should be success
         The output should equal "mariabackup"
+        The contents of file "$TEST_DIR/my_print_defaults.args" should equal "--defaults-file=$GALERA_CONF_FILE --mysqld"
       End
+    End
+
+    It "applies a later [mariadb-11.4] override to [mysqld]"
+      echo --wsrep_sst_method=mariabackup > "$TEST_DIR/mysqld"
+      echo --wsrep_sst_method=rsync > "$TEST_DIR/mariadb-11.4"
+      When call resolve_effective_sst_method
+      The status should be success
+      The output should equal "rsync"
     End
 
     It "keeps rsync when my.cnf is missing"
       command rm "$GALERA_CONF_FILE"
-      FAIL_GROUPS="mysqld server mariadb mariadbd galera"
+      FAIL_GROUPS="--mysqld"
       When call resolve_effective_sst_method
       The status should be success
       The output should equal "rsync"
     End
 
     It "fails when an existing my.cnf cannot be parsed"
-      FAIL_GROUPS="mysqld server mariadb mariadbd galera"
+      FAIL_GROUPS="--mysqld"
       When call resolve_effective_sst_method
       The status should be failure
       The output should equal ""
@@ -258,7 +271,7 @@ GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.* TO 'kb_sst'@'localhost
 
     It "cleans up PVC credentials even when parsing prevents startup"
       touch "$DATA_DIR/.galera-sst-auth.cnf"
-      FAIL_GROUPS="mysqld server mariadb mariadbd galera"
+      FAIL_GROUPS="--mysqld"
       When call start_node mariabackup
       The status should be failure
       The path "$DATA_DIR/.galera-sst-auth.cnf" should not be exist
