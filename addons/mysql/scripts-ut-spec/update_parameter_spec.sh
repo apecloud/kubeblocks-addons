@@ -125,8 +125,6 @@ SH
       Super_Read-Only Super_Read_Only
       loose-read-only read_only
       loose_super_read_only super_read_only
-      LOOSE_READ_ONLY READ_ONLY
-      Loose-Super-Read-Only Super_Read_Only
     End
     It "restores the default for $1"
       When run bash ../scripts/update-parameter.sh "$1"

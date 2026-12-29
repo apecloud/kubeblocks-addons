@@ -40,13 +40,6 @@ paramValue=${2-}
 if (( $# == 1 )); then
     shopt -s nocasematch
     case "$paramName" in
-        loose_read_only|loose_super_read_only)
-            # Strip a mixed-case optional prefix once, just like lowercase loose_.
-            if [[ $is_loose == false ]]; then
-                paramName=${paramName#*_}
-                prefix="$paramName: "
-            fi
-            ;;
         innodb_buffer_pool_size|innodb_redo_log_capacity)
             # DEFAULT cannot reproduce sizes calculated at startup. Older servers
             # return no row. Keep client warnings out of the two-column batch output.
