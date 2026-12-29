@@ -17,7 +17,8 @@ Describe 'Keeper ports and TLS'
       printf '\n{{- end }}\n'
     } > "$chart/templates/config.yaml"
     tls=$1
-    helm template test "$chart" --set-string "TLS_ENABLED=$tls" \
+    shift
+    helm template test "$chart" --set-string "TLS_ENABLED=$tls" "$@" \
       --set-string ALL_SHARDS_POD_FQDN_LIST_0=ch0 \
       --set-string 'CH_KEEPER_POD_FQDN_LIST=a\,b\,c' --set-string KB_CLUSTER_NAME=test | ruby -ryaml -rrexml/document -e '
       data = YAML.load(STDIN.read).fetch("data")
@@ -43,24 +44,41 @@ Describe 'Keeper ports and TLS'
     '
   )
 
-  Parameters
-    false tcp_port 0 http HTTP CLICKHOUSE_TCP_PORT CLICKHOUSE_KEEPER_TCP_PORT default
-    true tcp_port_secure 1 https HTTPS CLICKHOUSE_TCP_SECURE_PORT CLICKHOUSE_KEEPER_TCP_TLS_PORT CLICKHOUSE_TCP_SECURE_PORT
+  Context 'without a Raft TLS setting'
+    Parameters
+      false tcp_port 0 http HTTP CLICKHOUSE_TCP_PORT CLICKHOUSE_KEEPER_TCP_PORT default
+      true tcp_port_secure 1 https HTTPS CLICKHOUSE_TCP_SECURE_PORT CLICKHOUSE_KEEPER_TCP_TLS_PORT CLICKHOUSE_TCP_SECURE_PORT
+    End
+    It "defaults to plaintext Raft and selects matching client ports with TLS=$1"
+      listeners="${4}_port=CLICKHOUSE_${5}_PORT,interserver_${4}_port=CLICKHOUSE_INTERSERVER_${5}_PORT,$2=$6"
+      When call render_keeper "$1"
+      The status should be success
+      The line 1 should eq "$2=$7"
+      The line 2 should eq 'false'
+      The line 3 should eq 'CLICKHOUSE_KEEPER_RAFT_PORT,CLICKHOUSE_KEEPER_RAFT_PORT,CLICKHOUSE_KEEPER_RAFT_PORT'
+      The line 4 should eq "$7,$7,$7"
+      The line 5 should eq "$3,$3,$3"
+      The line 6 should eq "$3"
+      The line 7 should eq "$listeners"
+      The line 8 should eq "$listeners"
+      The line 9 should eq "$6,$3"
+      The line 10 should eq "$8,$1"
+    End
   End
-  It "keeps Raft plaintext and selects matching client ports with TLS=$1"
-    listeners="${4}_port=CLICKHOUSE_${5}_PORT,interserver_${4}_port=CLICKHOUSE_INTERSERVER_${5}_PORT,$2=$6"
-    When call render_keeper "$1"
-    The status should be success
-    The line 1 should eq "$2=$7"
-    The line 2 should eq 'false'
-    The line 3 should eq 'CLICKHOUSE_KEEPER_RAFT_PORT,CLICKHOUSE_KEEPER_RAFT_PORT,CLICKHOUSE_KEEPER_RAFT_PORT'
-    The line 4 should eq "$7,$7,$7"
-    The line 5 should eq "$3,$3,$3"
-    The line 6 should eq "$3"
-    The line 7 should eq "$listeners"
-    The line 8 should eq "$listeners"
-    The line 9 should eq "$6,$3"
-    The line 10 should eq "$8,$1"
+
+  Context 'with an explicit Raft TLS setting'
+    Parameters
+      false false false CLICKHOUSE_KEEPER_RAFT_PORT
+      false true  false CLICKHOUSE_KEEPER_RAFT_PORT
+      true  false false CLICKHOUSE_KEEPER_RAFT_PORT
+      true  true  true  CLICKHOUSE_KEEPER_RAFT_TLS_PORT
+    End
+    It "selects the Raft protocol and all peer ports with component TLS=$1 and Raft TLS=$2"
+      When call render_keeper "$1" --set-string "KEEPER_RAFT_TLS_ENABLE=$2"
+      The status should be success
+      The line 2 should eq "$3"
+      The line 3 should eq "$4,$4,$4"
+    End
   End
 End
 
@@ -78,7 +96,7 @@ End
 
 Describe 'Keeper member join'
   join_keeper() {
-    TLS_ENABLED=$1 KB_JOIN_MEMBER_POD_NAME=keeper-2 KB_JOIN_MEMBER_POD_FQDN=keeper-2.local bash -c '
+    TLS_ENABLED=$1 KEEPER_RAFT_TLS_ENABLE=${4:-false} KB_JOIN_MEMBER_POD_NAME=keeper-2 KB_JOIN_MEMBER_POD_FQDN=keeper-2.local bash -c '
       find_leader() { echo a; }
       get_config() { printf "server.1=a:%s;participant;1\nserver.2=b:%s;participant;1\n" "$port1" "$port2"; }
       extract_ordinal_from_pod_name() { echo 2; }
@@ -90,24 +108,27 @@ Describe 'Keeper member join'
 
   Context 'with consistent membership'
     Parameters
-      false
-      true
+      false false 9234
+      false true  9234
+      true  false 9234
+      true  true  9444
     End
-    It "joins on 9234 with TLS=$1"
-      When call join_keeper "$1" 9234 9234
+    It "joins on $3 with component TLS=$1 and Raft TLS=$2"
+      When call join_keeper "$1" "$3" "$3" "$2"
       The status should be success
-      The output should include "server.3=keeper-2.local:9234;participant;1"
+      The output should include "server.3=keeper-2.local:$3;participant;1"
     End
   End
 
   Parameters
-    9234 9444
-    9444 9444
+    9234 9444 false 9234
+    9444 9444 false 9234
+    9234 9234 true  9444
   End
   It "rejects incompatible membership ports $1 and $2"
-    When call join_keeper true "$1" "$2"
+    When call join_keeper true "$1" "$2" "$3"
     The status should be failure
-    The stderr should include 'does not match configured Raft port 9234'
+    The stderr should include "does not match configured Raft port $4"
     The output should not include 'reconfig add'
   End
 End

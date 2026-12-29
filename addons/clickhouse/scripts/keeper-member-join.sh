@@ -26,6 +26,9 @@ fi
 
 # 4. Add member and verify join with retry
 keeper_raft_port=${CLICKHOUSE_KEEPER_RAFT_PORT:-9234}
+if [[ "${TLS_ENABLED:-false}" == "true" && "${KEEPER_RAFT_TLS_ENABLE:-false}" == "true" ]]; then
+	keeper_raft_port=${CLICKHOUSE_KEEPER_RAFT_TLS_PORT:-9444}
+fi
 member_ports=$(awk -F';' '/^server\.[0-9]+=/ {sub(/^.*:/, "", $1); print $1}' <<<"$config" | sort -u)
 if [[ "$member_ports" != "$keeper_raft_port" ]]; then
 	echo "ERROR: Keeper membership does not match configured Raft port $keeper_raft_port" >&2

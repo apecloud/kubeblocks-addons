@@ -39,13 +39,17 @@
           <raft_logs_level>warning</raft_logs_level>
       </coordination_settings>
       <raft_configuration>
-        {{- /* Peers must speak the same Raft protocol throughout a serial client TLS rollout. */}}
-        <secure>false</secure>
+        {{- $raftTLS := and (eq (index $ "TLS_ENABLED") "true") (eq (index $ "KEEPER_RAFT_TLS_ENABLE") "true") }}
+        <secure>{{ $raftTLS }}</secure>
         {{- range $id, $host := splitList "," .CH_KEEPER_POD_FQDN_LIST }}
         <server>
           <id>{{ add $id 1 }}</id>
           <hostname>{{ $host }}</hostname>
+          {{- if $raftTLS }}
+          <port replace="replace" from_env="CLICKHOUSE_KEEPER_RAFT_TLS_PORT"/>
+          {{- else }}
           <port replace="replace" from_env="CLICKHOUSE_KEEPER_RAFT_PORT"/>
+          {{- end }}
         </server>
         {{- end }}
       </raft_configuration>
