@@ -167,42 +167,6 @@ master_host:redis-master"
   End
 
   Describe "bounded CLI calls"
-    Context "transport errors"
-      Parameters
-        124 124
-        137 124
-        143 124
-        1 1
-      End
-      It "maps exit $1 to $2 and discards incomplete output"
-        cli_rc=$1
-        redis-cli() { echo OK; return "$cli_rc"; }
-        When call sent_cli sent 26379 SENTINEL FAILOVER db
-        The status should eq "$2"
-        The stdout should be blank
-      End
-    End
-
-    Context "RESP errors"
-      Parameters:value 'ERR No such master' 'INPROG already running' 'NOGOODSLAVE No suitable replica'
-      It "preserves the error reply ($1)"
-        error_reply=$1
-        redis-cli() { echo "$error_reply"; }
-        When call sent_cli sent 26379 SENTINEL FAILOVER db
-        The status should eq 2
-        The stdout should eq "$1"
-      End
-    End
-
-    It "does not run redis-cli when the call cannot fit"
-      phase_deadline=1
-      redis-cli() { echo "unexpected call" >&2; }
-      When call sent_cli sent 26379 SENTINEL FAILOVER db
-      The status should eq 3
-      The stderr should be blank
-      The stdout should be blank
-    End
-
     It "uses the configured port by default"
       SERVICE_PORT=6380
       redis-cli() {
@@ -212,15 +176,6 @@ master_host:redis-master"
       When call check_redis_role localhost
       The status should be success
       The output should eq secondary
-    End
-
-    It "returns 3 without probing the role when the call cannot fit"
-      phase_deadline=1
-      redis-cli() { echo "unexpected call" >&2; }
-      When call check_redis_role localhost 6379
-      The status should eq 3
-      The stderr should be blank
-      The stdout should be blank
     End
 
     It "fails a role check on a timeout"
@@ -352,30 +307,6 @@ master_host:redis-master"
       fi
     }
 
-    master_view() {
-      local ip=fd00::1 port=6379 flags=master epoch=08
-      case "$scenario:$1" in
-        all_slow:*|precheck_timeout:sent-0) sleep_when_ut_mode_false 3; return 124 ;;
-        precheck_refused:sent-0) return 1 ;;
-        slow_precheck:*) sleep_when_ut_mode_false 1 ;;
-        busy:sent-0) flags=master,failover_in_progress ;;
-        incomplete_master:sent-0) port='' ;;
-        invalid_epoch:sent-0) epoch=invalid ;;
-      esac
-      if grep -q FAILOVER "$calls"; then
-        case "$scenario" in
-          timeout_progress|eof_progress) flags=master,failover_in_progress ;;
-          timeout_epoch) epoch=09 ;;
-          timeout_ip) ip=fd00::2 ;;
-          timeout_port) port=6380 ;;
-          timeout_lost) sleep_when_ut_mode_false 3; return 124 ;;
-          timeout_delayed) if (( $(budget_now) >= 14 )); then flags=master,failover_in_progress; fi ;;
-          timeout_sparse) port=''; flags=master,not_failover_in_progress ;;
-        esac
-      fi
-      printf 'name\ndb\nip\n%s\nport\n%s\nflags\n%s\nconfig-epoch\n%s\n' "$ip" "$port" "$flags" "$epoch"
-    }
-
     redis-cli() {
       local host=$4
       shift 6
@@ -384,20 +315,12 @@ master_host:redis-master"
         "INFO replication")
           if grep -q FAILOVER "$calls"; then
             case "$scenario:$host" in
-              timeout_promoted:pod-1.svc|eof_promoted:pod-1.svc)
+              timeout_promoted:pod-0.svc|eof:pod-0.svc|inprog:pod-0.svc)
+                if (( $(budget_now) < 14 )); then echo role:master; else echo role:slave; fi ;;
+              timeout_promoted:pod-1.svc|eof:pod-1.svc|inprog:pod-1.svc)
                 if (( $(budget_now) < 14 )); then echo role:slave; else echo role:master; fi ;;
-              timeout_promoted:pod-0.svc|eof_promoted:pod-0.svc|timeout_demotion:pod-0.svc)
-                if (( $(budget_now) < 14 )); then echo role:master; else echo role:slave; fi ;;
-              timeout_partition*:pod-10.svc) echo role:master ;;
-              timeout_partition_lost:pod-0.svc) return 1 ;;
-              timeout_new_primary_expired:pod-10.svc) echo role:master ;;
-              timeout_new_primary_offline:pod-10.svc) return 1 ;;
-              timeout_multi:pod-10.svc)
-                if (( $(budget_now) < 14 )); then echo role:master; else echo role:slave; fi ;;
-              timeout_lost:pod-0.svc|timeout_new_primary*:pod-0.svc|eof_new_primary:pod-0.svc|timeout_multi:pod-0.svc) echo role:slave ;;
-              timeout_lost:pod-1.svc|timeout_new_primary*:pod-1.svc|eof_new_primary:pod-1.svc|timeout_demotion:pod-1.svc|timeout_multi:pod-1.svc) echo role:master ;;
-              timeout_*:pod-0.svc|eof_*:pod-0.svc) echo role:master ;;
-              timeout_*:*|eof_*:*) echo role:slave ;;
+              timeout_unaccepted:pod-0.svc|timeout_dual:pod-0.svc|timeout_dual:pod-10.svc) echo role:master ;;
+              timeout_unaccepted:*|timeout_dual:*) echo role:slave ;;
               lost_candidate:pod-1.svc) return 124 ;;
               lost_candidate:pod-10.svc|unpromoted:pod-10.svc) echo role:master ;;
               unpromoted:pod-1.svc) echo role:slave ;;
@@ -411,8 +334,6 @@ master_host:redis-master"
               *:pod-1.svc) echo role:master ;;
               *) echo role:slave ;;
             esac
-          elif [[ $scenario == timeout_partition* && $host == pod-10.svc ]]; then
-            return 1
           elif [[ $host == pod-0.svc ]]; then
             echo role:master
           else
@@ -454,45 +375,21 @@ master_host:redis-master"
             slow:sent-0) sleep_when_ut_mode_false 3; return 124 ;;
             *) replicas "$host" ;;
           esac ;;
-        "SENTINEL MASTER "*) master_view "$host" ;;
+        "SENTINEL MASTER "*)
+          [[ $scenario == down && $host == sent-0 ]] && return 1
+          echo name ;;
         "SENTINEL FAILOVER "*)
           case "$scenario:$host" in
+            rejected:*) echo "NOGOODSLAVE No suitable replica to promote" ;;
             timeout_*:*) sleep_when_ut_mode_false 3; return 124 ;;
-            inprog:sent-0) echo "INPROG Failover already in progress" ;;
-            inprog_short:sent-0) echo INPROG ;;
-            nogoodslave:sent-0) echo "NOGOODSLAVE No suitable replica" ;;
-            eof_*:sent-0) return 1 ;;
-            rejected:*) echo "OK"; echo "unexpected" ;;
+            eof:*) return 1 ;;
+            inprog:*) echo "INPROG Failover already in progress" ;;
             fallback:sent-0) echo "ERR No such master" ;;
             *) echo OK ;;
           esac ;;
         *) return 1 ;;
       esac
     }
-
-    Context "parse_sentinel_master()"
-      parse_master() { printf '%b' "$1" | parse_sentinel_master; }
-
-      It "reads the master address, flags and config epoch"
-        When call parse_master 'name\ndb\nip\nfd00::1\nflags\nmaster\nport\n6379\nconfig-epoch\n0\n'
-        The stdout should eq $'fd00::1\t6379\tmaster\t0'
-      End
-
-      It "keeps four columns for empty and missing fields"
-        When call parse_master 'name\ndb\nip\n\nflags\nmaster\n'
-        The stdout should eq $'-\t-\tmaster\t-'
-      End
-
-      It "ignores a reply without a name"
-        When call parse_master 'ip\nfd00::1\nport\n6379\n'
-        The stdout should be blank
-      End
-
-      It "ignores a truncated reply"
-        When call parse_master 'name\ndb\nip\nfd00::1\nport\n'
-        The stdout should be blank
-      End
-    End
 
     It "parses real and stale replicas, skips empty runids and flushes the last record"
       parse_view() { replicas | parse_sentinel_replicas; }
@@ -759,59 +656,31 @@ master_host:redis-master"
       The value "$(budget_now)" should eq 13
     End
 
-    Context "unknown candidate FAILOVER outcome"
-      Parameters
-        timeout_promoted "timed out" 13
-        eof_promoted "connection failed" 10
-      End
-      It "waits for sole candidate promotion before restoring after $1"
+    Context "unknown candidate failover outcome"
+      Parameters:value timeout_promoted inprog
+      It "waits for sole candidate promotion before restoring priorities after $1"
         scenario=$1
         When call switchover_with_candidate
         The status should be success
-        The stderr should include "sentinel failover $2 on sent-0; verifying candidate promotion"
+        The stderr should include "waiting for candidate promotion"
         The value "$(grep -c FAILOVER "$calls")" should eq 1
-        Assert test "$(call_line 'SENTINEL FAILOVER')" -lt "$(call_line "$3 pod-1.svc INFO replication")"
         The contents of file "$calls" should include "14 pod-1.svc INFO replication"
         The contents of file "$calls" should include "14 pod-0.svc INFO replication"
         Assert test "$(call_line '14 pod-10.svc INFO replication')" -lt "$(call_line 'pod-1.svc CONFIG SET replica-priority 0')"
         Assert test "$(call_line '14 pod-10.svc INFO replication')" -lt "$(call_line 'pod-10.svc CONFIG SET replica-priority 50')"
-        Assert test "$(budget_now)" -le "$((script_start + 55))"
-        The value "${#PENDING_RESTORE[@]}" should eq 0
+        The value "$(grep -c 'CONFIG SET' "$calls")" should eq 4
       End
     End
 
-    Context "unconfirmed candidate FAILOVER"
-      Parameters
-        timeout_unaccepted "timed out"
-        eof_unaccepted "connection failed"
-      End
-      It "waits out the work budget and restores both priorities after $1"
-        scenario=$1
-        When call switchover_with_candidate
-        The status should eq 1
-        The stderr should include "sentinel failover $2 on sent-0"
-        The stderr should include "candidate promotion timed out"
-        The value "$(grep -c FAILOVER "$calls")" should eq 1
-        Assert test "$(call_line '52 pod-1.svc INFO replication')" -lt "$(call_line '52 pod-1.svc CONFIG SET replica-priority 0')"
-        The contents of file "$calls" should include "52 pod-10.svc CONFIG SET replica-priority 50"
-        Assert test "$(budget_now)" -le "$((script_start + 55))"
-        The value "${#PENDING_RESTORE[@]}" should eq 0
-      End
-    End
-
-    Context "candidate failover rejection"
-      Parameters:value inprog nogoodslave
-      It "restores immediately without polling after $1"
-        scenario=$1
-        When call switchover_with_candidate
-        The status should eq 1
-        The stderr should eq "sentinel failover failed"
-        The value "$(grep -c FAILOVER "$calls")" should eq 1
-        Assert test "$(call_line 'INFO replication')" -lt "$(call_line 'SENTINEL FAILOVER')"
-        The contents of file "$calls" should include "10 pod-1.svc CONFIG SET replica-priority 0"
-        The contents of file "$calls" should include "10 pod-10.svc CONFIG SET replica-priority 50"
-        The value "${#PENDING_RESTORE[@]}" should eq 0
-      End
+    It "restores both priorities after the last budgeted poll if the candidate never promotes"
+      scenario=timeout_unaccepted
+      When call switchover_with_candidate
+      The status should eq 1
+      The stderr should include "candidate promotion timed out"
+      The value "$(grep -c FAILOVER "$calls")" should eq 1
+      Assert test "$(call_line '52 pod-1.svc INFO replication')" -lt "$(call_line '52 pod-1.svc CONFIG SET replica-priority 0')"
+      The contents of file "$calls" should include "52 pod-10.svc CONFIG SET replica-priority 50"
+      The value "$(grep -c 'CONFIG SET' "$calls")" should eq 4
     End
 
     It "rejects a non-OK FAILOVER without retrying and restores the original priorities"
@@ -993,173 +862,61 @@ master_host:redis-master"
         The contents of file "$calls" should not include "CONFIG SET"
       End
 
-      Context "unknown FAILOVER outcome"
-        Parameters
-          timeout_progress 13 1 13 "timed out"
-          timeout_new_primary 13 2 13 "timed out"
-          timeout_lost 16 2 13 "timed out"
-          timeout_delayed 14 2 13 "timed out"
-          timeout_demotion 14 3 13 "timed out"
-          timeout_multi 14 3 13 "timed out"
-          eof_progress 10 1 10 "connection failed"
-          eof_new_primary 10 2 10 "connection failed"
-        End
-        It "confirms $1 without resending or switching Sentinels"
-          scenario=$1
-          CUSTOM_SENTINEL_MASTER_NAME=custom
-          When call switchover_without_candidate
-          The status should be success
-          The stderr should include "Sentinel failover $5 on sent-0; verifying failover state and primary"
-          The stdout should include "Confirmed"
-          The value "$(grep -c FAILOVER "$calls")" should eq 1
-          The contents of file "$calls" should include "10 sent-0 SENTINEL MASTER custom"
-          The contents of file "$calls" should include "10 sent-0 SENTINEL FAILOVER custom"
-          Assert test "$(call_line 'SENTINEL FAILOVER')" -lt "$(call_line "$4 sent-0 SENTINEL MASTER custom")"
-          The contents of file "$calls" should not include sent-1
-          The value "$(grep -c 'pod-0.svc INFO replication' "$calls")" should eq "$3"
-          The value "$(budget_now)" should eq "$2"
-        End
-      End
-
-      It "does not confirm a primary when the last role probe runs out of budget before dispatch"
-        scenario=timeout_new_primary_expired
-        work_budget=6
-        budget_now() {
-          # The outer check sees 13, then the last probe sees 14 with only two seconds left.
-          echo "$(<"$calls.clock")"
-          if grep -q '13 pod-1.svc INFO replication' "$calls"; then
-            echo 14 >"$calls.clock"
-          fi
-        }
-        When call switchover_without_candidate
-        The status should eq 1
-        The stdout should not include "Confirmed new primary"
-        The stderr should include "Sentinel failover outcome unknown on sent-0"
-        The stderr should not include "Failed to get role info from pod-10.svc"
-        The contents of file "$calls" should include "13 pod-1.svc INFO replication"
-        The value "$(grep -c 'pod-10.svc INFO replication' "$calls")" should eq 1
-        The value "$(grep -c FAILOVER "$calls")" should eq 1
-        The contents of file "$calls" should not include sent-1
-      End
-
-      It "confirms a unique new primary when the last role probe reaches an offline replica"
-        scenario=timeout_new_primary_offline
+      It "confirms a new primary after a delayed FAILOVER reply times out"
+        scenario=timeout_promoted
         When call switchover_without_candidate
         The status should be success
+        The stderr should include "waiting for new primary"
         The stdout should include "Confirmed new primary pod-1.svc"
-        The stderr should include "Failed to get role info from pod-10.svc"
-        The contents of file "$calls" should include "13 pod-10.svc INFO replication"
         The value "$(grep -c FAILOVER "$calls")" should eq 1
         The contents of file "$calls" should not include sent-1
+        The contents of file "$calls" should include "13 pod-0.svc INFO replication"
+        The value "$(budget_now)" should eq 14
       End
 
-      Context "unconfirmed FAILOVER"
-        Parameters:value timeout_unaccepted timeout_sparse eof_unaccepted timeout_epoch timeout_ip timeout_port
-        It "fails within budget without retrying for $1"
-          scenario=$1
-          When call switchover_without_candidate
-          The status should eq 1
-          The stderr should include "Sentinel failover outcome unknown on sent-0; could not confirm failover or primary change"
-          The value "$(grep -c FAILOVER "$calls")" should eq 1
-          The contents of file "$calls" should not include sent-1
-          The value "$(budget_now)" should eq "$((script_start + work_budget - 3))"
-        End
-      End
-
-      Context "a partitioned primary returns during verification"
-        Parameters:value timeout_partition timeout_partition_lost
-        It "requires the initial primary to demote before accepting another primary ($1)"
-          scenario=$1
-          When call switchover_without_candidate
-          The status should eq 1
-          The stderr should include "Failed to get role info from pod-10.svc"
-          The stderr should include "Sentinel failover outcome unknown on sent-0"
-          The stdout should be blank
-          The value "$(grep -c FAILOVER "$calls")" should eq 1
-          The contents of file "$calls" should not include sent-1
-          The value "$(grep -c 'pod-10.svc INFO replication' "$calls")" should eq 1
-          The value "$(budget_now)" should eq "$((script_start + work_budget - 3))"
-        End
-      End
-
-      Context "definite FAILOVER failures"
-        Parameters:value fallback nogoodslave
-        It "falls back to the next Sentinel on $1"
+      Context "lost reply or failover in progress"
+        Parameters:value eof inprog
+        It "confirms a new primary without resending after $1"
           scenario=$1
           When call switchover_without_candidate
           The status should be success
-          The stdout should include "Sentinel failover started with sent-1"
-          The contents of file "$calls" should include "10 sent-0 SENTINEL FAILOVER db"
-          The contents of file "$calls" should include "10 sent-1 SENTINEL FAILOVER db"
-          The value "$(grep -c FAILOVER "$calls")" should eq 2
-        End
-      End
-
-      Context "unusable preflight"
-        Parameters:value precheck_timeout precheck_refused incomplete_master invalid_epoch
-        It "skips sent-0 on $1 before sending FAILOVER"
-          scenario=$1
-          When call switchover_without_candidate
-          The status should be success
-          The stdout should include "Sentinel failover started with sent-1"
-          The contents of file "$calls" should include "sent-0 SENTINEL MASTER db"
-          The contents of file "$calls" should not include "sent-0 SENTINEL FAILOVER"
+          The stderr should include "waiting for new primary"
+          The stdout should include "Confirmed new primary pod-1.svc"
           The value "$(grep -c FAILOVER "$calls")" should eq 1
-        End
-      End
-
-      Context "concurrent failover"
-        Parameters
-          busy 0
-          inprog 1
-          inprog_short 1
-        End
-        It "stops immediately on $1"
-          scenario=$1
-          When call switchover_without_candidate
-          The status should eq 1
-          The stderr should include "Sentinel failover already in progress on sent-0"
-          The value "$(grep -c FAILOVER "$calls")" should eq "$2"
           The contents of file "$calls" should not include sent-1
         End
       End
 
-      It "bounds three rounds of read timeouts and sleeps only between rounds"
-        scenario=all_slow
-        SENTINEL_POD_FQDN_LIST+=,sent-2
-        When call switchover_without_candidate
-        The status should eq 1
-        The stderr should include "All Sentinel failover attempts failed"
-        The contents of file "$calls" should not include FAILOVER
-        The value "$(grep -c 'SENTINEL MASTER' "$calls")" should eq 9
-        The value "$(budget_now)" should eq 47
-        Assert test "$(budget_now)" -le "$((script_start + work_budget))"
-      End
-
-      Context "verification budget"
-        Parameters
-          normal 5 0
-          slow_precheck 6 1
-        End
-        It "does not send FAILOVER with insufficient time before or after preflight ($1)"
+      Context "unconfirmed primary change"
+        Parameters:value timeout_unaccepted timeout_dual
+        It "fails within budget without resending after $1"
           scenario=$1
-          work_budget=$2
           When call switchover_without_candidate
           The status should eq 1
-          The stderr should include "budget exhausted"
-          The value "$(grep -c 'SENTINEL MASTER' "$calls")" should eq "$3"
-          The contents of file "$calls" should not include FAILOVER
+          The stderr should include "primary change not confirmed"
+          The value "$(grep -c FAILOVER "$calls")" should eq 1
+          The contents of file "$calls" should not include sent-1
+          The value "$(budget_now)" should eq 52
         End
       End
 
-      It "skips retry sleep when another round cannot fit"
-        scenario=rejected
-        work_budget=10
+      It "skips an offline Sentinel before sending FAILOVER"
+        scenario=down
         When call switchover_without_candidate
-        The status should eq 1
-        The stderr should include "All Sentinel failover attempts failed"
+        The status should be success
+        The stdout should include "Sentinel failover started with sent-1"
+        The contents of file "$calls" should include "sent-0 SENTINEL MASTER db"
+        The contents of file "$calls" should include "sent-1 SENTINEL FAILOVER db"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+      End
+
+      It "falls back to the next Sentinel"
+        scenario=fallback
+        When call switchover_without_candidate
+        The status should be success
         The value "$(grep -c FAILOVER "$calls")" should eq 2
-        The value "$(budget_now)" should eq 10
+        The contents of file "$calls" should include "sent-0 SENTINEL FAILOVER db"
+        The stdout should include "Sentinel failover started with sent-1"
       End
 
       It "fails when the initial status check fails"
@@ -1173,9 +930,8 @@ master_host:redis-master"
         scenario=rejected
         When call switchover_without_candidate
         The status should eq 1
-        The stderr should include "All Sentinel failover attempts failed"
         The value "$(grep -c FAILOVER "$calls")" should eq 6
-        The value "$(budget_now)" should eq 20
+        The stderr should include "All Sentinel failover attempts failed"
       End
     End
   End

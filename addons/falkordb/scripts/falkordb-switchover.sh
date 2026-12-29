@@ -23,8 +23,6 @@ sync_budget=30
 restore_deadline=55
 cli_timeout=${cli_timeout:-3}
 poll_interval=1
-failover_retry_attempts=3
-failover_retry_interval=5
 max_info_refresh_ms=20000
 max_ping_reply_ms=2000
 
@@ -62,10 +60,10 @@ sent_cli() {
 }
 
 bounded_cli() {
-  local auth_var=$1 host=$2 port=$3 reply first rc=0
+  local auth_var=$1 host=$2 port=$3 reply first
   local -a tls_args
   shift 3
-  check_budget || return 3
+  check_budget || return 1
   read -r -a tls_args <<< "${REDIS_CLI_TLS_CMD:-}"
   set -- redis-cli "${tls_args[@]}" --raw --no-auth-warning -h "$host" -p "$port" "$@"
   reply=$(
@@ -76,12 +74,7 @@ bounded_cli() {
       unset REDISCLI_AUTH
       timeout "$cli_timeout" "$@"
     fi
-  ) || rc=$?
-  case $rc in
-    0) ;;
-    124|137|143) return 124 ;;
-    *) return 1 ;;
-  esac
+  ) || return 1
 
   # redis-cli can exit successfully even for a RESP error.
   reply=${reply//$'\r'/}
@@ -126,10 +119,7 @@ check_environment_exist() {
 
 check_redis_role() {
   local host=$1 port=${2:-${SERVICE_PORT:-$redis_service_port}} role_info
-  local rc=0
-  role_info=$(data_cli "$host" "$port" INFO replication) || rc=$?
-  (( rc != 3 )) || return 3
-  if (( rc != 0 )); then
+  if ! role_info=$(data_cli "$host" "$port" INFO replication); then
     echo "Failed to get role info from $host" >&2
     return 1
   fi
@@ -150,6 +140,7 @@ check_redis_kernel_status() {
   local -a redis_pod_fqdn_list
   IFS=',' read -ra redis_pod_fqdn_list <<< "${REDIS_POD_FQDN_LIST}"
   for redis_pod_fqdn in "${redis_pod_fqdn_list[@]}"; do
+    check_budget || return 1
     role=$(check_redis_role "$redis_pod_fqdn" "$redis_service_port") || continue
     if [[ "$role" == "primary" ]]; then
       if [[ -n "$current_master" ]]; then
@@ -169,143 +160,52 @@ check_redis_kernel_status() {
   return 0
 }
 
-parse_sentinel_master() {
-  awk '
-    function field(value) { return value == "" ? "-" : value }
-    NR % 2 { key = $0; next }
-    key == "name" { found = 1 }
-    key == "ip" { ip = $0 }
-    key == "port" { port = $0 }
-    key == "flags" { flags = $0 }
-    key == "config-epoch" { epoch = $0 }
-    END {
-      if (found && NR % 2 == 0)
-        printf "%s\t%s\t%s\t%s\n", field(ip), field(port), field(flags), field(epoch)
-    }
-  '
-}
-
+# Only an explicit rejection (2) is safe to retry. The outcome may otherwise be unknown (1).
 sentinel_failover() {
   local reply rc=0
   reply=$(sent_cli "$1" "$SENTINEL_SERVICE_PORT" SENTINEL FAILOVER "$2") || rc=$?
-  case $rc in
-    0) if [[ $reply == OK ]]; then return 0; fi ;;
-    2) if [[ $reply == INPROG || $reply == "INPROG "* ]]; then return 2; fi ;;
-    1|3|124) return "$rc" ;;
-    *) return 1 ;;
-  esac
-  return 4
+  if (( rc == 2 )) && [[ $reply != INPROG && $reply != "INPROG "* ]]; then
+    return 2
+  fi
+  [[ $rc == 0 && $reply == OK ]]
 }
 
-# A lost reply does not mean FAILOVER was rejected. Observe it without resending.
-verify_unknown_failover() {
-  local master_name=$1 target_sentinel=$2 initial_master=$3
-  local reply rc flags pod role new_primary
-  local -a pods
-  IFS=, read -ra pods <<< "$REDIS_POD_FQDN_LIST"
+wait_new_primary() {
+  local initial_master=$1 current_master
   while check_budget; do
-    rc=0
-    reply=$(sent_cli "$target_sentinel" "$SENTINEL_SERVICE_PORT" SENTINEL MASTER "$master_name") || rc=$?
-    (( rc != 3 )) || break
-    if (( rc == 0 )); then
-      IFS=$'\t' read -r _ _ flags _ <<< "$(parse_sentinel_master <<< "$reply")"
-      if [[ ,$flags, == *,failover_in_progress,* ]]; then
-        echo "Confirmed failover in progress on $target_sentinel"
-        return 0
-      fi
-    fi
-
-    # A previously unreachable primary can reappear before the cluster converges.
-    if [[ -n $initial_master ]]; then
-      check_budget || break
-      rc=0
-      role=$(check_redis_role "$initial_master" "$redis_service_port") || rc=$?
-      (( rc != 3 )) || break
-      if (( rc == 0 )) && [[ $role == secondary ]]; then
-        new_primary=
-        for pod in "${pods[@]}"; do
-          [[ $pod != "$initial_master" ]] || continue
-          check_budget || break 2
-          rc=0
-          role=$(check_redis_role "$pod" "$redis_service_port") || rc=$?
-          (( rc != 3 )) || break 2
-          if (( rc == 0 )) && [[ $role == primary ]]; then
-            if [[ -n $new_primary ]]; then
-              new_primary=
-              break
-            fi
-            new_primary=$pod
-          fi
-        done
-        if [[ -n $new_primary ]]; then
-          echo "Confirmed new primary $new_primary"
-          return 0
-        fi
-      fi
+    if current_master=$(check_redis_kernel_status) && [[ $current_master != "$initial_master" ]]; then
+      echo "Confirmed new primary $current_master"
+      return 0
     fi
     poll_sleep || break
   done
-  echo "Sentinel failover outcome unknown on $target_sentinel; could not confirm failover or primary change" >&2
+  echo "Sentinel failover outcome unknown; primary change not confirmed" >&2
   return 1
 }
 
 execute_sentinel_failover() {
-  local master_name=${1:-$REDIS_COMPONENT_NAME} initial_master=${2:-}
-  local attempt sentinel reply rc ip port flags epoch
+  local master_name=${1:-$REDIS_COMPONENT_NAME} initial_master=$2
+  local attempt sentinel rc
   local -a sentinels
   IFS=, read -ra sentinels <<< "$SENTINEL_POD_FQDN_LIST"
-  for (( attempt = 1; attempt <= failover_retry_attempts; attempt++ )); do
+  for attempt in 1 2 3; do
     for sentinel in "${sentinels[@]}"; do
-      if ! check_budget "$((cli_timeout * 2))"; then
-        echo "Sentinel failover budget exhausted" >&2
-        return 1
-      fi
-      rc=0
-      reply=$(sent_cli "$sentinel" "$SENTINEL_SERVICE_PORT" SENTINEL MASTER "$master_name") || rc=$?
-      if (( rc == 3 )); then
-        echo "Sentinel failover budget exhausted" >&2
-        return 1
-      fi
-      (( rc == 0 )) || continue
-      IFS=$'\t' read -r ip port flags epoch <<< "$(parse_sentinel_master <<< "$reply")"
-      [[ $ip != - && $port != - && $flags != - && $epoch =~ ^[0-9]+$ ]] || continue
-      if [[ ,$flags, == *,failover_in_progress,* ]]; then
-        echo "Sentinel failover already in progress on $sentinel" >&2
-        return 1
-      fi
-
-      # Reserve one verification call in case the command times out.
-      if ! check_budget "$((cli_timeout * 2))"; then
-        echo "Sentinel failover budget exhausted" >&2
-        return 1
-      fi
+      sent_cli "$sentinel" "$SENTINEL_SERVICE_PORT" SENTINEL MASTER "$master_name" >/dev/null || continue
       rc=0
       sentinel_failover "$sentinel" "$master_name" || rc=$?
       case $rc in
         0)
           echo "Sentinel failover started with $sentinel"
           return 0 ;;
-        2)
-          echo "Sentinel failover already in progress on $sentinel" >&2
-          return 1 ;;
-        3)
-          echo "Sentinel failover budget exhausted" >&2
-          return 1 ;;
-        1|124)
-          if (( rc == 1 )); then
-            echo "Sentinel failover connection failed on $sentinel; verifying failover state and primary" >&2
-          else
-            echo "Sentinel failover timed out on $sentinel; verifying failover state and primary" >&2
-          fi
-          verify_unknown_failover "$master_name" "$sentinel" "$initial_master" || return 1
+        1)
+          echo "Sentinel failover outcome unknown on $sentinel; waiting for new primary" >&2
+          wait_new_primary "$initial_master" || return 1
           return 0 ;;
-        4) continue ;;
-        *) return 1 ;;
       esac
     done
-    if (( attempt < failover_retry_attempts )); then
-      check_budget "$((failover_retry_interval + cli_timeout * 2))" || break
-      sleep_when_ut_mode_false "$failover_retry_interval"
+    if (( attempt < 3 )); then
+      check_budget || break
+      sleep_when_ut_mode_false 5
     fi
   done
   echo "All Sentinel failover attempts failed." >&2
@@ -494,10 +394,7 @@ trigger_failover_on_synced_sentinel() {
   case $rc in
     0) return 0 ;;
     1)
-      echo "sentinel failover connection failed on $SYNCED_SENTINEL; verifying candidate promotion" >&2
-      return 0 ;;
-    124)
-      echo "sentinel failover timed out on $SYNCED_SENTINEL; verifying candidate promotion" >&2
+      echo "sentinel failover outcome unknown on $SYNCED_SENTINEL; waiting for candidate promotion" >&2
       return 0 ;;
     *)
       echo "sentinel failover failed" >&2
@@ -597,7 +494,7 @@ switchover_without_candidate() {
   script_start=$(budget_now)
   phase_deadline=$((script_start + work_budget))
   initial_master=$(check_redis_kernel_status) || return 1
-  execute_sentinel_failover "$CUSTOM_SENTINEL_MASTER_NAME" "$initial_master" || return 1
+  execute_sentinel_failover "$CUSTOM_SENTINEL_MASTER_NAME" "$initial_master"
 }
 
 # This is magic for shellspec ut framework.
