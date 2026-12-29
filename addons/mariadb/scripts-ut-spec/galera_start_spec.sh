@@ -453,6 +453,26 @@ EOF
         End
       End
 
+      Context "missing whitespace after a field colon"
+        Parameters
+          "seqno:7"  "safe_to_bootstrap: 1"
+          "seqno: 7" "safe_to_bootstrap:1"
+          "seqno: 7" "safe_to_bootstrap:0"
+        End
+        It "defers startup with $1 and $2"
+          POD_NAME="mdb-galera-mariadb-0"
+          GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
+          printf '%s\n' "$1" "$2" > "${DATA_DIR}/grastate.dat"
+          timeout() { return 124; }
+          mariadbd() { :; }
+
+          When call should_bootstrap
+          The status should be failure
+          The output should include "Refusing automatic Galera crash recovery bootstrap"
+          The variable GALERA_BOOTSTRAP_DEFER_REASON should include "latest seqno"
+        End
+      End
+
       It "refuses ordinary join with safe_to_bootstrap=0:1"
         write_grastate 7 0:1
         _any_peer_alive() { return 1; }
