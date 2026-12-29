@@ -23,10 +23,12 @@ Describe "MariaDB existing primary listener reconciliation"
     "marker" "secondary" "syncer-promoted-primary-existing-listener"
     "marker" "" "syncer-promoted-primary-existing-listener"
     "marker" "primary-extra" "syncer-promoted-primary-existing-listener"
+    "marker" "primary\n" "syncer-promoted-primary-existing-listener"
+    "marker" "pri\0mary" "syncer-promoted-primary-existing-listener"
   End
   It "checks for drift with fence marker '$2'"
     if [ "$1" = marker ]; then
-      printf '%s' "$2" > "$DATA_DIR/.remote-root-fence-role"
+      printf '%b' "$2" > "$DATA_DIR/.remote-root-fence-role"
     fi
     When call reconcile_sql_listener_for_syncer_primary_once
     The status should equal 0
