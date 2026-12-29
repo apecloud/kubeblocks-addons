@@ -319,6 +319,9 @@ master_host:redis-master"
                 if (( $(budget_now) < 14 )); then echo role:master; else echo role:slave; fi ;;
               timeout_promoted:pod-1.svc|eof:pod-1.svc|inprog:pod-1.svc)
                 if (( $(budget_now) < 14 )); then echo role:slave; else echo role:master; fi ;;
+              timeout_old_primary_fail_once:pod-0.svc)
+                if (( $(budget_now) < 14 )); then return 1; else echo role:slave; fi ;;
+              timeout_old_primary_failed:pod-0.svc) return 1 ;;
               timeout_unaccepted:pod-0.svc|timeout_dual:pod-0.svc|timeout_dual:pod-10.svc) echo role:master ;;
               timeout_unaccepted:*|timeout_dual:*) echo role:slave ;;
               lost_candidate:pod-1.svc) return 124 ;;
@@ -874,6 +877,21 @@ master_host:redis-master"
         The value "$(budget_now)" should eq 14
       End
 
+      It "waits for all roles after the first old primary query fails"
+        scenario=timeout_old_primary_fail_once
+        When call switchover_without_candidate
+        The status should be success
+        The stderr should include "Failed to get role info from pod-0.svc"
+        The stdout should include "Confirmed new primary pod-1.svc"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$calls" should not include sent-1
+        The contents of file "$calls" should include "13 pod-0.svc INFO replication"
+        The contents of file "$calls" should include "14 pod-0.svc INFO replication"
+        The contents of file "$calls" should include "14 pod-1.svc INFO replication"
+        The contents of file "$calls" should include "14 pod-10.svc INFO replication"
+        The value "$(budget_now)" should eq 14
+      End
+
       Context "lost reply or failover in progress"
         Parameters:value eof inprog
         It "confirms a new primary without resending after $1"
@@ -888,7 +906,7 @@ master_host:redis-master"
       End
 
       Context "unconfirmed primary change"
-        Parameters:value timeout_unaccepted timeout_dual
+        Parameters:value timeout_unaccepted timeout_dual timeout_old_primary_failed
         It "fails within budget without resending after $1"
           scenario=$1
           When call switchover_without_candidate

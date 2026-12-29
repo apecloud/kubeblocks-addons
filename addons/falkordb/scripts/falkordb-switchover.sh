@@ -135,13 +135,16 @@ check_redis_role() {
 }
 
 check_redis_kernel_status() {
-  local role redis_pod_fqdn
+  local strict=${1:-false} role redis_pod_fqdn
   local current_master=""
   local -a redis_pod_fqdn_list
   IFS=',' read -ra redis_pod_fqdn_list <<< "${REDIS_POD_FQDN_LIST}"
   for redis_pod_fqdn in "${redis_pod_fqdn_list[@]}"; do
     check_budget || return 1
-    role=$(check_redis_role "$redis_pod_fqdn" "$redis_service_port") || continue
+    if ! role=$(check_redis_role "$redis_pod_fqdn" "$redis_service_port"); then
+      if [[ $strict == true ]]; then return 1; fi
+      continue
+    fi
     if [[ "$role" == "primary" ]]; then
       if [[ -n "$current_master" ]]; then
         echo "Error: Multiple primaries detected" >&2
@@ -173,7 +176,7 @@ sentinel_failover() {
 wait_new_primary() {
   local initial_master=$1 current_master
   while check_budget; do
-    if current_master=$(check_redis_kernel_status) && [[ $current_master != "$initial_master" ]]; then
+    if current_master=$(check_redis_kernel_status true) && [[ $current_master != "$initial_master" ]]; then
       echo "Confirmed new primary $current_master"
       return 0
     fi
