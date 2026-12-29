@@ -10,17 +10,20 @@ Describe "TiDB continuous backup PITR monitor"
     # Command substitutions run in subshells, so record calls in a shared file.
     calls="$SHELLSPEC_TMPBASE/pitr-calls"
     : > "$calls"
+    : > "$calls.status"
+    : > "$calls.start"
+    : > "$calls.stop"
     mode=success
     start_rc=0
     signal=""
     PD_ADDRESS=pd:2379
-    EXTRA_ARGS="" BR_EXTRA_ARGS=""
-    BUCKET=bucket DP_BACKUP_BASE_PATH=/backup
-    ACCESS_KEY_ID=access SECRET_ACCESS_KEY=secret
+    BR_EXTRA_ARGS=""
+    DP_BACKUP_BASE_PATH=/backup
     ENDPOINT=http://minio:9000
 
     /br() {
       printf '%s ' "$2" >> "$calls"
+      printf '%s\n' "$*" > "$calls.$2"
       case "$2" in
         status)
           case "$mode" in
@@ -48,6 +51,7 @@ Describe "TiDB continuous backup PITR monitor"
     }
 
     setStorageVar() { :; }
+    buildStorageURL() { printf 's3://bucket%s' "$1"; }
     datasafed() { echo "TotalSize: 128"; }
     DP_save_backup_status_info() {
       printf 'save(%s,%s,%s) ' "$1" "$2" "$3" >> "$calls"
@@ -123,6 +127,19 @@ Describe "TiDB continuous backup PITR monitor"
     The status should equal 1
     The stderr should include "attempt 3/3"
     The contents of file "$calls" should equal "$retries start "
+  End
+
+  It "passes BR_EXTRA_ARGS to log status, start and stop"
+    mode=fail
+    signal=TERM
+    BR_EXTRA_ARGS="--s3.provider alibaba"
+    When call monitor
+    The status should equal 17
+    The stderr should include "attempt 3/3"
+    The stdout should include "total_size: 128"
+    The contents of file "$calls.status" should include "$BR_EXTRA_ARGS"
+    The contents of file "$calls.start" should include "--storage s3://bucket/backup --s3.endpoint $ENDPOINT $BR_EXTRA_ARGS"
+    The contents of file "$calls.stop" should include "--storage s3://bucket/backup --s3.endpoint $ENDPOINT $BR_EXTRA_ARGS"
   End
 
   Parameters
