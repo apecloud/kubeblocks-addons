@@ -7,6 +7,7 @@ if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
 fi
 
 Describe "RustFS startup bash script tests"
+  unset RUSTFS_STORAGE_CLASS_STANDARD RUSTFS_STORAGE_CLASS_RRS RUSTFS_ERASURE_SET_DRIVE_COUNT
   Include ../scripts/pool-validation.sh
   Include ../scripts/startup.sh
 
@@ -157,6 +158,72 @@ Describe "RustFS startup bash script tests"
         The status should be failure
         The error should include "storage class validation failed for pool 1 (2 drives): Standard storage class parity 2 should be less than or equal to 1"
         The error should not include "width mismatch"
+      End
+    End
+
+    Context "valid storage classes"
+      Parameters:dynamic
+        for version in 1.0.7 1.1.0; do
+          %data "$version" 1 '' ''
+          %data "$version" 1 '' EC:0
+          %data "$version" 4 EC:1 ''
+          %data "$version" 4 EC:2 EC:+002
+          %data "$version" 4 EC:2 EC:2
+          %data "$version" 4 EC:0 EC:2
+          %data "$version" 4 EC:2 EC:0
+        done
+      End
+      It "accepts STANDARD=$3 RRS=$4 for $2 drives on $1"
+        export RUSTFS_STORAGE_CLASS_STANDARD="$3" RUSTFS_STORAGE_CLASS_RRS="$4"
+        When call validate_pool_sizes "$2" "$1"
+        The status should be success
+      End
+    End
+
+    Context "invalid RRS values"
+      Parameters:matrix
+        1.0.7 1.1.0
+        ec:1 EC: EC:-1 'EC: 1' EC:1:2 EC:++1 EC:18446744073709551616 EC:19999999999999999999
+      End
+      It "rejects RRS=$2 on $1"
+        export RUSTFS_STORAGE_CLASS_RRS="$2"
+        When call validate_pool_sizes 4 "$1"
+        The status should be failure
+        The error should include "RUSTFS_STORAGE_CLASS_RRS"
+      End
+    End
+
+    Context "storage class limits"
+      Parameters
+        1.0.7
+        1.1.0
+      End
+      It "rejects explicit RRS=EC:1 on a single drive on $1"
+        export RUSTFS_STORAGE_CLASS_RRS=EC:1
+        When call validate_pool_sizes 1 "$1"
+        The status should be failure
+        The error should include "Reduced redundancy storage class parity 1 should be less than or equal to 0"
+      End
+
+      It "rejects positive STANDARD below RRS on $1"
+        export RUSTFS_STORAGE_CLASS_STANDARD=EC:1 RUSTFS_STORAGE_CLASS_RRS=EC:2
+        When call validate_pool_sizes 4 "$1"
+        The status should be failure
+        The error should include "pool 0 (4 drives): Standard storage class parity 1 should be greater than or equal to Reduced redundancy storage class parity 2"
+      End
+
+      It "enforces the RRS limit even with zero STANDARD on $1"
+        export RUSTFS_STORAGE_CLASS_STANDARD=EC:0 RUSTFS_STORAGE_CLASS_RRS=EC:3
+        When call validate_pool_sizes 4 "$1"
+        The status should be failure
+        The error should include "Reduced redundancy storage class parity 3 should be less than or equal to 2"
+      End
+
+      It "checks RRS against the set width within an eight-drive pool on $1"
+        export RUSTFS_ERASURE_SET_DRIVE_COUNT=4 RUSTFS_STORAGE_CLASS_RRS=EC:3
+        When call validate_pool_sizes 8 "$1"
+        The status should be failure
+        The error should include "pool 0 (4 drives): Reduced redundancy storage class parity 3 should be less than or equal to 2"
       End
     End
 

@@ -264,6 +264,39 @@ EOF
     End
   End
 
+  expand_with_rrs() {
+    unset RUSTFS_STORAGE_CLASS_STANDARD RUSTFS_ERASURE_SET_DRIVE_COUNT
+    export SERVICE_VERSION=1.0.7 RUSTFS_STORAGE_CLASS_RRS=EC:2
+    export RUSTFS_COMP_REPLICAS=6 POD_NAME=rustfs-4
+    run_case 2>/dev/null || return $?
+    echo "new pod: $(cat "$history_file"), patches: $(patch_count)"
+    if /bin/sh "$case_dir/startup.sh"; then return 1; fi
+
+    POD_NAME=rustfs-0
+    run_case 2>/dev/null || return $?
+    echo "old pod: $(cat "$history_file"), patches: $(patch_count)"
+
+    RUSTFS_COMP_REPLICAS=8 POD_NAME=rustfs-4
+    run_case
+  }
+
+  patches_to_eight() {
+    grep '^patch configmap' "$call_log" | grep -Fc '"RUSTFS_REPLICAS_HISTORY":"[4,8]"' || :
+  }
+
+  It "rejects 4 to 6 before DNS with RRS=EC:2 and then commits 4 to 8"
+    When call expand_with_rrs
+    The status should be success
+    The output should include "new pod: [4,6], patches: 0"
+    The stderr should include "storage class validation failed for pool 1 (2 drives): Reduced redundancy storage class parity 2 should be less than or equal to 1"
+    The output should not include "Waiting for all peer DNS"
+    The output should include "old pod: [4], patches: 0"
+    The result of function patch_count should eq 2
+    The contents of file "$KUBECTL_PATCHED_VALUE_FILE" should eq "[4,8]"
+    The contents of file "$history_file" should eq "[4,8]"
+    The result of function patches_to_eight should eq 2
+  End
+
   It "revalidates the candidate after a conflict changes the last pool size"
     export SERVICE_VERSION=1.0.7 POD_NAME=rustfs-7
     When call run_case present success success retry_invalid

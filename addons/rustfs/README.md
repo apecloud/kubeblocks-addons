@@ -34,16 +34,25 @@ scale-in support.
 
 Each replica adds one drive. A single drive is valid only in standalone
 mode. Each expansion adds a pool of at least two drives. Keep
-`RUSTFS_ERASURE_SET_DRIVE_COUNT` and `RUSTFS_STORAGE_CLASS_STANDARD`
-unchanged after initialization. An explicit set width must divide each
-pool. STANDARD parity cannot exceed half the set width in any pool.
+`RUSTFS_ERASURE_SET_DRIVE_COUNT`, `RUSTFS_STORAGE_CLASS_STANDARD` and
+`RUSTFS_STORAGE_CLASS_RRS` unchanged after initialization. An explicit
+set width must divide each pool.
+
+Both storage classes use `EC:<parity>` with a non-negative integer.
+In each pool, neither parity may exceed half the set width, rounded down.
+When both are positive, STANDARD must be at least RRS. An empty RRS or
+an unset RRS without custom configuration defaults to 0 for a single
+drive and 1 otherwise. Explicit `EC:0` stays zero.
 
 - With automatic layout, 1.0.7 chooses widths independently. Growing from
   4 to 6 replicas adds a two-drive pool. Growing from 4 to 12 adds one
   eight-drive set.
 - In 1.1.0 the added drives must form whole sets of the first pool's width.
   From 4 replicas, 8 and 12 work (one or two more four-drive sets), while
-  6 and 10 fail. With `EC:2`, both versions reject expansion from 4 to 6.
+  6 and 10 fail.
+
+With STANDARD or RRS set to `EC:2`, both versions reject expansion from
+4 to 6 because the new two-drive pool allows only one parity drive.
 
 For these rejected layouts the shared history stays unchanged. Existing
 Pods can restart using the old history, while new Pods report the error

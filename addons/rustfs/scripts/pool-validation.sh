@@ -34,9 +34,8 @@ parse_nonnegative_decimal() {
     return 1
   fi
   if [ "${#value}" -eq 20 ]; then
-    first_digit=${value%"${value#?}"}
-    remaining_digits=${value#?}
-    if [ "$first_digit" != "1" ] || [ "$remaining_digits" -gt 8446744073709551615 ]; then
+    # Only prefixes 10..18 can fit. This also keeps the suffix within signed 64-bit range.
+    if [ "${value#1[0-8]}" = "$value" ] || [ "${value#?}" -gt 8446744073709551615 ]; then
       echo "FATAL: $name is outside the supported 64-bit unsigned integer range, got '$original'." >&2
       return 1
     fi
@@ -53,24 +52,43 @@ configured_set_drive_count() {
   parse_nonnegative_decimal "$RUSTFS_ERASURE_SET_DRIVE_COUNT" "RUSTFS_ERASURE_SET_DRIVE_COUNT"
 }
 
-validate_standard_parity() {
-  set_size=$1
-  storage_class=${RUSTFS_STORAGE_CLASS_STANDARD-}
-  case "$storage_class" in
-    '') parity=$(default_parity_count "$set_size") ;;
-    EC:*) parity=$(parse_nonnegative_decimal "${storage_class#EC:}" "RUSTFS_STORAGE_CLASS_STANDARD parity") || return 1 ;;
+storage_class_parity() {
+  case "$1" in
+    '') echo "$3" ;;
+    EC:*) parse_nonnegative_decimal "${1#EC:}" "$2 parity" ;;
     *)
-      echo "FATAL: RUSTFS_STORAGE_CLASS_STANDARD has unsupported format '$storage_class'; expected EC:<parity>." >&2
+      echo "FATAL: $2 has unsupported format '$1'; expected EC:<parity>." >&2
       return 1
       ;;
   esac
+}
+
+parity_within_limit() {
+  # The maximum set width is 16. Avoid shell arithmetic on large unsigned values.
+  case "$1" in
+    [0-8]) [ "$1" -le "$2" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_storage_class_parity() {
+  set_size=$1
+  default_rrs=1
+  if [ "$set_size" -eq 1 ]; then default_rrs=0; fi
+  standard=$(storage_class_parity "${RUSTFS_STORAGE_CLASS_STANDARD-}" RUSTFS_STORAGE_CLASS_STANDARD "$(default_parity_count "$set_size")") || return 1
+  rrs=$(storage_class_parity "${RUSTFS_STORAGE_CLASS_RRS-}" RUSTFS_STORAGE_CLASS_RRS "$default_rrs") || return 1
 
   max_parity=$((set_size / 2))
-  # The maximum set width is 16. Avoid shell arithmetic on large unsigned values.
-  case "$parity" in
-    [0-8]) [ "$parity" -le "$max_parity" ] && return 0 ;;
-  esac
-  echo "FATAL: storage class validation failed for pool $2 ($3 drives): Standard storage class parity $parity should be less than or equal to $max_parity" >&2
+  if ! parity_within_limit "$standard" "$max_parity"; then
+    reason="Standard storage class parity $standard should be less than or equal to $max_parity"
+  elif ! parity_within_limit "$rrs" "$max_parity"; then
+    reason="Reduced redundancy storage class parity $rrs should be less than or equal to $max_parity"
+  elif [ "$standard" -gt 0 ] && [ "$rrs" -gt 0 ] && [ "$standard" -lt "$rrs" ]; then
+    reason="Standard storage class parity $standard should be greater than or equal to Reduced redundancy storage class parity $rrs"
+  else
+    return 0
+  fi
+  echo "FATAL: storage class validation failed for pool $2 ($set_size drives): $reason" >&2
   return 1
 }
 
@@ -153,7 +171,7 @@ validate_pool_sizes() (
     else
       set_size=$(drives_per_set "$pool_size") || return 1
     fi
-    validate_standard_parity "$set_size" "$pool_index" "$pool_size" || return 1
+    validate_storage_class_parity "$set_size" "$pool_index" || return 1
     if [ "$pool_index" -eq 0 ]; then
       first_width=$set_size
     elif [ "$version" = 1.1.0 ] && [ "$set_size" -ne "$first_width" ]; then
