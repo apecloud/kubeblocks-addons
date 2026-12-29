@@ -946,6 +946,13 @@ Describe "Valkey Switchover Bash Script Tests"
           ;;
         *" --raw SENTINEL MASTER vk")
           case "$host" in
+            s0)
+              case "$scenario" in
+                switching) reply=$'flags\nmaster,failover_in_progress' ;;
+                malformed-master) reply=flags ;;
+                partial-master) printf 'flags\nmaster,failover_in_progress\n'; return 124 ;;
+                *) reply=$master_reply ;;
+              esac ;;
             s-down) reply="${master_reply/master/s_down,master,disconnected}" ;;
             o-down) reply="${master_reply/master/o_down,master}" ;;
             disconnected) reply="${master_reply/master/master,disconnected}" ;;
@@ -1050,19 +1057,47 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
-    Context "targeted TILT check"
-      Parameters:value 1 2 00 timeout partial denied empty missing duplicate mixed
-      It "skips s0 before reading its view ($1)"
+    It "verifies targeted failover already in progress on tilted s0 without dispatch"
+      SENTINEL_POD_FQDN_LIST=s0,s1
+      tilt_s0=1 scenario=switching
+      When call switchover_with_sentinel vk-1.svc
+      The status should be success
+      The stdout should eq "Biasing Sentinel toward candidate vk-1.svc..."
+      The stderr should eq "WARNING: failover already in progress on s0; not dispatching, verifying data plane"
+      The contents of file "$calls" should end with $'s0 --raw SENTINEL MASTER vk\nverify vk-1.svc vk-0.svc\nvk-0.svc CONFIG SET replica-priority 42\nvk-1.svc CONFIG SET replica-priority 25\nvk-10.svc CONFIG SET replica-priority 37'
+      The contents of file "$calls" should not include FAILOVER
+      The contents of file "$calls" should not include "s1 "
+      The contents of file "$calls" should not include REPLICAS
+    End
+
+    Context "targeted switchover with confirmed TILT"
+      Parameters
+        1 ''
+        2 ''
+        1 malformed-master
+        1 partial-master
+      End
+      It "checks only MASTER on tilted s0 before dispatching to s1 ($1 $2)"
+        SENTINEL_POD_FQDN_LIST=s0,s1
+        tilt_s0=$1 scenario=$2
+        When call switchover_with_sentinel vk-1.svc
+        The status should be success
+        The stdout should eq $'Biasing Sentinel toward candidate vk-1.svc...\nSentinel FAILOVER accepted by s1 (mode=coordinated)'
+        The stderr should eq "WARNING: Sentinel s0 is in TILT, skipping"
+        The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel\ns0 --raw SENTINEL MASTER vk'
+        The value "$(grep FAILOVER "$calls")" should eq "s1 SENTINEL FAILOVER vk COORDINATED"
+      End
+    End
+
+    Context "targeted switchover with invalid INFO sentinel"
+      Parameters:value 00 timeout partial denied empty missing duplicate mixed
+      It "skips s0 without reading MASTER after invalid INFO ($1)"
         SENTINEL_POD_FQDN_LIST=s0,s1
         tilt_s0=$1
         When call switchover_with_sentinel vk-1.svc
         The status should be success
         The stdout should include "FAILOVER accepted by s1"
-        if [[ "$1" = 1 || "$1" = 2 || "$1" = 00 ]]; then
-          The stderr should include "s0 is in TILT"
-        else
-          The stderr should eq ""
-        fi
+        The stderr should eq ""
         The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel'
         The value "$(grep FAILOVER "$calls")" should eq "s1 SENTINEL FAILOVER vk COORDINATED"
       End
@@ -2153,6 +2188,8 @@ Describe "Valkey Switchover Bash Script Tests"
         "--raw SENTINEL MASTER vk")
           case "$snapshot" in
             switching) flags=master,failover_in_progress; echo "$second" > "$winner" ;;
+            malformed-master) echo flags; return ;;
+            partial-master) printf 'flags\nmaster,failover_in_progress\n'; return 124 ;;
             down) flags=s_down,master ;;
             truncated) count=3 ;;
           esac
@@ -2251,19 +2288,47 @@ Describe "Valkey Switchover Bash Script Tests"
       End
     End
 
-    Context "untargeted TILT check"
-      Parameters:value 1 2 00 timeout partial denied empty missing duplicate mixed
-      It "skips s0 before reading its view ($1)"
+    It "verifies untargeted failover already in progress on tilted s0 without dispatch"
+      SENTINEL_POD_FQDN_LIST=s0,s1
+      tilt_s0=1 view=switching
+      When call switchover_with_sentinel ""
+      The status should be success
+      The stdout should eq "New primary confirmed: vk-10.svc"
+      The stderr should eq ""
+      The contents of file "$calls" should end with $'verify vk-10.svc\nverify vk-0.svc'
+      The contents of file "$calls" should not include FAILOVER
+      The contents of file "$calls" should not include "s1 "
+      The contents of file "$calls" should not include REPLICAS
+    End
+
+    Context "untargeted switchover with confirmed TILT"
+      Parameters
+        1 clean
+        2 clean
+        1 malformed-master
+        1 partial-master
+      End
+      It "checks only MASTER on tilted s0 before dispatching to s1 ($1 $2)"
+        SENTINEL_POD_FQDN_LIST=s0,s1
+        tilt_s0=$1 view=$2
+        When call switchover_with_sentinel ""
+        The status should be success
+        The stdout should eq $'Sentinel FAILOVER accepted by s1 (mode=coordinated)\nNew primary confirmed: vk-10.svc'
+        The stderr should eq "WARNING: Sentinel s0 is in TILT, skipping"
+        The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel\ns0 --raw SENTINEL MASTER vk'
+        The value "$(grep FAILOVER "$calls")" should eq "s1 SENTINEL FAILOVER vk COORDINATED"
+      End
+    End
+
+    Context "untargeted switchover with invalid INFO sentinel"
+      Parameters:value 00 timeout partial denied empty missing duplicate mixed
+      It "skips s0 without reading MASTER after invalid INFO ($1)"
         SENTINEL_POD_FQDN_LIST=s0,s1
         tilt_s0=$1
         When call switchover_with_sentinel ""
         The status should be success
         The stdout should include "FAILOVER accepted by s1"
-        if [[ "$1" = 1 || "$1" = 2 || "$1" = 00 ]]; then
-          The stderr should include "s0 is in TILT"
-        else
-          The stderr should eq ""
-        fi
+        The stderr should eq ""
         The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel'
         The value "$(grep FAILOVER "$calls")" should eq "s1 SENTINEL FAILOVER vk COORDINATED"
       End
