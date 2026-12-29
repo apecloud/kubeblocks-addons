@@ -47,26 +47,35 @@ Describe "NebulaGraph graphd postProvision"
     ' > "$fixture/action.sh" || return 1
     cat > "$fixture/console" <<'SH'
 #!/bin/sh
-echo "console output"
-echo "console diagnostic" >&2
+echo "private console diagnostic" >&2
+statement_error() {
+  echo "[ERROR (-1005)]: private statement diagnostic"
+  exit 0
+}
 [ "$1" = --addr ] && [ "$3" = --port ] &&
   [ "$5" = --user ] && [ "$6" = root ] &&
   [ "$7" = --password ] && [ "$9" = -e ] || exit 1
 case "$8:${10}" in
   "$NEBULA_ROOT_PASSWORD:ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';")
     echo alter-target >> calls
-    [ "$scenario" = initialized ] || [ "$scenario" = noauth_transient ] || [ -f changed ]
+    case "$scenario" in
+      initialized|noauth_transient|first_error) ;;
+      noauth_retry_error) statement_error ;;
+      *) [ -f changed ] || exit 1 ;;
+    esac
     ;;
   "nebula:ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';")
     echo alter >> calls
     case "$scenario" in
-      initial|noauth) exit 0 ;;
+      initial|noauth) ;;
+      first_error) statement_error ;;
       concurrent) touch changed; exit 1 ;;
       *) exit 1 ;;
     esac
     ;;
   *) echo unexpected >> calls; exit 1 ;;
 esac
+printf 'Execution succeeded (time spent 123µs/1.2ms)\nMon, 02 Jan 2006 15:04:05 UTC\n\n'
 SH
     chmod +x "$fixture/console"
   }
@@ -116,6 +125,22 @@ SH
     The status should be success
     The stdout should be blank
     The stderr should be blank
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
+  End
+
+  It "retries when the first ALTER reports a statement error with exit status zero"
+    When call run_action first_error
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
+  End
+
+  It "fails when authentication is disabled and the retry reports an error with exit status zero"
+    When call run_action noauth_retry_error
+    The status should eq 1
+    The stdout should be blank
+    The stderr should eq "root password initialization failed"
     The contents of file "$fixture/calls" should eq $'alter\nalter-target'
   End
 
