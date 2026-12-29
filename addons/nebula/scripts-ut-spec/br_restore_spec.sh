@@ -79,14 +79,23 @@ STUB
     When call late_graphd
     The status should be success
     The output should include "already completed"
-    The contents of file "$tools/events" should eq $'br\nhttp://m.meta-headless.demo.svc\nhttp://g\nhttp://s\nPATCH\nprobe\nGET\nprobe\nGET'
+    The contents of file "$tools/events" should eq $'GET\nbr\nhttp://m.meta-headless.demo.svc\nhttp://g\nhttp://s\nPATCH\nprobe\nGET\nprobe\nGET'
+  End
+
+  It "skips a storaged retry after restore completion"
+    echo '{"metadata":{"annotations":{"nebula.kubeblocks.io/br-restore-completed":"true"}}}' > "$tools/env"
+    export DATASAFED_CONF="$tools/missing"
+    When call restore
+    The status should eq 0
+    The output should include "already completed"
+    The contents of file "$tools/events" should eq "GET"
   End
 
   Context "storaged failure"
     Parameters
-      br '' br
-      cleanup 'Timed out deleting restore signal on m.meta-headless.demo.svc' $'br\nhttp://m.meta-headless.demo.svc'
-      patch 'Failed to mark restore completed on https://kubernetes.default.svc/api/v1/namespaces/demo/configmaps/meta-env' $'br\nhttp://m.meta-headless.demo.svc\nhttp://g\nhttp://s\nPATCH'
+      br '' $'GET\nbr'
+      cleanup 'Timed out deleting restore signal on m.meta-headless.demo.svc' $'GET\nbr\nhttp://m.meta-headless.demo.svc'
+      patch 'Failed to mark restore completed on https://kubernetes.default.svc/api/v1/namespaces/demo/configmaps/meta-env' $'GET\nbr\nhttp://m.meta-headless.demo.svc\nhttp://g\nhttp://s\nPATCH'
     End
     It "fails at the first unsuccessful restore, cleanup or PATCH step"
       export failure="$1" NEBULA_BR_SIGNAL_TIMEOUT=0
@@ -115,6 +124,6 @@ STUB
     export failure=transient
     When call restore
     The status should be success
-    The contents of file "$tools/events" should eq $'br\nhttp://m.meta-headless.demo.svc\nhttp://m.meta-headless.demo.svc\nhttp://g\nhttp://s\nPATCH'
+    The contents of file "$tools/events" should eq $'GET\nbr\nhttp://m.meta-headless.demo.svc\nhttp://m.meta-headless.demo.svc\nhttp://g\nhttp://s\nPATCH'
   End
 End

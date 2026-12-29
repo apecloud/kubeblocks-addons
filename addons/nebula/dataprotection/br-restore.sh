@@ -76,6 +76,9 @@ storaged=$(csv_hosts "${STORAGED_POD_FQDNS:-}")
 [ -n "$graphd" ] || fail "GRAPHD_POD_FQDNS is empty"
 [ -n "$storaged" ] || fail "STORAGED_POD_FQDNS is empty"
 env_url=$(kube_env_url "$metad") || fail "Cannot derive metad env ConfigMap URL from NEBULA_METAD_SVC"
+if restore_completed "$env_url"; then
+  echo "NebulaGraph BR restore already completed for this cluster."; exit 0
+fi
 
 toolConfig=${DATASAFED_CONF:-/etc/datasafed/datasafed.conf}
 function getToolConfigValue() {
