@@ -13,6 +13,9 @@ logConfigs: {}
 
 commonAnnotations: {}
 
+## Encrypt Raft between Keeper peers when component TLS is enabled.
+keeperRaftTLSEnabled: false
+
 image:
   registry: docker.io
   repository: apecloud/clickhouse
