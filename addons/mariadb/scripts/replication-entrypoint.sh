@@ -2284,6 +2284,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
   lock_local_root_writes "wait-primary-loop-entry" || true # tier=startup-defensive
   _no_primary_iters=0
   while true; do
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
     # Step 1: find primary (timeout 10 prevents hang if primary unresponsive)
     PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>/dev/null || echo "")
@@ -2314,6 +2315,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
     MASTER_GTID=$(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null)
     LOCAL_GTID=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
     if [ -z "${LOCAL_GTID}" ]; then
       if ! "${LOCAL[@]}" -e "
         STOP SLAVE;

@@ -72,6 +72,76 @@ BASH
     The status should be success
   End
 
+  fenced_startup() {
+    bash -s "$scripts/replication-entrypoint.sh" <<'BASH'
+loop_code=$(awk '
+  index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]; then") == 1 { replica = 1 }
+  replica && /^else$/ { exit }
+  replica && /^  while true; do$/ { loop = 1 }
+  loop { print }
+  loop && /^  done$/ { exit }
+' "$1")
+[ -n "$loop_code" ] || exit 1
+DATA_DIR=$(mktemp -d) || exit 1
+trap 'rm -rf "$DATA_DIR"' EXIT
+fence="$DATA_DIR/.prestop-fence-started"
+LOG="$DATA_DIR/calls"
+SERVICE_ID=1 PRIMARY_HOST=primary-svc MARIADB_ROOT_USER=root MARIADB_ROOT_PASSWORD=pass
+LOCAL=(fake_local)
+sleep() { sleeps=$((sleeps + 1)); if [ "$sleeps" -gt 2 ]; then exit 99; fi; }
+timeout() {
+  echo primary-query >> "$LOG"
+  if [ "$scenario" != entry ]; then echo 2; fi
+}
+reconcile_sql_listener_for_syncer_primary_once() { return 0; }
+local_primary_role_published() { return 1; }
+fail_closed_for_gtid_divergence() { return 1; }
+mariadb() { echo 0-2-1; }
+fake_local() {
+  echo "$2" >> "$LOG"
+  case "$2" in
+    "SELECT @@global.gtid_slave_pos;") if [ "$scenario" = query ]; then touch "$fence"; fi ;;
+    "SHOW SLAVE STATUS;") echo configured ;;
+  esac
+}
+publish_replica_after_rejoin_ready() {
+  echo publish >> "$LOG"
+  [ "$scenario" = publish ] || return 0
+  touch "$fence"
+  return 1
+}
+
+failed=0
+for scenario in entry query publish; do
+  rm -f "$fence"
+  : > "$LOG"
+  rc=0
+  (
+    (exit 42) & MARIADB_PID=$!
+    sleeps=0 _no_primary_iters=0
+    if [ "$scenario" = entry ]; then touch "$fence"; fi
+    eval "$loop_code" >/dev/null
+  ) || rc=$?
+  if [ "$rc" -eq 42 ] && [ -f "$fence" ]; then
+    case "$scenario" in
+      entry) [ ! -s "$LOG" ] && continue ;;
+      query) ! grep -Eq 'CHANGE MASTER|START SLAVE' "$LOG" && continue ;;
+      publish) grep -q '^publish$' "$LOG" && [ "$(grep -c 'CHANGE MASTER' "$LOG")" -eq 1 ] &&
+        [ "$(grep -c primary-query "$LOG")" -eq 1 ] && continue ;;
+    esac
+  fi
+  echo "$scenario rc=$rc queries=$(grep -c primary-query "$LOG") changes=$(grep -c 'CHANGE MASTER' "$LOG")" >&2
+  failed=1
+done
+exit "$failed"
+BASH
+  }
+
+  It "waits for mariadbd when preStop fences initial replica setup or its retry"
+    When call fenced_startup
+    The status should be success
+  End
+
   Context "preStop"
     setup() {
       TEST_DIR=$(mktemp -d)
