@@ -29,46 +29,6 @@ Describe "Valkey Cluster member changes and switchover"
   After 'cleanup_members'
 
   host_resolves() { [ "$1" != "${gone:-}" ]; }
-  # A replacement PVC has a new ID (a-1). Until MEET only the
-  # surviving peers know the previous occupant of the same address.
-  replacement_view() {
-    local host=$1 id=old flags=master,fail parent=- link=disconnected slots=""
-    if [ "$host" = a-1.h ]; then
-      echo 'a-1 10.0.0.1:6379@16379,a-1.h myself,master - 0 0 0 connected'
-      if [ "$replacement" = joined ]; then echo 'a-0 a-0.h:6379@16379 master - 0 0 9 connected 0-4'; fi
-      return 0
-    fi
-    if [[ "$host" == b-0.h && "$replacement" == unreadable ]]; then return 1; fi
-    local me="" addr=a-1.h:6379@16379
-    if [ "$host" = a-0.h ]; then me=myself,; fi
-    if [ "$replacement" = promoted ]; then
-      echo "a-0 a-0.h:6379@16379 ${me}slave old 0 0 9 connected"
-    else
-      echo "a-0 a-0.h:6379@16379 ${me}master - 0 0 9 connected 0-4"
-    fi
-    me=""
-    if [ "$host" = b-0.h ]; then
-      me=myself,
-      addr=${peer_addr:-$addr}
-      if [[ "$addr" == *:0@0 ]]; then flags+=,noaddr; fi
-    fi
-    echo "b-0 b-0.h:6379@16379 ${me}master - 0 0 9 connected 5-16383"
-    if [ -f "$sandbox/forgot.$host" ]; then return 0; fi
-    case "$replacement" in
-      replicate) flags=slave,fail; parent=a-0 ;;
-      healthy) flags=slave; parent=a-0; link=connected ;;
-      promoted) flags=master; link=connected; slots=0-4 ;;
-      duplicate) echo 'other a-1.h:6379@16379 master,fail - 0 0 9 disconnected' ;;
-      conflict) if [ "$host" = b-0.h ]; then id=other; fi ;;
-      slots) if [ "$host" = b-0.h ]; then slots=4; fi ;;
-      open) slots='[4-<-a-0]' ;;
-      follower) echo 'child child.h:6379@16379 slave old 0 0 9 connected' ;;
-      noaddr) echo 'unknown :0@0 noaddr - 0 0 9 disconnected' ;;
-      peer-healthy) if [ "$host" = b-0.h ]; then link=connected; flags=master; fi ;;
-      new-id) echo 'a-1 other.h:6379@16379 master - 0 0 9 connected' ;;
-    esac
-    echo "$id $addr $flags $parent 0 0 9 $link $slots"
-  }
   command_on() {
     local host=$1 primary fqdn flags link owner slots id
     shift
@@ -83,10 +43,6 @@ Describe "Valkey Cluster member changes and switchover"
           mv "$sandbox/meeting" "$sandbox/met"
           return 1
         fi
-        if [ -n "${replacement:-}" ] && [ ! -f "$sandbox/met" ]; then
-          replacement_view "$host"
-          return
-        fi
         if [ "$host" = a-1.h ]; then
           host=${responder:-$host}
           if [ -n "${absent:-}" ] && [ ! -f "$sandbox/met" ]; then
@@ -95,6 +51,7 @@ Describe "Valkey Cluster member changes and switchover"
             return 0
           fi
         fi
+        if [ -n "${observer_rows:-}" ]; then echo "$observer_rows"; fi
         if [ -f "$sandbox/forgot" ] && [ "$host" = b-0.h ]; then
           case "${bad_read:-}" in
             error) return 1 ;;
@@ -163,19 +120,6 @@ Describe "Valkey Cluster member changes and switchover"
         echo OK ;;
       "CLUSTER FORGET "*)
         echo "forget $host $3" >> "$writes"
-        if [ -n "${replacement:-}" ]; then
-          if [ -f "$sandbox/forgot.$host" ]; then echo 'ERR Unknown node old'; return; fi
-          if [ "$host" = b-0.h ]; then
-            case "$replacement" in
-              rejected) echo 'ERR denied'; return ;;
-              residue) echo OK; return ;;
-              forgotten-node) touch "$sandbox/forgot.a-0.h" ;;
-            esac
-          fi
-          touch "$sandbox/forgot.$host"
-          printf 'OK\r\n'
-          return
-        fi
         touch "$sandbox/forgot"
         echo OK ;;
       *) return 1 ;;
@@ -231,66 +175,49 @@ hex dead.beef:0@0 master,fail,noaddr - 0 0 9 disconnected"
 
   Context "same ordinal after PVC deletion"
     Parameters
-      meet
-      replicate
-      gossip-ipv4 10.244.1.18:6379@16379
-      gossip-ipv6 fd00::18:6379@16379
-      gossip-noaddr fd00::18:0@0
-      forgotten-node
+      master,fail - disconnected
+      slave,fail a-0 disconnected
+      slave a-0 connected
     End
-    It "forgets the old ID on the observer last and joins the new ID ($1)"
-      replacement=$1
-      peer_addr=${2:-}
-      if [ "$1" = replicate ]; then touch "$sandbox/forgot.b-0.h"; fi
-      When call member_join
-      The status should be success
-      The contents of file "$writes" should eq "forget b-0.h old
-forget a-0.h old
-meet a-0.h 10.0.0.1 6379 16379
-bind a-1.h a-0"
-    End
-  End
-  Context "unsafe same-address replacement"
-    Parameters
-      healthy join-stale
-      promoted join-confirm
-      duplicate join-stale
-      conflict join-stale
-      slots join-stale
-      open join-stale
-      follower join-stale
-      noaddr join-stale
-      peer-healthy join-stale
-      other-host join-stale 10.244.1.18:6379@16379,other.h
-      invalid-ipv4 join-stale 999.1.1.1:6379@16379
-      ip-prefix join-stale 10.0.0.1.h:6379@16379
-      hex-host join-stale dead.beef:6379@16379
-      new-id join-stale
-      unreadable join-stale
-      joined join-stale
-    End
-    It "refuses $1 before writing"
-      replacement=$1
-      peer_addr=${3:-}
+    It "reports the previous $1 ID without changing membership"
+      absent=1
+      observer_rows="old a-1.h:6379@16379 $1 $2 0 0 9 $3"
       When call member_join
       The status should be failure
-      The stderr should include "phase=$2 retry_safe=yes"
+      The stderr should include "phase=join-stale retry_safe=no"
+      The stderr should include "old in view of a-0.h"
+      The stderr should include "CLUSTER FORGET"
       The contents of file "$writes" should eq ""
+      The contents of file "$sandbox/connections" should not include "CLUSTER FORGET"
+      The contents of file "$sandbox/connections" should not include "CLUSTER MEET"
+      The contents of file "$sandbox/connections" should not include "CLUSTER REPLICATE"
     End
   End
-  Context "uncertain cleanup"
-    Parameters
-      rejected
-      residue
-    End
-    It "does not add the new node after $1"
-      replacement=$1
-      When call member_join
-      The status should be failure
-      The stderr should include "phase=join-forget retry_safe=yes"
-      The contents of file "$writes" should include "forget b-0.h old"
-      The contents of file "$writes" should not include "meet"
-    End
+
+  It "reports every conflicting ID for the joining replica"
+    absent=1
+    observer_rows="old1 a-1.h:6379@16379 master,fail - 0 0 9 disconnected
+old2 a-1.h:6379@16379 slave,fail a-0 0 0 9 disconnected"
+    When call member_join
+    The status should be failure
+    The stderr should include "phase=join-stale retry_safe=no"
+    The stderr should include "old1,old2 in view of a-0.h"
+    The stderr should include "CLUSTER FORGET"
+    The contents of file "$writes" should eq ""
+    The contents of file "$sandbox/connections" should not include "CLUSTER FORGET"
+    The contents of file "$sandbox/connections" should not include "CLUSTER MEET"
+    The contents of file "$sandbox/connections" should not include "CLUSTER REPLICATE"
+  End
+
+  It "rejects a promoted joiner whose ID differs from the new pod's ID"
+    absent=1
+    pods=b-0.h
+    observer_rows="a-0 a-0.h:6379@16379 myself,slave old 0 0 9 connected
+old a-1.h:6379@16379 master - 0 0 9 connected 0-4"
+    When call member_join
+    The status should be failure
+    The stderr should include "phase=join-confirm retry_safe=yes"
+    The contents of file "$writes" should eq ""
   End
 
   It "rejects a target ID announced under another hostname alongside a bound replica"

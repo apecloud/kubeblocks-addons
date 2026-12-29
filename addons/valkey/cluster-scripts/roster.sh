@@ -377,92 +377,6 @@ replica_bound() {
   ' <<< "$1"
 }
 
-# Cancellation before memberJoin completes can delete the PVC without a
-# leave. Only an isolated replacement may displace a dead, slotless ID.
-forget_stale_replica() {
-  local via=$1 target=$2 target_id=$3 topology=$4 own=$5 stale_id
-  local raw_map="${ALL_SHARDS_POD_FQDN_MAP:-}"
-  local configured=",$CURRENT_SHARD_POD_FQDN_LIST," entry pod view out
-  local peers=() ghosts=() seen="," id slots healthy
-  if ! awk -v id="$target_id" '
-       {ok=($7 && $1==id && $3=="master" && $5==0 && $6 && !$8)}
-       END {exit !(NR==1 && ok)}' <<< "$own" ||
-     ! stale_id=$(awk -v host="$target" -v id="$target_id" '
-       $1==id {known=1}
-       $2==host {n++; old=$1; dead=($5==0 && !$6 && !$8)}
-       {parents[$4]=1}
-       END {
-         if (known || n!=1 || !dead || (old in parents)) exit 1
-         print old
-       }' <<< "$topology"); then
-    classify join-stale yes "cannot prove safe replacement of $target via $via"
-    return 1
-  fi
-
-  # Only the observed nodes participate. The lists distinguish vanished
-  # shards from configured peers that are temporarily unreachable.
-  while IFS= read -r entry; do
-    configured+="${entry#*=},"
-  done <<< "${raw_map//;/$'\n'}"
-  while read -r id pod _ _ slots healthy _; do
-    [[ "$id" != "$stale_id" && "$pod" != "$via" ]] || continue
-    if [ "$pod" = - ]; then
-      classify join-stale yes "unknown peer address via $via"
-      return 1
-    fi
-    if [[ "$configured" != *",$pod,"* && "$slots" == 0 && "$healthy" == 0 ]] && ! host_resolves "$pod"; then
-      ghosts+=("$pod")
-    elif [[ "$seen" != *",$pod,"* ]]; then
-      peers+=("$pod")
-      seen+="$pod,"
-    fi
-  done <<< "$topology"
-  # Send the last explicit FORGET to the observer. Gossip may reach it first.
-  peers+=("$via")
-  # Peers may know only the IP for the old ID the observer matched by hostname.
-  for pod in "${peers[@]}"; do
-    if ! view=$(read_view "$pod") ||
-       ! LC_ALL=C awk -v id="$target_id" -v old="$stale_id" -v host="$target" '
-         function is_ip(h,    n, i, o) {
-           if (h ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
-             n=split(h, o, ".")
-             for (i=1; i<=n; i++) if (o[i]+0 > 255) return 0
-             return 1
-           }
-           return (h ~ /:/ && h ~ /^[0-9A-Fa-f:.]+$/ && split(h, o, ":") >= 3)
-         }
-         $1==id || $4==old || ($2==host && $1!=old) {exit 1}
-         $1==old && (($2!=host && $2!="-" && !is_ip($2)) || $5 || $6 || $8) {exit 1}
-       ' <<< "$view"; then
-      classify join-stale yes "cannot rule out conflicting state on $pod"
-      return 1
-    fi
-  done
-  for pod in "${peers[@]}"; do
-    out=$(command_on "$pod" CLUSTER FORGET "$stale_id") || out=""
-    case "${out%$'\r'}" in
-      OK|*"Unknown node"*) ;;
-      *) classify join-forget yes "failed to forget $stale_id on $pod"; return 1 ;;
-    esac
-  done
-  for pod in "${peers[@]}"; do
-    if ! view=$(read_view "$pod") ||
-       ! awk -v old="$stale_id" -v host="$target" '$1==old || $2==host {exit 1}' <<< "$view"; then
-      classify join-forget yes "cannot confirm absence of $stale_id and $target on $pod"
-      return 1
-    fi
-  done
-  if [ "${#ghosts[@]}" -gt 0 ]; then
-    for pod in "${ghosts[@]}"; do
-      if host_resolves "$pod"; then
-        classify join-forget yes "$pod is resolvable again"
-        return 1
-      fi
-    done
-  fi
-  printf '%s\n' "$view"
-}
-
 # Match by both hostname and ID, refusing duplicates of either.
 slotless_target() {
   awk -v host="$2" -v id="$3" '
@@ -561,13 +475,17 @@ sync_functions() {
 
 # An interrupted join may have completed MEET. Repair the binding in place.
 attach_replica() {
-  local via=$1 target=$2 master_id=$3 topology own target_id
+  local via=$1 target=$2 master_id=$3 topology own target_id stale_ids
   topology=$(read_view "$via") || { classify join-view yes "$via is unreadable"; return 1; }
   check_replica_shards "$topology" "$target" || return 1
   own=$(read_view "$target") || { classify join-view yes "$target is unreadable"; return 1; }
   target_id=$(awk '$7 {print $1}' <<< "$own") || return 1
-  if awk -v host="$target" -v id="$target_id" '$2==host && $1!=id {old=1} END {exit !old}' <<< "$topology"; then
-    topology=$(forget_stale_replica "$via" "$target" "$target_id" "$topology" "$own") || return 1
+  stale_ids=$(awk -v host="$target" -v id="$target_id" '
+    $2==host && $1!=id {out = out ? out "," $1 : $1}
+    END {if (out) print out}' <<< "$topology") || return 1
+  if [ -n "$stale_ids" ]; then
+    classify join-stale no "$target conflicts with existing node ID(s) $stale_ids in view of $via; verify safety and run CLUSTER FORGET on every remaining node"
+    return 1
   fi
   if awk -v host="$target" -v id="$target_id" '$2==host || $1==id {exit 1}' <<< "$topology"; then
     topology=$(meet_isolated_node "$via" "$target" "$topology") || return 1

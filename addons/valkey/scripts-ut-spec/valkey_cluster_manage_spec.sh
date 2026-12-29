@@ -156,17 +156,7 @@ Describe "Valkey Cluster formation and shard membership"
             touch "$sandbox/polled"
           fi
         fi
-        if [ -n "${interrupted_join:-}" ] && ! grep -q '^a-1 ' "$db"; then
-          echo 'ghost gone.h:6379@16379 master,fail - 0 0 9 disconnected'
-          if [ ! -f "$sandbox/forgot.$host" ]; then
-            local addr=a-1.h:6379@16379 flags=$interrupted_join,fail
-            if [ "$host" != a-0.h ]; then
-              addr=${peer_addr:-$addr}
-              if [[ "$addr" == *:0@0 ]]; then flags+=,noaddr; fi
-            fi
-            echo "old $addr $flags $old_parent 0 0 9 disconnected"
-          fi
-        fi
+        if [ -n "${stale_node:-}" ]; then echo "$stale_node"; fi
         awk -v me="$host" -v marker="${marker:-}" '
           {
             flags=($2==me ? "myself," : "") ($4=="-" ? "master" : "slave")
@@ -197,12 +187,6 @@ Describe "Valkey Cluster formation and shard membership"
         echo OK ;;
       "CLUSTER FORGET "*)
         echo "forget $host $3" >> "$changes"
-        if [ -n "${interrupted_join:-}" ]; then
-          if [ -f "$sandbox/forgot.$host" ]; then echo 'ERR Unknown node old'; return; fi
-          touch "$sandbox/forgot.$host"
-          echo OK
-          return
-        fi
         awk -v id="$3" '$1!=id' "$db" > "$db.tmp" && mv "$db.tmp" "$db"
         echo OK ;;
       "CLUSTER MEET "*)
@@ -502,25 +486,20 @@ replicate e-2.h e-0"
     Parameters
       master -
       slave a
-      master - 10.244.1.18:6379@16379
-      slave a fd00::18:6379@16379
-      master - fd00::18:0@0
     End
-    It "forgets the dead $1 on surviving peers and joins the new replica (peer address ${3:-a-1.h})"
+    It "reports the previous $1 ID without changing membership"
       ALL_SHARDS_POD_FQDN_MAP="c=c-0.h;a=a-0.h,a-1.h;b=b-0.h"
       select_shard a
-      interrupted_join=$1
-      old_parent=$2
-      dns_missing=gone.h
-      peer_addr=${3:-}
-      if [ -z "$peer_addr" ]; then touch "$sandbox/forgot.c-0.h"; fi
+      stale_node="old a-1.h:6379@16379 $1,fail $2 0 0 9 disconnected"
       When call post_provision
-      The status should be success
-      The contents of file "$changes" should eq "forget b-0.h old
-forget c-0.h old
-forget a-0.h old
-meet a-0.h 10.0.0.4 6379 16379 a-1.h
-replicate a-1.h a"
+      The status should be failure
+      The stderr should include "phase=join-stale retry_safe=no"
+      The stderr should include "old in view of a-0.h"
+      The stderr should include "CLUSTER FORGET"
+      The contents of file "$changes" should eq ""
+      The contents of file "$sandbox/connections" should not include "CLUSTER FORGET"
+      The contents of file "$sandbox/connections" should not include "CLUSTER MEET"
+      The contents of file "$sandbox/connections" should not include "CLUSTER REPLICATE"
     End
   End
 

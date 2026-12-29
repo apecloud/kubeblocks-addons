@@ -132,6 +132,14 @@ can change successfully even when data is missing.
   Only after confirming that the unknown node has failed, owns zero slots
   and no longer belongs to the cluster, run `CLUSTER FORGET <id>` on
   every remaining node.
+- If you cancel replica scale-out, delete the PVC and recreate the same
+  ordinal, the new Pod may hit `join-stale`. Check `CLUSTER NODES` on every
+  remaining Pod. For each reported ID, verify that it differs from the new
+  Pod's ID, is unreachable (`fail` or `disconnected`), owns zero slots, has
+  no migration markers and has no replicas pointing to it. Only then run
+  `CLUSTER FORGET <id>` on all remaining nodes in quick succession within
+  the 60-second ban window. Recheck `CLUSTER NODES` on each node and repeat
+  if gossip restores the record. The next retry will join the new replica.
 - During takeover a crash or partition can let the source resume writes
   before the target's ownership announcement arrives. Those writes can be
   lost. Check engine logs for `Write loss risk!`.
