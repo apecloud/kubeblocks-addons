@@ -37,7 +37,9 @@ case ${0##*/} in
       [ "$failure" != patch ] || exit 22
       echo "${@: -2:1}" > "$tools/env"
     else
+      [ "${IS_STORAGED:-}" != true ] || [[ $* == *"--retry 5 --retry-connrefused"* ]] || exit 1
       echo GET >> "$tools/events"
+      [ "$failure" != get ] || exit 22
       cat "$tools/env"
     fi ;;
 esac
@@ -93,6 +95,7 @@ STUB
 
   Context "storaged failure"
     Parameters
+      get 'Failed to read restore status from https://kubernetes.default.svc/api/v1/namespaces/demo/configmaps/meta-env' GET
       br '' $'GET\nbr'
       cleanup 'Timed out deleting restore signal on m.meta-headless.demo.svc' $'GET\nbr\nhttp://m.meta-headless.demo.svc'
       patch 'Failed to mark restore completed on https://kubernetes.default.svc/api/v1/namespaces/demo/configmaps/meta-env' $'GET\nbr\nhttp://m.meta-headless.demo.svc\nhttp://g\nhttp://s\nPATCH'

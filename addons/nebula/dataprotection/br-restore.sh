@@ -25,10 +25,11 @@ kube() {
   curl -fsS --cacert "$sa/ca.crt" --connect-timeout 5 --max-time 10 \
     -H @<(printf 'Authorization: %s %s\n' Bearer "$token") "$@"
 }
+has_restore_completed() { [[ ${1//[[:space:]]/} == *'"nebula.kubeblocks.io/br-restore-completed":"true"'* ]]; }
 restore_completed() {
   local body
   body=$(kube "$1" 2>/dev/null) || return 1
-  [[ ${body//[[:space:]]/} == *'"nebula.kubeblocks.io/br-restore-completed":"true"'* ]]
+  has_restore_completed "$body"
 }
 mark_restore_completed() {
   kube --retry 5 --retry-connrefused -X PATCH -H 'Content-Type: application/merge-patch+json' \
@@ -76,7 +77,8 @@ storaged=$(csv_hosts "${STORAGED_POD_FQDNS:-}")
 [ -n "$graphd" ] || fail "GRAPHD_POD_FQDNS is empty"
 [ -n "$storaged" ] || fail "STORAGED_POD_FQDNS is empty"
 env_url=$(kube_env_url "$metad") || fail "Cannot derive metad env ConfigMap URL from NEBULA_METAD_SVC"
-if restore_completed "$env_url"; then
+env_body=$(kube --retry 5 --retry-connrefused "$env_url") || fail "Failed to read restore status from $env_url"
+if has_restore_completed "$env_body"; then
   echo "NebulaGraph BR restore already completed for this cluster."; exit 0
 fi
 
