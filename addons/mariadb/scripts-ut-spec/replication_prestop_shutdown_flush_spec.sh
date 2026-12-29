@@ -47,8 +47,9 @@ case "$6" in
   "SET GLOBAL read_only = "*|"STOP SLAVE"*|"FLUSH LOCAL ENGINE LOGS;")
     echo "$mode|$6" >> "$EVENT_LOG" ;;
 esac
-case "$6" in
-  "STOP SLAVE;"|"FLUSH LOCAL ENGINE LOGS;") [ "$FAIL_SQL" != yes ] || exit 124 ;;
+case "$FAIL_SQL:$6" in
+  "sql_thread:STOP SLAVE SQL_THREAD;"|"all:STOP SLAVE SQL_THREAD;") exit 124 ;;
+  "all:STOP SLAVE IO_THREAD;"|"all:FLUSH LOCAL ENGINE LOGS;") exit 124 ;;
 esac
 SH
       chmod +x "$TEST_DIR/bin/"*
@@ -82,26 +83,43 @@ SH
         /bin/sh "$scripts/replication-prestop.sh"
     }
 
-    It "fences, stops both replica threads and flushes locally before TERM"
-      When call prestop no
+    It "fences, stops IO before SQL and flushes locally before TERM"
+      When call prestop none
       The status should be success
       The output should include "end status=complete"
       The contents of file "$EVENT_LOG" should equal "socket|SET GLOBAL read_only = NO_LOCK_NO_ADMIN;
 tcp|SET GLOBAL read_only = NO_LOCK_NO_ADMIN;
-socket|STOP SLAVE;
+socket|STOP SLAVE IO_THREAD;
+socket|STOP SLAVE SQL_THREAD;
 socket|FLUSH LOCAL ENGINE LOGS;
 TERM"
       The file "$TEST_DIR/.prestop-fence-complete" should be exist
     End
 
-    It "retries each failed socket operation over TCP and still sends TERM"
-      When call prestop yes
+    It "stops IO first and still flushes before TERM when SQL times out"
+      When call prestop sql_thread
       The status should be success
+      The output should include "socket-stop-slave-sql rc=124"
       The output should include "end status=complete"
       The contents of file "$EVENT_LOG" should equal "socket|SET GLOBAL read_only = NO_LOCK_NO_ADMIN;
 tcp|SET GLOBAL read_only = NO_LOCK_NO_ADMIN;
-socket|STOP SLAVE;
-tcp|STOP SLAVE;
+socket|STOP SLAVE IO_THREAD;
+socket|STOP SLAVE SQL_THREAD;
+socket|FLUSH LOCAL ENGINE LOGS;
+TERM"
+      The file "$TEST_DIR/.prestop-fence-complete" should be exist
+    End
+
+    It "retries only failed IO and flush operations over TCP and still sends TERM"
+      When call prestop all
+      The status should be success
+      The output should include "socket-stop-slave-sql rc=124"
+      The output should include "end status=complete"
+      The contents of file "$EVENT_LOG" should equal "socket|SET GLOBAL read_only = NO_LOCK_NO_ADMIN;
+tcp|SET GLOBAL read_only = NO_LOCK_NO_ADMIN;
+socket|STOP SLAVE IO_THREAD;
+tcp|STOP SLAVE IO_THREAD;
+socket|STOP SLAVE SQL_THREAD;
 socket|FLUSH LOCAL ENGINE LOGS;
 tcp|FLUSH LOCAL ENGINE LOGS;
 TERM"

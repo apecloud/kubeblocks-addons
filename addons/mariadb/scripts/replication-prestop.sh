@@ -121,12 +121,17 @@ fi
 run_sql "socket-state-before" "socket" "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" || true
 fence_read_only "socket-read-only" "socket"
 fence_read_only "tcp-read-only" "tcp"
-# Stop both IO and SQL threads (closes secondary IO with FIN instead of RST
-# to avoid primary semi-sync ACK receiver deadlock, and drains in-flight
-# replica SQL applies before flushing engine logs). Harmless on a primary.
-run_sql "socket-stop-slave" "socket" "STOP SLAVE;" \
-  || run_sql "tcp-stop-slave" "tcp" "STOP SLAVE;" \
+# Stop replication IO thread first so the replica stops receiving new
+# events without waiting on slow SQL thread apply (closes secondary IO
+# with FIN instead of RST to avoid primary semi-sync ACK receiver
+# deadlock). Harmless on a primary.
+run_sql "socket-stop-slave-io" "socket" "STOP SLAVE IO_THREAD;" \
+  || run_sql "tcp-stop-slave-io" "tcp" "STOP SLAVE IO_THREAD;" \
   || true
+# Best-effort stop SQL thread after the current event group to avoid
+# committing new transactions after flushing engine logs. Single socket
+# attempt only so a slow transaction does not waste another 3s TCP retry.
+run_sql "socket-stop-slave-sql" "socket" "STOP SLAVE SQL_THREAD;" || true
 # Flush InnoDB redo log buffer (including MDEV-232 buffered commit redo)
 # before SIGTERM enters clean_up() and clears binlog IN_USE=0.
 # LOCAL suppresses binlog writes so replicas do not generate a local GTID.
