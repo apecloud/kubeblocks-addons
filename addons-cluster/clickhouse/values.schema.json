@@ -256,19 +256,11 @@
         }
       }
     },
-    "service": {
-      "title": "Service Configuration",
-      "description": "Settings for Kubernetes services.",
-      "type": "object",
-      "properties": {
-        "type": {
-          "title": "Service Type",
-          "description": "Type of service to expose ClickHouse. Valid options are 'ExternalName', 'ClusterIP', 'NodePort', and 'LoadBalancer'.",
-          "type": "string",
-          "default": "ClusterIP",
-          "enum": ["ExternalName", "ClusterIP", "NodePort", "LoadBalancer"]
-        }
-      }
+    "nodePortEnabled": {
+      "title": "Enable NodePort",
+      "description": "Expose ClickHouse shards and embedded Keeper through NodePort services. When disabled, use ClusterIP.",
+      "type": "boolean",
+      "default": false
     },
     "tls": {
       "title": "TLS Configuration",
