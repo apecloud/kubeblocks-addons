@@ -8,7 +8,7 @@ pd_ctl() {
 }
 
 read_pd_leader() {
-    pd_ctl member 2>/dev/null |
+    pd_ctl member |
         jq -er '.leader.name | select(type == "string" and length > 0)' 2>/dev/null
 }
 
@@ -36,8 +36,8 @@ run_pd_switchover() {
     fi
 
     # Limit new actions and waits. Always confirm after an ambiguous result or a wait.
-    local deadline=$((SECONDS + 15)) attempt result="" rc="" leader
-    for attempt in 1 2 3; do
+    local deadline=$((SECONDS + 6)) result="" rc="" leader
+    while :; do
         leader=$(read_pd_leader) || leader=""
         switchover_complete "$leader" && return 0
         (( SECONDS < deadline )) || break
@@ -52,12 +52,12 @@ run_pd_switchover() {
 
             leader=$(read_pd_leader) || leader=""
             switchover_complete "$leader" && return 0
-            if [[ ${action[0]} == transfer && $result == *"no valid pd"* ]]; then
-                break
-            fi
+        elif [[ -z $rc ]]; then
+            # Only wait out an election if we already tried to resign.
+            break
         fi
 
-        (( attempt < 3 && SECONDS < deadline )) || break
+        (( SECONDS < deadline )) || break
         sleep 1
     done
 
