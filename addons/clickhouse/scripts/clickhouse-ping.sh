@@ -4,7 +4,6 @@ set -euo pipefail
 PORT="${CLICKHOUSE_HTTP_PORT:-8123}"
 
 if [[ "${TLS_ENABLED:-false}" == "true" ]]; then
-	PORT="${CLICKHOUSE_HTTPS_PORT:-8443}"
 	CURL_ARGS=(
 		-sf
 		--max-time 3

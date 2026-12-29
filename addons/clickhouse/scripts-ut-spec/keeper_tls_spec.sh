@@ -12,10 +12,13 @@ Describe 'Keeper ports and TLS'
       sed 's/^/    /' ../configs/ch_keeper_00_default_overrides.xml.tpl
       printf '\n{{- end }}\n  client: |\n{{- with .Values }}{{- $ := . }}\n'
       sed 's/^/    /' ../configs/00_default_overrides.xml.tpl
+      printf '\n{{- end }}\n  cli: |\n{{- with .Values }}{{- $ := . }}\n'
+      sed 's/^/    /' ../configs/client.xml.tpl
       printf '\n{{- end }}\n'
     } > "$chart/templates/config.yaml"
     tls=$1
     helm template test "$chart" --set-string "TLS_ENABLED=$tls" \
+      --set-string ALL_SHARDS_POD_FQDN_LIST_0=ch0 \
       --set-string 'CH_KEEPER_POD_FQDN_LIST=a\,b\,c' --set-string KB_CLUSTER_NAME=test | ruby -ryaml -rrexml/document -e '
       data = YAML.load(STDIN.read).fetch("data")
       doc = REXML::Document.new(data.fetch("config"))
@@ -25,16 +28,24 @@ Describe 'Keeper ports and TLS'
       raft = keeper.elements["raft_configuration"]
       puts raft.get_elements("secure").map(&:text).join(",")
       puts raft.get_elements("server/port").map { |p| p.attributes["from_env"] }.join(",")
-      nodes = REXML::Document.new(data.fetch("client")).root.get_elements("zookeeper/node")
+      server = REXML::Document.new(data.fetch("client")).root
+      nodes = server.get_elements("zookeeper/node")
       puts nodes.map { |n| n.elements["port"].attributes["from_env"] }.join(",")
       puts nodes.map { |n| n.elements["secure"]&.text || "0" }.join(",")
       puts keeper.elements["secure"]&.text || "0"
+      [doc.root, server].each do |root|
+        puts root.elements.to_a.select { |p| p.attributes["from_env"] && p.name.include?("port") }.map { |p| "#{p.name}=#{p.attributes["from_env"]}" }.sort.join(",")
+      end
+      peer = server.elements["remote_servers/default/shard/replica"]
+      puts [peer.elements["port"].attributes["from_env"], peer.elements["secure"]&.text || "0"].join(",")
+      cli = REXML::Document.new(data.fetch("cli")).root
+      puts [cli.elements["port"].attributes["from_env"], cli.elements["secure"]&.text || "false"].join(",")
     '
   )
 
   Parameters
-    false tcp_port 0
-    true tcp_port_secure 1
+    false tcp_port 0 http
+    true tcp_port_secure 1 https
   End
   It "keeps Raft plaintext and both ports stable with client TLS=$1"
     When call render_keeper "$1"
@@ -45,6 +56,10 @@ Describe 'Keeper ports and TLS'
     The line 4 should eq 'CLICKHOUSE_KEEPER_TCP_PORT,CLICKHOUSE_KEEPER_TCP_PORT,CLICKHOUSE_KEEPER_TCP_PORT'
     The line 5 should eq "$3,$3,$3"
     The line 6 should eq "$3"
+    The line 7 should eq "${4}_port=CLICKHOUSE_HTTP_PORT,interserver_${4}_port=CLICKHOUSE_INTERSERVER_HTTP_PORT,$2=CLICKHOUSE_TCP_PORT"
+    The line 8 should eq "${4}_port=CLICKHOUSE_HTTP_PORT,interserver_${4}_port=CLICKHOUSE_INTERSERVER_HTTP_PORT,$2=CLICKHOUSE_TCP_PORT"
+    The line 9 should eq "CLICKHOUSE_TCP_PORT,$3"
+    The line 10 should eq "CLICKHOUSE_TCP_PORT,$1"
   End
 End
 

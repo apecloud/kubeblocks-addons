@@ -9,9 +9,9 @@
   <listen_host>0.0.0.0</listen_host>
   <listen_try replace="replace">1</listen_try>
   {{- if eq (index $ "TLS_ENABLED") "true" }}
-  <https_port replace="replace" from_env="CLICKHOUSE_HTTPS_PORT"/>
-  <tcp_port_secure replace="replace" from_env="CLICKHOUSE_TCP_SECURE_PORT"/>
-  <interserver_https_port replace="replace" from_env="CLICKHOUSE_INTERSERVER_HTTPS_PORT"/>
+  <https_port replace="replace" from_env="CLICKHOUSE_HTTP_PORT"/>
+  <tcp_port_secure replace="replace" from_env="CLICKHOUSE_TCP_PORT"/>
+  <interserver_https_port replace="replace" from_env="CLICKHOUSE_INTERSERVER_HTTP_PORT"/>
   <http_port remove="remove"/>
   <tcp_port remove="remove"/>
   <interserver_http_port remove="remove"/>
@@ -46,11 +46,9 @@
         {{- range $_, $host := splitList "," $value }}
         <replica>
           <host>{{ $host }}</host>
-          {{- if eq (index $ "TLS_ENABLED") "true" }}
-          <port replace="replace" from_env="CLICKHOUSE_TCP_SECURE_PORT"/>
-          <secure>1</secure>
-          {{- else }}
           <port replace="replace" from_env="CLICKHOUSE_TCP_PORT"/>
+          {{- if eq (index $ "TLS_ENABLED") "true" }}
+          <secure>1</secure>
           {{- end }}
           <user from_env="CLICKHOUSE_ADMIN_USER"></user>
           <password from_env="CLICKHOUSE_ADMIN_PASSWORD"></password>
