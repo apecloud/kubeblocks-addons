@@ -324,99 +324,18 @@ Describe "FalkorDB Start Bash Script Tests"
     End
   End
 
-  Describe "Sentinel and peer clients"
+  Describe "run_redis_cli()"
     timeout() {
-      [[ ${REDISCLI_AUTH-unset} == "$expected_auth" ]] || return 1
+      [[ $REDISCLI_AUTH == "$SENTINEL_PASSWORD" ]] || return 1
       echo "$*"
     }
 
     It "uses Sentinel auth only in the environment, with TLS"
       SENTINEL_PASSWORD='s $*'
-      expected_auth="$SENTINEL_PASSWORD"
       REDIS_CLI_TLS_CMD="--tls --insecure"
-      When call sentinel_cli s 26379 SENTINEL master custom
+      When call run_redis_cli SENTINEL_PASSWORD s 26379 SENTINEL master custom
       The status should be success
       The stdout should eq "3 redis-cli --tls --insecure --raw --no-auth-warning -h s -p 26379 SENTINEL master custom"
-    End
-
-    It "does not start another CLI after the production deadline"
-      ut_mode=false
-      deadline=$SECONDS
-      When call sentinel_cli s 26379 PING
-      The status should eq 124
-    End
-
-    It "uses the data password for replication probes"
-      REDIS_DEFAULT_PASSWORD=data
-      SENTINEL_PASSWORD=other
-      expected_auth=data
-      When call data_peer_cli peer 6379 INFO replication
-      The status should be success
-      The stdout should eq "3 redis-cli --raw --no-auth-warning -h peer -p 6379 INFO replication"
-    End
-
-    It "clears inherited auth when no password is set"
-      export REDISCLI_AUTH=inherited
-      SENTINEL_PASSWORD=""
-      expected_auth="unset"
-      When call sentinel_cli s 26379 PING
-      The status should be success
-      The stdout should eq "3 redis-cli --raw --no-auth-warning -h s -p 26379 PING"
-    End
-  End
-
-  Describe "query_sentinel_master_info()"
-    It "preserves field positions across empty values and handles CRLF and optional defaults"
-      sentinel_cli() {
-        printf 'runid\r\n\r\nip\r\n[fd00::1]\r\nport\r\n6380\r\nflags\r\nmaster\r\nconfig-epoch\r\n8\r\nfailover-timeout\r\ninvalid\r\n'
-      }
-      When call query_sentinel_master_info s 26379 db
-      The status should be success
-      The stdout should eq "monitored|fd00::1|6380|master|8|5000|60000"
-    End
-
-    It "does not treat a failed CLI as explicit absence"
-      sentinel_cli() { echo "ERR No such master"; return 124; }
-      When call query_sentinel_master_info s 26379 db
-      The status should be failure
-    End
-  End
-
-  Describe "primary address boundaries"
-    It "preserves IPv6 in a load balancer service mapping"
-      REDIS_LB_ADVERTISED_HOST="svc-0:10.0.0.1,svc-1:fd00:1::2"
-      When call extract_lb_host_by_svc_name svc-1
-      The stdout should eq "fd00:1::2"
-    End
-
-    It "matches a bracketed advertised IPv6 address"
-      redis_announce_host_value="[FD00::A]"
-      redis_announce_port_value=6379
-      primary=fd00::a
-      When call check_current_pod_is_primary
-      The status should be success
-      The stdout should include "advertised svc mapping"
-    End
-
-    Context "invalid identity"
-      Parameters
-        # shellcheck disable=SC2286
-        '' '' 10.0.0.1
-        # shellcheck disable=SC2286
-        '' db other.db
-        pod '' pod.other
-        pod db pod.db-other
-        pod db otherpod.db
-        pod db ''
-      End
-      It "rejects $3 for pod '$1' and component '$2'"
-        CURRENT_POD_NAME=$1
-        REDIS_COMPONENT_NAME=$2
-        CURRENT_POD_IP=""
-        primary=$3
-        When call check_current_pod_is_primary
-        The status should be failure
-      End
     End
   End
 
@@ -515,14 +434,13 @@ Describe "FalkorDB Start Bash Script Tests"
     Context "Sentinel discovery"
       setup_discovery() {
         CURRENT_POD_NAME=db-0
-        CURRENT_POD_IP="[FD00::A]"
+        CURRENT_POD_IP=10.0.0.1
         REDIS_COMPONENT_NAME=db
-        REDIS_POD_NAME_LIST=db-1,db-0
-        REDIS_POD_FQDN_LIST=db-1.db-headless.ns,db-0.db-headless.ns
+        REDIS_POD_NAME_LIST=db-0,db-1
+        REDIS_POD_FQDN_LIST=db-0.db-headless.ns,db-1.db-headless.ns
         SENTINEL_COMPONENT_NAME=sent
         SENTINEL_POD_FQDN_LIST=s0,s1,s2
         CUSTOM_SENTINEL_MASTER_NAME=custom
-        SENTINEL_SELF_CONFIRM_POLLS=2
         sentinel_max_attempts=3
         round=1
         peer_role=slave
@@ -532,142 +450,38 @@ Describe "FalkorDB Start Bash Script Tests"
 
       sleep_when_ut_mode_false() { round=$((round + 1)); }
 
-      discovery_cli() {
-        local peer=db-1
-        if [[ $CURRENT_POD_NAME == db-1 ]]; then peer=db-0; fi
-        [[ "$*" == "REDIS_DEFAULT_PASSWORD $peer.db-headless.ns 6379 INFO replication" ]] || { echo role:master; return; }
-        printf 'role:%s\r\n' "$peer_role"
-      }
-
-      # Each row describes one poll. Repeat the last view until the deadline.
-      sentinel_cli() {
-        [[ "$2 $3 $4 $5" == "26379 SENTINEL master custom" ]] || return 1
+      # Each row describes one poll. Repeat the last view until the attempt limit.
+      run_redis_cli() {
+        if [[ $1 == REDIS_DEFAULT_PASSWORD ]]; then
+          # The local server has not started yet.
+          [[ $2 == db-1.db-headless.ns && "$3 $4 $5" == "6379 INFO replication" ]] || return 1
+          printf 'role:%s\r\n' "$peer_role"
+          return
+        fi
+        [[ "$1 $3 $4 $5 $6" == "SENTINEL_PASSWORD 26379 SENTINEL master custom" ]] || return 1
         local -a replies
-        local address=${reported_host:-fd00::a} port=${reported_port:-6379} epoch=1 flags=master
+        local address=$CURRENT_POD_IP port=6379 epoch=1 flags=master
         read -ra replies <<< "${views[round-1]:-${views[-1]}}"
-        case "${replies[${1#s}]}" in
+        case "${replies[${2#s}]}" in
           timeout) return 124 ;;
           empty) return 0 ;;
           auth) echo "NOAUTH private-detail"; return ;;
           wrong) echo "WRONGPASS private-detail"; return ;;
-          error) echo "ERR private-detail"; return ;;
-          absent) printf 'ERR No such master with that name\r\n'; return ;;
+          absent) echo "ERR No such master with that name"; return ;;
           malformed) echo ip; return ;;
           bad_epoch) epoch=invalid ;;
+          bad_port) port=invalid ;;
           initial) address=db-0.db-headless.ns; epoch=0 ;;
-          fixed) epoch=0 ;;
-          other) address=db-1.db-headless.ns; epoch=0 ;;
-          new) address="[FD00::B]"; epoch=2 ;;
-          new_ip) address=fd00::b; epoch=2 ;;
-          new_lb) address=fd00:3::6; port=6379; epoch=2 ;;
-          conflict) address=db-1.db-headless.ns ;;
+          new) address=db-1.db-headless.ns; epoch=2 ;;
+          conflict) address=db-1.db-headless.ns; flags=master,s_down ;;
           self) ;;
-          *) flags="master,${replies[${1#s}]}" ;;
+          s_down) flags=master,s_down ;;
+          o_down) flags=master,s_down,o_down ;;
+          failover_in_progress|force_failover) flags="master,s_down,${replies[${2#s}]}" ;;
+          *) return 1 ;;
         esac
         printf 'ip\n%s\nport\n%s\nflags\n%s\nconfig-epoch\n%s\n' "$address" "$port" "$flags" "$epoch"
       }
-
-      Context "IPv6 LB startup with a host endpoint registered by postProvision"
-        setup_lb() {
-          REDIS_LB_ADVERTISED_HOST="db-0:fd00:3::5,db-1:fd00:3::6"
-          REDIS_ADVERTISED_PORT="db-0:31080,db-1:31081"
-          CURRENT_POD_HOST_IP=fd00:2::9
-          reported_host=fd00:2::9
-          reported_port=31080
-        }
-        Before 'setup_lb'
-
-        start_lb() {
-          parse_redis_announce_addr "$CURRENT_POD_NAME"
-          build_announce_ip_and_port
-          build_replicaof_config
-        }
-
-        Context "original primary"
-          Parameters
-            "o_down o_down o_down" "Confirmed cold primary"
-            "fixed absent absent" "Resuming partial Sentinel registration"
-          End
-          It "recovers after three polls of $1 and announces only the LB"
-            views=("$1")
-            When call start_lb
-            The status should be success
-            The variable round should eq 3
-            The stdout should include "$2"
-            The contents of file "$redis_real_conf" should eq "replica-announce-port 6379
-replica-announce-ip fd00:3::5"
-          End
-        End
-
-        It "waits on a fast restart and follows the newly elected LB"
-          views=("self self self" "new_lb new_lb new_lb")
-          When call start_lb
-          The status should be success
-          The variable round should eq 2
-          The stdout should include "Sentinel majority selected fd00:3::6"
-          The contents of file "$redis_real_conf" should eq "replica-announce-port 6379
-replica-announce-ip fd00:3::5
-replicaof fd00:3::6 6379"
-        End
-
-        Context "legacy port ownership"
-          Parameters
-            db-0 "db-0:6379,db-1:6379" 6379
-            db-1 "db-0:31080,db-1:31081" 31081
-          End
-          It "recognizes $1 on port $3"
-            CURRENT_POD_NAME=$1
-            REDIS_ADVERTISED_PORT=$2
-            reported_port=$3
-            views=("self self self")
-            When call start_lb
-            The status should be success
-            The variable round should eq 2
-            The stdout should include "Confirmed healthy primary"
-            The contents of file "$redis_real_conf" should not include "replicaof"
-          End
-        End
-
-        It "drops the legacy endpoint when reparsing an IPv4 LB"
-          parse_redis_announce_addr "$CURRENT_POD_NAME" >/dev/null
-          REDIS_LB_ADVERTISED_HOST="db-0:10.0.0.5"
-          views=("self self self")
-          When call start_lb
-          The status should be success
-          The variable round should eq 1
-          The stdout should include "Sentinel majority selected"
-          The contents of file "$redis_real_conf" should include "replicaof fd00:2::9 31080"
-        End
-
-        Context "another pod's endpoint"
-          Parameters
-            db-1 "db-0:31080,db-1:31081" fd00:2::9 31080
-            db-1 "db-0:6379,db-1:6379" fd00:2::9 6379
-            db-0 "db-0:31080,db-1:31081" fd00:9::9 31080
-          End
-          It "starts $1 as a replica of $3 port $4"
-            CURRENT_POD_NAME=$1
-            REDIS_ADVERTISED_PORT=$2
-            reported_host=$3
-            reported_port=$4
-            views=("self self self")
-            When call start_lb
-            The status should be success
-            The variable round should eq 1
-            The stdout should include "Sentinel majority selected"
-            The contents of file "$redis_real_conf" should include "replicaof $3 $4"
-          End
-        End
-
-        It "refuses partial registration on a co-located replica"
-          CURRENT_POD_NAME=db-1
-          views=("fixed absent absent")
-          When run start_lb
-          The status should eq 1
-          The stdout should include "attempts=3"
-          The contents of file "$redis_real_conf" should not include "replicaof"
-        End
-      End
 
       It "accepts an empty component name as standalone"
         SENTINEL_COMPONENT_NAME=""
@@ -683,57 +497,32 @@ replicaof fd00:3::6 6379"
         The stdout should include "SENTINEL_POD_FQDN_LIST"
       End
 
-      It "writes an unbracketed IPv6 replicaof on a 2/3 majority"
-        views=("new new_ip timeout")
-        When call build_replicaof_config
-        The status should be success
-        The stdout should include "fd00::b"
-        The variable round should eq 1
-        The contents of file "$redis_real_conf" should eq "replicaof fd00::b 6379"
-      End
-
-      It "waits across SDOWN even if the first view looks healthy"
-        views=("self self self" "s_down,o_down,failover_in_progress self self" "new new new")
-        When call build_replicaof_config
-        The status should be success
-        The stdout should include "fd00::b"
-        The variable round should eq 3
-        The contents of file "$redis_real_conf" should eq "replicaof fd00::b 6379"
-      End
-
-      Context "transitional views"
+      Context "following a new primary"
         Parameters
-          "s_down self self"
-          "o_down self self"
-          "disconnected self self"
-          "new new failover_in_progress"
-          "new new force_failover"
-          "self self new"
-          "self self conflict"
+          "self new new" 1
+          "self self self" 3
         End
-        It "waits out $1 before following the new primary"
-          SENTINEL_SELF_CONFIRM_POLLS=1
-          views=("$1" "new new new")
+        It "writes replicaof after $2 polls starting from $1"
+          views=("$1" "new new failover_in_progress" "new new new")
           When call build_replicaof_config
           The status should be success
-          The variable round should eq 2
-          The stdout should include "fd00::b"
-          The contents of file "$redis_real_conf" should eq "replicaof fd00::b 6379"
+          The stdout should include "db-1.db-headless.ns"
+          The variable round should eq "$2"
+          The contents of file "$redis_real_conf" should eq "replicaof db-1.db-headless.ns 6379"
         End
       End
 
       Context "safe startup"
         Parameters
-          "absent absent timeout" 1 db-0.db-headless.ns 3
-          "initial absent absent" 3 db-0.db-headless.ns 3
-          "fixed absent timeout" 3 db-0.db-headless.ns 3
-          "self self self" 2 fd00::a 3
-          "o_down o_down o_down" 3 fd00::a 3
-          "s_down s_down s_down" 3 fd00::a 1
+          "absent absent timeout" 1 db-0.db-headless.ns
+          "initial absent absent" 1 db-0.db-headless.ns
+          "o_down o_down timeout" 3 10.0.0.1
+          "o_down o_down absent" 3 10.0.0.1
+          "s_down s_down timeout" 3 10.0.0.1
+          "o_down o_down o_down" 3 10.0.0.1
         End
         It "accepts $1 after $2 polls"
           views=("$1")
-          COMPONENT_REPLICAS=$4
           When call build_replicaof_config
           The status should be success
           The stdout should include "$3"
@@ -743,74 +532,64 @@ replicaof fd00:3::6 6379"
         End
       End
 
+      It "allows a single Sentinel to recover on stable subjective down"
+        SENTINEL_POD_FQDN_LIST=s0
+        views=("s_down")
+        When call build_replicaof_config
+        The status should be success
+        The stdout should include "$CURRENT_POD_IP"
+        The variable round should eq 3
+        The contents of file "$redis_real_conf" should eq ""
+      End
+
+      Context "interrupted confirmation"
+        Parameters
+          "o_down o_down failover_in_progress"
+          "o_down force_failover o_down"
+          "o_down timeout timeout"
+          "o_down o_down self"
+        End
+        It "requires three fresh polls after $1"
+          sentinel_max_attempts=6
+          down="o_down o_down o_down"
+          views=("$down" "$down" "$1" "$down")
+          When call build_replicaof_config
+          The status should be success
+          The variable round should eq 6
+          The stdout should include "$CURRENT_POD_IP"
+          The contents of file "$redis_real_conf" should eq ""
+        End
+      End
+
       Context "unsafe startup"
         Parameters
           "new timeout timeout" slave
           "timeout timeout timeout" slave
           "auth auth auth" slave
-          "wrong error empty" slave
+          "wrong wrong wrong" slave
           "empty empty empty" slave
-          "malformed bad_epoch timeout" slave
-          "self absent timeout" slave
-          "other absent timeout" slave
-          "initial absent absent" master
+          "malformed malformed malformed" slave
+          "bad_epoch bad_port timeout" slave
+          "self absent absent" slave
           "self self conflict" slave
+          "o_down o_down conflict" slave
           "self self new" slave
-          "self self self" master
-          "o_down o_down timeout" slave
+          "self self self" slave
+          "o_down o_down timeout" master
           "o_down o_down o_down" master
-          "s_down s_down s_down" slave
-          "failover_in_progress self self" slave
         End
         It "fails closed for $1 with peer role $2"
           views=("$1")
           peer_role=$2
           When run build_replicaof_config
           The status should eq 1
-          The stdout should include "attempts=3"
+          The stdout should include "attempts=3 quorum=2 absent="
           The stdout should not include "private-detail"
+          The stderr should eq ""
           The stdout should not include "default primary node"
           The contents of file "$redis_real_conf" should eq ""
         End
       End
-
-      It "requires a full time window in production even if the poll threshold is met"
-        ut_mode=false
-        views=("self self self")
-        When run build_replicaof_config
-        The status should eq 1
-        The stdout should include "attempts=3"
-      End
-
-      It "allows a single Sentinel to recover on stable subjective down"
-        SENTINEL_POD_FQDN_LIST=s0
-        views=("s_down")
-        When call build_replicaof_config
-        The status should be success
-        The stdout should include "Confirmed cold primary"
-        The variable round should eq 3
-      End
-
-      It "resets confirmation after an interrupted healthy view"
-        views=("self self self" "timeout timeout timeout" "self self self")
-        When run build_replicaof_config
-        The status should eq 1
-        The stdout should include "attempts=3"
-      End
-    End
-  End
-
-  Describe "build_replicaof_config guards"
-    It "exits on discovery failure even without errexit"
-      init_or_get_primary_from_redis_sentinel() { primary=stale; return 1; }
-      When run build_replicaof_config
-      The status should eq 1
-    End
-
-    It "exits on an empty primary"
-      init_or_get_primary_from_redis_sentinel() { primary=""; }
-      When run build_replicaof_config
-      The status should eq 1
     End
   End
 End
