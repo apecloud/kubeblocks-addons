@@ -278,6 +278,26 @@ get_cluster_nodes_info() {
   return 0
 }
 
+# Match node IDs from `cluster nodes` output by exact field equality against:
+#   $1 (node ID), host:port (addr before @), host (IP/LB host before last :),
+#   or optional comma-separated hostname (Redis 7+).
+# Avoids awk POSIX character classes for mawk 1.3.3 compatibility (e.g. Redis 5.0.12).
+match_cluster_node_ids() {
+  local cluster_nodes_info="$1"
+  local target="$2"
+  [ -n "$target" ] || return 0
+  printf '%s\n' "$cluster_nodes_info" | awk -v target="$target" '
+    {
+      split($2, parts, ",")
+      addr = parts[1]
+      sub(/@.*$/, "", addr)
+      host = addr
+      sub(/:[^:]*$/, "", host)
+      if ($1 == target || addr == target || host == target || parts[2] == target) print $1
+    }
+  '
+}
+
 get_cluster_id() {
   local cluster_node="$1"
   local cluster_node_port="$2"
@@ -294,7 +314,7 @@ get_cluster_id() {
     # returned here, otherwise every caller that does not expect multiple lines (for
     # example "cluster forget ${node_id}") receives a broken multi-line argument.
     # Use get_cluster_ids to get all of them.
-    cluster_id=$(echo "$cluster_nodes_info" | grep -F "${pod_fqdn}" | awk '{print $1}' | head -n 1)
+    cluster_id=$(match_cluster_node_ids "$cluster_nodes_info" "${pod_fqdn}" | head -n 1)
   else
     cluster_id=$(echo "$cluster_nodes_info" | grep "myself" | awk '{print $1}' | head -n 1)
   fi
@@ -317,7 +337,7 @@ get_cluster_ids() {
     return 1
   fi
   if [ -n "${pod_fqdn}" ]; then
-    echo "$cluster_nodes_info" | grep -F "${pod_fqdn}" | awk '{print $1}' | sort -u
+    match_cluster_node_ids "$cluster_nodes_info" "${pod_fqdn}" | sort -u
   else
     echo "$cluster_nodes_info" | grep "myself" | awk '{print $1}' | sort -u
   fi
@@ -349,7 +369,7 @@ check_node_in_cluster() {
     return 1
   fi
   # if the cluster_nodes_info contains multiple lines and the node_name is in the cluster_nodes_info, return true
-  if [ "$(echo "$cluster_nodes_info" | wc -l)" -gt 1 ] && echo "$cluster_nodes_info" | grep -q "$node_name"; then
+  if [ "$(echo "$cluster_nodes_info" | wc -l)" -gt 1 ] && [ -n "$(match_cluster_node_ids "$cluster_nodes_info" "$node_name")" ]; then
     return 0
   else
     return 1
