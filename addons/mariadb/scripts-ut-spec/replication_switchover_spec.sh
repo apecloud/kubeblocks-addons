@@ -2533,6 +2533,21 @@ EOF
         The stderr should include "reason=all_privileges_residual"
       End
 
+      It "keeps authentication hashes out of rollback verifier stderr and trace"
+        SWITCHOVER_TRACE_FILE="${TEST_DIR}/switchover-action.log"
+        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
+#!/bin/sh
+echo "GRANT SELECT ON *.* TO 'root'@'%' IDENTIFIED BY PASSWORD '*FAKEHASH*'"
+EOF
+        chmod +x "${MARIADB_CLIENT_BIN}"
+        When call _verify_host_has_explicit_primary_grant "%"
+        The status should be failure
+        The stderr should include "reason=core_write_priv_missing"
+        The contents of file "${SWITCHOVER_TRACE_FILE}" should include "reason=core_write_priv_missing"
+        The stderr should not include "*FAKEHASH*"
+        The contents of file "${SWITCHOVER_TRACE_FILE}" should not include "*FAKEHASH*"
+      End
+
       It "alpha.62 v1: grants missing core write subset → fail-closed core_write_priv_missing"
         cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
 #!/bin/sh

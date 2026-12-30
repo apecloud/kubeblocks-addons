@@ -747,9 +747,6 @@ _verify_host_has_explicit_primary_grant() {
       *)
         reason="grants_query_failed"
         log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_query_rc=${rc} ${grants_sha_field} core_priv_present=unknown reason=${reason}"
-        log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_begin"
-        log_switchover_error "${grants}"
-        log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_end"
         return 1
         ;;
     esac
@@ -759,9 +756,6 @@ _verify_host_has_explicit_primary_grant() {
     *"GRANT ALL PRIVILEGES ON *.*"*|*"ALL PRIVILEGES"*)
       reason="all_privileges_residual"
       log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_query_rc=0 ${grants_sha_field} core_priv_present=unknown reason=${reason}"
-      log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_begin"
-      log_switchover_error "${grants}"
-      log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_end"
       return 1
       ;;
   esac
@@ -781,9 +775,6 @@ _verify_host_has_explicit_primary_grant() {
   if [ -n "${bypass_residual}" ]; then
     reason="admin_bypass_residual:${bypass_residual}"
     log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_query_rc=0 ${grants_sha_field} core_priv_present=unknown reason=${reason}"
-    log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_begin"
-    log_switchover_error "${grants}"
-    log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_end"
     return 1
   fi
   # Verify core write subset is present.
@@ -795,9 +786,6 @@ _verify_host_has_explicit_primary_grant() {
   if [ "${core_count}" -lt 5 ]; then
     reason="core_write_priv_missing:expected=INSERT,UPDATE,DELETE,CREATE,DROP got=${core_priv_present}"
     log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_query_rc=0 ${grants_sha_field} core_priv_present=${core_priv_present} reason=${reason}"
-    log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_begin"
-    log_switchover_error "${grants}"
-    log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_end"
     return 1
   fi
   reason="ok"
