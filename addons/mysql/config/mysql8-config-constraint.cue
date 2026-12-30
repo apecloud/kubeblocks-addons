@@ -803,7 +803,7 @@
 	master_verify_checksum?: string & "OFF" | "ON"
 
 	// This value by default is small, to catch large (possibly incorrect) packets. Must be increased if using large BLOB columns or long strings. As big as largest BLOB.
-	max_allowed_packet?: int & >=16777216 & <=1073741824
+	max_allowed_packet?: int & >=1024 & <=1073741824
 
 	// Maximum binlog cache size a transaction may use
 	max_binlog_cache_size?: int & >=4096 & <=18446744073709547520

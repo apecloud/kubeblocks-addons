@@ -4,6 +4,9 @@ metadata:
   name: {{ include "kblib.clusterName" . }}
   labels: {{ include "kblib.clusterLabels" . | nindent 4 }}
   annotations:
+    {{- range $key, $value := .Values.parameters }}
+    mysql.kubeblocks.io/{{ $key }}: {{ $value | quote }}
+    {{- end }}
   {{- if eq .Values.topology "server-with-proxy" }}
     kubeblocks.io/extra-env: '{"PROXY_ENABLED":"on"}'
   {{- end }}

@@ -2,6 +2,16 @@
   "$schema": "http://json-schema.org/schema#",
   "type": "object",
   "properties": {
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "innodb_page_size": { "type": "integer", "enum": [4096, 8192, 16384, 32768, 65536] },
+        "innodb_default_row_format": { "type": "string", "enum": ["DYNAMIC", "COMPACT", "REDUNDANT"] },
+        "innodb_file_per_table": { "type": "string", "enum": ["ON", "OFF"] },
+        "max_allowed_packet": { "type": "integer", "minimum": 1024, "maximum": 1073741824 }
+      }
+    },
     "mode": {
       "title": "Mode",
       "description": "Cluster topology mode.",
