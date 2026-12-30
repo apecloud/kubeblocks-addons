@@ -1,4 +1,11 @@
 [mysqld]
+{{- with $annotations := $.cluster.metadata.annotations }}
+{{- range $key := list "innodb_page_size" "innodb_default_row_format" "innodb_file_per_table" "max_allowed_packet" }}
+{{- with index $annotations (printf "mysql.kubeblocks.io/%s" $key) }}
+{{ $key }}={{ . | replace "\n" "" | replace "\r" "" }}
+{{- end }}
+{{- end }}
+{{- end }}
 # aliyun buffer pool: https://help.aliyun.com/document_detail/162326.html?utm_content=g_1000230851&spm=5176.20966629.toubu.3.f2991ddcpxxvD1#title-rey-j7j-4dt
 
 {{- $log_root := getVolumePathByName ( index $.podSpec.containers 0 ) "log" }}

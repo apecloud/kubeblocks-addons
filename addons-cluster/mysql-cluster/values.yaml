@@ -36,6 +36,14 @@ storage: 20
 
 topology: replication
 
+# Optional initial MySQL settings. Sizes are in bytes.
+# innodb_page_size cannot change after data directory initialization.
+parameters: {}
+  # innodb_page_size: 8192
+  # innodb_default_row_format: COMPACT
+  # innodb_file_per_table: "OFF"
+  # max_allowed_packet: 33554432
+
 mysql:
   version: mysql-8.0
 
