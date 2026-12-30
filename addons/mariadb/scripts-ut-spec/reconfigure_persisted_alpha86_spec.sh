@@ -1,37 +1,49 @@
 # shellcheck shell=sh
-#
-# alpha.86 v1 (Helen 2026-05-19) — focused source-level contract tests
-# for the persisted reconfigureAction variant on the semisync topology
-# (Jack peer review 5-guard list, msg a13b8850).
-#
-# 5 guard groups, mapped to test gates below:
-#   G1 init-syncer creates loader file + dir with correct group/mode
-#   G2 --defaults-extra-file is the FIRST mariadbd option in
-#      start_mariadbd_process (positional assertion, not just grep)
-#   G3 reconfigureAction.persisted has injection defense on param
-#      name (^[A-Za-z0-9_.-]+$) and value (no newline / NUL / control
-#      char / section header [mysqld])
-#   G4 fail-closed sentinels on mkdir / tmp write / mv / parse smoke
-#   G5 loader file content is exactly `!includedir <dir>` (no key=value
-#      would crash mariadbd at startup)
-#
-# Plus base contracts kept from alpha.84 v1 / alpha.85:
-#   - persisted variant is SEMISYNC ONLY (other cmpds use base helper)
-#   - base reconfigureAction helper has NO persistence shell code
-#   - KB-managed config (config/mariadb-semisync.tpl) has NO !includedir
-#     (that was the alpha.84 v1 INI parser failure mode)
 
-Describe "alpha.86 reconfigureAction.persisted semisync gates"
+Describe "MariaDB Reconfigure"
   ADDON_ROOT="${SHELLSPEC_CWD:?}/addons/mariadb"
-  HELPERS_TPL="${ADDON_ROOT}/templates/_helpers.tpl"
-  CMPD_SEMISYNC="${ADDON_ROOT}/templates/cmpd-replication.yaml"
   CMPD_ENTRYPOINT="${ADDON_ROOT}/scripts/replication-entrypoint.sh"
-  CMPD_STANDALONE="${ADDON_ROOT}/templates/cmpd.yaml"
-  CMPD_REPLICATION="${ADDON_ROOT}/templates/cmpd-replication.yaml"
-  CMPD_GALERA="${ADDON_ROOT}/templates/cmpd-galera.yaml"
   SEMISYNC_CFG="${ADDON_ROOT}/config/mariadb-semisync.tpl"
   EFFECT_SCOPE="${ADDON_ROOT}/config/mariadb-config-effect-scope.yaml"
   CHART="${ADDON_ROOT}/Chart.yaml"
+
+  rendered="${SHELLSPEC_TMPBASE:?}/mariadb-actions"
+  # Read the mode from the same reconfigure.exec block KBAgent uses.
+  extract_action() {
+    : > "$rendered/$2.env"
+    awk -v source="mariadb/templates/$1.yaml" -v env_file="$rendered/$2.env" '
+      /^# Source:/ { selected = ($3 == source) }
+      selected && /^      reconfigure:$/ { action = 1 }
+      action && /^        exec:$/ { in_exec = 1 }
+      in_exec && /^          env:$/ { in_env = 1; next }
+      in_env && /^          [^ ]/ { in_env = 0 }
+      in_env && /^            - name: MARIADB_REPLICATION_MODE$/ { key = $3; next }
+      in_env && key && /^              value: / {
+        gsub(/"/, "", $2)
+        print key "=" $2 > env_file
+        key = ""
+      }
+      in_exec && /^            - \|$/ { body = 1; next }
+      body && /^            - reconfigure$/ { found = 1; exit }
+      body { print substr($0, 15) }
+      END { if (!found) exit 1 }
+    ' "$rendered/manifest" > "$rendered/$2" || return 1
+    # Rebase only the script volume so the action sources the real mapper.
+    sed 's|/scripts/|$ACTION_DIR/scripts/|g' "$rendered/$2" > "$rendered/$2.sh"
+  }
+
+  render_actions() {
+    mkdir -p "$rendered"
+    for mode in "" async semisync; do
+      helm template mariadb "$ADDON_ROOT" --set-string dataMountPath="$rendered/custom" \
+        --set-string "replication.mode=$mode" > "$rendered/manifest" || return 1
+      extract_action cmpd-replication "cmpd-replication${mode:+-$mode}" || return 1
+    done
+    for topology in cmpd cmpd-galera; do
+      extract_action "$topology" "$topology" || return 1
+    done
+  }
+  BeforeAll render_actions
 
   Describe "ComponentDefinition names"
     rendered_cmpd_names() {
@@ -64,22 +76,6 @@ mariadb-replication-merged-${version}"
     End
   End
 
-  extract_persisted_helper_body() {
-    awk '
-      /^{{- define "mariadb.config.reconfigureAction.persisted" -}}/ { in_helper = 1; next }
-      in_helper && /^{{- end -}}/ { exit }
-      in_helper { print }
-    ' "${HELPERS_TPL}"
-  }
-
-  extract_base_helper_body() {
-    awk '
-      /^{{- define "mariadb.config.reconfigureAction" -}}/ { in_helper = 1; next }
-      in_helper && /^{{- end -}}/ { exit }
-      in_helper { print }
-    ' "${HELPERS_TPL}"
-  }
-
   extract_start_mariadbd_function_body() {
     awk '
       /^[[:space:]]*start_mariadbd_process\(\) \{/ { in_func = 1; print; next }
@@ -87,136 +83,6 @@ mariadb-replication-merged-${version}"
       in_func { print }
     ' "${CMPD_ENTRYPOINT}"
   }
-
-  extract_init_syncer_command_body() {
-    # Init container "init-syncer" body; the third occurrence of the
-    # bash -c heredoc-style block in cmpd-replication.yaml. We use the
-    # marker line "cp -r /bin/syncer /bin/syncerctl /tools/" to locate
-    # it; that line is unique to this init container.
-    awk '
-      /cp -r \/bin\/syncer \/bin\/syncerctl \/tools\// { in_init = 1 }
-      in_init { print }
-      in_init && /touch.*\.replication-pending/ { in_init = 0 }
-    ' "${CMPD_SEMISYNC}"
-  }
-
-  Describe "B2 regression — main container chown -R does not strip runtime-overrides permissions"
-    # Jack 07:03 peer review B2: main container body executes
-    # `chown -R mysql:mysql {{ .Values.dataMountPath }}` which would
-    # reset the gid=1000 + g+rwx that init-syncer set on
-    # runtime-overrides.d and the loader file. Re-applying gid=1000 +
-    # 0770/0660 must happen AFTER the chown -R, otherwise kbagent
-    # (gid 1000) cannot write override files at runtime.
-
-    main_container_bash_script() {
-      # Extract the main container bash -c body (between line marker
-      # "chown -R mysql:mysql" and the "rm -f .replication-ready"
-      # signal further down).
-      awk '
-        /chown -R mysql:mysql / { in_block = 1 }
-        in_block { print }
-        /^[[:space:]]*rm -f .* .replication-ready/ { in_block = 0 }
-      ' "${CMPD_ENTRYPOINT}"
-    }
-
-    It "main container re-applies chgrp 1000 on runtime-overrides.d AFTER chown -R"
-      When call main_container_bash_script
-      The status should be success
-      The output should include "chown -R mysql:mysql"
-      The output should include 'chgrp 1000 ${DATA_DIR}/runtime-overrides.d'
-    End
-
-    It "main container re-applies chmod 0770 (g+rwx) on runtime-overrides.d AFTER chown -R"
-      When call main_container_bash_script
-      The status should be success
-      The output should include 'chmod 0770 ${DATA_DIR}/runtime-overrides.d'
-    End
-
-    It "main container re-applies chgrp 1000 on runtime-overrides.cnf loader AFTER chown -R"
-      When call main_container_bash_script
-      The status should be success
-      The output should include 'chgrp 1000 ${DATA_DIR}/runtime-overrides.cnf'
-    End
-
-    It "main container re-applies chmod 0660 on runtime-overrides.cnf loader AFTER chown -R"
-      When call main_container_bash_script
-      The status should be success
-      The output should include 'chmod 0660 ${DATA_DIR}/runtime-overrides.cnf'
-    End
-
-    It "main container always overwrites loader to canonical content (recovers from corruption; Jack 07:03 B2 follow-up)"
-      # Idempotent canonical write — not a `[ -f ] || write` guard.
-      # If a previous generation left a corrupted loader file, the
-      # main container rewrites it to the canonical content on every
-      # startup.
-      When call main_container_bash_script
-      The status should be success
-      The output should include "printf '!includedir %s/runtime-overrides.d/"
-    End
-
-    It "main container chown -R is followed (in source order) by a runtime-overrides chgrp re-fixup line"
-      # Source-order assert: at least ONE `chgrp 1000 runtime-overrides.d`
-      # line must appear AFTER the chown -R line. The init-syncer
-      # already had a chgrp on that path BEFORE the main container's
-      # chown -R (which would clobber it), so the existence of an
-      # AFTER-chown-R chgrp is what protects the kbagent permission
-      # contract.
-      When run sh -c '
-        chown_line=$(grep -n "chown -R mysql:mysql" "'${CMPD_ENTRYPOINT}'" | head -1 | cut -d: -f1)
-        # Find all chgrp 1000 lines for the runtime-overrides dir and
-        # take the LAST one (assumed to be the main container re-fixup).
-        chgrp_line=$(grep -n "chgrp 1000 \${DATA_DIR}/runtime-overrides\.d" "'${CMPD_ENTRYPOINT}'" | tail -1 | cut -d: -f1)
-        if [ -n "${chown_line}" ] && [ -n "${chgrp_line}" ] && [ "${chgrp_line}" -gt "${chown_line}" ]; then
-          echo "OK"
-        else
-          echo "FAIL: chown -R at line ${chown_line:-none}, last runtime-overrides chgrp at line ${chgrp_line:-none}"
-        fi
-      '
-      The status should be success
-      The output should equal "OK"
-    End
-  End
-
-  Describe "Guard 1: init-syncer creates persistence layer with correct group/mode"
-    It "creates runtime-overrides.d directory"
-      When call extract_init_syncer_command_body
-      The status should be success
-      The output should include "mkdir -p {{ .Values.dataMountPath }}/runtime-overrides.d"
-    End
-
-    It "chgrp the runtime-overrides.d directory to gid 1000 (kbagent group)"
-      When call extract_init_syncer_command_body
-      The status should be success
-      The output should include "chgrp 1000 {{ .Values.dataMountPath }}/runtime-overrides.d"
-    End
-
-    It "chmod 0770 (g+rwx) on the runtime-overrides.d directory"
-      # g+rwx is required because dir writes need traverse (execute) bit;
-      # Jack 06:49 design follow-up.
-      When call extract_init_syncer_command_body
-      The status should be success
-      The output should include "chmod 0770 {{ .Values.dataMountPath }}/runtime-overrides.d"
-    End
-
-    It "creates the loader file runtime-overrides.cnf with !includedir directive"
-      When call extract_init_syncer_command_body
-      The status should be success
-      The output should include "!includedir"
-      The output should include "runtime-overrides.cnf"
-    End
-
-    It "chgrp the loader file to gid 1000 (kbagent group)"
-      When call extract_init_syncer_command_body
-      The status should be success
-      The output should include "chgrp 1000 {{ .Values.dataMountPath }}/runtime-overrides.cnf"
-    End
-
-    It "chmod 0660 on the loader file (mariadbd readable, kbagent writable, no execute needed)"
-      When call extract_init_syncer_command_body
-      The status should be success
-      The output should include "chmod 0660 {{ .Values.dataMountPath }}/runtime-overrides.cnf"
-    End
-  End
 
   Describe "Guard 2: --defaults-extra-file is the FIRST mariadbd option"
     It "start_mariadbd_process function body includes the --defaults-extra-file flag"
@@ -263,416 +129,632 @@ mariadb-replication-merged-${version}"
     End
   End
 
-  Describe "Guard 3: injection defense on param name and value"
-    # Jack 07:03 peer review B1 lesson: grep-only tests miss shell
-    # command-substitution semantics. These tests EXECUTE the actual
-    # is_safe_param_name / is_safe_param_value function definitions
-    # extracted from _helpers.tpl in a real /bin/sh subshell with the
-    # same shell context the cmpd-semisync runtime uses. Behavioral
-    # tests, not pattern grep.
+  It "starts all three actions with stderr isolation and keeps persistence local to replication"
+    check_action_scope() {
+      for topology in cmpd cmpd-galera cmpd-replication; do
+        [ "$(head -1 "$rendered/$topology")" = 'exec 3>&2 2>/dev/null' ] || return 1
+        ! grep -Eq 'fill_config_parameters_or_defer|skipped_count|emit_config_parameters|--print-defaults' \
+          "$rendered/$topology" || return 1
+      done
+      ! grep -Eq 'runtime-overrides|replication-mode-mapper' "$rendered/cmpd" "$rendered/cmpd-galera" || return 1
+      grep -q 'runtime-overrides.d' "$rendered/cmpd-replication"
+    }
+    When call check_action_scope
+    The status should be success
+  End
 
-    safety_function_definitions() {
-      # Extract just the function defs from the persisted helper body.
-      # Order matters: the setters must run before the print rule
-      # otherwise the opening `func() {` line is missed when entering
-      # a new function block.
+  Describe "ParametersDefinitions"
+    Parameters
+      mariadb-standalone-pd
+      mariadb-replication-pd
+      mariadb-galera-pd
+    End
+    It "renders explicit restart policy and unchanged ordered lists for $1"
+      check_pd() {
+        awk '/^(dynamic|static|immutable)Parameters:/ { print $1 }
+             /^  - / { print $2 }' "$EFFECT_SCOPE" > "$rendered/expected"
+        awk -v name="$1" '
+          /^---$/ { selected = array = 0 }
+          /^  name:/ && $2 == name { selected = 1 }
+          selected && /^  reloadStaticParamsBeforeRestart: false$/ { reload++ }
+          selected && /^  mergeReloadAndRestart: true$/ { merge++ }
+          selected && /^  [a-z]/ { array = ($1 ~ /^(dynamic|static|immutable)Parameters:$/); if (array) print $1 }
+          selected && array && /^    - / { print $2 }
+          END { if (reload != 1 || merge != 1) exit 1 }
+        ' "$rendered/manifest" > "$rendered/actual" || return 1
+        diff -u "$rendered/expected" "$rendered/actual"
+      }
+      When call check_pd "$1"
+      The status should be success
+    End
+  End
+
+  It "keeps the ConfigMap directory available for live projection"
+    check_projection() {
       awk '
-        /^[[:space:]]*is_safe_param_name\(\)/  { in_fn = 1; print; next }
-        /^[[:space:]]*is_safe_param_value\(\)/ { in_fn = 1; print; next }
-        in_fn { print }
-        in_fn && /^[[:space:]]*\}[[:space:]]*$/ { in_fn = 0 }
-      ' "${HELPERS_TPL}"
+      /^# Source:/ { selected = ($3 == "mariadb/templates/cmpd-replication.yaml") }
+      !selected { next }
+      /mountPath: \/etc\/mysql\/conf.d$/ { mount = 1; next }
+      mount && /name: mariadb-config$/ { found = 1 }
+      mount && /^ *- / { mount = 0 }
+      mount && /subPath:/ { bad = 1 }
+      END { exit (!found || bad) }
+      ' "$rendered/manifest"
     }
-
-    It "function defs source-extractable from _helpers.tpl"
-      # Sanity check: both functions present in the helper body.
-      When call safety_function_definitions
-      The status should be success
-      The output should include "is_safe_param_name()"
-      The output should include "is_safe_param_value()"
-    End
-
-    It "is_safe_param_value accepts the T6 reconfigure target 'ON'"
-      # B1 regression: the broken newline check rejected ALL values,
-      # including the T6 target 'ON' for slow_query_log.
-      When run sh -c "$(safety_function_definitions); is_safe_param_value 'ON'"
-      The status should equal 0
-    End
-
-    It "is_safe_param_value accepts the T6 reconfigure target '3'"
-      When run sh -c "$(safety_function_definitions); is_safe_param_value '3'"
-      The status should equal 0
-    End
-
-    It "is_safe_param_value accepts a typical Valkey enum value 'volatile-lru'"
-      When run sh -c "$(safety_function_definitions); is_safe_param_value 'volatile-lru'"
-      The status should equal 0
-    End
-
-    It "is_safe_param_value accepts a quoted string with whitespace"
-      When run sh -c "$(safety_function_definitions); is_safe_param_value 'a b c'"
-      The status should equal 0
-    End
-
-    It "is_safe_param_value rejects a value containing a literal newline"
-      When run sh -c "$(safety_function_definitions); is_safe_param_value \"$(printf 'ON\nINJECT')\""
-      The status should equal 1
-    End
-
-    It "is_safe_param_value rejects a value containing a literal carriage return"
-      When run sh -c "$(safety_function_definitions); is_safe_param_value \"$(printf 'ON\rINJECT')\""
-      The status should equal 1
-    End
-
-    It "is_safe_param_value rejects a value containing a bracketed section header"
-      When run sh -c "$(safety_function_definitions); is_safe_param_value '[mysqld]'"
-      The status should equal 1
-    End
-
-    It "is_safe_param_value rejects a value containing an embedded bracketed section header"
-      When run sh -c "$(safety_function_definitions); is_safe_param_value 'abc[evil_section]def'"
-      The status should equal 1
-    End
-
-    It "is_safe_param_value rejects a tab character (\\x09 is in \\x00-\\x1f range)"
-      When run sh -c "$(safety_function_definitions); is_safe_param_value \"$(printf 'AB\tCD')\""
-      The status should equal 1
-    End
-
-    It "is_safe_param_name accepts the T6 reconfigure target 'slow_query_log'"
-      When run sh -c "$(safety_function_definitions); is_safe_param_name 'slow_query_log'"
-      The status should equal 0
-    End
-
-    It "is_safe_param_name accepts the T6 reconfigure target 'long_query_time'"
-      When run sh -c "$(safety_function_definitions); is_safe_param_name 'long_query_time'"
-      The status should equal 0
-    End
-
-    It "is_safe_param_name accepts a dotted name (mariadb allows .)"
-      When run sh -c "$(safety_function_definitions); is_safe_param_name 'innodb.flush_method'"
-      The status should equal 0
-    End
-
-    It "is_safe_param_name rejects an empty name"
-      When run sh -c "$(safety_function_definitions); is_safe_param_name ''"
-      The status should equal 1
-    End
-
-    It "is_safe_param_name rejects a name with whitespace"
-      When run sh -c "$(safety_function_definitions); is_safe_param_name 'name with space'"
-      The status should equal 1
-    End
-
-    It "is_safe_param_name rejects a name with shell metacharacters"
-      When run sh -c "$(safety_function_definitions); is_safe_param_name 'evil; DROP TABLE'"
-      The status should equal 1
-    End
-
-    It "is_safe_param_name rejects a name with newline injection attempt"
-      When run sh -c "$(safety_function_definitions); is_safe_param_name \"$(printf 'name\nINJECT')\""
-      The status should equal 1
-    End
-
-    It "persisted helper calls is_safe_param_name before applying any SQL (source-level guard, not just function existence)"
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should include "Refusing to apply parameter with unsafe name"
-    End
-
-    It "persisted helper calls is_safe_param_value before applying any SQL (source-level guard)"
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should include "Refusing to apply parameter"
-      The output should include "unsafe value"
-    End
-
-    It "is_safe_param_value uses tr -d for control-char detection (no command-substitution case-pattern; B1 regression guard)"
-      # The first draft tried to detect newline via
-      #   case "${val}" in *"$(printf '\n')"*) ;; esac
-      # POSIX command substitution strips trailing newlines, so the
-      # pattern collapsed to `**` and rejected every value including
-      # "ON" / "3". We assert the live is_safe_param_value uses
-      # `tr -d` (the correct mechanism) and that the function body
-      # does not have any *"$(...)"* style pattern that would suffer
-      # from the same trailing-newline-stripping bug.
-      When call safety_function_definitions
-      The status should be success
-      The output should include "tr -d "
-      The output should not include "*\"\$(printf"
-    End
+    When call check_projection
+    The status should be success
   End
 
-  Describe "Guard 3b: SQL string-literal escaping is backslash-safe"
-    # is_safe_param_value rejects control chars / section headers but NOT
-    # backslash or quote, so the SQL `SET GLOBAL x = '<value>'` literal is
-    # the last line of defense. Under MariaDB default sql_mode (no
-    # NO_BACKSLASH_ESCAPES) backslash is an escape char, so doubling only
-    # single quotes (`sed "s/'/''/g"`) is defeated by a value ending in a
-    # backslash: `\'` escapes the first quote of the `''` pair and the
-    # second quote closes the string early, letting the remainder run as
-    # SQL as kb_internal_root. The escaping MUST double backslashes first,
-    # then quotes. These tests EXECUTE the exact sed pipeline extracted from
-    # the persisted helper against an injection payload (runtime-confirmed
-    # against mariadb:11.4/11.8: the injected statement does not execute).
-
-    escape_pipeline_from_helper() {
-      # Pull the first SQL-value sed pipeline out of the persisted helper.
-      grep -m1 'escaped_value=.*sed' "${HELPERS_TPL}"
-    }
-
-    It "the persisted helper doubles backslashes before quotes"
-      When call escape_pipeline_from_helper
-      The status should be success
-      # backslash-doubling pass must appear, before the quote-doubling pass
-      The output should include "s/\\\\/\\\\\\\\/g"
-      The output should include "s/'/''/g"
+  Describe "override loader"
+    Parameters
+      init
+      entrypoint
     End
-
-    It "no SQL-value escaping site still uses quote-only doubling"
-      # Regression guard: every `escaped_value=... sed` line must carry the
-      # backslash pass; a bare `sed "s/'/''/g"` on an escaped_value line is
-      # the vulnerable form.
-      When run sh -c "grep -n 'escaped_value=.*sed' '${HELPERS_TPL}' | grep -v 's/\\\\\\\\/' || true"
-      The status should equal 0
-      The output should equal ""
-    End
-
-    It "escaping neutralizes a trailing-backslash breakout payload"
-      # payload = v \ ' ; CREATE USER pwned ; --   (backslash then quote)
-      # Correct escaping -> the ' after \\ is a doubled literal quote, the
-      # string does not terminate early, so ; CREATE USER never becomes SQL.
-      When run sh -c 'printf "%s" "v\\'"'"'; CREATE USER pwned; -- " | sed -e "s/\\\\/\\\\\\\\/g" -e "s/'"'"'/'"'"''"'"'/g"'
-      The status should equal 0
-      # doubled backslash present, and the injected quote is doubled (escaped)
-      The output should include "v\\\\"
-      The output should include "'';"
-    End
-  End
-
-  Describe "Guard 4: fail-closed sentinels on persistence failure paths (parse-smoke removed in alpha.88)"
-    It "mkdir of OVERRIDES_DIR exits 1 on failure"
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should include 'Failed to mkdir ${OVERRIDES_DIR}'
-    End
-
-    It "tmp file write failure exits 1"
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should include "Failed to write tmp override file"
-    End
-
-    It "rename (atomic mv) failure exits 1"
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should include "Failed to rename tmp override into place"
-    End
-
-    It "no WARN-only path remains for any persistence failure (regression guard)"
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should not include "WARN: failed to persist"
-      The output should not include "runtime overrides will not persist"
-    End
-  End
-
-  Describe "Guard 5 — REMOVED in alpha.88 (kbagent context bug per Jack msg e6afaa1a)"
-    # Background (kept here for future archeology + regression guard):
-    # alpha.86 + alpha.87 dry-runs by Jack showed the parse smoke
-    # `smoke_out=$(mariadbd --print-defaults 2>&1)` line caused the
-    # action to exit 127 with NO stderr output, because:
-    #   1. kbagent action runtime PATH does NOT include `mariadbd`
-    #      (it lives in /usr/sbin/ etc., not the kbagent /tools/
-    #      synthesized PATH).
-    #   2. `set -e` in combination with `var=$(failing_cmd)` causes
-    #      the shell to exit immediately on the failed substitution,
-    #      so the subsequent `smoke_rc=$?` check, stderr print, and
-    #      bad-file cleanup never ran. Orphan `.cnf` files were left
-    #      in /var/lib/mysql/runtime-overrides.d/ as evidence.
-    # Remaining defenses (Guards 1-4) cover the threat model:
-    # injection defense rejects unsafe names/values, and mariadbd's
-    # own error log on next restart is the authoritative validation
-    # surface for engine-side option-file parsing.
-
-    It "init-syncer writes loader file with only the !includedir directive (no key=value)"
-      # Loader file must NOT contain key=value pairs; mariadbd would
-      # interpret them as global options. We assert via the printf
-      # source: format string is '!includedir %s/runtime-overrides.d/\\n'
-      # and only one argument is substituted.
-      When call extract_init_syncer_command_body
-      The status should be success
-      The output should include "printf '!includedir %s/runtime-overrides.d/"
-    End
-
-    It "persisted helper does NOT call mariadbd for parse smoke (alpha.88 regression guard)"
-      # Live helper must not contain the failed parse-smoke invocation
-      # pattern that caused the alpha.86 + alpha.87 dry-run failures.
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should not include "mariadbd --defaults-extra-file="
-      The output should not include "--print-defaults"
-      The output should not include "smoke_out=\$("
-      The output should not include "Parse smoke failed"
-    End
-  End
-
-  Describe "Cross-topology scope: persisted variant presence"
-    # After CMPD consolidation (PR #2933), cmpd-replication.yaml is the
-    # single canonical CMPD. It includes the persisted variant (merged
-    # from the former semisync CMPD). Other topologies still do not.
-    It "cmpd-replication.yaml includes the persisted variant"
-      When call grep -c 'mariadb.config.reconfigureAction.persisted' "${CMPD_SEMISYNC}"
-      The status should be success
-      The output should be present
-    End
-
-    It "cmpd.yaml (standalone) does NOT include the persisted variant"
-      When call grep -c 'mariadb.config.reconfigureAction.persisted' "${CMPD_STANDALONE}"
-      The status should be failure
-      The output should equal "0"
-    End
-
-    It "cmpd-galera.yaml does NOT include the persisted variant"
-      When call grep -c 'mariadb.config.reconfigureAction.persisted' "${CMPD_GALERA}"
-      The status should be failure
-      The output should equal "0"
-    End
-
-    It "shared base helper mariadb.config.reconfigureAction does NOT contain persistence shell code"
-      When call extract_base_helper_body
-      The status should be success
-      The output should not include "OVERRIDES_DIR"
-      The output should not include "override_file="
-      The output should not include "override_tmp="
-      The output should not include "LOADER_FILE"
-    End
-  End
-
-  Describe "Reconfigure action execution surface"
-    # Reconfigure shares the MariaDB mounts via exec.container and runs in
-    # kb-agent. ComponentVersion supplies its image through lifecycle actions.
-    It "base reconfigureAction consumes KB runtime key/value arguments"
-      When call extract_base_helper_body
-      The status should be success
-      The output should include 'emit_action_parameters "$@"'
-      The output should include '- reconfigure'
-      The output should include 'Reconfigure action expects key/value arguments'
-    End
-
-    It "base reconfigureAction falls back to mounted config when kbagent drops runtime arguments"
-      When call extract_base_helper_body
-      The status should be success
-      The output should include 'fill_config_parameters_or_defer "${parameter_file}" || exit 1'
-      The output should include '/etc/mysql/conf.d/my.cnf'
-      The output should include 'config_value_is_current "${param_name}" "${param_value}"'
-      The output should include 'SELECT IF(@@GLOBAL.\`${param_name}\` <=> ${sql_value}, 1, 0);'
-      The output should include 'reconfigure_diagnose_not_ready'
-      The output should include 'phase: ${phase}'
-      The output should include 'next-retry-safe: ${retry_safe}'
-      The output should include 'projected-config-not-ready'
-      The output should not include 'sleep 2'
-      The output should include '{{- range (get $pd "dynamicParameters") }}'
-      The output should include 'printf "%s=%s\n" "${param_name}" "${param_value}"'
-    End
-
-    It "persisted reconfigureAction consumes KB runtime key/value arguments"
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should include 'emit_action_parameters "$@"'
-      The output should include '- reconfigure'
-      The output should include 'Reconfigure action expects key/value arguments'
-    End
-
-    It "persisted reconfigureAction falls back to mounted config when kbagent drops runtime arguments"
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should include 'fill_config_parameters_or_defer "${parameter_file}" || exit 1'
-      The output should include '/etc/mysql/conf.d/my.cnf'
-      The output should include 'config_value_is_current "${param_name}" "${param_value}"'
-      The output should include 'SELECT IF(@@GLOBAL.\`${param_name}\` <=> ${sql_value}, 1, 0);'
-      The output should include 'reconfigure_diagnose_not_ready'
-      The output should include 'phase: ${phase}'
-      The output should include 'next-retry-safe: ${retry_safe}'
-      The output should include 'projected-config-not-ready'
-      The output should not include 'sleep 2'
-      The output should include '{{- range (get $pd "dynamicParameters") }}'
-      The output should include 'printf "%s=%s\n" "${param_name}" "${param_value}"'
-    End
-  End
-
-  Describe "Rejected user-input SQL errors do not keep reconfigure on the failing path"
-    It "base reconfigureAction skips classified engine rejects without exiting 1 mid-loop"
-      When call extract_base_helper_body
-      The status should be success
-      The output should include 'skipped_count=$((skipped_count + 1))'
-      The output should include 'parameter(s) were rejected by engine and skipped'
-      The output should not include 'failing reconfigure to avoid accepting invalid rendered config'
-    End
-
-    It "persisted reconfigureAction skips classified engine rejects without writing overrides or exiting 1 mid-loop"
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should include 'skipped_count=$((skipped_count + 1))'
-      The output should include 'continue'
-      The output should include 'parameter(s) were rejected by engine and skipped'
-      The output should not include 'failing reconfigure to avoid accepting invalid rendered config'
-    End
-  End
-
-  Describe "Reconfigure does not silently report success when nothing was applied"
-    # H4: the terminal gate must fail whenever applied_count == 0, including
-    # the all-rejected case (applied=0, skipped>0). The previous gate only
-    # failed when applied=0 AND skipped=0, so a reconfigure whose every
-    # parameter was engine-rejected exited 0 and KB marked the Ops Succeeded
-    # while ComponentParameter desired stayed divergent from runtime.
-
-    It "base gate fails whenever applied_count is 0 (not only when skipped is also 0)"
-      When call extract_base_helper_body
-      The status should be success
-      The output should include 'if [ "${applied_count}" -eq 0 ]; then'
-      # the old both-zero-only gate must be gone
-      The output should not include 'if [ "${applied_count}" -eq 0 ] && [ "${skipped_count}" -eq 0 ]; then'
-    End
-
-    It "persisted gate fails whenever applied_count is 0 (not only when skipped is also 0)"
-      When call extract_persisted_helper_body
-      The status should be success
-      The output should include 'if [ "${applied_count}" -eq 0 ]; then'
-      The output should not include 'if [ "${applied_count}" -eq 0 ] && [ "${skipped_count}" -eq 0 ]; then'
-    End
-
-    _run_gate() {
-      # Replicate the terminal gate exactly and evaluate it under the given
-      # (applied_count, skipped_count); print REACHED on the success path.
-      applied_count="$1"; skipped_count="$2"
-      if [ "${applied_count}" -eq 0 ]; then
-        if [ "${skipped_count}" -gt 0 ]; then
-          echo "did not converge" >&2
+    It "creates both directories with group access and ordered includes in $1"
+      run_loader() {
+        export DATA_DIR="$rendered/custom"
+        mkdir -p "$DATA_DIR"
+        if [ "$1" = init ]; then
+          sed -n '/cp -r \/bin\/syncer /,/rm -f .*\.replication-ready/p' "$rendered/manifest" |
+            sed '1d;$d' > "$rendered/loader.sh"
         else
-          echo "No parameters were applied" >&2
+          awk '/^chown -R mysql:mysql/ { owned=1 }
+               owned && /^# Re-apply/ { loader=1 }
+               /^if \[ -r \/scripts\/seed-/ { exit }
+               loader {print}' "$CMPD_ENTRYPOINT" > "$rendered/loader.sh"
         fi
-        exit 1
-      fi
-      echo "REACHED"
+        # No privileged ownership changes in the test environment.
+        printf 'chgrp() { printf "%%s\\n" "$*" >> "%s/groups"; }\nchown() { chgrp "$@"; }\n' \
+          "$rendered" > "$rendered/group.sh"
+        : > "$rendered/groups"
+        bash -ec '. "$1/group.sh"; . "$1/loader.sh"' loader "$rendered" || return 1
+        for name in mode-overrides.d runtime-overrides.d runtime-overrides.cnf; do
+          group=1000
+          [ "$1" = init ] || group=mysql:1000
+          grep -Fxq "$group $DATA_DIR/$name" "$rendered/groups" || return 1
+          perm=0770
+          [ "$name" != runtime-overrides.cnf ] || perm=0660
+          [ -n "$(find "$DATA_DIR/$name" -prune -perm "$perm")" ] || return 1
+        done
+        printf '!includedir %s/mode-overrides.d/\n!includedir %s/runtime-overrides.d/\n' \
+          "$DATA_DIR" "$DATA_DIR" | cmp - "$DATA_DIR/runtime-overrides.cnf"
+      }
+      When call run_loader "$1"
+      The status should be success
+    End
+  End
+
+  Describe "rendered single-key action"
+    setup_action() {
+      ACTION_DIR=$(mktemp -d "$rendered/case.XXXXXX")
+      export ACTION_DIR
+      export MARIADB_DATADIR="$ACTION_DIR/mysql"
+      unset MARIADB_REPLICATION_MODE exec_env
+      export SYNCERCTL_BIN="$ACTION_DIR/bin/syncerctl"
+      export MARIADB_ROOT_PASSWORD=MockCredential SQL_LOG="$ACTION_DIR/sql"
+      export TMPDIR="$ACTION_DIR"
+      user_dir="$MARIADB_DATADIR/runtime-overrides.d"
+      switch=rpl_semi_sync_master_enabled
+      action=cmpd-replication
+      action_shell=/bin/sh
+      action_path="$ACTION_DIR/bin:$PATH"
+      mkdir -p "$ACTION_DIR/bin" "$ACTION_DIR/scripts" "$user_dir"
+      cp "$ADDON_ROOT/scripts/replication-mode-mapper.sh" "$ACTION_DIR/scripts/"
+      : > "$SQL_LOG"
+      cat > "$ACTION_DIR/bin/mariadb" <<'CLIENT'
+#!/bin/sh
+for sql do :; done
+printf '%s\n' "$sql" >> "$SQL_LOG"
+printf 'RawClientOutput\n' >&2
+case "$sql" in
+  *@@global.read_only*) printf '%s\n' "$MOCK_RO" ;;
+  *'SHOW SLAVE STATUS'*)
+    printf '  Slave_IO_Running: %s\n  Slave_SQL_Running: %s\n  Last_IO_Errno: %s\n  Last_SQL_Errno: %s\n' \
+      "${MOCK_IO:-Yes}" "${MOCK_SQL:-Yes}" "${MOCK_IO_ERR:-0}" "${MOCK_SQL_ERR:-0}" ;;
+  *@@global.rpl_semi_sync_master_enabled*) printf '%s\n' "$MOCK_MASTER" ;;
+  *@@global.rpl_semi_sync_slave_enabled*) printf '%s\n' "$MOCK_SLAVE" ;;
+  'SET GLOBAL '*)
+    if [ -n "${MOCK_ERROR:-}" ]; then
+      printf '%s\n' "$MOCK_ERROR" >&2
+      exit "${MOCK_RC:-1}"
+    fi ;;
+  *) exit 1 ;;
+esac
+CLIENT
+      printf '#!/bin/sh\nprintf "%%s\\n" "$MOCK_ROLE"\n' > "$SYNCERCTL_BIN"
+      chmod +x "$ACTION_DIR/bin/"*
     }
 
-    It "all-rejected run (applied=0, skipped>0) exits non-zero"
-      When run _run_gate 0 3
-      The status should equal 1
-      The stderr should include "did not converge"
-    End
+    cleanup_action() {
+      chmod 0700 "$user_dir" 2>/dev/null || true
+      rm -rf "$ACTION_DIR"
+    }
 
-    It "empty run (applied=0, skipped=0) exits non-zero"
-      When run _run_gate 0 0
-      The status should equal 1
-      The stderr should include "No parameters were applied"
-    End
+    run_action() {
+      rc=0
+      body=$(cat "$rendered/$action.sh")
+      while IFS= read -r assignment; do
+        export "$assignment"
+      done < "${exec_env:-$rendered/$action.env}"
+      PATH="$action_path" "$action_shell" -c "$body" reconfigure "$@" 2>"$ACTION_DIR/diag" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        [ ! -s "$ACTION_DIR/diag" ] || return 98
+      else
+        [ "$(wc -l < "$ACTION_DIR/diag")" -eq 1 ] &&
+          [ "$(wc -c < "$ACTION_DIR/diag")" -le 150 ] || return 97
+        cat "$ACTION_DIR/diag" >&2
+      fi
+      return "$rc"
+    }
+    BeforeEach setup_action
+    AfterEach cleanup_action
 
-    It "at least one applied (applied>0, some skipped) still succeeds"
-      When run _run_gate 2 1
+    It "declares the configured mode only in the replication reconfigure exec environment"
+      When call run_action "$switch"
       The status should equal 0
-      The output should equal "REACHED"
+      The contents of file "$SQL_LOG" should equal 'SET GLOBAL `rpl_semi_sync_master_enabled` = DEFAULT;'
+      The contents of file "$rendered/cmpd-replication.env" should equal "MARIADB_REPLICATION_MODE="
+      The contents of file "$rendered/cmpd-replication-async.env" should equal "MARIADB_REPLICATION_MODE=async"
+      The contents of file "$rendered/cmpd-replication-semisync.env" should equal "MARIADB_REPLICATION_MODE=semisync"
+      The contents of file "$rendered/cmpd.env" should equal ""
+      The contents of file "$rendered/cmpd-galera.env" should equal ""
+    End
+
+    Describe "argv and safe diagnostics"
+      Parameters
+        cmpd
+        cmpd-galera
+        cmpd-replication
+      End
+      It "rejects missing arguments on $1 even with dynamic environment keys"
+        action=$1
+        export long_query_time=7
+        When call run_action
+        The status should equal 112
+        The stderr should equal "expected 1 or 2 arguments"
+        The contents of file "$SQL_LOG" should equal ""
+      End
+      It "rejects extra arguments without a key prefix on $1"
+        action=$1
+        When call run_action sql_mode SecretToken2026 extra
+        The status should equal 112
+        The stderr should equal "expected 1 or 2 arguments"
+        The contents of file "$SQL_LOG" should equal ""
+      End
+      It "does not expose unknown tokens on $1"
+        action=$1
+        When call run_action SecretToken2026
+        The status should equal 112
+        The stderr should equal "unsupported or invalid dynamic parameter"
+        The contents of file "$SQL_LOG" should equal ""
+      End
+      It "uses the canonical key for an engine rejection on $1"
+        action=$1
+        export MOCK_ERROR="ERROR 1231 (42000): SecretToken2026 MockCredential"
+        When call run_action sql-mode SecretToken2026
+        The status should equal 112
+        The stderr should equal "sql_mode: engine rejected assignment (ERROR 1231)"
+        The stdout should be blank
+        The path "$user_dir/sql_mode.cnf" should not be exist
+      End
+      It "distinguishes an empty value from a reset on $1"
+        action=$1
+        When call run_action init_connect ""
+        The status should equal 0
+        The contents of file "$SQL_LOG" should equal "SET GLOBAL \`init_connect\` = '';"
+      End
+      It "resets to DEFAULT on $1 without replaying the ConfigMap"
+        action=$1
+        touch "$user_dir/init_connect.cnf"
+        When call run_action init_connect
+        The status should equal 0
+        The contents of file "$SQL_LOG" should equal 'SET GLOBAL `init_connect` = DEFAULT;'
+      End
+    End
+
+    Describe "reject before execution"
+      Parameters
+        empty ""
+        dotted 'unknown.key'
+        whitespace 'bad key'
+        separator 'key;bad'
+        slash 'invalid/token'
+        oversized '01234567890123456789012345678901234567890123456789012345678901234'
+      End
+      It "does not echo an invalid key ($1)"
+        When call run_action "$2" 7
+        The status should equal 112
+        The stderr should equal "unsupported or invalid dynamic parameter"
+        The contents of file "$SQL_LOG" should equal ""
+      End
+    End
+
+    Describe "known non-dynamic parameter"
+      Parameters
+        back_log
+        log_error_verbosity
+        secure_timestamp
+      End
+      It "rejects $1 with a prefix without tr or cut"
+        action_path="$ACTION_DIR/bin"
+        When call run_action "$1" 1
+        The status should equal 112
+        The stderr should equal "$1: unsupported dynamic parameter"
+        The contents of file "$SQL_LOG" should equal ""
+      End
+    End
+
+    Describe "unsafe input"
+      Parameters
+        'bad\nrpl_semi_sync_slave_enabled=0'
+        'bad\rvalue'
+        'bad\tvalue'
+        'value\177'
+        '[mysqld]'
+        'bad[section]value'
+      End
+      It "rejects unsafe characters before writing the mapper input"
+        value=$(printf '%b' "$1")
+        When call run_action init_connect "$value"
+        The status should equal 112
+        The stderr should equal "init_connect: parameter value contains unsafe control or section characters"
+        The contents of file "$SQL_LOG" should equal ""
+      End
+    End
+
+    Describe "client error classification"
+      Parameters
+        1193 112 'engine rejected assignment'
+        1231 112 'engine rejected assignment'
+        1232 112 'engine rejected assignment'
+        1064 112 'engine rejected assignment'
+        1238 112 'engine rejected assignment'
+        1228 112 'engine rejected assignment'
+        1045 1 'engine execution failed'
+        1227 1 'engine execution failed'
+        2002 1 'engine execution failed'
+        2003 1 'engine execution failed'
+        2006 1 'engine execution failed'
+        2013 1 'engine execution failed'
+        9999 1 'engine execution failed'
+      End
+      It "classifies ERROR $1 and ignores other client output"
+        export MOCK_ERROR="ERROR $1 (HY000): bad value SecretToken2026
+ERROR 1231 (42000): secondary failure"
+        When call run_action long_query_time 3
+        The status should equal "$2"
+        The stderr should equal "long_query_time: $3 (ERROR $1)"
+        The path "$user_dir/long_query_time.cnf" should not be exist
+      End
+    End
+
+    Describe "untrusted client errors"
+      Parameters
+        'client failed'
+        'ERROR 1231secret: invalid'
+        'noise ERROR 1231'
+      End
+      It "emits no raw client diagnostic"
+        export MOCK_ERROR="$1"
+        When call run_action long_query_time 3
+        The status should equal 1
+        The stderr should equal 'long_query_time: mariadb client execution failed'
+      End
+    End
+
+    It "does not infer a rejection from interrupted client output"
+      export MOCK_RC=143 MOCK_ERROR="ERROR 1231 (42000): interrupted"
+      When call run_action sql_mode invalid
+      The status should equal 1
+      The stderr should equal 'sql_mode: mariadb client execution failed'
+    End
+
+    Describe "idempotent reset"
+      Parameters
+        bare ""
+        first " at line 1"
+        other " at line 27"
+      End
+      It "removes the override only for a matching ERROR 1193 ($1)"
+        export MOCK_ERROR="ERROR 1193 (HY000)$2: Unknown system variable 'init_connect'"
+        touch "$user_dir/init_connect.cnf"
+        When call run_action init_connect
+        The status should equal 0
+        The path "$user_dir/init_connect.cnf" should not be exist
+      End
+    End
+
+    It "keeps the override for a different missing variable"
+      export MOCK_ERROR="ERROR 1193 (HY000): Unknown system variable 'other'"
+      touch "$user_dir/init_connect.cnf"
+      When call run_action init_connect
+      The status should equal 112
+      The stderr should equal 'init_connect: engine rejected reset (ERROR 1193)'
+      The path "$user_dir/init_connect.cnf" should be exist
+    End
+
+    Describe "EXIT trap"
+      Parameters
+        /bin/sh
+        /bin/bash
+      End
+      It "forces OutcomeUnknown on $1 nounset even without tr or cut"
+        unset MARIADB_ROOT_PASSWORD
+        action_shell=$1
+        action=cmpd
+        action_path="$ACTION_DIR/bin"
+        When call run_action long-query-time 2
+        The status should equal 1
+        The stderr should equal 'long_query_time: unexpected internal failure during reconfigure execution'
+      End
+      It "does not trust an early exit 0 in a sourced script under $1"
+        action_shell=$1
+        printf 'echo RawFailure >&2\nexit 0\n' > "$ACTION_DIR/scripts/replication-mode-mapper.sh"
+        When call run_action long_query_time 2
+        The status should equal 1
+        The stderr should equal 'long_query_time: unexpected internal failure during reconfigure execution'
+      End
+      It "sanitizes a missing command in a sourced script under $1"
+        action_shell=$1
+        printf 'missing_command_reconfigure\n' > "$ACTION_DIR/scripts/replication-mode-mapper.sh"
+        When call run_action long_query_time 2
+        The status should equal 1
+        The stderr should equal 'long_query_time: unexpected internal failure during reconfigure execution'
+      End
+    End
+
+    It "reports an unavailable client after resolving the key"
+      action_path="$ACTION_DIR/empty"
+      action=cmpd
+      When call run_action sql_mode abc
+      The status should equal 1
+      The stderr should equal 'sql_mode: mariadb client unavailable'
+    End
+
+    It "writes an explicit empty override"
+      When call run_action init_connect ""
+      The status should equal 0
+      The contents of file "$user_dir/init_connect.cnf" should equal "$(printf '[mysqld]\ninit_connect = ')"
+    End
+
+    It "escapes backslashes and single quotes in a SQL string literal"
+      When call run_action init_connect "v\\'; SELECT 1; -- "
+      The status should equal 0
+      The contents of file "$SQL_LOG" should equal "SET GLOBAL \`init_connect\` = 'v\\\\''; SELECT 1; -- ';"
+    End
+
+    It "uses the rendered mount path without MARIADB_DATADIR and converts size suffixes"
+      unset MARIADB_DATADIR
+      When call run_action innodb_buffer_pool_size 128M
+      The status should equal 0
+      The contents of file "$rendered/custom/runtime-overrides.d/innodb_buffer_pool_size.cnf" should include 'innodb_buffer_pool_size = 134217728'
+    End
+
+    It "classifies persistence failure after SQL success as unknown"
+      chmod 0555 "$user_dir"
+      When call run_action long_query_time 2
+      The status should equal 1
+      The stderr should equal "long_query_time: failed to persist runtime override"
+      The contents of file "$SQL_LOG" should equal 'SET GLOBAL `long_query_time` = 2;'
+    End
+
+    It "cleans temporary overrides on rename failure"
+      printf '#!/bin/sh\necho RawFailure >&2\nexit 1\n' > "$ACTION_DIR/bin/mv"
+      chmod +x "$ACTION_DIR/bin/mv"
+      When call run_action long_query_time 2
+      The status should equal 1
+      The stderr should equal "long_query_time: failed to persist runtime override"
+      The directory "$user_dir" should be empty directory
+    End
+
+    It "does not treat a directory at the target path as a successful removal"
+      mkdir "$user_dir/long_query_time.cnf"
+      When call run_action long_query_time
+      The status should equal 1
+      The stderr should equal "long_query_time: failed to remove runtime override"
+    End
+
+    It "can delete a historical read_only override without SQL or a client"
+      touch "$user_dir/read_only.cnf"
+      rm "$ACTION_DIR/bin/mariadb"
+      When call run_action read-only
+      The status should equal 0
+      The contents of file "$SQL_LOG" should equal ""
+      The path "$user_dir/read_only.cnf" should not be exist
+    End
+
+    It "rejects read_only assignments before opening a writable window"
+      When call run_action read_only OFF
+      The status should equal 112
+      The stderr should equal 'read_only: managed by replication role fencing'
+      The contents of file "$SQL_LOG" should equal ""
+    End
+
+    It "returns unknown on an inaccessible directory during read_only cleanup"
+      chmod 0000 "$user_dir"
+      When call run_action read_only
+      The status should equal 1
+      The stderr should equal 'read_only: failed to remove runtime override'
+      The contents of file "$SQL_LOG" should equal ""
+    End
+
+    It "does not touch legacy read_only or semisync files when updating another key"
+      action=cmpd-replication-semisync
+      touch "$user_dir/read_only.cnf"
+      When call run_action long_query_time 2
+      The status should equal 0
+      The contents of file "$SQL_LOG" should equal 'SET GLOBAL `long_query_time` = 2;'
+      The path "$user_dir/read_only.cnf" should be exist
+      The path "$user_dir/$switch.cnf" should not be exist
+    End
+
+    It "keeps standalone read_only behavior"
+      action=cmpd
+      When call run_action read_only
+      The status should equal 0
+      The contents of file "$SQL_LOG" should equal 'SET GLOBAL `read_only` = DEFAULT;'
+    End
+
+    Describe "mapper execution failures"
+      Parameters
+        2
+        4
+        5
+      End
+      It "maps mapper rc=$1 to unknown without exposing diagnostics"
+        printf 'apply_replication_mode_mapping() { echo RawFailure >&2; return %s; }\n' "$1" > "$ACTION_DIR/scripts/replication-mode-mapper.sh"
+        When call run_action long_query_time 2
+        The status should equal 1
+        The stderr should equal "long_query_time: replication mode mapping failed"
+        The contents of file "$SQL_LOG" should equal ""
+      End
+    End
+
+    It "validates the mode even on a reset with no mapper input"
+      exec_env="$ACTION_DIR/invalid.env"
+      printf 'MARIADB_REPLICATION_MODE=SecretToken2026\n' > "$exec_env"
+      When call run_action "$switch"
+      The status should equal 1
+      The stderr should equal "$switch: invalid configured replication mode"
+      The contents of file "$SQL_LOG" should equal ""
+    End
+
+    Describe "managed modes"
+      Parameters
+        async True
+        semisync off
+      End
+      It "rejects a conflicting $1 switch before SQL"
+        action="cmpd-replication-$1"
+        When call run_action "$switch" "$2"
+        The status should equal 112
+        The stderr should equal "$switch: conflicts with configured replication mode"
+        The contents of file "$SQL_LOG" should equal ""
+      End
+      It "tunes only the requested timeout in $1"
+        action="cmpd-replication-$1"
+        When call run_action rpl_semi_sync_master_timeout 25000
+        The status should equal 0
+        The contents of file "$SQL_LOG" should equal 'SET GLOBAL `rpl_semi_sync_master_timeout` = 25000;'
+        The contents of file "$user_dir/rpl_semi_sync_master_timeout.cnf" should include 'rpl_semi_sync_master_timeout = 25000'
+      End
+      It "resets timeout to the $1 baseline without invoking the mapper"
+        action="cmpd-replication-$1"
+        printf 'exit 3\n' > "$ACTION_DIR/scripts/replication-mode-mapper.sh"
+        touch "$user_dir/rpl_semi_sync_master_timeout.cnf"
+        When call run_action rpl_semi_sync_master_timeout
+        The status should equal 0
+        The contents of file "$SQL_LOG" should equal 'SET GLOBAL `rpl_semi_sync_master_timeout` = 10000;'
+        The path "$user_dir/rpl_semi_sync_master_timeout.cnf" should not be exist
+      End
+    End
+
+    It "keeps the requested async switch disabled and clears its user override"
+      action=cmpd-replication-async
+      touch "$user_dir/$switch.cnf"
+      When call run_action "$switch" false
+      The status should equal 0
+      The contents of file "$SQL_LOG" should equal 'SET GLOBAL `rpl_semi_sync_master_enabled` = 0;'
+      The path "$user_dir/$switch.cnf" should not be exist
+    End
+
+    It "restores the disabled async switch on deletion"
+      action=cmpd-replication-async
+      touch "$user_dir/$switch.cnf"
+      When call run_action "$switch"
+      The status should equal 0
+      The contents of file "$SQL_LOG" should equal 'SET GLOBAL `rpl_semi_sync_master_enabled` = 0;'
+      The path "$user_dir/$switch.cnf" should not be exist
+    End
+
+    It "rejects a semisync switch reset before any SQL when replication is not ready"
+      action=cmpd-replication-semisync
+      touch "$user_dir/$switch.cnf"
+      When call run_action "$switch"
+      The status should equal 1
+      The stderr should equal "$switch: replication role not converged for semisync switch update"
+      The contents of file "$SQL_LOG" should equal ""
+      The path "$user_dir/$switch.cnf" should be exist
+    End
+
+    setup_role() {
+      action=cmpd-replication-semisync
+      export MOCK_ROLE="$1"
+      touch "$MARIADB_DATADIR/.replication-ready" "$user_dir/$switch.cnf"
+      case "$1" in
+        primary)
+          touch "$MARIADB_DATADIR/.primary-read-write-ready"
+          export MOCK_RO=OFF MOCK_MASTER=ON MOCK_SLAVE=OFF ;;
+        secondary)
+          touch "$MARIADB_DATADIR/master.info"
+          export MOCK_RO=NO_LOCK_NO_ADMIN MOCK_MASTER=0 MOCK_SLAVE=1 ;;
+      esac
+    }
+
+    Describe "semisync switch convergence"
+      Parameters
+        primary 1 0
+        secondary 0 1
+      End
+      It "applies and verifies the $1 shape on a matching assignment"
+        setup_role "$1"
+        When call run_action "$switch" tRuE
+        The status should equal 0
+        The contents of file "$SQL_LOG" should include "SET GLOBAL rpl_semi_sync_master_enabled = $2; SET GLOBAL rpl_semi_sync_slave_enabled = $3;"
+        The contents of file "$SQL_LOG" should include "@@global.rpl_semi_sync_slave_enabled"
+        The path "$user_dir/$switch.cnf" should not be exist
+      End
+      It "restores $1 shape on a switch reset"
+        switch=rpl_semi_sync_slave_enabled
+        setup_role "$1"
+        When call run_action "$switch"
+        The status should equal 0
+        The contents of file "$SQL_LOG" should include "SET GLOBAL rpl_semi_sync_master_enabled = $2; SET GLOBAL rpl_semi_sync_slave_enabled = $3;"
+        The path "$user_dir/$switch.cnf" should not be exist
+      End
+    End
+
+    Describe "unconverged semisync roles"
+      Parameters
+        primary missing-ready
+        primary missing-writable
+        primary stale-master
+        primary read-only
+        primary other-role
+        primary readback-master
+        secondary missing-ready
+        secondary missing-master
+        secondary writable-marker
+        secondary writable
+        secondary io-thread
+        secondary sql-thread
+        secondary io-error
+        secondary sql-error
+        secondary readback-slave
+      End
+      It "returns unknown on $1 $2 without clearing the override"
+        setup_role "$1"
+        case "$2" in
+          missing-ready) rm "$MARIADB_DATADIR/.replication-ready" ;;
+          missing-writable) rm "$MARIADB_DATADIR/.primary-read-write-ready" ;;
+          stale-master) touch "$MARIADB_DATADIR/master.info" ;;
+          missing-master) rm "$MARIADB_DATADIR/master.info" ;;
+          writable-marker) touch "$MARIADB_DATADIR/.primary-read-write-ready" ;;
+          other-role) export MOCK_ROLE=initializing ;;
+          read-only) export MOCK_RO=1 ;;
+          writable) export MOCK_RO=0 ;;
+          io-thread) export MOCK_IO=Connecting ;;
+          sql-thread) export MOCK_SQL=No ;;
+          io-error) export MOCK_IO_ERR=100 ;;
+          sql-error) export MOCK_SQL_ERR=1 ;;
+          readback-master) export MOCK_MASTER=OFF ;;
+          readback-slave) export MOCK_SLAVE=OFF ;;
+        esac
+        When call run_action "$switch"
+        The status should equal 1
+        The stderr should equal "$switch: replication role not converged for semisync switch update"
+        The path "$user_dir/$switch.cnf" should be exist
+      End
     End
   End
 
@@ -694,10 +776,6 @@ mariadb-replication-merged-${version}"
   End
 
   Describe "Parameter effect-scope source still includes T6 target params"
-    # Ensures the dynamic params list still includes the targets the
-    # MariaDB T6 lane reconfigures; if these drop out, the persisted
-    # helper's emit_action_parameters case statement would silently
-    # skip them.
     It "slow_query_log is in dynamicParameters in the effect-scope file"
       When call grep -c '^[[:space:]]*-[[:space:]]*slow_query_log[[:space:]]*$' "${EFFECT_SCOPE}"
       The status should be success

@@ -1,34 +1,6 @@
 # shellcheck shell=sh
 
-# alpha.89 v1 commit 12 (Helen 2026-05-20, C3 design mapper) —
-# Behavioral lock on scripts/replication-mode-mapper.sh, the addon-side
-# mapper that translates the synthetic `replicationMode` ComponentSpec
-# parameter into the four real engine variables BEFORE the merged
-# replication CmpD's reconfigureAction.persisted main loop runs.
-#
-# Jack pre-loaded review criteria (dm:@Jack msg `3a0f5385` /
-# `e8c80793` / `144afd93` / `2e93eb72`):
-#
-#   1. mapper is the unique consumer / writer of `replicationMode` —
-#      synthetic key never lands in the rewritten parameter list, so
-#      it can never reach SET GLOBAL or runtime-overrides.d/.
-#   2. conflict detection runs BEFORE any file modification — when
-#      user-supplied real var disagrees with derived value, mapper
-#      exits non-zero and the parameter list is unchanged.
-#   3. mapper failure produces NO partial state — invalid mode and
-#      missing argument paths both leave the parameter list as-is.
-#   4. only-4-vars path: when MARIADB_REPLICATION_MODE is empty / unset,
-#      mapper is a no-op (return 0, parameter list untouched).
-#   5. both-consistent is idempotent: user supplying both `replicationMode
-#      =semisync` and matching real vars yields exactly one assignment
-#      per real var; no duplicates; repeated mapper invocation produces
-#      identical output.
-#
-# Strategy: source the script with __SOURCED__=1, then invoke
-# apply_replication_mode_mapping with a tmp parameter file. Assert
-# return code AND the exact rewritten file contents.
-
-Describe "alpha.89 replication-mode-mapper.sh"
+Describe "replication-mode-mapper.sh"
 
   repo_root() {
     printf "%s" "${SHELLSPEC_CWD:?}"
@@ -134,16 +106,12 @@ Describe "alpha.89 replication-mode-mapper.sh"
   End
 
   Describe "case 3 — both consistent (mode + matching real vars)"
-    It "preserves user-supplied vars and appends only the missing derived vars"
+    It "keeps explicit switches without adding a timeout"
       write_param_file 'rpl_semi_sync_master_enabled=ON' 'rpl_semi_sync_slave_enabled=ON'
-      MARIADB_REPLICATION_MODE=semisync
-      export MARIADB_REPLICATION_MODE
+      export MARIADB_REPLICATION_MODE=semisync
       When call run_mapper
       The status should be success
-      The contents of file "${param_file}" should include 'rpl_semi_sync_master_enabled=ON'
-      The contents of file "${param_file}" should include 'rpl_semi_sync_slave_enabled=ON'
-      The contents of file "${param_file}" should include 'rpl_semi_sync_master_timeout=10000'
-      The contents of file "${param_file}" should not include 'rpl_semi_sync_master_wait_for_slave_count'
+      The contents of file "$param_file" should not include 'rpl_semi_sync_master_timeout'
     End
 
     It "does not duplicate the user-supplied master_enabled line"
@@ -183,8 +151,9 @@ Describe "alpha.89 replication-mode-mapper.sh"
       When call run_mapper
       The status should equal 3
       The stderr should include 'conflict'
-      The stderr should include 'rpl_semi_sync_master_enabled=ON'
-      The stderr should include 'rpl_semi_sync_master_enabled=OFF'
+      The stderr should include 'rpl_semi_sync_master_enabled'
+      The stderr should not include '=ON'
+      The stderr should not include '=OFF'
     End
 
     It "leaves the parameter list UNCHANGED on conflict (fail-before-write contract)"
@@ -216,7 +185,7 @@ Describe "alpha.89 replication-mode-mapper.sh"
       When call run_mapper
       The status should equal 2
       The stderr should include 'invalid'
-      The stderr should include 'bogus'
+      The stderr should not include 'bogus'
     End
 
     It "leaves the parameter list UNCHANGED on invalid mode (fail-before-write contract)"
@@ -310,6 +279,60 @@ Describe "alpha.89 replication-mode-mapper.sh"
     End
   End
 
+  Describe "single-key input"
+    Describe "explicit input"
+      Parameters
+        semisync long_query_time=2
+        async init_connect=
+        semisync rpl_semi_sync_master_timeout=25000
+        async rpl_semi_sync_master_timeout=1024
+        semisync rpl_semi_sync_master_enabled=tRuE
+        semisync rpl_semi_sync_slave_enabled=1
+        async rpl_semi_sync_master_enabled=0
+        async rpl_semi_sync_slave_enabled=false
+      End
+
+      It "leaves $2 alone under $1"
+        export MARIADB_REPLICATION_MODE="$1"
+        write_param_file "$2"
+        When call run_mapper
+        The status should equal 0
+        The contents of file "$param_file" should equal "$2"
+      End
+    End
+
+    Describe "switch conflicts"
+      Parameters
+        async ON
+        semisync 0
+        semisync SecretToken2026
+        async ""
+      End
+
+      It "sanitizes a switch conflict under $1 without rewriting the input"
+        export MARIADB_REPLICATION_MODE="$1"
+        write_param_file 'replicationMode=async' "rpl_semi_sync_slave_enabled=$2"
+        When call run_mapper
+        The status should equal 3
+        The stderr should include 'conflict'
+        The stderr should not include 'SecretToken2026'
+        The contents of file "$param_file" should include 'replicationMode=async'
+      End
+    End
+
+    It "expands synthetic input once and keeps a custom timeout"
+      export MARIADB_REPLICATION_MODE=semisync
+      write_param_file 'replicationmode=semisync' 'rpl_semi_sync_master_timeout=25000'
+      When call run_mapper
+      The status should equal 0
+      The contents of file "$param_file" should include 'rpl_semi_sync_master_enabled=ON'
+      The contents of file "$param_file" should include 'rpl_semi_sync_slave_enabled=ON'
+      The contents of file "$param_file" should include 'rpl_semi_sync_master_timeout=25000'
+      The contents of file "$param_file" should not include '10000'
+      The contents of file "$param_file" should not include 'replicationmode'
+    End
+  End
+
   Describe "unique-call-site contract (rendered helper inspection)"
     # Jack contract item 1 (msg `e8c80793`): mapper must be the unique
     # consumer / writer of `replicationMode`. Lock by counting the
@@ -328,18 +351,6 @@ Describe "alpha.89 replication-mode-mapper.sh"
 
     It "_helpers.tpl sources /scripts/replication-mode-mapper.sh exactly once"
       When call grep -c '__SOURCED__=1 \. /scripts/replication-mode-mapper.sh' "$(helper_path)"
-      The status should be success
-      The output should equal "1"
-    End
-
-    It "_helpers.tpl gates the mapper call on file readability so non-merged topologies are safe no-ops"
-      When call grep -c 'if \[ -r /scripts/replication-mode-mapper.sh \]' "$(helper_path)"
-      The status should be success
-      The output should equal "1"
-    End
-
-    It "_helpers.tpl exits non-zero when the mapper returns non-zero (fail-closed)"
-      When call grep -c 'replicationMode mapper failed' "$(helper_path)"
       The status should be success
       The output should equal "1"
     End
@@ -365,11 +376,6 @@ Describe "alpha.89 replication-mode-mapper.sh"
       The output should equal "1"
     End
 
-    It "_helpers.tpl checks mapper_rc -ne 0 after the call (rc-aware fail-closed)"
-      When call grep -c 'if \[ "\${mapper_rc}" -ne 0 \]' "$(helper_path)"
-      The status should be success
-      The output should equal "1"
-    End
   End
 
   Describe "byte-equal short-circuit in main loop (idempotency guard)"
