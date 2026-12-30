@@ -30,6 +30,11 @@ image:
     repository: apecloud/mydumper
     tag: v1.0.19-1
 
+proxysql:
+  ## @param proxysql.versionedTemplates Scope ProxySQL config and scripts to each ComponentDefinition.
+  ## For existing releases, see the staged migration in README.md before enabling.
+  versionedTemplates: false
+
 ## MySQL Cluster parameters
 cluster:
   ## CLUSTER_ID

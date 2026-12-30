@@ -1,7 +1,19 @@
+{{- if and .Release.IsUpgrade .Values.proxysql.versionedTemplates }}
+{{- range $name := list "proxysql-config" "proxysql-scripts" }}
+{{- $legacy := lookup "v1" "ConfigMap" $.Release.Namespace $name }}
+{{- if and $legacy (ne (index ($legacy.metadata.annotations | default dict) "helm.sh/resource-policy") "keep") }}
+{{- fail (printf "retain legacy ConfigMap %s before enabling proxysql.versionedTemplates; see README.md" $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 data:
   proxysql.tpl: |-
     {{- .Files.Get "config/proxysql.tpl" | nindent 4 }}
 kind: ConfigMap
 metadata:
-  name: proxysql-config
+  name: proxysql-config{{ include "proxysql.templateSuffix" . }}
+  {{- with include "kblib.helm.resourcePolicy" . }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
