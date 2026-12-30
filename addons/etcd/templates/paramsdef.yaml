@@ -36,9 +36,13 @@ spec:
         "election-timeout"?: int & >=5 & <=50000
         "strict-reconfig-check"?: bool
         "enable-pprof"?: bool
-        "snapshot-count"?: int & >=1 & <=2147483647
+        "snapshot-count"?: int & >=0 & <=2147483647
         "max-snapshots"?: int & >=0 & <=2147483647
         "max-wals"?: int & >=0 & <=2147483647
         ...
       }
-      configuration: #EtcdParameter & {}
+      configuration: #EtcdParameter & {
+        if configuration["heartbeat-interval"] != _|_ {
+          "election-timeout"?: >=(5 * configuration["heartbeat-interval"])
+        }
+      }
