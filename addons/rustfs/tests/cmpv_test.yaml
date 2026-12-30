@@ -1,0 +1,15 @@
+suite: RustFS releases
+templates:
+  - templates/cmpv.yaml
+tests:
+  - it: exposes the two supported service versions
+    asserts:
+      - lengthEqual:
+          path: spec.releases
+          count: 2
+      - equal:
+          path: spec.releases[0].serviceVersion
+          value: "1.1.0"
+      - equal:
+          path: spec.releases[1].serviceVersion
+          value: "1.0.7"
