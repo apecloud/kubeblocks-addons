@@ -115,6 +115,34 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "redis-cli exit status"
+    It "rejects PONG when redis-cli fails"
+      redis-cli() { echo "PONG"; return 42; }
+
+      When call check_redis_server_ready "redis-0" "6379"
+      The status should eq 1
+      The stderr should include "Failed to execute the check ready command"
+    End
+
+    It "discards cluster info when redis-cli fails"
+      redis-cli() { echo "cluster_state:ok"; return 42; }
+
+      When call get_cluster_info "redis-0" "6379"
+      The status should eq 1
+      The stdout should be blank
+      The stderr should include "Failed to execute the get cluster info command"
+    End
+
+    It "discards cluster nodes when redis-cli fails"
+      redis-cli() { echo "node1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460"; return 42; }
+
+      When call get_cluster_nodes_info "redis-0" "6379"
+      The status should eq 1
+      The stdout should be blank
+      The stderr should include "Failed to execute the get cluster nodes info command"
+    End
+  End
+
   Describe "get_cluster_id()"
     It "gets cluster ID successfully"
       get_cluster_nodes_info() {
