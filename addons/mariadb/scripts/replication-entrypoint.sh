@@ -1833,7 +1833,7 @@ reconcile_sql_listener_for_syncer_primary_once() {
   if [ -f "${DATA_DIR}/.sql-listener-ready" ]; then
     role="$(query_local_syncer_role || true)"
     [ "${role}" = "primary" ] || return 0
-    if [ -f "${DATA_DIR}/.primary-read-write-ready" ] && [ ! -f "${DATA_DIR}/.remote-root-fence-role" ] && [ ! -f "${DATA_DIR}/master.info" ] && mariadbd_listen_on_all_interfaces; then
+    if [ -f "${DATA_DIR}/.primary-read-write-ready" ] && { [ ! -f "${DATA_DIR}/.remote-root-fence-role" ] || printf '%s' primary | cmp -s - "${DATA_DIR}/.remote-root-fence-role"; } && [ ! -f "${DATA_DIR}/master.info" ] && mariadbd_listen_on_all_interfaces; then
       return 0
     fi
     prestop_watchdog_log "runtime-primary-listener-reconcile-repair-begin reason=primary-role-state-drift role=${role}"

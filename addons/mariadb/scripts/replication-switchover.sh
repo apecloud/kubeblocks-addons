@@ -165,7 +165,7 @@ SWITCHOVER_SECONDARY_FENCE_GRANT_BODY='SELECT, PROCESS, RELOAD, REPLICATION SLAV
 # (rollback path) AND read by `remote_root_has_explicit_primary_grant` verifier.
 # Verifier checks the "core write" subset (INSERT/UPDATE/DELETE/CREATE/DROP)
 # is present; this body MUST contain that subset.
-SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY='SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, PROCESS, REFERENCES, INDEX, ALTER, SHOW DATABASES, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, REPLICATION MASTER ADMIN, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER, CREATE USER'
+SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY='SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, PROCESS, REFERENCES, INDEX, ALTER, SHOW DATABASES, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, SLAVE MONITOR, REPLICATION MASTER ADMIN, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER, CREATE USER'
 # Core write privileges that MUST be present in primary grant for verifier to
 # accept. Subset of SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY (alpha.62 invariant).
 SWITCHOVER_PRIMARY_CORE_WRITE_PRIVS='INSERT|UPDATE|DELETE|CREATE|DROP'
@@ -747,9 +747,6 @@ _verify_host_has_explicit_primary_grant() {
       *)
         reason="grants_query_failed"
         log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_query_rc=${rc} ${grants_sha_field} core_priv_present=unknown reason=${reason}"
-        log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_begin"
-        log_switchover_error "${grants}"
-        log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_end"
         return 1
         ;;
     esac
@@ -759,9 +756,6 @@ _verify_host_has_explicit_primary_grant() {
     *"GRANT ALL PRIVILEGES ON *.*"*|*"ALL PRIVILEGES"*)
       reason="all_privileges_residual"
       log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_query_rc=0 ${grants_sha_field} core_priv_present=unknown reason=${reason}"
-      log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_begin"
-      log_switchover_error "${grants}"
-      log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_end"
       return 1
       ;;
   esac
@@ -781,9 +775,6 @@ _verify_host_has_explicit_primary_grant() {
   if [ -n "${bypass_residual}" ]; then
     reason="admin_bypass_residual:${bypass_residual}"
     log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_query_rc=0 ${grants_sha_field} core_priv_present=unknown reason=${reason}"
-    log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_begin"
-    log_switchover_error "${grants}"
-    log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_end"
     return 1
   fi
   # Verify core write subset is present.
@@ -795,9 +786,6 @@ _verify_host_has_explicit_primary_grant() {
   if [ "${core_count}" -lt 5 ]; then
     reason="core_write_priv_missing:expected=INSERT,UPDATE,DELETE,CREATE,DROP got=${core_priv_present}"
     log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_query_rc=0 ${grants_sha_field} core_priv_present=${core_priv_present} reason=${reason}"
-    log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_begin"
-    log_switchover_error "${grants}"
-    log_switchover_error "remote_root_explicit_primary_grant_verify host=${host} grants_dump_end"
     return 1
   fi
   reason="ok"
@@ -1110,11 +1098,8 @@ EOF_HOSTS
 }
 
 unfence_local_remote_root_for_primary() {
-  # alpha.60 v2 (Jack 23:52 review point 2): rollback path must NOT re-grant
-  # admin bypass privileges (READ_ONLY ADMIN / SUPER / BINLOG ADMIN) to user-
-  # facing root. Grant the same explicit non-bypass privilege list that the
-  # roleProbe primary path uses, so a future switchover's post-DCS fence still
-  # works after rollback. GRANT OPTION is in the trailing WITH clause only.
+  # Match the entrypoint's primary grants. Only local root needs
+  # BINLOG ADMIN for chart operations that set sql_log_bin=0.
   #
   # alpha.62 v1 (Jack 04:08 Tightening 3): GRANT body now sourced from the
   # shared constant SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY (top of file). The
@@ -1123,7 +1108,7 @@ unfence_local_remote_root_for_primary() {
   # strong-binds to prevent drift. Per-host enumeration applied (Blocker 1).
   local host_list_arg="${1:-}"
   local host_list_source host_list_sha
-  local user host password sql out rc
+  local user host password grant_body sql out rc
   local total_hosts=0 ok_hosts=0 failed_hosts=0
   if [ -z "${MARIADB_CLIENT_BIN}" ] || [ ! -x "${MARIADB_CLIENT_BIN}" ]; then
     log_switchover_error "Switchover failed: unfence_local_remote_root_for_primary cannot run without MARIADB_CLIENT_BIN"
@@ -1145,13 +1130,17 @@ unfence_local_remote_root_for_primary() {
     total_hosts=$((total_hosts + 1))
     local quoted_host
     quoted_host=$(sql_quote "${host}")
+    grant_body="${SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY}"
+    case "${host}" in
+      localhost|127.0.0.1) grant_body="${grant_body}, BINLOG ADMIN" ;;
+    esac
     sql="
       SET SESSION sql_log_bin=0;
       CREATE USER IF NOT EXISTS '${user}'@'${quoted_host}' IDENTIFIED BY '${password}';
       ALTER USER '${user}'@'${quoted_host}' IDENTIFIED BY '${password}';
       ALTER USER '${user}'@'${quoted_host}' ACCOUNT UNLOCK;
       REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${user}'@'${quoted_host}';
-      GRANT ${SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY} ON *.* TO '${user}'@'${quoted_host}' WITH GRANT OPTION;
+      GRANT ${grant_body} ON *.* TO '${user}'@'${quoted_host}' WITH GRANT OPTION;
       FLUSH PRIVILEGES;
       SET SESSION sql_log_bin=1;
     "
@@ -1211,16 +1200,23 @@ rollback_current_primary_switchover_guard() {
     log_switchover_error "Switchover rollback failed: could not set current primary read_only=OFF"
     failed=1
   fi
-  if ! unfence_local_remote_root_for_primary "${host_list}"; then
-    log_switchover_error "Switchover rollback failed: could not restore current primary remote root grants"
-    failed=1
+  if ! remote_root_has_explicit_primary_grant "${host_list}"; then
+    # Invalidate readiness before REVOKE so a killed rollback leaves repair to the entrypoint.
+    if ! rm -f "${DATA_DIR}/.primary-read-write-ready"; then
+      failed=1
+    else
+      if ! unfence_local_remote_root_for_primary "${host_list}"; then
+        log_switchover_error "Switchover rollback failed: could not restore current primary remote root grants"
+        failed=1
+      fi
+      if ! remote_root_has_explicit_primary_grant "${host_list}"; then
+        log_switchover_error "Switchover rollback failed: current primary remote root grants do not match explicit primary grant contract"
+        failed=1
+      fi
+    fi
   fi
   if ! local_read_only_is "0"; then
     log_switchover_error "Switchover rollback failed: current primary read_only did not return to 0"
-    failed=1
-  fi
-  if ! remote_root_has_explicit_primary_grant "${host_list}"; then
-    log_switchover_error "Switchover rollback failed: current primary remote root grants do not match explicit primary grant contract"
     failed=1
   fi
   [ "${failed}" -eq 0 ]
