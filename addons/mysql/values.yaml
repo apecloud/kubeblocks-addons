@@ -102,6 +102,15 @@ metrics:
   service:
     port: 9104
 
+## Optional MGR text log rotation. See logrotate/README.md for the image contract.
+mgrLogRotation:
+  enabled: false
+  image: ""
+  intervalSeconds: 60
+  general: {sizeMiB: 128, archives: 3}
+  error: {sizeMiB: 64, archives: 2}
+  slow: {sizeMiB: 64, archives: 2}
+
 dataMountPath: /var/lib/mysql
 
 ## @param architecture CPU architecture. Leave empty to enable jemalloc by default, set to "arm64" to disable jemalloc

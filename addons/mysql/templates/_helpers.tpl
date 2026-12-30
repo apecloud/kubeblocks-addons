@@ -117,10 +117,27 @@ scripts:
     namespace: {{ .Release.Namespace }}
     volumeName: scripts
     defaultMode: 0555
+{{- if .rotateMGR }}
+  - name: rotation-tools
+    template: {{ include "mysql.rotationName" . }}
+    namespace: {{ .Release.Namespace }}
+    volumeName: rotation-tools
+    defaultMode: 0444
+{{- end }}
 volumes:
   - name: data
     needSnapshot: true
 systemAccounts:
+{{- if .rotateMGR }}
+  - name: kblogrotate
+    statement:
+      create: CREATE USER IF NOT EXISTS ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT RELOAD ON ${ALL_DB} TO ${KB_ACCOUNT_NAME};
+    passwordConfig:
+      length: 24
+      numDigits: 8
+      numSymbols: 0
+      letterCase: MixedCases
+{{- end }}
   - name: root
     initAccount: true
     passwordConfig:
@@ -157,6 +174,13 @@ systemAccounts:
       create: CREATE USER IF NOT EXISTS ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT REPLICATION CLIENT, USAGE ON ${ALL_DB} TO ${KB_ACCOUNT_NAME};
     passwordConfig: *defaultPasswordConfig
 vars:
+{{- if .rotateMGR }}
+  - name: MYSQL_ROTATION_PASSWORD
+    valueFrom:
+      credentialVarRef:
+        name: kblogrotate
+        password: Required
+{{- end }}
   - name: CLUSTER_NAME
     valueFrom:
       clusterVarRef:

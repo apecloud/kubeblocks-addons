@@ -7,7 +7,7 @@ metadata:
   annotations:
     {{- include "mysql.annotations" . | nindent 4 }}
 spec:
-  {{- include "mysql.spec.common" . | nindent 2 }}
+  {{- include "mysql.spec.common" (merge (dict "rotateMGR" (eq .Values.mgrLogRotation.enabled true)) .) | nindent 2 }}
   serviceVersion: 8.4.10
   configs:
     - name: mysql-replication-config
@@ -100,3 +100,6 @@ spec:
                 fieldPath: status.podIP
       - name: mysql-exporter
         {{- include "mysql.spec.runtime.exporter" . | nindent 8 }}
+      {{- if eq .Values.mgrLogRotation.enabled true }}
+      {{- include "mysql.rotationSidecar" . | nindent 6 }}
+      {{- end }}
