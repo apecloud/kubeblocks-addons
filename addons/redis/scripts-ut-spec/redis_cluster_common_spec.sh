@@ -115,6 +115,67 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "exact cluster node lookups"
+    get_cluster_nodes_info() {
+      %text
+      #|primary 10.0.0.31:6379@16379,redis-shard-sxj-0.example,shard-id=abc master - 0 1 1 connected
+      #|replica 11.2.3.4:6379@16379 slave primary 0 1 1 connected
+      #|first 10.0.0.8:7001@17001 master - 0 1 1 connected
+      #|second 10.0.0.8:7002@17002 master - 0 1 1 connected
+      #|long 10.0.0.8:10500@20500 slave second 0 1 1 connected
+      #|empty 10.42.0.228:31000@32000, master - 0 1 1 connected
+      #|lost :0@0 noaddr,slave primary 0 1 1 disconnected
+      #|lb lb.example:6379@16379 master - 0 1 1 connected
+    }
+
+    Context "valid fields"
+      Parameters
+        "primary" "primary"
+        "10.0.0.31" "primary"
+        "10.0.0.8:7001" "first"
+        "redis-shard-sxj-0.example" "primary"
+        "10.42.0.228:31000" "empty"
+        "lb.example" "lb"
+        "lb.example:6379" "lb"
+        ":0" "lost"
+      End
+
+      It "returns only the node identified by $1"
+        When call get_cluster_ids host 6379 "$1"
+        The output should equal "$2"
+      End
+    End
+
+    Context "partial addresses and unrelated fields"
+      Parameters
+        "10.0.0.3"
+        "10.0.0.3:6379"
+        "1.2.3.4"
+        "1.2.3.4:6379"
+        "10.0.0.8:1050"
+        "redis-shard-sxj-0"
+        "shard-id=abc"
+        ":6379"
+      End
+
+      It "does not select a node for $1"
+        When call get_cluster_id host 6379 "$1"
+        The output should be blank
+      End
+    End
+
+    It "rejects an empty membership query"
+      When call check_node_in_cluster host 6379 ""
+      The status should be failure
+    End
+
+    It "rejects a matching node in a single-node view"
+      get_cluster_nodes_info() { echo "only 10.0.0.3:6379@16379 myself,master - 0 1 1 connected"; }
+      When call check_node_in_cluster host 6379 "10.0.0.3:6379"
+      The status should be failure
+    End
+  End
+
   Describe "get_cluster_id()"
     It "gets cluster ID successfully"
       get_cluster_nodes_info() {
