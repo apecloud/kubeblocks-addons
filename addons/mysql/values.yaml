@@ -30,6 +30,12 @@ image:
     repository: apecloud/mydumper
     tag: v1.0.19-1
 
+proxysql:
+  metrics:
+    ## @param proxysql.metrics.enabled Enable ProxySQL REST (including /metrics) on Pod port 6070.
+    ## Restrict access to trusted scrapers first. This is not a metrics-only listener.
+    enabled: false
+
 ## MySQL Cluster parameters
 cluster:
   ## CLUSTER_ID

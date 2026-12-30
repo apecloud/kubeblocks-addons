@@ -1,6 +1,7 @@
 datadir="/var/lib/proxysql"
 admin_variables=
 {
+# PROXYSQL_METRICS
 	refresh_interval="2000"
 	cluster_proxysql_servers_save_to_disk="true"
 	cluster_mysql_servers_diffs_before_sync="3"

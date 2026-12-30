@@ -1,7 +1,12 @@
+{{- /* Leave the embedded KubeBlocks template expressions for the runtime renderer. */ -}}
+{{- $metrics := "" -}}
+{{- if eq .Values.proxysql.metrics.enabled true -}}
+  {{- $metrics = "\trestapi_enabled=true\n\trestapi_port=6070\n" -}}
+{{- end -}}
 apiVersion: v1
 data:
   proxysql.tpl: |-
-    {{- .Files.Get "config/proxysql.tpl" | nindent 4 }}
+    {{- .Files.Get "config/proxysql.tpl" | replace "\r\n" "\n" | replace "# PROXYSQL_METRICS\n" $metrics | nindent 4 }}
 kind: ConfigMap
 metadata:
   name: proxysql-config
