@@ -40,7 +40,12 @@ run_pd_switchover() {
         action=(transfer "$KB_SWITCHOVER_CANDIDATE_NAME")
     fi
 
-    # Limit new actions and waits. Always confirm after an ambiguous result or a wait.
+    # Controllers do not retry failed switchovers. Switchover OpsRequests fail
+    # immediately, while scale-in and rolling updates log the error and continue.
+    # Backports to 1.1 and 1.0 also need this 6s budget for PD election gaps (503/EOF).
+    # With no known leader, fail before the first resign. Afterward, wait without
+    # reissuing resign until leadership is known.
+    # Once controllers retry, drop this loop but keep idempotency and the resign guard.
     local deadline=$((SECONDS + 6)) result="" rc="" leader
     while :; do
         leader=$(read_pd_leader) || leader=""
