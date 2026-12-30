@@ -423,6 +423,37 @@ sentinel_failover_mode() {
   _sentinel_ver_modes+=("$_failover_mode")
 }
 
+# A Sentinel can accept FAILOVER in TILT without advancing it. Probe on every pass.
+# Return 0 to check readiness, 1 to skip, or 2 if a failover is already in progress.
+check_sentinel_not_tilted() {
+  local info awk_rc master_reply meta_rc
+  sentinel_cli_for "$1"
+  info=$(run_with_timeout "${_sentinel_cli[@]}" --raw INFO sentinel 2>/dev/null) || return 1
+  awk_rc=0
+  awk '
+    { sub(/\r$/, "") }
+    /^(\(error\) |[-]?(ERR|NOAUTH|NOPERM|LOADING|BUSY|MASTERDOWN)( |$))/ { bad = 1 }
+    /^sentinel_tilt:/ { matches++; field = $0 }
+    END {
+      if (bad || matches != 1) exit 1
+      if (field == "sentinel_tilt:0") exit 0
+      if (field ~ /^sentinel_tilt:[1-9][0-9]*$/) exit 2
+      exit 1
+    }
+  ' <<< "$info" || awk_rc=$?
+  [ "$awk_rc" -eq 0 ] && return 0
+  [ "$awk_rc" -eq 2 ] || return 1
+
+  # A Sentinel may have accepted FAILOVER just before entering TILT.
+  if master_reply=$(run_with_timeout "${_sentinel_cli[@]}" --raw SENTINEL MASTER "$VALKEY_COMPONENT_NAME" 2>/dev/null); then
+    meta_rc=0
+    parse_sentinel_master_meta "$master_reply" >/dev/null || meta_rc=$?
+    [ "$meta_rc" -eq 2 ] && return 2
+  fi
+  echo "WARNING: Sentinel $1 is in TILT, skipping" >&2
+  return 1
+}
+
 # execute_sentinel_failover [master_name] [target_sentinel_fqdn]
 # With a target, let the caller confirm another Sentinel before retrying.
 # Return 0 if accepted, 1 if rejected or never sent, 2 if unknown or in progress.
@@ -501,6 +532,12 @@ wait_and_execute_targeted_failover() {
       (( SECONDS < target_deadline )) || break
       sentinel_failover_mode "$sentinel" || continue
       rc=0
+      check_sentinel_not_tilted "$sentinel" || rc=$?
+      if [ "$rc" -eq 2 ]; then
+        echo "WARNING: failover already in progress on $sentinel; not dispatching, verifying data plane" >&2
+        return 0
+      fi
+      [ "$rc" -eq 0 ] || continue
       snapshot_cs=$(monotonic_cs) || {
         echo "ERROR: could not read the monotonic clock" >&2
         return 1
@@ -763,6 +800,9 @@ wait_and_execute_untargeted_failover() {
       [ -n "$sentinel" ] || continue
       sentinel_failover_mode "$sentinel" || continue
       rc=0
+      check_sentinel_not_tilted "$sentinel" || rc=$?
+      [ "$rc" -eq 2 ] && return 0
+      [ "$rc" -eq 0 ] || continue
       check_sentinel_untargeted_ready "$sentinel" "$primary_fqdn" || rc=$?
       [ "$rc" -eq 2 ] && return 0
       [ "$rc" -eq 0 ] || continue
