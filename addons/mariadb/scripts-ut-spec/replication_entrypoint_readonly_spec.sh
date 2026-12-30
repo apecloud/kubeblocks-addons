@@ -44,4 +44,20 @@ Describe "replication-entrypoint read_only fail-closed startup contract"
     The output should include "SET GLOBAL read_only = ON;"
     The output should include "SET GLOBAL read_only = 1;"
   End
+
+  It "keeps binlogs and temporary files outside the engine directory"
+    When call extract_mariadbd_launch
+    The output should include '--datadir=${DATA_DIR}'
+    The output should include '--tmpdir=${DATA_MOUNT}/tmp'
+    The output should include '--log-bin=${DATA_MOUNT}/binlog/'
+  End
+
+  It "restores kbagent access after chown, including the startup pending marker"
+    When call sed -n '/^chown -R mysql:mysql /,/^POD_INDEX=/p' "$ENTRYPOINT"
+    The output should include 'chmod 2775 "${DATA_MOUNT}"'
+    The output should include 'chmod 0775 "${DATA_MOUNT}/log"'
+    The output should include 'chmod 755 "${DATA_DIR}"'
+    The output should include 'chmod 755 "${DATA_MOUNT}/binlog"'
+    The output should include 'chmod 0664'
+  End
 End

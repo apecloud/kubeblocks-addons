@@ -6,7 +6,7 @@
 # kbagent's hardcoded 60s maxActionCallTimeout for any non-trivial Galera SST.
 #
 # galera-start.sh runs inside the mariadb container's main entrypoint and
-# writes ${DATA_DIR}/.galera-synced after it observes wsrep_local_state=4
+# writes ${DATA_MOUNT}/.galera-synced after it observes wsrep_local_state=4
 # (Synced) via the Unix socket. This script only checks for that marker and
 # classifies the result for the next re-fire.
 #
@@ -16,11 +16,11 @@
 #     galera-start.sh has not yet written the marker); the runtime will
 #     re-invoke this action and a future call will observe the marker.
 #   - rc=1 with "next-retry-safe: no" == operator-attention failure
-#     (DATA_DIR missing entirely == script preconditions broken).
+#     (DATA_MOUNT missing entirely == script preconditions broken).
 
-DATA_DIR="${DATA_DIR:-/var/lib/mysql}"
-SYNCED_FILE="${DATA_DIR}/.galera-synced"
-ROLE_FILE="${DATA_DIR}/.galera-role"
+DATA_MOUNT="${DATA_MOUNT:-${DATA_DIR:-/var/lib/mysql}}"
+SYNCED_FILE="${DATA_MOUNT}/.galera-synced"
+ROLE_FILE="${DATA_MOUNT}/.galera-role"
 # The watcher refreshes .galera-role every ~3s and re-touches .galera-synced
 # while the mariadb container is alive. If that container dies the markers
 # survive on the PV; memberJoin must not close on a stale "synced primary"
@@ -52,14 +52,14 @@ galera_member_join_diagnose_not_ready() {
         echo "  phase: ${phase}"
         echo "  cluster: ${KB_CLUSTER_NAME:-<unset>}"
         echo "  pod: ${KB_JOIN_MEMBER_POD_NAME:-<unset>}"
-        echo "  data_dir: ${DATA_DIR}"
+        echo "  data_dir: ${DATA_MOUNT}"
         echo "  synced_marker: ${SYNCED_FILE}"
         echo "${ctx}"
         echo "  next-retry-safe: ${retry_safe}"
     } >&2
 }
 
-if [ ! -d "${DATA_DIR}" ]; then
+if [ ! -d "${DATA_MOUNT}" ]; then
     galera_member_join_diagnose_not_ready \
         "data-dir-missing" \
         "  data_dir_exists: no" \

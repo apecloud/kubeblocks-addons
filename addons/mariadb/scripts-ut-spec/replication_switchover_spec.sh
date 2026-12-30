@@ -6,8 +6,7 @@
 Describe "replication-switchover.sh"
   setup() {
     TEST_DIR=$(mktemp -d)
-    export MARIADB_DATADIR="$TEST_DIR"
-    export DATA_DIR="$TEST_DIR"
+    export DATA_MOUNT="$TEST_DIR"
     export SYNCERCTL_BIN="${TEST_DIR}/syncerctl"
     export SYNCERCTL_ARGS="${TEST_DIR}/syncerctl.args"
     export MARIADB_CLIENT_BIN="${TEST_DIR}/mariadb"
@@ -38,7 +37,7 @@ TIMEOUT_STUB
 
   cleanup() {
     rm -rf "$TEST_DIR"
-    unset MARIADB_DATADIR DATA_DIR SYNCERCTL_BIN SYNCERCTL_ARGS MARIADB_CLIENT_BIN MYSQL_CLIENT_DIR
+    unset DATA_MOUNT SYNCERCTL_BIN SYNCERCTL_ARGS MARIADB_CLIENT_BIN MYSQL_CLIENT_DIR
     unset CLUSTER_NAME COMPONENT_NAME CLUSTER_NAMESPACE
     unset KB_SWITCHOVER_ROLE KB_SWITCHOVER_CURRENT_NAME KB_SWITCHOVER_CANDIDATE_NAME
     unset SWITCHOVER_WAIT_SECONDS SWITCHOVER_STABILIZATION_SECONDS SWITCHOVER_POLL_SECONDS
@@ -47,6 +46,8 @@ TIMEOUT_STUB
   }
   AfterEach "cleanup"
 
+  # Include runs before the per-example mount is created.
+  DATA_MOUNT="${SHELLSPEC_TMPBASE:?}"
   Include ../scripts/replication-switchover.sh
 
   make_syncerctl() {
@@ -1093,8 +1094,7 @@ EOF
       # 55s SWITCHOVER_ACTION_DEADLINE_SECONDS.
       When call sh -c '
         unset CANDIDATE_REMOTE_ROOT_WRITE_PROBE_WAIT_SECONDS
-        export MARIADB_DATADIR='"${TEST_DIR}"'
-        export DATA_DIR='"${TEST_DIR}"'
+        export DATA_MOUNT='"${TEST_DIR}"'
         export __SOURCED__=1
         . ../scripts/replication-switchover.sh
         if [ "${CANDIDATE_REMOTE_ROOT_WRITE_PROBE_WAIT_SECONDS}" -lt 30 ]; then
@@ -1456,10 +1456,10 @@ EOF
 #!/bin/sh
 case "${MOCK_ROLLBACK:-}:$*" in
   ?*:*"REVOKE ALL PRIVILEGES"*"GRANT SELECT"*)
-    [ ! -f "$DATA_DIR/.primary-read-write-ready" ] || printf 'ready;' >> "$MOCK_UNFENCE_CALLS"
+    [ ! -f "$DATA_MOUNT/.primary-read-write-ready" ] || printf 'ready;' >> "$MOCK_UNFENCE_CALLS"
     printf 'revoke;' >> "$MOCK_UNFENCE_CALLS"
     case "$MOCK_ROLLBACK" in
-      killed) kill -9 "$(cat "$DATA_DIR/rollback.pid")"; exit 1 ;;
+      killed) kill -9 "$(cat "$DATA_MOUNT/rollback.pid")"; exit 1 ;;
       disconnect) exit 1 ;;
     esac
     printf 'grant;' >> "$MOCK_UNFENCE_CALLS" ;;
@@ -1516,13 +1516,15 @@ EOF
 
       rollback_then_reconcile() {
         export MOCK_ROLLBACK="$1"
-        touch "$DATA_DIR/.sql-listener-ready" "$DATA_DIR/.primary-read-write-ready"
-        printf '%s' primary > "$DATA_DIR/.remote-root-fence-role"
+        DATA_DIR="${DATA_MOUNT}/data"
+        mkdir -p "$DATA_DIR"
+        touch "$DATA_MOUNT/.sql-listener-ready" "$DATA_MOUNT/.primary-read-write-ready"
+        printf '%s' primary > "$DATA_MOUNT/.remote-root-fence-role"
         rollback_rc=0
         # Interrupt the rollback itself, not just its SQL client.
         rollback_current_primary_switchover_guard >/dev/null 2>&1 &
         rollback_pid=$!
-        echo "$rollback_pid" > "$DATA_DIR/rollback.pid"
+        echo "$rollback_pid" > "$DATA_MOUNT/rollback.pid"
         wait "$rollback_pid" 2>/dev/null || rollback_rc=$?
         repairs=""
         eval "$(sed -n '/^reconcile_sql_listener_for_syncer_primary_once() {$/,/^}$/p' ../scripts/replication-entrypoint.sh)"
@@ -1540,13 +1542,13 @@ EOF
         When call rollback_then_reconcile "$1"
         The status should be success
         The variable rollback_rc should equal "$2"
-        The contents of file "$DATA_DIR/.remote-root-fence-role" should eq "primary"
+        The contents of file "$DATA_MOUNT/.remote-root-fence-role" should eq "primary"
         The contents of file "$MOCK_UNFENCE_CALLS" should eq "$3"
         if [ "$1" = healthy ]; then
           The variable repairs should eq ""
-          The file "$DATA_DIR/.primary-read-write-ready" should be exist
+          The file "$DATA_MOUNT/.primary-read-write-ready" should be exist
         else
-          The path "$DATA_DIR/.primary-read-write-ready" should not be exist
+          The path "$DATA_MOUNT/.primary-read-write-ready" should not be exist
           The variable repairs should eq "syncer-promoted-primary-existing-listener"
         fi
       End

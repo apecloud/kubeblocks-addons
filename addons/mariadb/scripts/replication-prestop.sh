@@ -1,6 +1,6 @@
 #!/bin/sh
-DATA_DIR="${MARIADB_DATADIR:-/var/lib/mysql}"
-LOG_DIR="${DATA_DIR}/log"
+: "${DATA_MOUNT:?DATA_MOUNT is required}"
+LOG_DIR="${DATA_MOUNT}/log"
 LOG_FILE="${LOG_DIR}/prestop-fence.log"
 INTERNAL_ROOT_USER="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}"
 mkdir -p "${LOG_DIR}" 2>/dev/null || true
@@ -118,8 +118,8 @@ wait_mariadbd_exit() {
 }
 
 prestop_log "begin pod=${POD_NAME:-unknown}"
-touch "${DATA_DIR}/.prestop-fence-started" "${DATA_DIR}/.replication-pending" 2>/dev/null || true
-rm -f "${DATA_DIR}/.replication-ready" 2>/dev/null || true
+touch "${DATA_MOUNT}/.prestop-fence-started" "${DATA_MOUNT}/.replication-pending" 2>/dev/null || true
+rm -f "${DATA_MOUNT}/.replication-ready" 2>/dev/null || true
 # alpha.64 v2 (Jack 10:32 HOLD blocker 2): Tier B preStop
 # required LOCK MUST NOT be silently swallowed by trailing
 # `|| true`. socket→tcp fallback is best-effort attempt
@@ -183,11 +183,11 @@ if ! wait_mariadbd_exit 15 30 1 "${termed_pids}"; then
     kill -KILL ${pids} 2>/dev/null || true
   fi
   if ! wait_mariadbd_exit 5; then
-    touch "${DATA_DIR}/.prestop-fence-failed" 2>/dev/null || true
+    touch "${DATA_MOUNT}/.prestop-fence-failed" 2>/dev/null || true
     prestop_log "end status=failed"
     exit 0
   fi
 fi
 
-touch "${DATA_DIR}/.prestop-fence-complete" 2>/dev/null || true
+touch "${DATA_MOUNT}/.prestop-fence-complete" 2>/dev/null || true
 prestop_log "end status=complete"

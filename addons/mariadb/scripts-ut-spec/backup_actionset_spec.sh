@@ -76,4 +76,12 @@ Describe "mariadb backup ActionSet account contract"
     The status should be success
   End
 
+  It "restores into a clean engine directory including removal of dotfiles"
+    When call sed -n '/^  restore:/,$p' "$(actionset_path)"
+    The output should include 'mkdir -p "${DATA_DIR}"'
+    The output should include 'find "${DATA_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +'
+    The output should include '--copy-back --target-dir=/tmp/data/ --datadir=${DATA_DIR}/'
+    The output should include 'chmod -R 750 "${DATA_DIR}"'
+    The output should include 'chmod 755 "${DATA_DIR}"'
+  End
 End

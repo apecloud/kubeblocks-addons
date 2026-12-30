@@ -60,6 +60,7 @@ EOF
   run_helper() {
     (
       export __SOURCED__=1
+      export DATA_MOUNT="$tmpdir"
       export MARIADB_CLIENT_BIN="${stub_bin}"
       export MARIADB_ROOT_USER='root'
       export MARIADB_ROOT_PASSWORD='unused-by-stub'

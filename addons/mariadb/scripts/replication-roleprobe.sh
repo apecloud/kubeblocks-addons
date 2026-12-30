@@ -28,27 +28,27 @@
 # reachability plus healthy replication truth so stale ready markers cannot keep
 # or republish a broken replica.
 
-data_dir() {
-  printf "%s" "${MARIADB_DATADIR:-/var/lib/mysql}"
+data_mount() {
+  printf "%s" "${DATA_MOUNT}"
 }
 
 MYSQL_CLIENT_DIR="${MYSQL_CLIENT_DIR:-/tools/mysql-client}"
 MARIADB_INTERNAL_ROOT_USER="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}"
 
 ready_file() {
-  printf "%s/.replication-ready" "$(data_dir)"
+  printf "%s/.replication-ready" "$(data_mount)"
 }
 
 sql_listener_ready_file() {
-  printf "%s/.sql-listener-ready" "$(data_dir)"
+  printf "%s/.sql-listener-ready" "$(data_mount)"
 }
 
 pending_file() {
-  printf "%s/.replication-pending" "$(data_dir)"
+  printf "%s/.replication-pending" "$(data_mount)"
 }
 
 remote_root_fence_file() {
-  printf "%s/.remote-root-fence-role" "$(data_dir)"
+  printf "%s/.remote-root-fence-role" "$(data_mount)"
 }
 
 # alpha.80 v1 (Helen): the alpha.76 `switchover_fence_active_file` +
@@ -60,7 +60,7 @@ remote_root_fence_file() {
 # no runtime behavior change.
 
 primary_read_write_ready_file() {
-  printf "%s/.primary-read-write-ready" "$(data_dir)"
+  printf "%s/.primary-read-write-ready" "$(data_mount)"
 }
 
 syncerctl_getrole() {
@@ -77,7 +77,7 @@ syncerctl_getrole() {
 }
 
 master_info_file() {
-  printf "%s/master.info" "$(data_dir)"
+  printf "%s/data/master.info" "$(data_mount)"
 }
 
 # alpha.106 v1 (Jack 2026-05-29): divergence_pending_file marker is written
@@ -88,7 +88,7 @@ master_info_file() {
 # below explicitly bails when it sees this marker so the alpha.60 / Round
 # 1c-B style orphan-event protection is preserved.
 divergence_pending_file() {
-  printf "%s/.replication-divergence-pending" "$(data_dir)"
+  printf "%s/.replication-divergence-pending" "$(data_mount)"
 }
 
 # alpha.107 v1 (Jack 2026-05-29): mariadbd_listen_on_all_interfaces returns
@@ -137,7 +137,7 @@ mariadbd_listen_on_all_interfaces() {
 # reaper's main logic does not depend on the audit log being functional.
 reaper_audit_log() {
   local audit_dir audit_file ts
-  audit_dir="$(data_dir)/log"
+  audit_dir="$(data_mount)/log"
   audit_file="${audit_dir}/reaper-audit.log"
   mkdir -p "${audit_dir}" 2>/dev/null || return 0
   ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)"
@@ -626,6 +626,7 @@ attempt_marker_self_heal() {
 }
 
 check_role() {
+  : "${DATA_MOUNT:?DATA_MOUNT is required}"
   # alpha.106 v1 (Jack 2026-05-29): try to self-heal stuck-pending markers
   # before falling through to the existing pending/ready gate. The reaper
   # returns success only when the strict five-condition pre-check passes

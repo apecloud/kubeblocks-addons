@@ -40,7 +40,7 @@
 
 set -u
 
-RECONCILE_OVERRIDES_DIR="${MARIADB_RUNTIME_OVERRIDES_DIR:-/var/lib/mysql/runtime-overrides.d}"
+RECONCILE_OVERRIDES_DIR="${MARIADB_RUNTIME_OVERRIDES_DIR:-${DATA_MOUNT:?DATA_MOUNT is required}/runtime-overrides.d}"
 RECONCILE_CONFIGMAP_PATH="${MARIADB_CONFIGMAP_PATH:-/etc/mysql/conf.d/my.cnf}"
 
 # Parse a parameter's value from a my.cnf-format file.

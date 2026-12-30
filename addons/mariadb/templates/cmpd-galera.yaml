@@ -54,6 +54,7 @@ spec:
       needSnapshot: true
   {{- include "mariadb.galera.spec.systemAccounts" . | nindent 2 }}
   vars:
+    {{- include "mariadb.pathEnv" . | nindent 4 }}
     - name: MARIADB_ROOT_USER
       valueFrom:
         credentialVarRef:
@@ -184,6 +185,4 @@ spec:
               fieldRef:
                 apiVersion: v1
                 fieldPath: status.podIP
-          - name: DATA_DIR
-            value: {{ .Values.dataMountPath }}
       {{- include "mariadb.container.exporter" . | nindent 6 }}

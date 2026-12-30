@@ -5,7 +5,7 @@ Describe "galera-prestop.sh"
 
   setup() {
     TEST_DIR=$(mktemp -d)
-    DATA_DIR=$TEST_DIR
+    DATA_MOUNT=$TEST_DIR
     MARIADB_ROOT_USER=root
     MARIADB_ROOT_PASSWORD='test password'
     export GALERA_PRESTOP_LOG_PATH="$TEST_DIR/log"
@@ -49,7 +49,7 @@ Describe "galera-prestop.sh"
     local n sample members position component sync
     n=$(<"$TEST_DIR/reads")
     echo "$((n + 1))" > "$TEST_DIR/reads"
-    if [[ -f "$DATA_DIR/.galera-shutting-down" ]]; then
+    if [[ -f "$DATA_MOUNT/.galera-shutting-down" ]]; then
       echo present >> "$TEST_DIR/marker"
     else
       echo missing >> "$TEST_DIR/marker"
@@ -346,7 +346,7 @@ Describe "galera-prestop.sh"
       missing
     End
     It "attempts the marker before SQL and handles a singleton immediately (marker $1)"
-      if [[ $1 == missing ]]; then DATA_DIR="$TEST_DIR/absent"; fi
+      if [[ $1 == missing ]]; then DATA_MOUNT="$TEST_DIR/absent"; fi
       When call time_hook
       The status should be success
       The output should equal "shutdown 0"
@@ -360,68 +360,68 @@ Describe "galera-prestop.sh"
     When call time_hook
     The status should be success
     The output should equal "shutdown 0"
-    The contents of file "$DATA_DIR/.galera-prestop-outcome" should match pattern "galera-prestop at=????-??-??T??:??:??Z outcome=last-member waited=0 size=1 index=0 status=Primary state=4"
-    The contents of file "$DATA_DIR/.galera-prestop-outcome" should not include "$MARIADB_ROOT_PASSWORD"
+    The contents of file "$DATA_MOUNT/.galera-prestop-outcome" should match pattern "galera-prestop at=????-??-??T??:??:??Z outcome=last-member waited=0 size=1 index=0 status=Primary state=4"
+    The contents of file "$DATA_MOUNT/.galera-prestop-outcome" should not include "$MARIADB_ROOT_PASSWORD"
     The contents of file "$TEST_DIR/log" should not include "$MARIADB_ROOT_PASSWORD"
   End
 
   It "replaces an outcome symlink to a file without writing to its target"
     echo untouched > "$TEST_DIR/target"
-    ln -s "$TEST_DIR/target" "$DATA_DIR/.galera-prestop-outcome"
+    ln -s "$TEST_DIR/target" "$DATA_MOUNT/.galera-prestop-outcome"
     When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The contents of file "$TEST_DIR/target" should equal untouched
-    The path "$DATA_DIR/.galera-prestop-outcome" should be file
-    The path "$DATA_DIR/.galera-prestop-outcome" should not be symlink
-    The contents of file "$DATA_DIR/.galera-prestop-outcome" should include "outcome=last-member"
+    The path "$DATA_MOUNT/.galera-prestop-outcome" should be file
+    The path "$DATA_MOUNT/.galera-prestop-outcome" should not be symlink
+    The contents of file "$DATA_MOUNT/.galera-prestop-outcome" should include "outcome=last-member"
   End
 
   It "replaces an outcome symlink to a directory without moving files into it"
     mkdir "$TEST_DIR/logs"
     echo untouched > "$TEST_DIR/logs/keep"
-    ln -s "$TEST_DIR/logs" "$DATA_DIR/.galera-prestop-outcome"
+    ln -s "$TEST_DIR/logs" "$DATA_MOUNT/.galera-prestop-outcome"
     When call time_hook
     The status should be success
     The output should equal "shutdown 0"
     The value "$(ls -A "$TEST_DIR/logs")" should equal keep
     The contents of file "$TEST_DIR/logs/keep" should equal untouched
-    The path "$DATA_DIR/.galera-prestop-outcome" should be file
-    The path "$DATA_DIR/.galera-prestop-outcome" should not be symlink
-    The contents of file "$DATA_DIR/.galera-prestop-outcome" should include "outcome=last-member"
+    The path "$DATA_MOUNT/.galera-prestop-outcome" should be file
+    The path "$DATA_MOUNT/.galera-prestop-outcome" should not be symlink
+    The contents of file "$DATA_MOUNT/.galera-prestop-outcome" should include "outcome=last-member"
   End
 
   It "leaves an existing outcome directory intact and removes temporary files"
-    mkdir "$DATA_DIR/.galera-prestop-outcome"
-    echo untouched > "$DATA_DIR/.galera-prestop-outcome/keep"
+    mkdir "$DATA_MOUNT/.galera-prestop-outcome"
+    echo untouched > "$DATA_MOUNT/.galera-prestop-outcome/keep"
     When call time_hook
     The status should be success
     The output should equal "shutdown 0"
-    The value "$(ls -A "$DATA_DIR/.galera-prestop-outcome")" should equal keep
-    The contents of file "$DATA_DIR/.galera-prestop-outcome/keep" should equal untouched
-    The value "$(find "$DATA_DIR" -name '.galera-prestop-outcome.*')" should equal ""
+    The value "$(ls -A "$DATA_MOUNT/.galera-prestop-outcome")" should equal keep
+    The contents of file "$DATA_MOUNT/.galera-prestop-outcome/keep" should equal untouched
+    The value "$(find "$DATA_MOUNT" -name '.galera-prestop-outcome.*')" should equal ""
     The contents of file "$TEST_DIR/log" should include "outcome=last-member"
   End
 
   It "still logs and shuts down when the data directory is read-only"
-    DATA_DIR="$TEST_DIR/readonly"
-    mkdir -m 500 "$DATA_DIR"
+    DATA_MOUNT="$TEST_DIR/readonly"
+    mkdir -m 500 "$DATA_MOUNT"
     # A privileged test runner can bypass mode 0500.
-    if [[ -w $DATA_DIR ]]; then mktemp() { return 1; }; fi
+    if [[ -w $DATA_MOUNT ]]; then mktemp() { return 1; }; fi
     When call time_hook
     The status should be success
     The output should equal "shutdown 0"
-    The path "$DATA_DIR/.galera-prestop-outcome" should not be exist
+    The path "$DATA_MOUNT/.galera-prestop-outcome" should not be exist
     The contents of file "$TEST_DIR/log" should include "outcome=last-member"
   End
 
   It "cleans up a failed replacement and preserves the previous outcome"
-    echo previous > "$DATA_DIR/.galera-prestop-outcome"
+    echo previous > "$DATA_MOUNT/.galera-prestop-outcome"
     mv() { echo "$2" > "$TEST_DIR/temp-path"; return 1; }
     When call time_hook
     The status should be success
     The output should equal "shutdown 0"
-    The contents of file "$DATA_DIR/.galera-prestop-outcome" should equal previous
+    The contents of file "$DATA_MOUNT/.galera-prestop-outcome" should equal previous
     The contents of file "$TEST_DIR/temp-path" should include ".galera-prestop-outcome."
     The path "$(<"$TEST_DIR/temp-path")" should not be exist
   End
@@ -432,7 +432,7 @@ Describe "galera-prestop.sh"
     The status should be success
     The output should equal "shutdown 0"
     The error should match pattern "galera-prestop at=????-??-??T??:??:??Z outcome=last-member waited=0 size=1 index=0 status=Primary state=4"
-    The contents of file "$DATA_DIR/.galera-prestop-outcome" should include "outcome=last-member"
+    The contents of file "$DATA_MOUNT/.galera-prestop-outcome" should include "outcome=last-member"
   End
 
   It "keeps a parseable result if the timestamp is unavailable"
@@ -440,7 +440,7 @@ Describe "galera-prestop.sh"
     When call time_hook
     The status should be success
     The output should equal "shutdown 0"
-    The contents of file "$DATA_DIR/.galera-prestop-outcome" should include "galera-prestop at=unknown outcome=last-member"
+    The contents of file "$DATA_MOUNT/.galera-prestop-outcome" should include "galera-prestop at=unknown outcome=last-member"
   End
 
   Context "with invalid overrides"
@@ -529,7 +529,7 @@ Describe "parallel Galera preStop hooks"
   }
   stop_member() {
     local member=$1 view
-    DATA_DIR="$MODEL_DIR/$member" GALERA_PRESTOP_LOG_PATH="$MODEL_DIR/$member/log" main || return 1
+    DATA_MOUNT="$MODEL_DIR/$member" GALERA_PRESTOP_LOG_PATH="$MODEL_DIR/$member/log" main || return 1
     read -ra view < "$MODEL_DIR/view"
     # Record every call against the live view before simulating the leave delay.
     echo "$member:${view[*]}" >> "$MODEL_DIR/calls"

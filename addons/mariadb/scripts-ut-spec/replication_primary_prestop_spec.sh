@@ -2,8 +2,8 @@
 
 Describe "MariaDB primary write publication during preStop"
   setup() {
-    DATA_DIR=$(mktemp -d)
-    touch "$DATA_DIR/.remote-root-fence-role"
+    DATA_MOUNT=$(mktemp -d)
+    touch "$DATA_MOUNT/.remote-root-fence-role"
     LOCAL=(open_writes)
     # Load only the promotion path, without starting MariaDB.
     eval "$(sed -n '
@@ -11,7 +11,7 @@ Describe "MariaDB primary write publication during preStop"
       /^set_primary_read_write() {$/,/^}$/p
     ' "${SHELLSPEC_CWD:?}/addons/mariadb/scripts/replication-entrypoint.sh")"
   }
-  cleanup() { rm -rf "${DATA_DIR:?}"; }
+  cleanup() { rm -rf "${DATA_MOUNT:?}"; }
   BeforeEach "setup"
   AfterEach "cleanup"
 
@@ -24,7 +24,7 @@ Describe "MariaDB primary write publication during preStop"
   }
   primary_internal_root_write_ready() {
     # Inject preStop after the unlock, while the write probe is succeeding.
-    touch "$DATA_DIR/.prestop-fence-started"
+    touch "$DATA_MOUNT/.prestop-fence-started"
   }
   lock_remote_root_writes() { remote_lock="$1"; }
   set_fail_closed_read_only() { read_only=ON; }
@@ -38,9 +38,9 @@ Describe "MariaDB primary write publication during preStop"
     unlock_value="$1"
     When call set_primary_read_write promote
     The status should equal 1
-    The file "$DATA_DIR/.prestop-fence-started" should be exist
-    The path "$DATA_DIR/.primary-read-write-ready" should not be exist
-    The file "$DATA_DIR/.remote-root-fence-role" should be exist
+    The file "$DATA_MOUNT/.prestop-fence-started" should be exist
+    The path "$DATA_MOUNT/.primary-read-write-ready" should not be exist
+    The file "$DATA_MOUNT/.remote-root-fence-role" should be exist
     The variable read_only should equal ON
     The variable remote_lock should equal "promote-prestop-fence-started"
     The variable local_lock should equal "promote-prestop-fence-started"

@@ -71,24 +71,32 @@ spec:
             INITDB_EOF
             chmod +x /docker-entrypoint-initdb.d/01-kb-internal-root.sh
 
-            # Copy TLS certs to data dir (root:root 600 mounts are unreadable by mysql user)
+            : "${DATA_MOUNT:?DATA_MOUNT is required}"
+            mkdir -p "${DATA_MOUNT}/data" "${DATA_MOUNT}/tmp"
+            chown -R mysql:mysql "${DATA_MOUNT}/data" "${DATA_MOUNT}/tmp"
+
+            # Copy TLS certs to the mount root (root:root 600 mounts are unreadable by mysql user)
             if [ "${TLS_ENABLED:-false}" = "true" ] && [ -d /etc/pki/mariadb-ssl ]; then
-              mkdir -p /var/lib/mysql/tls
-              cp -L /etc/pki/mariadb-ssl/ca.crt  /var/lib/mysql/tls/
-              cp -L /etc/pki/mariadb-ssl/tls.crt /var/lib/mysql/tls/
-              cp -L /etc/pki/mariadb-ssl/tls.key /var/lib/mysql/tls/
-              chown -R mysql:mysql /var/lib/mysql/tls 2>/dev/null || true
-              chmod 644 /var/lib/mysql/tls/ca.crt /var/lib/mysql/tls/tls.crt
-              chmod 600 /var/lib/mysql/tls/tls.key
+              mkdir -p "${DATA_MOUNT}/tls"
+              cp -L /etc/pki/mariadb-ssl/ca.crt  "${DATA_MOUNT}/tls/"
+              cp -L /etc/pki/mariadb-ssl/tls.crt "${DATA_MOUNT}/tls/"
+              cp -L /etc/pki/mariadb-ssl/tls.key "${DATA_MOUNT}/tls/"
+              chown -R mysql:mysql "${DATA_MOUNT}/tls" 2>/dev/null || true
+              chmod 644 "${DATA_MOUNT}/tls/ca.crt" "${DATA_MOUNT}/tls/tls.crt"
+              chmod 600 "${DATA_MOUNT}/tls/tls.key"
               exec /usr/local/bin/docker-entrypoint.sh mariadbd \
-                "--ssl-ca=/var/lib/mysql/tls/ca.crt" \
-                "--ssl-cert=/var/lib/mysql/tls/tls.crt" \
-                "--ssl-key=/var/lib/mysql/tls/tls.key"
+                "--datadir=${DATA_MOUNT}/data" \
+                "--tmpdir=${DATA_MOUNT}/tmp" \
+                "--ssl-ca=${DATA_MOUNT}/tls/ca.crt" \
+                "--ssl-cert=${DATA_MOUNT}/tls/tls.crt" \
+                "--ssl-key=${DATA_MOUNT}/tls/tls.key"
             else
-              exec /usr/local/bin/docker-entrypoint.sh mariadbd
+              exec /usr/local/bin/docker-entrypoint.sh mariadbd \
+                "--datadir=${DATA_MOUNT}/data" \
+                "--tmpdir=${DATA_MOUNT}/tmp"
             fi
         volumeMounts:
-          - mountPath: /var/lib/mysql
+          - mountPath: {{ .Values.dataMountPath | quote }}
             name: data
           - mountPath: /etc/mysql/conf.d
             name: mariadb-config
@@ -116,6 +124,7 @@ spec:
             port: 3306
             targetPort: mariadb
   vars:
+    {{- include "mariadb.pathEnv" . | nindent 4 }}
     - name: MARIADB_ROOT_USER
       value: root
     - name: MARIADB_ROOT_PASSWORD
