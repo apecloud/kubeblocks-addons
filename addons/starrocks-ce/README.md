@@ -37,6 +37,17 @@ KubeBlocks supports creating a **shared-nothing** StarRocks cluster.
   kubectl create ns demo
   ```
 
+## Upgrading the addon to 1.1.0-alpha.1
+
+The addon retains the old ComponentDefinitions by default. Existing clusters do not migrate automatically.
+To defer migration, pin both components to `starrocks-ce-fe-1.1.0-alpha.0` and `starrocks-ce-be-1.1.0-alpha.0`, respectively.
+
+Before migrating, scale clusters with one or two FE replicas to at least three.
+Switch FE and BE together to `starrocks-ce-fe-1.1.0-alpha.1` and `starrocks-ce-be-1.1.0-alpha.1`
+because BE uses the matching FE definition for service discovery and credentials.
+Plan for a rolling recreation of both FE and BE pods.
+Keep the FE replica count unchanged during the componentDef migration and wait for all FE pods to finish rolling recreation before scaling down.
+
 ## Examples
 
 ### Create

@@ -13,6 +13,21 @@ spec:
   updateStrategy: Parallel
   podManagementPolicy: Parallel
   serviceKind: starrocks-fe
+  replicasLimit:
+    minReplicas: 3
+    maxReplicas: 16384
+  lifecycleActions:
+    memberLeave:
+      # kbagent clamps actions at 60s. The script performs one bounded
+      # observation per phase below this truthful 50s boundary.
+      timeoutSeconds: 50
+      exec:
+        command:
+          - /bin/bash
+          - -c
+          - /scripts/fe-member-leave.sh
+        targetPodSelector: Any
+        container: fe
   services:
   - name: fe
     serviceName: fe
