@@ -44,7 +44,7 @@ build_cli() {
   fi
 }
 
-# Targeted snapshot checks and live rechecks share a deadline. Data-plane
+# Targeted snapshot checks and live rechecks share a deadline. Switchover
 # verification sets its own deadline. Once started, FAILOVER gets the full 5s.
 run_with_timeout() {
   local limit=5 remaining
@@ -219,6 +219,47 @@ parse_sentinel_master_meta() {
       print meta["num-slaves"], meta["down-after-milliseconds"]
     }
   ' <<< "${1//$'\r'/}"
+}
+
+# After +switch-master, runid can be empty until the next primary INFO.
+# Stale replica entries left by scale-in do not affect the primary identity.
+parse_sentinel_master_committed() {
+  awk -v expected="$2" '
+    NR % 2 { key = $0; next }
+    key == "flags" { flags = $0; seen_flags++ }
+    key == "runid" { runid = $0; seen_runid++ }
+    END {
+      if (NR < 2 || NR % 2 || expected == "" || seen_flags != 1 || seen_runid != 1) exit 1
+      if (flags != "master" || runid !~ /^[[:xdigit:]]+$/ || "id:" runid != "id:" expected) exit 1
+    }
+  ' <<< "${1//$'\r'/}"
+}
+
+confirm_sentinel_master_quorum() {
+  local expected_id="$1" new_master_fqdn="$2" configured=() sentinel_fqdns=()
+  local s_fqdn master total quorum confirmed=0
+  IFS=',' read -ra configured <<< "${SENTINEL_POD_FQDN_LIST:-}"
+  for s_fqdn in "${configured[@]}"; do
+    [ -n "$s_fqdn" ] || continue
+    sentinel_fqdns+=("$s_fqdn")
+  done
+  total="${#sentinel_fqdns[@]}"
+  if [ "$total" -eq 0 ]; then
+    echo "WARNING: no configured Sentinels available to confirm new primary ${new_master_fqdn}" >&2
+    return 1
+  fi
+  quorum=$(( total / 2 + 1 ))
+  for s_fqdn in "${sentinel_fqdns[@]}"; do
+    if [ -n "${target_deadline:-}" ] && (( SECONDS >= target_deadline )); then break; fi
+    sentinel_cli_for "$s_fqdn"
+    master=$(run_with_timeout "${_sentinel_cli[@]}" --raw SENTINEL MASTER "$VALKEY_COMPONENT_NAME" 2>/dev/null) || continue
+    if parse_sentinel_master_committed "$master" "$expected_id"; then
+      confirmed=$((confirmed + 1))
+      if (( confirmed >= quorum )); then return 0; fi
+    fi
+  done
+  echo "Waiting for Sentinel quorum to commit ${new_master_fqdn} (${confirmed}/${total}, need ${quorum})"
+  return 1
 }
 
 check_sentinel_priority_ready() {
@@ -484,6 +525,7 @@ wait_for_new_master() {
     IFS=',' read -ra pod_fqdns <<< "$(pod_fqdns_with_candidate "${expected_fqdn}")"
     for fqdn in "${pod_fqdns[@]}"; do
       (( SECONDS < deadline )) || break
+      [ -n "$fqdn" ] || continue
       # Match pod names exactly. Probe the old primary only after finding a new one.
       [ "${fqdn%%.*}" != "${exclude_fqdn%%.*}" ] || continue
       if [ -n "$expected_fqdn" ] && [ "${fqdn%%.*}" != "${expected_fqdn%%.*}" ]; then continue; fi
@@ -491,6 +533,15 @@ wait_for_new_master() {
       [ "$role" = master ] || continue
       if [ -n "$exclude_fqdn" ] && { ! role=$(get_role "$exclude_fqdn") || [ "$role" != slave ]; }; then
         echo "Waiting for old primary $exclude_fqdn to step down"
+        break
+      fi
+      # Coordinated failover can flip both roles before Sentinel commits.
+      local new_master_id
+      if ! new_master_id=$(get_run_id "${fqdn}" 1); then
+        echo "Waiting for new primary ${fqdn} run_id"
+        break
+      fi
+      if ! confirm_sentinel_master_quorum "${new_master_id}" "${fqdn}"; then
         break
       fi
       echo "New primary confirmed: ${fqdn}"
@@ -626,10 +677,12 @@ switchover_with_sentinel() {
       sleep_when_ut_mode_false 1
     done
     if ! is_empty "${candidate_role}" && [ "${candidate_role}" = "master" ]; then
-      # A retry can observe the promotion before the old primary has stepped down.
-      if [ -n "$KB_SWITCHOVER_CURRENT_FQDN" ] && [ "${KB_SWITCHOVER_CURRENT_FQDN%%.*}" != "${candidate_fqdn%%.*}" ]; then
-        wait_for_new_master "$candidate_fqdn" "$KB_SWITCHOVER_CURRENT_FQDN" || return $?
+      # A retry can observe the promotion before demotion or Sentinel commit.
+      local exclude_fqdn=""
+      if [ -n "${KB_SWITCHOVER_CURRENT_FQDN:-}" ] && [ "${KB_SWITCHOVER_CURRENT_FQDN%%.*}" != "${candidate_fqdn%%.*}" ]; then
+        exclude_fqdn="$KB_SWITCHOVER_CURRENT_FQDN"
       fi
+      wait_for_new_master "$candidate_fqdn" "$exclude_fqdn" || return $?
       echo "Candidate ${candidate_fqdn} already master — switchover target achieved, returning success (idempotent)." >&2
       return 0
     elif ! is_empty "${candidate_role}" && [ "${candidate_role}" != "slave" ]; then
