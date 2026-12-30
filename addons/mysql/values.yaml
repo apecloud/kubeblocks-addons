@@ -5,6 +5,9 @@
 image:
   registry:  docker.io
   repository: mysql
+  ## @param image.proxySQL3011 Optional complete ProxySQL 3.0.11 image reference.
+  ## Pin a compatible image before selecting serviceVersion 3.0.11.
+  proxySQL3011: ""
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
   # example for mysql 8.0

@@ -9,11 +9,23 @@ metadata:
 spec:
   compatibilityRules:
     - compDefs:
-        - proxysql-mysql
+        - proxysql-{{ include "mysql.cmpdNamePrefix" . }}
       releases:
         - 2.4.4
+        {{- if .Values.image.proxySQL3011 }}
+        - "3.0.11"
+        {{- end }}
   releases:
     - name: 2.4.4
       serviceVersion: 2.4.4
       images:
         proxysql: {{ .Values.image.registry | default "docker.io" }}/apecloud/proxysql:2.4.4
+    {{- with .Values.image.proxySQL3011 }}
+    {{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*(:3[.]0[.]11|@sha256:[a-f0-9]{64}|:3[.]0[.]11@sha256:[a-f0-9]{64})$" .) }}
+    {{- fail "image.proxySQL3011 must be a full image reference with tag 3.0.11 or a pinned sha256 digest" }}
+    {{- end }}
+    - name: "3.0.11"
+      serviceVersion: "3.0.11"
+      images:
+        proxysql: {{ . | quote }}
+    {{- end }}
