@@ -13,6 +13,25 @@
 Describe "replication-entrypoint read_only fail-closed startup contract"
   ENTRYPOINT="${SHELLSPEC_CWD:?}/addons/mariadb/scripts/replication-entrypoint.sh"
 
+  It "rejects a flat volume before init-syncer writes to it"
+    dir="$SHELLSPEC_TMPBASE/flat-replication"
+    mkdir -p "$dir/mysql"
+    init_flat() {
+      helm template mariadb "$SHELLSPEC_CWD/addons/mariadb" -s templates/cmpd-replication.yaml |
+        awk '/^    initContainers:/ { init = 1 }
+             init && /DATA_MOUNT is required}/ { script = 1 }
+             script && /imagePullPolicy:/ { exit }
+             script' | DATA_MOUNT="$dir" /bin/sh
+    }
+    When run init_flat
+    The status should equal 1
+    The stderr should include "Legacy flat data found"
+    The path "$dir/data" should not be exist
+    The path "$dir/runtime-overrides.d" should not be exist
+    The path "$dir/runtime-overrides.cnf" should not be exist
+    The path "$dir/.replication-pending" should not be exist
+  End
+
   extract_mariadbd_launch() {
     # The bootstrap launch: from the `docker-entrypoint.sh mariadbd \`
     # line to the line ending the backslash-continued argv (bind-address).

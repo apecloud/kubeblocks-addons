@@ -72,6 +72,10 @@ spec:
             chmod +x /docker-entrypoint-initdb.d/01-kb-internal-root.sh
 
             : "${DATA_MOUNT:?DATA_MOUNT is required}"
+            if [ ! -d "${DATA_MOUNT}/data/mysql" ] && [ -d "${DATA_MOUNT}/mysql" ]; then
+              echo "Legacy flat data found in ${DATA_MOUNT}; refusing to initialize ${DATA_MOUNT}/data. Use the previous ComponentDefinition or restore a backup into a new cluster." >&2
+              exit 1
+            fi
             mkdir -p "${DATA_MOUNT}/data" "${DATA_MOUNT}/tmp"
             chown -R mysql:mysql "${DATA_MOUNT}/data" "${DATA_MOUNT}/tmp"
 

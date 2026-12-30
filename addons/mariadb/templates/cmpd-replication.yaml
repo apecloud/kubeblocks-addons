@@ -134,6 +134,10 @@ spec:
           - -c
           - |
             : "${DATA_MOUNT:?DATA_MOUNT is required}"
+            if [ ! -d "${DATA_MOUNT}/data/mysql" ] && [ -d "${DATA_MOUNT}/mysql" ]; then
+              echo "Legacy flat data found in ${DATA_MOUNT}; refusing to initialize ${DATA_MOUNT}/data. Use the previous ComponentDefinition or restore a backup into a new cluster." >&2
+              exit 1
+            fi
             cp -r /bin/syncer /bin/syncerctl /tools/
             mkdir -p "${DATA_MOUNT}/data"
             chgrp 1000 "${DATA_MOUNT}" && chmod 2775 "${DATA_MOUNT}"

@@ -20,6 +20,20 @@ Describe "MariaDB standalone role probe"
   }
   BeforeAll render_standalone
 
+  It "rejects a flat volume before creating standalone directories"
+    dir="$SHELLSPEC_TMPBASE/flat-standalone"
+    mkdir -p "$dir/mysql"
+    start_flat() {
+      sed -n '/DATA_MOUNT is required}/,/^ *volumeMounts:/ { /volumeMounts:/d; p; }' "$cmpd" |
+        DATA_MOUNT="$dir" "$BASH"
+    }
+    When run start_flat
+    The status should equal 1
+    The stderr should include "Legacy flat data found"
+    The path "$dir/data" should not be exist
+    The path "$dir/tmp" should not be exist
+  End
+
   check_roles() {
     awk '
       /^  [^ ]/ { section = $1 }

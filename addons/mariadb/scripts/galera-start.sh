@@ -485,6 +485,10 @@ remove_stale_galera_sst_auth() {
 main() {
   trap 'exit 143' TERM
   trap 'exit 130' INT
+  if [ ! -d "$(engine_data_dir)/mysql" ] && [ -d "${DATA_MOUNT}/mysql" ]; then
+    echo "Legacy flat data found in ${DATA_MOUNT}; refusing to initialize $(engine_data_dir). Use the previous ComponentDefinition." >&2
+    exit 1
+  fi
   setup_data_dir
   _report_previous_prestop_outcome
   # Clear stale probe markers before capture can fail. The watcher keeps

@@ -689,6 +689,44 @@ EOF
     End
   End
 
+  It "rejects a flat volume before creating layered Galera directories"
+    dir="$TEST_DIR/flat"
+    mkdir -p "$dir/mysql"
+    unset DATA_DIR
+    export DATA_MOUNT="$dir"
+    When run "$BASH" "$(script_file)"
+    The status should equal 1
+    The stderr should include "Legacy flat data found"
+    The stderr should not include "restore a backup"
+    The path "$dir/data" should not be exist
+    The path "$dir/log" should not be exist
+    The path "$dir/binlog" should not be exist
+    The path "$dir/tmp" should not be exist
+  End
+
+  It "keeps the flat datadir for legacy Galera components"
+    dir="$TEST_DIR/flat"
+    mkdir -p "$dir/mysql"
+    printf 'uuid: 00000000-0000-0000-0000-000000000000\nseqno: -1\nsafe_to_bootstrap: 0\n' > "$dir/grastate.dat"
+    start_legacy() {
+      "$BASH" -s -- "$(script_file)" "$dir" <<'LEGACY'
+unset DATA_MOUNT
+export DATA_DIR="$2" POD_NAME=mdb-galera-mariadb-0
+__SOURCED__=1 source "$1"
+chown() { :; }
+_any_peer_alive() { return 1; }
+sleep() { if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then exit 0; fi; }
+_run_mariadbd() { wait; printf '<%s>\n' "$@"; }
+main
+LEGACY
+    }
+    When run start_legacy
+    The status should be success
+    The stderr should not include "Legacy flat data found"
+    The output should include "<--datadir=$dir>"
+    The path "$dir/data" should not be exist
+  End
+
   It "starts pod-0 as a joiner when safe_to_bootstrap=0"
     POD_NAME=mdb-galera-mariadb-0
     write_grastate -1 0
