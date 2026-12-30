@@ -1262,12 +1262,14 @@ recover_semisync_slave_health_after_rejoin() {
   local status deadline
   deadline=$((SECONDS + 10))
   while [ $SECONDS -lt $deadline ]; do
+    [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
     status=$("${LOCAL[@]}" -N -s -e \
       "SHOW STATUS LIKE 'Rpl_semi_sync_slave_status';" 2>/dev/null | awk '{print $2}')
     [ "${status}" = "ON" ] && return 0
     sleep 2
   done
 
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   echo "Rpl_semi_sync_slave_status=OFF after replication rejoin; restarting IO thread"
   "${LOCAL[@]}" -e "STOP SLAVE IO_THREAD; START SLAVE IO_THREAD;" 2>/dev/null || true
 
@@ -1379,6 +1381,7 @@ keep_replica_pending_until_healthy() {
   replica_lock_abort_if_syncer_primary "${label}-pending-after-read-only"
   syncer_primary_rc=$?
   [ "${syncer_primary_rc}" -eq 2 ] && return 2
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   "${LOCAL[@]}" -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
   lock_local_root_writes "${label}-pending" || rc=1
   replica_lock_abort_if_syncer_primary "${label}-pending-after-local-lock"
@@ -1418,6 +1421,7 @@ publish_replica_after_rejoin_ready() {
   if ! expose_sql_listener_for_safe_role "${label}"; then
     return 1
   fi
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   "${LOCAL[@]}" -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
   set_replica_read_only "${label}-after-expose"
   replica_rejoin_rc=$?
@@ -1444,7 +1448,7 @@ publish_replica_after_rejoin_ready() {
     lock_local_root_writes "${label}-after-expose-not-healthy" || true # tier=fail-path-defensive
     return 1
   fi
-  recover_semisync_slave_health_after_rejoin
+  recover_semisync_slave_health_after_rejoin || return 1
   mark_replication_ready
   return 0
 }
@@ -1487,22 +1491,6 @@ fence_read_only_for_prestop() {
   timeout 2 "${LOCAL[@]}" \
     -e "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" \
     >> ${DATA_DIR}/log/prestop-watchdog.log 2>&1 || true
-}
-stop_mariadbd_for_prestop() {
-  local pids
-  pids="$(mariadbd_pids | tr '\n' ' ')"
-  if [ -z "${pids}" ]; then
-    prestop_watchdog_log "mariadbd pid not found"
-    return 0
-  fi
-  prestop_watchdog_log "term mariadbd pids=${pids}"
-  kill -TERM ${pids} 2>/dev/null || true
-  sleep 1
-  pids="$(mariadbd_pids | tr '\n' ' ')"
-  if [ -n "${pids}" ]; then
-    prestop_watchdog_log "kill mariadbd pids=${pids}"
-    kill -KILL ${pids} 2>/dev/null || true
-  fi
 }
 wait_for_mariadb_local() {
   until "${LOCAL[@]}" -e "SELECT 1" >/dev/null 2>&1; do
@@ -1883,6 +1871,7 @@ configure_replication_from_primary_service_once() {
   # this iteration as a successful follow attempt.
   local label="${1:-runtime-secondary-follow}"
   local primary_sid master_gtid local_gtid slave_status replica_rejoin_rc
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   mark_replication_pending
   set_replica_read_only "${label}-enter"
   replica_rejoin_rc=$?
@@ -1907,6 +1896,7 @@ configure_replication_from_primary_service_once() {
     -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null || echo "")
   local_gtid=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
   prestop_watchdog_log "runtime-secondary-follow-configure-begin label=${label} primary_sid=${primary_sid} service_id=${SERVICE_ID} local_gtid=${local_gtid:-<empty>} primary_gtid=${master_gtid:-<empty>}"
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   if [ -z "${local_gtid}" ]; then
     if ! "${LOCAL[@]}" -e "
       STOP SLAVE;
@@ -1931,6 +1921,7 @@ configure_replication_from_primary_service_once() {
     # before-image (because it was last set by replication
     # from this same primary lineage), so START SLAVE
     # SQL_THREAD applies cleanly.
+    [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
     if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
       # tier=error-recovery: SQL thread start has already failed.
       # mark_replication_pending + best-effort defensive locks +
@@ -2053,7 +2044,6 @@ prestop_fence_watchdog() {
         pause_syncer_for_prestop
       fi
       fence_read_only_for_prestop
-      stop_mariadbd_for_prestop
       sleep 1
       continue
     fi
@@ -2298,6 +2288,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
   lock_local_root_writes "wait-primary-loop-entry" || true # tier=startup-defensive
   _no_primary_iters=0
   while true; do
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
     # Step 1: find primary (timeout 10 prevents hang if primary unresponsive)
     PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>/dev/null || echo "")
@@ -2328,6 +2319,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
     MASTER_GTID=$(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null)
     LOCAL_GTID=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
     if [ -z "${LOCAL_GTID}" ]; then
       if ! "${LOCAL[@]}" -e "
         STOP SLAVE;
@@ -2349,6 +2341,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
       # .kb_health_check on local secondary which directly
       # triggered the 1032 cascade documented in cluster
       # mdb-repro-1032 evidence (2026-05-25 08:03Z).
+      if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
       if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
         # tier=error-recovery: SQL thread start has already failed.
         # mark_replication_pending + best-effort defensive locks +
