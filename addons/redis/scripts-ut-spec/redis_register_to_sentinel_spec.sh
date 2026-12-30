@@ -126,6 +126,7 @@ Describe 'register_to_sentinel.sh'
 
   Describe 'construct_sentinel_sub_command()'
     It 'constructs the sentinel monitor sub command correctly'
+      sentinel_quorum=2
       When call construct_sentinel_sub_command "monitor" "redis-redis" "redis-redis-0.redis-redis.default.svc.cluster.local" "6379"
       The status should be success
       The variable "sentinel_cli_cmd[*]" should eq "SENTINEL monitor redis-redis redis-redis-0.redis-redis.default.svc.cluster.local 6379 2"
@@ -236,6 +237,7 @@ Describe 'register_to_sentinel.sh'
 
   Describe 'register_to_sentinel()'
     It 'registers the redis primary to sentinel'
+      sentinel_quorum=2
       get_sentinel_version() { echo 7.0.0; }
       sentinel_host="redis-redis-sentinel-0.redis-redis-sentinel-headless.default.svc.cluster.local"
       sentinel_port="26379"
@@ -276,6 +278,7 @@ Describe 'register_to_sentinel.sh'
     Context 'reconnecting the Sentinel command connection'
       setup_registration() {
         calls=$(mktemp)
+        sentinel_quorum=2
         SERVICE_VERSION=6.2.17
         remote_version=6.2.17
         IS_REDIS5=false
@@ -374,10 +377,54 @@ Describe 'register_to_sentinel.sh'
         The contents of file "$calls" should not include 'SENTINEL RESET'
       End
 
-      It 'resumes partial registration when the first Sentinel already monitors the primary'
+      setup_topology() {
         REDIS_COMPONENT_NAME=primary
         REDIS_POD_NAME_LIST=redis-0
         REDIS_POD_FQDN_LIST=redis-0.redis-headless.ct-test-ns.svc.cluster.local
+      }
+
+      It 'registers a single Sentinel with quorum one'
+        setup_topology
+        SENTINEL_POD_FQDN_LIST=sentinel-1
+        When run register_to_sentinel_wrapper
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include "SENTINEL monitor primary $REDIS_POD_FQDN_LIST 6379 1"
+      End
+
+      It 'updates an existing monitor after scaling down to one Sentinel'
+        setup_topology
+        SENTINEL_POD_FQDN_LIST=sentinel-0
+        When run register_to_sentinel_wrapper
+        The status should be success
+        The output should include 'already monitoring'
+        The contents of file "$calls" should include 'SENTINEL set primary quorum 1'
+        The contents of file "$calls" should not include 'SENTINEL monitor'
+      End
+
+      It 'keeps quorum two for three Sentinels'
+        setup_topology
+        SENTINEL_POD_FQDN_LIST=sentinel-0,sentinel-1,sentinel-2
+        When run register_to_sentinel_wrapper
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include 'SENTINEL set primary quorum 2'
+        The contents of file "$calls" should include "SENTINEL monitor primary $REDIS_POD_FQDN_LIST 6379 2"
+      End
+
+      It 'uses the full five-pod majority when rebuilding one Sentinel'
+        setup_topology
+        SENTINEL_POD_FQDN_LIST=sentinel-0.svc,sentinel-1.svc,sentinel-2.svc,sentinel-3.svc,sentinel-4.svc
+        REBUILD_SENTINEL_POD_NAME=sentinel-2
+        When run register_to_sentinel_wrapper
+        The status should be success
+        The output should include 'succeeded!'
+        The contents of file "$calls" should include "-h sentinel-2.svc -p 26379 SENTINEL monitor primary $REDIS_POD_FQDN_LIST 6379 3"
+        The contents of file "$calls" should not include '-h sentinel-0.svc'
+      End
+
+      It 'resumes partial registration when the first Sentinel already monitors the primary'
+        setup_topology
         SENTINEL_POD_FQDN_LIST=sentinel-0,sentinel-1
         When run register_to_sentinel_wrapper
         The status should be success
