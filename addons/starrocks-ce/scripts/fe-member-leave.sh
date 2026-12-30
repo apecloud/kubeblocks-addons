@@ -368,7 +368,7 @@ run_leader_transfer() {
       java -jar "${BDB_JE_JAR_PATH}" DbGroupAdmin \
       -helperHosts "${HELPER_ENDPOINTS}" \
       -groupName PALO_JOURNAL_GROUP \
-      -transferMaster -force "${CANDIDATE_NAMES}" "${BDB_TRANSFER_TIMEOUT_MILLIS}" \
+      -transferMaster -force "${CANDIDATE_NAMES}" "${BDB_TRANSFER_TIMEOUT_MILLIS} ms" \
       ; then
     rm -f "${out_file}" "${err_file}"
     return 0
