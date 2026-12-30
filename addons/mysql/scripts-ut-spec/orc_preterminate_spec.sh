@@ -343,6 +343,7 @@ case "$path" in
     echo '{"Code":"OK"}' ;;
   *) exit 99 ;;
 esac
+if [[ $* == *' -w '* ]]; then printf '\n200'; fi
 CURL
       chmod +x "$fixture/curl"
       When run bash "$fixture/action"
@@ -359,13 +360,16 @@ CURL
 #!/bin/bash
 [[ " $* " == *' --head '* ]] && exit 0
 echo "${!#}" >> "$CALLS"
+status=200
 case "${!#}" in
   */clusters-info) echo "$BEFORE" ;;
   */forget-cluster/business)
+    status=403
     echo '{"Code":"ERROR","Message":"permission denied"}'
     if [[ " $* " == *' --fail-with-body '* ]]; then exit 22; fi ;;
   *) exit 99 ;;
 esac
+if [[ $* == *' -w '* ]]; then printf '\n%s' "$status"; fi
 CURL
     chmod +x "$fixture/curl"
     When run bash "$fixture/action"
