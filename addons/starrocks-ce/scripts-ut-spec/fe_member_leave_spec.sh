@@ -178,7 +178,7 @@ count_file="${fixture_dir}/java-count"
 count=0
 [ -f "${count_file}" ] && count=$(cat "${count_file}")
 printf '%s' "$((count + 1))" > "${count_file}"
-printf '%s' "$*" > "${fixture_dir}/java-args"
+printf '<%s>' "$@" > "${fixture_dir}/java-args"
 if [ "${SCENARIO}" = "leader_transfer_fail" ]; then
   echo "transfer rejected for secret-value" >&2
   exit 44
@@ -446,8 +446,8 @@ TIMEOUT_MOCK
     SCENARIO="leader_with_observer"
     When call run_member_leave
     The status should be success
-    The stdout should include "-helperHosts starrocks-fe-0.starrocks-fe-headless:9010,starrocks-fe-1.starrocks-fe-headless:9010 -groupName"
-    The stdout should include "-transferMaster -force fe-0,fe-1 5000"
+    The stdout should include "<-helperHosts><starrocks-fe-0.starrocks-fe-headless:9010,starrocks-fe-1.starrocks-fe-headless:9010><-groupName>"
+    The stdout should include "<-transferMaster><-force><fe-0,fe-1><5000 ms>"
     The stdout should not include "fe-3"
     The stdout should include "-e ALTER SYSTEM DROP FOLLOWER 'starrocks-fe-2.new-headless:9011';"
     The stdout should include "QUERY_COUNT=5"
