@@ -102,7 +102,7 @@ def main():
                 break
 
         # 3. 所有balance data完成后执行balance leader
-        if all_succeed:
+        if all_succeed and not failed_spaces:
             for space in spaces:
                 balance_leader(client,space)
         if not all_succeed or len(failed_spaces) > 0:
