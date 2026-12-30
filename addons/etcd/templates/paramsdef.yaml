@@ -16,7 +16,10 @@ spec:
     - auto-compaction-mode
     - auto-compaction-retention
     - log-level
-    - logger
+    - quota-backend-bytes
+    - heartbeat-interval
+    - election-timeout
+    - strict-reconfig-check
     - enable-pprof
     - snapshot-count
     - max-snapshots
@@ -26,11 +29,16 @@ spec:
     cue: |-
       #EtcdParameter: {
         "auto-compaction-mode"?: string & "periodic" | "revision"
-        "auto-compaction-retention"?: string
+        "auto-compaction-retention"?: string & =~"^([0-9]+|(([0-9]+([.][0-9]*)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$"
         "log-level"?: string & "debug" | "info" | "warn" | "error" | "panic" | "fatal"
-        "logger"?: string & "zap"
+        "quota-backend-bytes"?: int & >=0 & <=8589934592
+        "heartbeat-interval"?: int & >=1 & <=10000
+        "election-timeout"?: int & >=5 & <=50000
+        "strict-reconfig-check"?: bool
         "enable-pprof"?: bool
-        "snapshot-count"?: int & >=0
-        "max-snapshots"?: int & >=0
-        "max-wals"?: int & >=0
+        "snapshot-count"?: int & >=1 & <=2147483647
+        "max-snapshots"?: int & >=0 & <=2147483647
+        "max-wals"?: int & >=0 & <=2147483647
+        ...
       }
+      configuration: #EtcdParameter & {}
