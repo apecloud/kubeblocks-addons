@@ -198,7 +198,7 @@ Define agent container
   - name: LOGROTATE_SIZE
     value: 500M
   - name: RATE_LIMIT
-    value: "524288000"
+    value: "1000"
   - name: POD_NAME
     valueFrom:
       fieldRef:
