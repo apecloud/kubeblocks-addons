@@ -36,6 +36,12 @@ KubeBlocks supports creating a **shared-nothing** StarRocks cluster.
   kubectl create ns demo
   ```
 
+## Upgrading the addon to 1.0.2
+
+The upgrade creates `starrocks-ce-fe-1.0.2` and `starrocks-ce-be-1.0.2` to accommodate immutable changes to FE member removal and replica limits. By default, Helm retains the 1.0.1 definitions. Existing clusters do not migrate automatically.
+
+Before migrating a cluster with one or two FEs, scale it to at least three FEs. During a maintenance window, switch both the FE and BE `componentDef` fields to the 1.0.2 definitions together. BE references the matching FE definition for service discovery and credentials. The switch triggers a rolling recreation of Pods.
+
 ## Examples
 
 ### Create
