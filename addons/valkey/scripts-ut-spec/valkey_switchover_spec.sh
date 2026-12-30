@@ -95,6 +95,9 @@ Describe "Valkey Switchover Bash Script Tests"
       *"--raw INFO server"*)
         printf 'run_id:cafe\r\n'
         ;;
+      *"--raw SENTINEL MASTER "*)
+        printf 'flags\nmaster\nrunid\ncafe\n'
+        ;;
       *"CONFIG GET replica-priority"*)
         prio="$(override_for_host "${MOCK_PRIORITY_OVERRIDES:-}" "${host}")" || prio="${MOCK_PRIORITIES-100}"
         printf 'replica-priority\n%s\n' "${prio}"
@@ -605,7 +608,30 @@ Describe "Valkey Switchover Bash Script Tests"
     End
   End
 
-  # ══ data-plane verification ═════════════════════════════════════════════
+  # ══ switchover verification ═════════════════════════════════════════════
+
+  Describe "parse_sentinel_master_committed()"
+    It "matches a hexadecimal runid literally and ignores unrelated fields"
+      When call parse_sentinel_master_committed $'runid\r\n1234e5\r\nNew_Field\r\nvalue\r\nflags\r\nmaster\r' 1234e5
+      The status should be success
+      The stdout should eq ""
+    End
+
+    Parameters
+      numeric-alias   $'flags\nmaster\nrunid\n1234e5' 123400000
+      non-hex         $'flags\nmaster\nrunid\nxyz' xyz
+      empty-expected  $'flags\nmaster\nrunid\ncafe' ''
+      missing-flags   $'runid\ncafe' cafe
+      missing-runid   $'flags\nmaster' cafe
+      duplicate-flags $'flags\nmaster\nflags\nmaster\nrunid\ncafe' cafe
+      duplicate-runid $'flags\nmaster\nrunid\ncafe\nrunid\ncafe' cafe
+    End
+    It "rejects $1"
+      When call parse_sentinel_master_committed "$2" "$3"
+      The status should eq 1
+    End
+  End
+
   reset_clock() {
     unset SECONDS
     SECONDS=0
@@ -614,6 +640,124 @@ Describe "Valkey Switchover Bash Script Tests"
   Describe "check_switchover_result()"
     Before "reset_clock"
     sleep_when_ut_mode_false() { SECONDS=$((SECONDS + $1)); }
+
+    Context "after the data nodes have switched roles"
+      setup_roles() {
+        VALKEY_POD_FQDN_LIST=vk-0.svc,,vk-1.svc
+        VALKEY_COMPONENT_NAME=vk
+        SENTINEL_POD_FQDN_LIST=s0
+        calls="$SHELLSPEC_TMPBASE/confirmation-calls"
+        : > "$calls"
+      }
+      Before "setup_roles"
+
+      get_run_id() { echo cafe; }
+
+      valkey_role() {
+        if [ "$1" = vk-0.svc ]; then echo slave; else echo master; fi
+      }
+
+      It "reads the live run_id once per round, including after a restart"
+        get_run_id() {
+          echo "$SECONDS $*" >> "$calls"
+          case "$SECONDS" in
+            0) return 1 ;;
+            5) echo dead ;;
+            *) echo cafe ;;
+          esac
+        }
+        When call check_switchover_result "" vk-0.svc
+        The status should be success
+        The contents of file "$calls" should eq $'0 vk-1.svc 1\n5 vk-1.svc 1\n10 vk-1.svc 1'
+        The stdout should eq $'Waiting for new primary vk-1.svc run_id\nWaiting for Sentinel quorum to commit vk-1.svc (0/1, need 1)\nSwitchover successful: new primary is vk-1.svc.'
+      End
+
+      It "waits through a 30s TILT and stops at two committed Sentinels out of three"
+        SENTINEL_POD_FQDN_LIST=s0,,s1,s2
+        valkey-cli() {
+          echo "$SECONDS $3" >> "$calls"
+          if (( SECONDS >= 30 )) && [ "$3" != s2 ]; then
+            printf 'flags\nmaster\nrunid\ncafe\n'
+          elif [ "$3" = s0 ]; then
+            printf 'flags\nmaster,failover_in_progress,coordinated_failover\nrunid\ndead\n'
+          elif [ "$3" = s2 ] && (( SECONDS >= 25 )); then
+            echo "connection failed" >&2
+            return 124
+          else
+            printf 'flags\nmaster\nrunid\ndead\n'
+          fi
+        }
+        When call check_switchover_result "" vk-0.svc
+        The status should be success
+        The variable SECONDS should eq 30
+        The stdout should include "Waiting for Sentinel quorum to commit vk-1.svc (0/3, need 2)"
+        The stdout should end with "Switchover successful: new primary is vk-1.svc."
+        The stderr should eq ""
+        The contents of file "$calls" should end with $'25 s2\n30 s0\n30 s1'
+      End
+
+      It "confirms the primary without asking for replicas left behind after scale-in"
+        valkey-cli() {
+          echo "$*" >> "$calls"
+          printf 'flags\nmaster\nrunid\ncafe\nnum-slaves\n3\n'
+        }
+        When call check_switchover_result "" vk-0.svc
+        The status should be success
+        The variable SECONDS should eq 0
+        The stdout should eq "Switchover successful: new primary is vk-1.svc."
+        The contents of file "$calls" should eq "--no-auth-warning -h s0 -p 26379 --raw SENTINEL MASTER vk"
+      End
+
+      It "fails closed after 300s without configured Sentinels"
+        SENTINEL_POD_FQDN_LIST=""
+        When call check_switchover_result "" vk-0.svc
+        The status should eq 1
+        The variable SECONDS should eq 300
+        The stderr should include "WARNING: no configured Sentinels available to confirm new primary vk-1.svc"
+        The stderr should end with "ERROR: switchover verification failed — no new primary after 300s"
+        The stdout should eq ""
+      End
+
+      Parameters
+        switching $'flags\nmaster,failover_in_progress\nrunid\ncafe'
+        s_down    $'flags\ns_down,master\nrunid\ncafe'
+        o_down    $'flags\no_down,master\nrunid\ncafe'
+        denied    '-NOAUTH Authentication required'
+        truncated $'flags\nmaster\nrunid\ncafe\nip'
+      End
+      It "times out on a persistent $1 reply"
+        reply=$2
+        valkey-cli() { echo "$reply"; }
+        When call check_switchover_result "" vk-0.svc
+        The status should eq 1
+        The variable SECONDS should eq 300
+        The stdout should include "Waiting for Sentinel quorum to commit vk-1.svc (0/1, need 1)"
+        The stdout should not include "Switchover successful"
+        The stderr should eq "ERROR: switchover verification failed — no new primary after 300s"
+      End
+    End
+
+    It "caps the last run_id and Sentinel probes at the remaining verification budget"
+      ut_mode=false
+      VALKEY_POD_FQDN_LIST=vk-0.svc,vk-1.svc
+      SENTINEL_POD_FQDN_LIST=s0
+      valkey_role() {
+        if [ "$1" = vk-0.svc ]; then echo slave; else echo master; fi
+      }
+      timeout() {
+        echo "$1 $5" >> "$CLI_LOG"
+        if [ "$5" = vk-1.svc ]; then echo run_id:cafe; else return 124; fi
+      }
+      sleep_when_ut_mode_false() {
+        if (( SECONDS == 0 )); then SECONDS=299; else SECONDS=$((SECONDS + $1)); fi
+      }
+      When call check_switchover_result "" vk-0.svc
+      The status should eq 1
+      The stdout should include "Waiting for Sentinel quorum to commit vk-1.svc (0/1, need 1)"
+      The stderr should include "no new primary after 300s"
+      The contents of file "$CLI_LOG" should eq $'5 vk-1.svc\n5 s0\n1 vk-1.svc\n1 s0'
+      The variable SECONDS should eq 300
+    End
 
     It "succeeds once the requested candidate reports master"
       MOCK_ROLE_OVERRIDES="valkey-0.h=slave,valkey-1.h=slave,valkey-2.h=master"
@@ -731,7 +875,7 @@ Describe "Valkey Switchover Bash Script Tests"
         The stdout should include "already the primary"
         The stdout should include "idempotent"
         The variable SECONDS should eq 5
-        The contents of file "$CLI_LOG" should eq ""
+        The contents of file "$CLI_LOG" should eq $'--no-auth-warning -h valkey-2.h -p 6379 --raw INFO server\n--no-auth-warning -h sentinel-0.h -p 26379 --raw SENTINEL MASTER mycluster-valkey\n--no-auth-warning -h sentinel-1.h -p 26379 --raw SENTINEL MASTER mycluster-valkey'
       End
 
       It "times out if the old primary stays master"
@@ -748,13 +892,13 @@ Describe "Valkey Switchover Bash Script Tests"
 
       Context "without a distinct old primary"
         Parameters:value "" valkey-2.other.svc
-        It "succeeds immediately for an empty current FQDN or the same pod ('$1')"
+        It "verifies the candidate for an empty current FQDN or the same pod ('$1')"
           KB_SWITCHOVER_CURRENT_FQDN=$1
-          check_switchover_result() { echo verify >> "$CLI_LOG"; }
+          check_switchover_result() { echo "verify $#:$1:$2" >> "$CLI_LOG"; }
           When call switchover_with_candidate valkey-2.h
           The status should be success
           The stdout should include "idempotent"
-          The contents of file "$CLI_LOG" should eq ""
+          The contents of file "$CLI_LOG" should eq "verify 2:valkey-2.h:"
         End
       End
 
@@ -772,9 +916,12 @@ Describe "Valkey Switchover Bash Script Tests"
       When call run_and_show_calls switchover_with_candidate "valkey-2.h"
       The status should be success
       The stdout should include "already the primary"
-      The stdout should not include "INFO server"
+      The stdout should include "valkey-2.h -p 6379 --raw INFO server"
+      The stdout should include "sentinel-0.h -p 26379 --raw SENTINEL MASTER"
+      The stdout should include "sentinel-1.h -p 26379 --raw SENTINEL MASTER"
       The stdout should not include "CONFIG"
-      The stdout should not include "SENTINEL"
+      The stdout should not include "SENTINEL FAILOVER"
+      The stdout should not include "SENTINEL REPLICAS"
     End
 
     It "counts slow old-primary probes toward the 300s deadline and restores only after timeout"
@@ -837,13 +984,17 @@ Describe "Valkey Switchover Bash Script Tests"
     Before "reset_clock"
     sleep_when_ut_mode_false() { SECONDS=$((SECONDS + $1)); }
 
-    It "confirms the new primary without a Sentinel probe or FAILOVER when the old primary is a replica"
+    It "confirms the new primary without dispatch when the old primary is a replica"
       MOCK_ROLE_OVERRIDES="valkey-0.h=slave,valkey-1.h=master"
       When call switchover_without_candidate
       The status should be success
       The stdout should include "Old primary valkey-0.h already stepped down; verifying without dispatch"
       The stdout should include "Switchover successful: new primary is valkey-1.h."
-      The contents of file "$CLI_LOG" should not include "INFO server"
+      The contents of file "$CLI_LOG" should include "valkey-1.h -p 6379 --raw INFO server"
+      The contents of file "$CLI_LOG" should include "sentinel-0.h -p 26379 --raw SENTINEL MASTER"
+      The contents of file "$CLI_LOG" should include "sentinel-1.h -p 26379 --raw SENTINEL MASTER"
+      The contents of file "$CLI_LOG" should not include "-p 26379 --raw INFO server"
+      The contents of file "$CLI_LOG" should not include "INFO sentinel"
       The contents of file "$CLI_LOG" should not include "FAILOVER"
     End
 
@@ -928,7 +1079,11 @@ Describe "Valkey Switchover Bash Script Tests"
         The stdout should include "Waiting for old primary valkey-0.h to step down"
         The stdout should include "Switchover successful: new primary is valkey-1.h."
         The variable SECONDS should eq 5
-        The contents of file "$CLI_LOG" should not include "INFO server"
+        The contents of file "$CLI_LOG" should include "valkey-1.h -p 6379 --raw INFO server"
+        The contents of file "$CLI_LOG" should include "sentinel-0.h -p 26379 --raw SENTINEL MASTER"
+        The contents of file "$CLI_LOG" should include "sentinel-1.h -p 26379 --raw SENTINEL MASTER"
+        The contents of file "$CLI_LOG" should not include "-p 26379 --raw INFO server"
+        The contents of file "$CLI_LOG" should not include "INFO sentinel"
         The contents of file "$CLI_LOG" should not include "FAILOVER"
       End
     End
@@ -937,7 +1092,7 @@ Describe "Valkey Switchover Bash Script Tests"
       case "$*" in
         *" --raw SENTINEL MASTER "*)
           echo "$*" >> "$CLI_LOG"
-          printf 'flags\nmaster\nnum-slaves\n1\n' ;;
+          printf 'flags\nmaster\nrunid\ncafe\nnum-slaves\n1\n' ;;
         *" --raw SENTINEL REPLICAS "*)
           echo "$*" >> "$CLI_LOG"
           printf 'name\nvalkey-2.h:6379\nflags\nslave\nrunid\nabcd\nslave-priority\n100\nmaster-link-status\nok\nrole-reported\nslave\n' ;;
@@ -1071,9 +1226,19 @@ Describe "Valkey Switchover Bash Script Tests"
         duplicate) id=beef ;;
       esac
       case "$*" in
-        "--raw INFO server") sentinel_info "$version" ;;
+        "--raw INFO server")
+          case "$host" in
+            vk-1.svc) echo "run_id:$runid1" ;;
+            "$second") echo run_id:beef ;;
+            *) sentinel_info "$version" ;;
+          esac ;;
         "--raw INFO sentinel") sentinel_tilt_info "$host" ;;
         "--raw SENTINEL MASTER vk")
+          if [ -s "$winner" ]; then
+            if [ "$(< "$winner")" = vk-1.svc ]; then id=$runid1; else id=beef; fi
+            printf 'flags\nmaster\nrunid\n%s\nnum-slaves\n%s\n' "$id" "$count"
+            return
+          fi
           case "$snapshot" in
             switching) flags=master,failover_in_progress; echo "$second" > "$winner" ;;
             malformed-master) echo flags; return ;;
@@ -1081,7 +1246,7 @@ Describe "Valkey Switchover Bash Script Tests"
             down) flags=s_down,master ;;
             truncated) count=3 ;;
           esac
-          printf 'flags\n%s\nnum-slaves\n%s\n' "$flags" "$count" ;;
+          printf 'flags\n%s\nrunid\ndead\nnum-slaves\n%s\n' "$flags" "$count" ;;
         "--raw INFO replication")
           [ "$host" = vk-0.svc ] || return 1
           if [ "$view" = demoted ] && (( SECONDS > 0 )); then
@@ -1137,10 +1302,10 @@ Describe "Valkey Switchover Bash Script Tests"
         The variable SECONDS should eq 0
         The stdout should include "vk-10.svc"
         The contents of file "$winner" should eq vk-10.svc
-        The contents of file "$calls" should end with "verify vk-0.svc"
+        The contents of file "$calls" should end with $'verify vk-0.svc\nvk-10.svc --raw INFO server\ns0 --raw SENTINEL MASTER vk'
         The contents of file "$calls" should not include CONFIG
         The value "$(grep -c 'INFO replication' "$calls")" should eq 1
-        The value "$(grep -c 'SENTINEL MASTER' "$calls")" should eq 1
+        The value "$(grep -c 'SENTINEL MASTER' "$calls")" should eq 2
         if [ "$1" = legacy ]; then
           The stderr should include "mode=legacy"
           The value "$(grep FAILOVER "$calls")" should eq "s0 SENTINEL FAILOVER vk"
@@ -1184,10 +1349,10 @@ Describe "Valkey Switchover Bash Script Tests"
       The status should be success
       The stdout should eq "Switchover successful: new primary is vk-10.svc."
       The stderr should eq ""
-      The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel\ns0 --raw SENTINEL MASTER vk'
-      The contents of file "$calls" should end with $'verify vk-10.svc\nverify vk-0.svc'
+      The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL MASTER vk'
+      The contents of file "$calls" should end with $'verify vk-10.svc\nverify vk-0.svc\nvk-10.svc --raw INFO server\ns0 --raw SENTINEL MASTER vk\ns1 --raw SENTINEL MASTER vk'
       The contents of file "$calls" should not include FAILOVER
-      The contents of file "$calls" should not include "s1 "
+      The value "$(grep '^s1 ' "$calls")" should eq "s1 --raw SENTINEL MASTER vk"
       The contents of file "$calls" should not include REPLICAS
     End
 
@@ -1205,21 +1370,23 @@ Describe "Valkey Switchover Bash Script Tests"
         The status should be success
         The stdout should eq $'Sentinel FAILOVER accepted by s1 (mode=coordinated)\nSwitchover successful: new primary is vk-10.svc.'
         The stderr should eq "WARNING: Sentinel s0 is in TILT, skipping"
-        The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel\ns0 --raw SENTINEL MASTER vk'
+        The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel\ns0 --raw SENTINEL MASTER vk\ns0 --raw SENTINEL MASTER vk'
+        The contents of file "$calls" should end with $'s0 --raw SENTINEL MASTER vk\ns1 --raw SENTINEL MASTER vk'
         The value "$(grep FAILOVER "$calls")" should eq "s1 SENTINEL FAILOVER vk COORDINATED"
       End
     End
 
     Context "untargeted switchover with invalid INFO sentinel"
       Parameters:value 00 timeout partial denied empty missing duplicate mixed
-      It "skips s0 without reading MASTER after invalid INFO ($1)"
+      It "skips s0 until verification after invalid INFO ($1)"
         SENTINEL_POD_FQDN_LIST=s0,s1
         tilt_s0=$1
         When call switchover_without_candidate
         The status should be success
         The stdout should include "FAILOVER accepted by s1"
         The stderr should eq ""
-        The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel'
+        The value "$(grep '^s0 ' "$calls")" should eq $'s0 --raw INFO server\ns0 --raw INFO sentinel\ns0 --raw SENTINEL MASTER vk'
+        The contents of file "$calls" should end with $'s0 --raw SENTINEL MASTER vk\ns1 --raw SENTINEL MASTER vk'
         The value "$(grep FAILOVER "$calls")" should eq "s1 SENTINEL FAILOVER vk COORDINATED"
       End
     End
@@ -1379,6 +1546,148 @@ Describe "Valkey Switchover Bash Script Tests"
     End
   End
 
+  Describe "Sentinel quorum during switchover"
+    setup_quorum() {
+      unset SECONDS VALKEY_CLI_TLS_ARGS SENTINEL_PASSWORD VALKEY_DEFAULT_PASSWORD
+      SECONDS=0
+      VALKEY_COMPONENT_NAME=vk
+      VALKEY_POD_FQDN_LIST=vk-0.svc,vk-1.svc
+      KB_SWITCHOVER_CURRENT_FQDN=vk-0.svc
+      SENTINEL_POD_FQDN_LIST=s0,s1
+      calls="$SHELLSPEC_TMPBASE/quorum-calls"
+      promoted="$SHELLSPEC_TMPBASE/quorum-promoted"
+      : > "$calls"
+      : > "$promoted"
+      tilt_s0=0 commit_at=5 scenario=""
+    }
+    Before "setup_quorum"
+
+    sleep_when_ut_mode_false() { SECONDS=$((SECONDS + $1)); }
+    monotonic_cs() { echo 0; }
+
+    switch_primary() {
+      if [ -n "$1" ]; then
+        switchover_with_candidate "$1"
+      else
+        switchover_without_candidate
+      fi
+    }
+
+    # Data roles flip on dispatch (or discovery of an in-flight failover).
+    # Sentinel's master view follows independently at commit_at.
+    valkey-cli() {
+      local host=$3 primary=vk-0.svc id=dead flags=master priority=25
+      shift 5
+      echo "$SECONDS $host $*" >> "$calls"
+      if [ -s "$promoted" ]; then primary=vk-1.svc; fi
+      case "$*" in
+        "--raw INFO replication")
+          if [ "$host" = "$primary" ]; then echo role:master; else echo role:slave; fi ;;
+        "--raw INFO server")
+          if [ "$host" = vk-1.svc ]; then echo run_id:cafe; else sentinel_info 9.0.9; fi ;;
+        "--raw INFO sentinel") sentinel_tilt_info "$host" ;;
+        "--raw CONFIG GET replica-priority")
+          if grep -q " $host CONFIG SET replica-priority 1$" "$calls"; then priority=1; fi
+          printf 'replica-priority\n%s\n' "$priority" ;;
+        "CONFIG SET replica-priority "*) echo OK ;;
+        "--raw SENTINEL REPLICAS vk")
+          printf 'name\nvk-1.svc:6379\nflags\nslave\nrunid\ncafe\nslave-priority\n1\nmaster-link-status\nok\ninfo-refresh\n5\nlast-ping-reply\n5\nlast-ok-ping-reply\n5\n' ;;
+        "SENTINEL FAILOVER vk COORDINATED") echo yes > "$promoted"; echo OK ;;
+        "--raw SENTINEL MASTER vk")
+          if [ "$primary" = vk-0.svc ]; then
+            if [ "$tilt_s0" = 1 ] && [ "$host" = s0 ]; then
+              flags=master,failover_in_progress,coordinated_failover
+              echo yes > "$promoted"
+            fi
+          elif [ "$scenario" = minority ] && [ "$host" != s0 ]; then
+            return 124
+          elif (( SECONDS >= commit_at )); then
+            id=cafe
+          elif [ "$scenario" = reconnect ]; then
+            if (( SECONDS == 0 )); then flags=master,disconnected; id=cafe; else id=""; fi
+          fi
+          printf 'flags\n%s\nrunid\n%s\nnum-slaves\n1\n' "$flags" "$id" ;;
+        *) return 1 ;;
+      esac
+    }
+
+    It "waits for reconnection and runid refresh after a coordinated switch-master"
+      scenario=reconnect commit_at=10
+      When call switchover_with_candidate vk-1.svc
+      The status should be success
+      The variable SECONDS should eq 10
+      The stdout should include "Sentinel FAILOVER accepted by s0 (mode=coordinated)"
+      The line 3 of stdout should eq "Waiting for Sentinel quorum to commit vk-1.svc (0/2, need 2)"
+      The line 4 of stdout should eq "Waiting for Sentinel quorum to commit vk-1.svc (0/2, need 2)"
+      The stdout should include "Switchover successful: vk-1.svc is now the primary."
+      The contents of file "$calls" should end with $'10 s1 --raw SENTINEL MASTER vk\n10 vk-0.svc CONFIG SET replica-priority 25\n10 vk-1.svc CONFIG SET replica-priority 25'
+    End
+
+    It "times out with only one of three Sentinels reachable and restores the original priorities"
+      SENTINEL_POD_FQDN_LIST=s0,s1,s2
+      scenario=minority commit_at=0
+      When call switchover_with_candidate vk-1.svc
+      The status should eq 1
+      The variable SECONDS should eq 300
+      The stdout should include "Waiting for Sentinel quorum to commit vk-1.svc (1/3, need 2)"
+      The stdout should not include "Switchover successful"
+      The stderr should eq "ERROR: switchover verification failed — vk-1.svc is not the primary after 300s"
+      The value "$(grep -c FAILOVER "$calls")" should eq 1
+      The contents of file "$calls" should end with $'295 s2 --raw SENTINEL MASTER vk\n300 vk-0.svc CONFIG SET replica-priority 25\n300 vk-1.svc CONFIG SET replica-priority 25'
+    End
+
+    Context "when tilted s0 reports an in-flight failover"
+      Parameters:value vk-1.svc ""
+      It "waits for both Sentinels without redispatch for candidate '$1'"
+        tilt_s0=1
+        When call switch_primary "$1"
+        The status should be success
+        The variable SECONDS should eq 5
+        The stdout should include "Waiting for Sentinel quorum to commit vk-1.svc (0/2, need 2)"
+        The stdout should include "Switchover successful:"
+        if [ -n "$1" ]; then
+          The stderr should include "failover already in progress on s0"
+        fi
+        The value "$(grep ' s[01] ' "$calls")" should eq $'0 s0 --raw INFO server\n0 s0 --raw INFO sentinel\n0 s0 --raw SENTINEL MASTER vk\n0 s0 --raw SENTINEL MASTER vk\n0 s1 --raw SENTINEL MASTER vk\n5 s0 --raw SENTINEL MASTER vk\n5 s1 --raw SENTINEL MASTER vk'
+      End
+    End
+
+    Context "when a retry observes the new master before Sentinel commits"
+      Parameters
+        targeted    vk-1.svc vk-0.svc
+        no-current  vk-1.svc ''
+        same-pod    vk-1.svc vk-1.other.svc
+        untargeted  ''       vk-0.svc
+      End
+      It "waits for both Sentinels to commit ($1)"
+        echo yes > "$promoted"
+        KB_SWITCHOVER_CURRENT_FQDN=$3
+        When call switch_primary "$2"
+        The status should be success
+        The variable SECONDS should eq 5
+        The stdout should include "Waiting for Sentinel quorum to commit vk-1.svc (0/2, need 2)"
+        The stdout should include "Switchover successful:"
+        if [ -n "$2" ]; then
+          The stdout should include "idempotent"
+        fi
+        The contents of file "$calls" should not include FAILOVER
+        The contents of file "$calls" should not include CONFIG
+      End
+
+      It "fails on a persistently stale view ($1)"
+        echo yes > "$promoted"
+        KB_SWITCHOVER_CURRENT_FQDN=$3 commit_at=300
+        When call switch_primary "$2"
+        The status should eq 1
+        The variable SECONDS should eq 300
+        The stdout should include "Waiting for Sentinel quorum to commit vk-1.svc (0/2, need 2)"
+        The stdout should not include "Switchover successful"
+        The stderr should include "after 300s"
+        The contents of file "$calls" should not include FAILOVER
+        The contents of file "$calls" should not include CONFIG
+      End
+    End
+  End
 
   It "reads /proc/uptime in centiseconds with monotonic_cs"
     Skip if "/proc/uptime is unavailable" [ ! -e /proc/uptime ]

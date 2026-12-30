@@ -9,8 +9,8 @@
 #
 # Without a candidate, request FAILOVER from the first accepting Sentinel.
 # In both cases choose COORDINATED or plain SENTINEL FAILOVER based on the
-# target Sentinel's valkey_version. Verify both promotion and demotion on
-# the data plane before restoring the original priorities, even on failure.
+# target Sentinel's valkey_version. Verify both role changes and Sentinel
+# majority commit before restoring the original priorities, even on failure.
 #
 # KubeBlocks injects before calling switchover:
 #   KB_SWITCHOVER_ROLE            - "primary"
@@ -68,7 +68,7 @@ sentinel_cli_for() {
   fi
 }
 
-# Targeted confirmation and data-plane verification each set a local deadline
+# Targeted confirmation and switchover verification each set a local deadline
 # for their probes. Once started, FAILOVER retains the full per-call cap.
 run_with_timeout() {
   local limit=5 remaining
@@ -316,6 +316,47 @@ parse_sentinel_master_meta() {
       print meta["num-slaves"], meta["down-after-milliseconds"]
     }
   ' <<< "${1//$'\r'/}"
+}
+
+# After +switch-master, runid can be empty until the next primary INFO.
+# Stale replica entries left by scale-in do not affect the primary identity.
+parse_sentinel_master_committed() {
+  awk -v expected="$2" '
+    NR % 2 { key = $0; next }
+    key == "flags" { flags = $0; seen_flags++ }
+    key == "runid" { runid = $0; seen_runid++ }
+    END {
+      if (NR < 2 || NR % 2 || expected == "" || seen_flags != 1 || seen_runid != 1) exit 1
+      if (flags != "master" || runid !~ /^[[:xdigit:]]+$/ || "id:" runid != "id:" expected) exit 1
+    }
+  ' <<< "${1//$'\r'/}"
+}
+
+confirm_sentinel_master_quorum() {
+  local expected_id="$1" new_master_fqdn="$2" configured=() sentinel_fqdns=()
+  local s_fqdn master total quorum confirmed=0
+  IFS=',' read -ra configured <<< "${SENTINEL_POD_FQDN_LIST:-}"
+  for s_fqdn in "${configured[@]}"; do
+    [ -n "$s_fqdn" ] || continue
+    sentinel_fqdns+=("$s_fqdn")
+  done
+  total="${#sentinel_fqdns[@]}"
+  if [ "$total" -eq 0 ]; then
+    echo "WARNING: no configured Sentinels available to confirm new primary ${new_master_fqdn}" >&2
+    return 1
+  fi
+  quorum=$(( total / 2 + 1 ))
+  for s_fqdn in "${sentinel_fqdns[@]}"; do
+    if [ -n "${target_deadline:-}" ] && (( SECONDS >= target_deadline )); then break; fi
+    sentinel_cli_for "$s_fqdn"
+    master=$(run_with_timeout "${_sentinel_cli[@]}" --raw SENTINEL MASTER "$VALKEY_COMPONENT_NAME" 2>/dev/null) || continue
+    if parse_sentinel_master_committed "$master" "$expected_id"; then
+      confirmed=$((confirmed + 1))
+      if (( confirmed >= quorum )); then return 0; fi
+    fi
+  done
+  echo "Waiting for Sentinel quorum to commit ${new_master_fqdn} (${confirmed}/${total}, need ${quorum})"
+  return 1
 }
 
 check_sentinel_priority_ready() {
@@ -578,16 +619,16 @@ wait_and_execute_targeted_failover() {
   return 1
 }
 
-# ── data-plane verification ──────────────────────────────────────────────────
+# ── switchover verification ──────────────────────────────────────────────────
 
 # check_switchover_result <expected_fqdn> <initial_master_fqdn>
 # Wait for the requested candidate (or a unique new primary) to report master
-# and for the old primary to report slave.
+# and the old primary to report slave, then confirm a Sentinel majority.
 check_switchover_result() {
   local expected_fqdn="${1}" initial_master="${2}"
   local max_wait=300 wait_interval=5 remaining
   local deadline=$((SECONDS + max_wait))
-  local target_deadline=$deadline fqdn role new_master pod_fqdns=()
+  local target_deadline=$deadline fqdn role new_master new_master_id pod_fqdns=()
   local candidate_pod="${expected_fqdn%%.*}"
   local initial_pod="${initial_master%%.*}"
 
@@ -621,7 +662,9 @@ check_switchover_result() {
       (( SECONDS < deadline )) || break
       if [ -n "$initial_master" ] && { ! role=$(valkey_role "$initial_master") || [ "$role" != slave ]; }; then
         echo "Waiting for old primary $initial_master to step down"
-      else
+      elif ! new_master_id=$(get_run_id "${new_master}" 1); then
+        echo "Waiting for new primary ${new_master} run_id"
+      elif confirm_sentinel_master_quorum "${new_master_id}" "${new_master}"; then
         if [ -n "$expected_fqdn" ]; then
           echo "Switchover successful: ${new_master} is now the primary."
         else
@@ -663,10 +706,12 @@ switchover_with_candidate() {
     return 1
   fi
   if [ "${candidate_role}" = "master" ]; then
-    # A retry can observe the promotion before the old primary has stepped down.
+    # A retry can observe the promotion before demotion or Sentinel commit.
+    local initial_master_fqdn=""
     if [ -n "${KB_SWITCHOVER_CURRENT_FQDN:-}" ] && [ "${KB_SWITCHOVER_CURRENT_FQDN%%.*}" != "${candidate_fqdn%%.*}" ]; then
-      check_switchover_result "$candidate_fqdn" "$KB_SWITCHOVER_CURRENT_FQDN" || return $?
+      initial_master_fqdn="$KB_SWITCHOVER_CURRENT_FQDN"
     fi
+    check_switchover_result "$candidate_fqdn" "$initial_master_fqdn" || return $?
     echo "Candidate ${candidate_fqdn} is already the primary — switchover target achieved (idempotent)."
     return 0
   fi
