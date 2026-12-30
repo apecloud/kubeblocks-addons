@@ -5,7 +5,7 @@ MySQL is a widely used, open-source relational database management system (RDBMS
 ## ProxySQL template lifecycle
 
 The addon keeps the legacy names `proxysql-config` and `proxysql-scripts`
-by default. For a fresh installation, set `proxysql.versionedTemplates=true`
+by default. For a fresh installation, set `versionedProxySQLTemplates=true`
 to suffix both names with the ProxySQL ComponentDefinition name. Keep
 `extra.keepResource=true`. A change to template contents still needs a new
 chart version; this does not isolate changes within the same version.

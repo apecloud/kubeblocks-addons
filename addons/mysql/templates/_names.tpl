@@ -81,9 +81,9 @@ Define mysql component definition name
 {{- end -}}
 
 {{- define "proxysql.templateSuffix" -}}
-{{- if eq .Values.proxysql.versionedTemplates true -}}
+{{- if eq .Values.versionedProxySQLTemplates true -}}
 {{- if not .Values.extra.keepResource -}}
-{{- fail "proxysql.versionedTemplates requires extra.keepResource=true" -}}
+{{- fail "versionedProxySQLTemplates requires extra.keepResource=true" -}}
 {{- end -}}
 {{- printf "-%s" (include "proxysql.componentDefName" .) -}}
 {{- end -}}

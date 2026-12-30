@@ -1,3 +1,11 @@
+{{- if and .Release.IsUpgrade .Values.versionedProxySQLTemplates }}
+{{- range $name := list "proxysql-config" "proxysql-scripts" }}
+{{- $legacy := lookup "v1" "ConfigMap" $.Release.Namespace $name }}
+{{- if and $legacy (ne (index ($legacy.metadata.annotations | default dict) "helm.sh/resource-policy") "keep") }}
+{{- fail (printf "retain legacy ConfigMap %s before enabling versionedProxySQLTemplates; see README.md" $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: apps.kubeblocks.io/v1
 kind: ComponentDefinition
 metadata:

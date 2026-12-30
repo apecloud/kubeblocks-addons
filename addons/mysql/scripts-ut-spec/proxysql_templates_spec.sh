@@ -6,7 +6,7 @@ Describe "ProxySQL template lifecycle"
     for prefix in mysql testprefix; do
       for mode in false true; do
         rendered=$(helm template mysql .. --set cmpdNamePrefix="$prefix" \
-          --set proxysql.versionedTemplates="$mode" -s templates/cmpd-proxysql.yaml \
+          --set versionedProxySQLTemplates="$mode" -s templates/cmpd-proxysql.yaml \
           -s templates/configmap-proxysql.yaml -s templates/scripts.yaml) || return 1
         suffix=""
         if [[ "$mode" == true ]]; then

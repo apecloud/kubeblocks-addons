@@ -30,11 +30,6 @@ image:
     repository: apecloud/mydumper
     tag: v1.0.19-1
 
-proxysql:
-  ## @param proxysql.versionedTemplates Scope ProxySQL config and scripts to each ComponentDefinition.
-  ## For existing releases, see the staged migration in README.md before enabling.
-  versionedTemplates: false
-
 ## MySQL Cluster parameters
 cluster:
   ## CLUSTER_ID
@@ -124,6 +119,10 @@ roleProbe:
   failureThreshold: 2
   periodSeconds: 1
   timeoutSeconds: 1
+
+## @param versionedProxySQLTemplates Scope ProxySQL config and scripts to each ComponentDefinition.
+## For existing releases, see the staged migration in README.md before enabling.
+versionedProxySQLTemplates: false
 
 ## @param cmpdNamePrefix for each ComponentDefinition resources name created by this chart, that can avoid name conflict
 ## If specified, the component definition will use it as prefix.
