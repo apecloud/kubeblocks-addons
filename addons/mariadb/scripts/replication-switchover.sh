@@ -1212,18 +1212,23 @@ rollback_current_primary_switchover_guard() {
     log_switchover_error "Switchover rollback failed: could not set current primary read_only=OFF"
     failed=1
   fi
-  if ! unfence_local_remote_root_for_primary "${host_list}"; then
-    rm -f "${DATA_DIR}/.primary-read-write-ready"
-    log_switchover_error "Switchover rollback failed: could not restore current primary remote root grants"
-    failed=1
+  if ! remote_root_has_explicit_primary_grant "${host_list}"; then
+    # Invalidate readiness before REVOKE so a killed rollback leaves repair to the entrypoint.
+    if ! rm -f "${DATA_DIR}/.primary-read-write-ready"; then
+      failed=1
+    else
+      if ! unfence_local_remote_root_for_primary "${host_list}"; then
+        log_switchover_error "Switchover rollback failed: could not restore current primary remote root grants"
+        failed=1
+      fi
+      if ! remote_root_has_explicit_primary_grant "${host_list}"; then
+        log_switchover_error "Switchover rollback failed: current primary remote root grants do not match explicit primary grant contract"
+        failed=1
+      fi
+    fi
   fi
   if ! local_read_only_is "0"; then
     log_switchover_error "Switchover rollback failed: current primary read_only did not return to 0"
-    failed=1
-  fi
-  if ! remote_root_has_explicit_primary_grant "${host_list}"; then
-    rm -f "${DATA_DIR}/.primary-read-write-ready"
-    log_switchover_error "Switchover rollback failed: current primary remote root grants do not match explicit primary grant contract"
     failed=1
   fi
   [ "${failed}" -eq 0 ]
