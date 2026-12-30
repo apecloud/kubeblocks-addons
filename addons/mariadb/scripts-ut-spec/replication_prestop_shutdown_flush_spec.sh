@@ -369,4 +369,90 @@ TERM"
       The file "$TEST_DIR/.prestop-fence-complete" should be exist
     End
   End
+
+  fenced_publish_after_expose() {
+    bash -s "$scripts/replication-entrypoint.sh" <<'BASH'
+DATA_DIR=$(mktemp -d) || exit 1
+trap 'rm -rf "$DATA_DIR"' EXIT
+LOG="$DATA_DIR/calls"
+fence="$DATA_DIR/.prestop-fence-started"
+LOCAL=(fake_local)
+eval "$(sed -n '/^publish_replica_after_rejoin_ready() {$/,/^}$/p' "$1")"
+
+keep_replica_pending_until_healthy() { :; }
+set_replica_read_only() { echo "$1" >> "$LOG"; }
+expose_sql_listener_for_safe_role() { echo expose >> "$LOG"; touch "$fence"; }
+fake_local() { echo "${!#}" >> "$LOG"; }
+wait_for_replication_healthy() { echo wait_healthy >> "$LOG"; }
+recover_semisync_slave_health_after_rejoin() { echo recover_semisync >> "$LOG"; }
+mark_replication_ready() { echo ready >> "$LOG"; }
+
+publish_replica_after_rejoin_ready test >/dev/null
+[ "$?" -eq 1 ] && [ -f "$fence" ] || exit 1
+grep -q '^expose$' "$LOG" &&
+  ! grep -Eq 'START SLAVE|after-expose|wait_healthy|recover_semisync|^ready$' "$LOG"
+BASH
+  }
+
+  It "skips replication startup when preStop begins during listener exposure"
+    When call fenced_publish_after_expose
+    The status should be success
+  End
+
+  fenced_semisync_recovery() {
+    bash -s "$scripts/replication-entrypoint.sh" <<'BASH'
+DATA_DIR=$(mktemp -d) || exit 1
+trap 'rm -rf "$DATA_DIR"' EXIT
+LOG="$DATA_DIR/calls"
+fence="$DATA_DIR/.prestop-fence-started"
+LOCAL=(fake_local)
+eval "$(sed -n '
+  /^recover_semisync_slave_health_after_rejoin() {$/,/^}$/p
+  /^publish_replica_after_rejoin_ready() {$/,/^}$/p
+' "$1")"
+
+keep_replica_pending_until_healthy() { :; }
+set_replica_read_only() { :; }
+expose_sql_listener_for_safe_role() { :; }
+wait_for_replication_healthy() { :; }
+mark_replication_ready() { echo ready >> "$LOG"; }
+fake_local() {
+  case "${!#}" in
+    *rpl_semi_sync_slave_enabled*) echo 1 ;;
+    *Rpl_semi_sync_slave_status*)
+      echo show_status >> "$LOG"
+      if [ "$scenario" = poll_loop ]; then touch "$fence"; fi
+      printf 'Rpl_semi_sync_slave_status\tOFF\n' ;;
+    *"START SLAVE IO_THREAD;"*) echo restart_io >> "$LOG" ;;
+  esac
+}
+sleep() {
+  case "$scenario" in
+    poll_loop) SECONDS=$((SECONDS + 2)) ;;
+    before_io_restart) SECONDS=$((SECONDS + 10)); touch "$fence" ;;
+    unfenced_off_still_ready) SECONDS=$((SECONDS + 15)) ;;
+  esac
+}
+
+for scenario in poll_loop before_io_restart unfenced_off_still_ready; do
+  rm -f "$fence"
+  : > "$LOG"
+  publish_replica_after_rejoin_ready test >/dev/null
+  rc=$?
+  if [ "$scenario" = unfenced_off_still_ready ]; then
+    [ "$rc" -eq 0 ] && grep -q '^restart_io$' "$LOG" && grep -q '^ready$' "$LOG" || exit 1
+  else
+    [ "$rc" -eq 1 ] && [ -f "$fence" ] && ! grep -Eq 'restart_io|^ready$' "$LOG" || exit 1
+    if [ "$scenario" = poll_loop ]; then
+      [ "$(grep -c '^show_status$' "$LOG")" -eq 1 ] || exit 1
+    fi
+  fi
+done
+BASH
+  }
+
+  It "aborts semisync recovery on preStop but still publishes an unfenced OFF replica"
+    When call fenced_semisync_recovery
+    The status should be success
+  End
 End

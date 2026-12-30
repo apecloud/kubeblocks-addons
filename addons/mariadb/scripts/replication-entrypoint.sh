@@ -1262,12 +1262,14 @@ recover_semisync_slave_health_after_rejoin() {
   local status deadline
   deadline=$((SECONDS + 10))
   while [ $SECONDS -lt $deadline ]; do
+    [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
     status=$("${LOCAL[@]}" -N -s -e \
       "SHOW STATUS LIKE 'Rpl_semi_sync_slave_status';" 2>/dev/null | awk '{print $2}')
     [ "${status}" = "ON" ] && return 0
     sleep 2
   done
 
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   echo "Rpl_semi_sync_slave_status=OFF after replication rejoin; restarting IO thread"
   "${LOCAL[@]}" -e "STOP SLAVE IO_THREAD; START SLAVE IO_THREAD;" 2>/dev/null || true
 
@@ -1419,6 +1421,7 @@ publish_replica_after_rejoin_ready() {
   if ! expose_sql_listener_for_safe_role "${label}"; then
     return 1
   fi
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   "${LOCAL[@]}" -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
   set_replica_read_only "${label}-after-expose"
   replica_rejoin_rc=$?
@@ -1445,7 +1448,7 @@ publish_replica_after_rejoin_ready() {
     lock_local_root_writes "${label}-after-expose-not-healthy" || true # tier=fail-path-defensive
     return 1
   fi
-  recover_semisync_slave_health_after_rejoin
+  recover_semisync_slave_health_after_rejoin || return 1
   mark_replication_ready
   return 0
 }
