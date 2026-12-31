@@ -61,10 +61,9 @@ And you can check the progress of the scaling operation with following command:
 kubectl describe -n demo ops zk-scale-out
 ```
 
-> [!WARNING]
-> As defined, Zookeeper Cluster will be restarted on horizontal scaling. To make sure all config are loaded properly.
-
-After scaling, cluster server list in Zookeeper configuration file `zoo.cfg` will be updated :
+During horizontal scaling, the `memberJoin` and `memberLeave` lifecycle actions update
+the `server.N` membership entries in `zoo.cfg.dynamic` without restarting existing pods.
+After scaling out to four replicas, the server list looks like this:
 
 ```text
 # cluster server list
