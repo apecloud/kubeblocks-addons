@@ -32,6 +32,9 @@ spec:
         accountProvision: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:8.0.45
         init-data: {{ .Values.image.registry | default "docker.io" }}/apecloud/mysql_audit_log:8.0.33
         {{- include "mysql.spec.runtime.images" . | nindent 8 }}
+        {{- if eq .Values.mgrLogRotation.enabled true }}
+        mysql-logrotate: {{ required "mgrLogRotation.image is required" .Values.mgrLogRotation.image | quote }}
+        {{- end }}
     - name: 8.0.46
       serviceVersion: 8.0.46
       images:
@@ -39,15 +42,24 @@ spec:
         accountProvision: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:8.0.46
         init-data: {{ .Values.image.registry | default "docker.io" }}/apecloud/mysql_audit_log:8.0.33
         {{- include "mysql.spec.runtime.images" . | nindent 8 }}
+        {{- if eq .Values.mgrLogRotation.enabled true }}
+        mysql-logrotate: {{ required "mgrLogRotation.image is required" .Values.mgrLogRotation.image | quote }}
+        {{- end }}
     - name: 8.4.9
       serviceVersion: 8.4.9
       images:
         mysql: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:8.4.9
         accountProvision: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:8.4.9
         {{- include "mysql.spec.runtime.images" . | nindent 8 }}
+        {{- if eq .Values.mgrLogRotation.enabled true }}
+        mysql-logrotate: {{ required "mgrLogRotation.image is required" .Values.mgrLogRotation.image | quote }}
+        {{- end }}
     - name: 8.4.10
       serviceVersion: 8.4.10
       images:
         mysql: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:8.4.10
         accountProvision: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.repository }}:8.4.10
         {{- include "mysql.spec.runtime.images" . | nindent 8 }}
+        {{- if eq .Values.mgrLogRotation.enabled true }}
+        mysql-logrotate: {{ required "mgrLogRotation.image is required" .Values.mgrLogRotation.image | quote }}
+        {{- end }}

@@ -1,0 +1,41 @@
+{{- if eq .Values.mgrLogRotation.enabled true }}
+{{- if not (regexMatch "^[1-9][0-9]{0,4}$" (toString .Values.mgrLogRotation.intervalSeconds)) }}
+{{- fail "mgrLogRotation.intervalSeconds must be between 1 and 99999" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mysql.rotationName" . }}
+  {{- with include "kblib.helm.resourcePolicy" . }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+data:
+  rotate.sh: |-
+    {{- .Files.Get "scripts/rotate.sh" | nindent 4 }}
+  logrotate.conf: |-
+    {{- range $type, $file := dict "general" "mysqld.log" "slow" "mysqld-slowquery.log" "error" "mysqld-error.log" }}
+    {{- $policy := get $.Values.mgrLogRotation $type }}
+    {{- range $key := list "sizeMiB" "archives" }}
+    {{- if not (regexMatch "^[1-9][0-9]{0,4}$" (toString (get $policy $key))) }}
+    {{- fail (printf "invalid mgrLogRotation.%s.%s" $type $key) }}
+    {{- end }}
+    {{- end }}
+    /logs/{{ $file }} {
+        size {{ $policy.sizeMiB }}M
+        rotate {{ $policy.archives }}
+        missingok
+        notifempty
+        compress
+        delaycompress
+        nocopytruncate
+        create 0640
+        prerotate
+            touch /logs/.rotation/pending-{{ $type }}
+        endscript
+        postrotate
+            /bin/bash /rotation/rotate.sh reopen {{ $type }}
+        endscript
+    }
+    {{- end }}
+{{- end }}
