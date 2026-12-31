@@ -76,6 +76,30 @@ Describe "mariadb backup ActionSet account contract"
     The status should be success
   End
 
+  run_restore_sentinel() {
+    helm template mariadb "$(repo_root)/addons/mariadb" -s templates/actionset.yaml |
+      awk '/&& if .*DATA_DIR.*DATA_MOUNT/ { print "true", $0; print "&& true"; found = 1 }
+           END { if (!found) print "exit 1" }' |
+      DATA_MOUNT="$1" DATA_DIR="$2" bash -eo pipefail
+  }
+
+  It "marks a layered restore with a regular file at the legacy system database path"
+    mount="$SHELLSPEC_TMPBASE/layered-restore"
+    mkdir -p "$mount/data"
+    When run run_restore_sentinel "$mount" "$mount/data"
+    The status should be success
+    The path "$mount/mysql" should be file
+    The contents of file "$mount/mysql" should include "Layered MariaDB data lives in $mount/data"
+  End
+
+  It "skips the sentinel for an explicit flat restore without breaking the command chain"
+    mount="$SHELLSPEC_TMPBASE/flat-restore"
+    mkdir -p "$mount"
+    When run run_restore_sentinel "$mount" "$mount"
+    The status should be success
+    The path "$mount/mysql" should not be exist
+  End
+
   It "restores into a clean engine directory including removal of dotfiles"
     When call sed -n '/^  restore:/,$p' "$(actionset_path)"
     The output should include 'mkdir -p "${DATA_DIR}"'

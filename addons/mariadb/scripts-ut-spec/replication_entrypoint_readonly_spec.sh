@@ -13,6 +13,19 @@
 Describe "replication-entrypoint read_only fail-closed startup contract"
   ENTRYPOINT="${SHELLSPEC_CWD:?}/addons/mariadb/scripts/replication-entrypoint.sh"
 
+  It "removes the restore sentinel before a later syncer rebuild"
+    dir="$SHELLSPEC_TMPBASE/restored-replication"
+    mkdir -p "$dir"
+    touch "$dir/mysql"
+    init_restored() {
+      { echo 'chown() { :; }'; sed '/^MYSQL_CLIENT_DIR=/,$d' "$ENTRYPOINT"; } |
+        DATA_MOUNT="$dir" bash
+    }
+    When run init_restored
+    The status should be success
+    The path "$dir/mysql" should not be exist
+  End
+
   It "rejects a flat volume before init-syncer writes to it"
     dir="$SHELLSPEC_TMPBASE/flat-replication"
     mkdir -p "$dir/mysql"

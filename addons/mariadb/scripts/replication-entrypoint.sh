@@ -5,6 +5,7 @@ DATA_DIR="${DATA_MOUNT}/data"
 
 mkdir -p "${DATA_MOUNT}"/{log,binlog,tmp,data}
 chown -R mysql:mysql "${DATA_MOUNT}"
+rm -f "${DATA_MOUNT}/mysql"
 MYSQL_CLIENT_DIR=/tools/mysql-client
 MARIADB_BIN="$(command -v mariadb)"
 MARIADB_LOADER="$(ldd "${MARIADB_BIN}" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^\// && ($i ~ /ld-linux/ || $i ~ /ld-musl/)) { print $i; exit }}')"

@@ -97,6 +97,7 @@ spec:
           && find "${DATA_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + \
           && mariadb-backup --copy-back --target-dir=/tmp/data/ --datadir=${DATA_DIR}/ \
           && rm -rf /tmp/data/ \
+          && if [ "${DATA_DIR}" != "${DATA_MOUNT}" ]; then printf 'Layered MariaDB data lives in %s; do not mount with a legacy flat ComponentDefinition.\n' "${DATA_DIR}" > "${DATA_MOUNT}/mysql"; fi \
           && chown -R mysql:mysql "${DATA_MOUNT}" \
           && chmod -R 750 "${DATA_DIR}" \
           && chmod 755 "${DATA_DIR}"
