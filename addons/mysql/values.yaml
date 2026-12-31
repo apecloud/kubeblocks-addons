@@ -120,6 +120,10 @@ roleProbe:
   periodSeconds: 1
   timeoutSeconds: 1
 
+## @param versionedProxySQLTemplates Scope ProxySQL config and scripts to each ComponentDefinition.
+## For existing releases, see the staged migration in README.md before enabling.
+versionedProxySQLTemplates: false
+
 ## @param cmpdNamePrefix for each ComponentDefinition resources name created by this chart, that can avoid name conflict
 ## If specified, the component definition will use it as prefix.
 cmpdNamePrefix: "mysql"

@@ -80,6 +80,15 @@ Define mysql component definition name
 {{- printf "proxysql-%s-%s" (include "mysql.cmpdNamePrefix" .) .Chart.Version -}}
 {{- end -}}
 
+{{- define "proxysql.templateSuffix" -}}
+{{- if eq .Values.versionedProxySQLTemplates true -}}
+{{- if not .Values.extra.keepResource -}}
+{{- fail "versionedProxySQLTemplates requires extra.keepResource=true" -}}
+{{- end -}}
+{{- printf "-%s" (include "proxysql.componentDefName" .) -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Component definition patterns used by ComponentVersion.spec.compatibilityRules[].compDefs.
 KubeBlocks matches them with component.PrefixOrRegexMatched, which tries

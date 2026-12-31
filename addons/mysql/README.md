@@ -2,6 +2,29 @@
 
 MySQL is a widely used, open-source relational database management system (RDBMS)
 
+## ProxySQL template lifecycle
+
+The addon keeps the legacy names `proxysql-config` and `proxysql-scripts`
+by default. For a fresh installation, set `versionedProxySQLTemplates=true`
+to suffix both names with the ProxySQL ComponentDefinition name. Keep
+`extra.keepResource=true`. A change to template contents still needs a new
+chart version; this does not isolate changes within the same version.
+
+For an existing Helm release:
+
+1. First upgrade with versioned templates **off** and resource retention **on**.
+   Check that both legacy ConfigMaps have `helm.sh/resource-policy: keep`
+   in the release manifest and the live resources. Review any template changes
+   in that intermediate release as they still affect shared names.
+2. Enable versioned templates with a **new** chart version, not by changing
+   the references of an existing ComponentDefinition. A connected Helm upgrade
+   checks for unprotected legacy ConfigMaps. Offline rendering cannot run that
+   check; ensure your deployment tool also preserves the legacy resources.
+3. Check references for both generations before migrating workloads. Keep
+   previous definitions and templates available through the rollback window.
+   Retained ConfigMaps may outlive the release. Remove them manually only
+   after verifying no definition or workload still references them.
+
 ## Features In KubeBlocks
 
 ### Lifecycle Management

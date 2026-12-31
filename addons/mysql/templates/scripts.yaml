@@ -23,7 +23,11 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: proxysql-scripts
+  name: proxysql-scripts{{ include "proxysql.templateSuffix" . }}
+  {{- with include "kblib.helm.resourcePolicy" . }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
   labels:
     {{- include "mysql.labels" . | nindent 4 }}
 data:

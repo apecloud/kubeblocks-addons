@@ -4,4 +4,8 @@ data:
     {{- .Files.Get "config/proxysql.tpl" | nindent 4 }}
 kind: ConfigMap
 metadata:
-  name: proxysql-config
+  name: proxysql-config{{ include "proxysql.templateSuffix" . }}
+  {{- with include "kblib.helm.resourcePolicy" . }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
