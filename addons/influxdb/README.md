@@ -29,6 +29,47 @@ InfluxDB enables real-time analytics by serving as a purpose-built database that
   kubectl create ns demo
   ```
 
+## Cluster internal TLS
+
+Set the same internal TLS options on both `influxdb-meta` and `influxdb-data` in
+`spec.componentSpecs`. Native Data TLS controls the HTTP API on port 8086.
+Internal TLS covers Meta API and Raft (8091 and 8089) and Data coordination (8088).
+
+- By default internal traffic is plaintext.
+- Set `INTERNAL_TLS_ENABLED=true` alone to reuse native TLS certificates.
+  Internal traffic stays plaintext until native TLS is enabled on both components.
+- To enable internal TLS independently of port 8086, mount a dedicated Secret
+  and set the path explicitly. For example, use this fragment on Meta and
+  the corresponding Data Secret on Data.
+
+```yaml
+env:
+  - name: INTERNAL_TLS_ENABLED
+    value: "true"
+  - name: INTERNAL_TLS_MOUNT_PATH
+    value: /etc/pki/internal-tls
+volumes:
+  - name: internal-tls
+    secret:
+      secretName: example-meta-internal-tls
+```
+
+Each Secret must contain `tls.crt`, `tls.key` and `ca.crt`. The certificate SANs
+must cover the component's Pod FQDNs. A dedicated path takes precedence even
+when native TLS is enabled. Missing files prevent startup.
+
+With separate CAs, append the following volume to each component and reference
+the other component's CA. Omit this volume when both components trust the same CA.
+
+```yaml
+- name: peer-ca
+  secret:
+    secretName: example-data-internal-tls
+    items:
+      - key: ca.crt
+        path: ca.crt
+```
+
 ## Examples
 
 ### Create

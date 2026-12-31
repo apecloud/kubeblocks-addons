@@ -18,6 +18,12 @@ spec:
             port: 8086
             targetPort: http
   vars:
+    - name: META_POD_FQDN_LIST
+      valueFrom:
+        componentVarRef:
+          compDef: {{ include "influxdb.meta.cmpdName" . }}
+          podFQDNs: Required
+          optional: true
     - name: POD_FQDN_LIST
       valueFrom:
         componentVarRef:
@@ -131,6 +137,12 @@ spec:
           tcpSocket:
             port: http
         volumeMounts:
+          - name: internal-tls
+            mountPath: /etc/pki/internal-tls
+            readOnly: true
+          - name: peer-ca
+            mountPath: /etc/pki/peer-ca
+            readOnly: true
           - name: data
             mountPath: /var/lib/influxdb
           - name: scripts

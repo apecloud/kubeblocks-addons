@@ -2,10 +2,12 @@
 
 set -e
 
+source /scripts/internal_tls.sh
+
 replicas=$(echo "${POD_FQDN_LIST}" | tr ',' '\n')
 for replica in $replicas; do
     # it seems like repetitively adding data nodes has no side effect
-    influxd-ctl -bind "$META_ADDRESS" add-data "$replica:8088"
+    internal_ctl add-data "$replica:8088"
 done
 
 # the image has a init-influxdb.sh that does admin user creation,
