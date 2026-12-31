@@ -315,6 +315,15 @@ master_host:redis-master"
         "INFO replication")
           if grep -q FAILOVER "$calls"; then
             case "$scenario:$host" in
+              timeout_promoted:pod-0.svc|eof:pod-0.svc|inprog:pod-0.svc)
+                if (( $(budget_now) < 14 )); then echo role:master; else echo role:slave; fi ;;
+              timeout_promoted:pod-1.svc|eof:pod-1.svc|inprog:pod-1.svc)
+                if (( $(budget_now) < 14 )); then echo role:slave; else echo role:master; fi ;;
+              timeout_old_primary_fail_once:pod-0.svc)
+                if (( $(budget_now) < 14 )); then return 1; else echo role:slave; fi ;;
+              timeout_old_primary_failed:pod-0.svc) return 1 ;;
+              timeout_unaccepted:pod-0.svc|timeout_dual:pod-0.svc|timeout_dual:pod-10.svc) echo role:master ;;
+              timeout_unaccepted:*|timeout_dual:*) echo role:slave ;;
               lost_candidate:pod-1.svc) return 124 ;;
               lost_candidate:pod-10.svc|unpromoted:pod-10.svc) echo role:master ;;
               unpromoted:pod-1.svc) echo role:slave ;;
@@ -369,9 +378,15 @@ master_host:redis-master"
             slow:sent-0) sleep_when_ut_mode_false 3; return 124 ;;
             *) replicas "$host" ;;
           esac ;;
+        "SENTINEL MASTER "*)
+          [[ $scenario == down && $host == sent-0 ]] && return 1
+          echo name ;;
         "SENTINEL FAILOVER "*)
           case "$scenario:$host" in
-            rejected:*) echo "OK"; echo "unexpected" ;;
+            rejected:*) echo "NOGOODSLAVE No suitable replica to promote" ;;
+            timeout_*:*) sleep_when_ut_mode_false 3; return 124 ;;
+            eof:*) return 1 ;;
+            inprog:*) echo "INPROG Failover already in progress" ;;
             fallback:sent-0) echo "ERR No such master" ;;
             *) echo OK ;;
           esac ;;
@@ -644,6 +659,33 @@ master_host:redis-master"
       The value "$(budget_now)" should eq 13
     End
 
+    Context "unknown candidate failover outcome"
+      Parameters:value timeout_promoted inprog
+      It "waits for sole candidate promotion before restoring priorities after $1"
+        scenario=$1
+        When call switchover_with_candidate
+        The status should be success
+        The stderr should include "waiting for candidate promotion"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$calls" should include "14 pod-1.svc INFO replication"
+        The contents of file "$calls" should include "14 pod-0.svc INFO replication"
+        Assert test "$(call_line '14 pod-10.svc INFO replication')" -lt "$(call_line 'pod-1.svc CONFIG SET replica-priority 0')"
+        Assert test "$(call_line '14 pod-10.svc INFO replication')" -lt "$(call_line 'pod-10.svc CONFIG SET replica-priority 50')"
+        The value "$(grep -c 'CONFIG SET' "$calls")" should eq 4
+      End
+    End
+
+    It "restores both priorities after the last budgeted poll if the candidate never promotes"
+      scenario=timeout_unaccepted
+      When call switchover_with_candidate
+      The status should eq 1
+      The stderr should include "candidate promotion timed out"
+      The value "$(grep -c FAILOVER "$calls")" should eq 1
+      Assert test "$(call_line '52 pod-1.svc INFO replication')" -lt "$(call_line '52 pod-1.svc CONFIG SET replica-priority 0')"
+      The contents of file "$calls" should include "52 pod-10.svc CONFIG SET replica-priority 50"
+      The value "$(grep -c 'CONFIG SET' "$calls")" should eq 4
+    End
+
     It "rejects a non-OK FAILOVER without retrying and restores the original priorities"
       scenario=rejected
       When call switchover_with_candidate
@@ -823,11 +865,75 @@ master_host:redis-master"
         The contents of file "$calls" should not include "CONFIG SET"
       End
 
-      It "falls back to the next Sentinel"
-        scenario=fallback
-        call_func_with_retry() { shift 2; "$@"; }
+      It "confirms a new primary after a delayed FAILOVER reply times out"
+        scenario=timeout_promoted
         When call switchover_without_candidate
         The status should be success
+        The stderr should include "waiting for new primary"
+        The stdout should include "Confirmed new primary pod-1.svc"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$calls" should not include sent-1
+        The contents of file "$calls" should include "13 pod-0.svc INFO replication"
+        The value "$(budget_now)" should eq 14
+      End
+
+      It "waits for all roles after the first old primary query fails"
+        scenario=timeout_old_primary_fail_once
+        When call switchover_without_candidate
+        The status should be success
+        The stderr should include "Failed to get role info from pod-0.svc"
+        The stdout should include "Confirmed new primary pod-1.svc"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+        The contents of file "$calls" should not include sent-1
+        The contents of file "$calls" should include "13 pod-0.svc INFO replication"
+        The contents of file "$calls" should include "14 pod-0.svc INFO replication"
+        The contents of file "$calls" should include "14 pod-1.svc INFO replication"
+        The contents of file "$calls" should include "14 pod-10.svc INFO replication"
+        The value "$(budget_now)" should eq 14
+      End
+
+      Context "lost reply or failover in progress"
+        Parameters:value eof inprog
+        It "confirms a new primary without resending after $1"
+          scenario=$1
+          When call switchover_without_candidate
+          The status should be success
+          The stderr should include "waiting for new primary"
+          The stdout should include "Confirmed new primary pod-1.svc"
+          The value "$(grep -c FAILOVER "$calls")" should eq 1
+          The contents of file "$calls" should not include sent-1
+        End
+      End
+
+      Context "unconfirmed primary change"
+        Parameters:value timeout_unaccepted timeout_dual timeout_old_primary_failed
+        It "fails within budget without resending after $1"
+          scenario=$1
+          When call switchover_without_candidate
+          The status should eq 1
+          The stderr should include "primary change not confirmed"
+          The value "$(grep -c FAILOVER "$calls")" should eq 1
+          The contents of file "$calls" should not include sent-1
+          The value "$(budget_now)" should eq 52
+        End
+      End
+
+      It "skips an offline Sentinel before sending FAILOVER"
+        scenario=down
+        When call switchover_without_candidate
+        The status should be success
+        The stdout should include "Sentinel failover started with sent-1"
+        The contents of file "$calls" should include "sent-0 SENTINEL MASTER db"
+        The contents of file "$calls" should include "sent-1 SENTINEL FAILOVER db"
+        The value "$(grep -c FAILOVER "$calls")" should eq 1
+      End
+
+      It "falls back to the next Sentinel"
+        scenario=fallback
+        When call switchover_without_candidate
+        The status should be success
+        The value "$(grep -c FAILOVER "$calls")" should eq 2
+        The contents of file "$calls" should include "sent-0 SENTINEL FAILOVER db"
         The stdout should include "Sentinel failover started with sent-1"
       End
 
@@ -840,9 +946,9 @@ master_host:redis-master"
 
       It "fails when all Sentinels reject failover"
         scenario=rejected
-        call_func_with_retry() { shift 2; "$@"; }
         When call switchover_without_candidate
         The status should eq 1
+        The value "$(grep -c FAILOVER "$calls")" should eq 6
         The stderr should include "All Sentinel failover attempts failed"
       End
     End
