@@ -464,6 +464,7 @@ Describe "FalkorDB Start Bash Script Tests"
         [[ "$1 $3 $4 $5 $6" == "SENTINEL_PASSWORD 26379 SENTINEL master custom" ]] || return 1
         local -a replies
         local address=$CURRENT_POD_IP port=6379 epoch=1 flags=master
+        local failover_state=""
         read -ra replies <<< "${views[round-1]:-${views[-1]}}"
         case "${replies[${2#s}]}" in
           timeout) return 124 ;;
@@ -479,11 +480,17 @@ Describe "FalkorDB Start Bash Script Tests"
           conflict) address=db-1.db-headless.ns; flags=master,s_down ;;
           self) ;;
           s_down) flags=master,s_down ;;
+          old_s_down) epoch=0; flags=master,s_down ;;
+          reconf_slaves) address=db-9.db-headless.ns; flags=master,s_down,failover_in_progress,force_failover; failover_state=reconf_slaves ;;
+          select_slave) flags=master,s_down,failover_in_progress; failover_state=select_slave ;;
           o_down) flags=master,s_down,o_down ;;
           failover_in_progress|force_failover) flags="master,s_down,${replies[${2#s}]}" ;;
           *) return 1 ;;
         esac
         printf 'ip\n%s\nport\n%s\nflags\n%s\nconfig-epoch\n%s\n' "$address" "$port" "$flags" "$epoch"
+        if [[ -n $failover_state ]]; then
+          printf 'failover-state\n%s\n' "$failover_state"
+        fi
       }
 
       It "accepts an empty component name as standalone"
@@ -515,12 +522,24 @@ Describe "FalkorDB Start Bash Script Tests"
         End
       End
 
+      It "follows the majority primary while a minority Sentinel remains in reconf_slaves"
+        CURRENT_POD_NAME=db-2
+        CURRENT_POD_IP=10.0.0.3
+        views=("conflict conflict reconf_slaves")
+        When call build_replicaof_config
+        The status should be success
+        The variable round should eq 1
+        The stdout should include "Following Sentinel primary db-1.db-headless.ns:6379."
+        The contents of file "$redis_real_conf" should eq "replicaof db-1.db-headless.ns 6379"
+      End
+
       Context "safe startup"
         Parameters
           "absent absent timeout" 1 db-0.db-headless.ns
           "initial absent absent" 1 db-0.db-headless.ns
           "o_down o_down timeout" 3 10.0.0.1
           "o_down o_down absent" 3 10.0.0.1
+          "o_down o_down reconf_slaves" 3 10.0.0.1
           "s_down s_down timeout" 3 10.0.0.1
           "o_down o_down o_down" 3 10.0.0.1
         End
@@ -619,6 +638,8 @@ Describe "FalkorDB Start Bash Script Tests"
           "self absent absent" slave
           "self self conflict" slave
           "o_down o_down conflict" slave
+          "o_down o_down select_slave" slave
+          "old_s_down old_s_down reconf_slaves" slave
           "self self new" slave
           "self self self" slave
           "o_down o_down timeout" master

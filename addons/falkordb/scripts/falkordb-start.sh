@@ -161,7 +161,7 @@ query_sentinel_master_info() {
     END {
       if (field["ip"] == "" || field["flags"] == "" ||
           field["port"] !~ /^[0-9]+$/ || field["config-epoch"] !~ /^[0-9]+$/) exit 1
-      printf "%s|%s|%s|%s\n", field["ip"], field["port"], field["flags"], field["config-epoch"]
+      printf "%s|%s|%s|%s|%s\n", field["ip"], field["port"], field["flags"], field["config-epoch"], field["failover-state"]
     }' <<< "$reply"
 }
 
@@ -180,9 +180,9 @@ peer_has_active_primary() {
   return 1
 }
 
-# Only the highest epoch can elect a primary, but a failover at any epoch blocks it.
+# Only the highest epoch can elect a primary, but an undecided failover at any epoch blocks it.
 poll_sentinels() {
-  local sentinel record ip port flags epoch key
+  local sentinel record ip port flags epoch failover_state key
   local failover=false s_down=0 best_key=""
   local -A votes=()
   decision="wait"
@@ -196,9 +196,11 @@ poll_sentinels() {
       absent=$((absent + 1))
       continue
     fi
-    IFS='|' read -r ip port flags epoch <<< "$record"
+    IFS='|' read -r ip port flags epoch failover_state <<< "$record"
     case ",$flags," in
-      *,failover_in_progress,*|*,force_failover,*) failover=true ;;
+      *,failover_in_progress,*|*,force_failover,*)
+        [[ $failover_state == reconf_slaves ]] || failover=true
+        ;;
     esac
     epoch=$((10#$epoch))
     if (( epoch > max_epoch )); then
@@ -209,6 +211,7 @@ poll_sentinels() {
       s_down=0
     fi
     (( epoch == max_epoch )) || continue
+    [[ $failover_state != reconf_slaves ]] || continue
     [[ ,$flags, == *,s_down,* ]] && s_down=$((s_down + 1))
     key="$ip|$port"
     votes[$key]=$((${votes[$key]:-0} + 1))
