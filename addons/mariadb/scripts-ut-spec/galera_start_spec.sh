@@ -35,20 +35,21 @@ Describe "galera-start.sh"
     grep -F "$1" "$(script_file)"
   }
 
-  It "uses a layered Galera entrypoint and keeps the legacy script in the shared ConfigMap"
+  It "runs the full layered Galera script directly and forwards only the legacy entrypoint"
     check_entrypoints() {
-      helm template mariadb "${SHELLSPEC_CWD:?}/addons/mariadb" \
-        -s templates/cmpd-galera.yaml -s templates/configmap-scripts-galera.yaml |
-        awk '
-          /^kind:/ { kind = $2; scripts = main = 0 }
-          kind == "ComponentDefinition" && /^      - name:/ { main = ($3 == "mariadb") }
-          main && $0 == "          - /scripts/galera-start-layered.sh" { command = 1 }
-          kind == "ConfigMap" && $0 == "  name: mariadb-galera-scripts" { scripts = 1 }
-          scripts && /^  [^ ]/ { layered = ($1 == "galera-start-layered.sh:") }
-          scripts && $1 == "galera-start.sh:" { legacy = 1 }
-          layered && $0 == "    exec /scripts/galera-start.sh \"$@\"" { forwards = 1 }
-          END { exit !(command && forwards && legacy) }
-        '
+      helm template mariadb .. -s templates/cmpd-galera.yaml | ruby -ryaml -e '
+        cmpd = YAML.safe_load(STDIN.read)
+        abort unless cmpd["kind"] == "ComponentDefinition"
+        db = cmpd.dig("spec", "runtime", "containers").find { |c| c["name"] == "mariadb" }
+        abort unless db["command"] == ["bash", "-c", "/scripts/galera-start-layered.sh"]
+      ' || return 1
+      helm template mariadb .. -s templates/configmap-scripts-galera.yaml | ruby -ryaml -e '
+        cm = YAML.safe_load(STDIN.read)
+        abort unless cm["kind"] == "ConfigMap" && cm.dig("metadata", "name") == "mariadb-galera-scripts"
+        data = cm.fetch("data")
+        abort unless data["galera-start-layered.sh"] == File.read(ARGV.fetch(0), encoding: "UTF-8").chomp
+        abort unless data["galera-start.sh"] == "#!/bin/bash\nexec /scripts/galera-start-layered.sh \"$@\""
+      ' "$(script_file)"
     }
     When run check_entrypoints
     The status should be success

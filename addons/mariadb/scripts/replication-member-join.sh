@@ -621,6 +621,13 @@ ${ready_snapshot}" \
 }
 
 main() {
+  if [ -e "${DATA_DIR}/.xtrabackup_restore" ]; then
+    replication_member_join_diagnose_not_ready \
+      "xtrabackup-restore-gtid-alignment-pending" \
+      "  reason: ${DATA_DIR}/.xtrabackup_restore is still present; waiting for syncer PostStart SetGTIDPurgedIfNeed to align gtid_slave_pos" \
+      "yes"
+    return 1
+  fi
   # Single-shot bootstrap-or-defer per skills/addon-lifecycle-single-shot-bootstrap-or-defer:
   # each invocation either (a) closes positively with rc=0 (replication observably
   # running) or (b) defers with rc=1 + classified diagnose on stderr. No in-process

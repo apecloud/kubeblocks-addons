@@ -737,6 +737,40 @@ EOF
     End
   End
 
+  Describe "main() during xtrabackup restore"
+    setup_restore() {
+      mkdir "$DATA_DIR"
+      echo restoring > "$DATA_DIR/.xtrabackup_restore"
+      echo divergence > "$DATA_MOUNT/.replication-divergence-pending"
+    }
+    BeforeEach "setup_restore"
+
+    It "defers safely without SQL or marker writes while GTID alignment is pending"
+      local_sql() { touch "$TEST_DIR/local_sql"; }
+      host_sql() { touch "$TEST_DIR/host_sql"; }
+      is_slave_running() { touch "$TEST_DIR/is_slave_running"; }
+      When call main
+      The status should equal 1
+      The stderr should include "xtrabackup-restore-gtid-alignment-pending"
+      The stderr should include "next-retry-safe: yes"
+      The contents of file "$DATA_DIR/.xtrabackup_restore" should equal restoring
+      The contents of file "$DATA_MOUNT/.replication-divergence-pending" should equal divergence
+      The path "$DATA_MOUNT/.replication-ready" should not be exist
+      The path "$DATA_MOUNT/.replication-pending" should not be exist
+      The path "$TEST_DIR/local_sql" should not be exist
+      The path "$TEST_DIR/host_sql" should not be exist
+      The path "$TEST_DIR/is_slave_running" should not be exist
+    End
+
+    It "checks running replication again once syncer removes the marker"
+      rm "$DATA_DIR/.xtrabackup_restore"
+      is_slave_running() { return 0; }
+      When call main
+      The status should be success
+      The output should include "Nothing to do"
+    End
+  End
+
   Describe "main() self-primary guard"
     Context "when this pod is the primary"
       It "skips replication setup and exits 0"

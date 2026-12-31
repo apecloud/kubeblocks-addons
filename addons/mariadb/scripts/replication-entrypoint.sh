@@ -617,6 +617,16 @@ start_ha_startup_gate_watcher() {
     done
   ) &
 }
+wait_for_xtrabackup_restore_complete() {
+  while [ -e "${DATA_DIR}/.xtrabackup_restore" ]; do
+    if [ -f "${DATA_MOUNT}/.prestop-fence-started" ] || ! kill -0 "${MARIADB_PID}" 2>/dev/null; then
+      wait "${MARIADB_PID}"
+      exit $?
+    fi
+    open_ha_startup_gate "xtrabackup-restore-pending" || true
+    sleep 1
+  done
+}
 sql_quote() {
   # Escape backslashes first, then single quotes. MariaDB's default sql_mode
   # (no NO_BACKSLASH_ESCAPES) treats a trailing backslash as escaping the
@@ -2106,6 +2116,7 @@ SLAVE_STATUS=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)
 # A restarting node may already have the table. Finish the startup locks and
 # role probes first so a promotion cannot race the wait-primary entry lock.
 start_ha_startup_gate_watcher
+wait_for_xtrabackup_restore_complete
 
 if [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; then
   # Primary service routes to us — we are the current primary.
