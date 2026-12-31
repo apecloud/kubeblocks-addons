@@ -35,6 +35,25 @@ Describe "galera-start.sh"
     grep -F "$1" "$(script_file)"
   }
 
+  It "uses a layered Galera entrypoint and keeps the legacy script in the shared ConfigMap"
+    check_entrypoints() {
+      helm template mariadb "${SHELLSPEC_CWD:?}/addons/mariadb" \
+        -s templates/cmpd-galera.yaml -s templates/configmap-scripts-galera.yaml |
+        awk '
+          /^kind:/ { kind = $2; scripts = main = 0 }
+          kind == "ComponentDefinition" && /^      - name:/ { main = ($3 == "mariadb") }
+          main && $0 == "          - /scripts/galera-start-layered.sh" { command = 1 }
+          kind == "ConfigMap" && $0 == "  name: mariadb-galera-scripts" { scripts = 1 }
+          scripts && /^  [^ ]/ { layered = ($1 == "galera-start-layered.sh:") }
+          scripts && $1 == "galera-start.sh:" { legacy = 1 }
+          layered && $0 == "    exec /scripts/galera-start.sh \"$@\"" { forwards = 1 }
+          END { exit !(command && forwards && legacy) }
+        '
+    }
+    When run check_entrypoints
+    The status should be success
+  End
+
   It "keeps a legacy DATA_DIR as both mount and engine directory"
     export DATA_DIR="$TEST_DIR"
     unset DATA_MOUNT

@@ -149,7 +149,7 @@ spec:
         command:
           - bash
           - -c
-          - /scripts/galera-start.sh
+          - /scripts/galera-start-layered.sh
         volumeMounts:
           - mountPath: {{ .Values.dataMountPath }}
             name: data
