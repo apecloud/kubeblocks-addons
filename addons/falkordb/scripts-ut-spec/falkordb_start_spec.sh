@@ -444,6 +444,7 @@ Describe "FalkorDB Start Bash Script Tests"
         sentinel_max_attempts=3
         round=1
         peer_role=slave
+        peer_roles=()
         : > "$redis_real_conf"
       }
       Before 'setup_discovery'
@@ -455,7 +456,9 @@ Describe "FalkorDB Start Bash Script Tests"
         if [[ $1 == REDIS_DEFAULT_PASSWORD ]]; then
           # The local server has not started yet.
           [[ $2 != "$CURRENT_POD_NAME."* && "$3 $4 $5" == "6379 INFO replication" ]] || return 1
-          printf 'role:%s\r\n' "$peer_role"
+          local role="${peer_roles[round-1]:-$peer_role}"
+          [[ $role != timeout ]] || return 124
+          printf 'role:%s\r\n' "$role"
           return
         fi
         [[ "$1 $3 $4 $5 $6" == "SENTINEL_PASSWORD 26379 SENTINEL master custom" ]] || return 1
@@ -545,6 +548,17 @@ Describe "FalkorDB Start Bash Script Tests"
       It "refuses to initialize the default primary while a peer is master"
         views=("absent absent absent")
         peer_role=master
+        When run build_replicaof_config
+        The status should eq 1
+        The stdout should include "still reports role:master"
+        The stdout should include "attempts=3 quorum=2 absent=3"
+        The contents of file "$redis_real_conf" should eq ""
+      End
+
+      It "refuses to initialize after an earlier poll saw an active peer master"
+        views=("absent absent absent")
+        peer_roles=(master)
+        peer_role=timeout
         When run build_replicaof_config
         The status should eq 1
         The stdout should include "still reports role:master"
