@@ -10,6 +10,16 @@ MySQL is a widely used, open-source relational database management system (RDBMS
 |------------------|------------------------|-----------------------|-------------------|-----------|------------|-----------|--------|------------|
 | replication     | Yes                    | Yes                   | Yes              | Yes       | Yes        | Yes       | Yes    | Yes      |
 
+### ProxySQL metrics
+
+By default the MySQL addon declares a metrics port but does not enable the
+ProxySQL REST listener. To opt in, set `proxysql.metrics.enabled=true` on the
+**addon** chart. Scrape `/metrics` on Pod port `6070`. No Service is added.
+
+This enables the REST interface, not just the metrics path. Restrict access to
+trusted scrapers before enabling it. The setting affects the shared ProxySQL
+configuration template, not a single Cluster. Plan for possible proxy restarts.
+
 ### Backup and Restore
 
 | Feature     | Method | Description |
