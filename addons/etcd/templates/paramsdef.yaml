@@ -18,8 +18,6 @@ spec:
     - log-level
     - logger
     - quota-backend-bytes
-    - heartbeat-interval
-    - election-timeout
     - strict-reconfig-check
     - enable-pprof
     - snapshot-count
@@ -34,8 +32,6 @@ spec:
         "log-level"?: string & "debug" | "info" | "warn" | "error" | "panic" | "fatal"
         "logger"?: string & "zap"
         "quota-backend-bytes"?: int
-        "heartbeat-interval"?: int & >=1 & <=10000
-        "election-timeout"?: int & >=5 & <=50000
         "strict-reconfig-check"?: bool
         "enable-pprof"?: bool
         "snapshot-count"?: int & >=0
