@@ -131,7 +131,33 @@ get_confirmed_cm_key_value() {
   printf '%s\t%s' "$resource_version" "$confirmed"
 }
 
+write_local_history() {
+  printf '%s\n' "$1" >"$replicas_history_file" || {
+    echo "Failed to write RUSTFS_REPLICAS_HISTORY to local file $replicas_history_file." >&2
+    return 1
+  }
+}
+
+write_rejected_history() {
+  # Existing Pods must still be able to restart with the committed layout.
+  # Fail init for new Pods and invalid first pools.
+  if [ -n "$1" ]; then
+    pod=$(hostname) || return 1
+    ordinal=${pod##*-}
+    if [ "$ordinal" = "$pod" ] || ! [ "$ordinal" -ge 0 ] 2>/dev/null; then
+      echo "Failed to determine Pod ordinal from $pod." >&2
+      return 1
+    fi
+    if [ "$ordinal" -lt "${1##*,}" ]; then
+      write_local_history "[$1]"
+      return $?
+    fi
+  fi
+  return 1
+}
+
 update_configmap_and_sync_to_local_file() {
+  validate_service_version "${SERVICE_VERSION:-}" || return 1
   namespace={{ .CLUSTER_NAMESPACE }}
   name={{ .RUSTFS_COMPONENT_NAME }}-rustfs-configuration
   key="RUSTFS_REPLICAS_HISTORY"
@@ -158,15 +184,19 @@ update_configmap_and_sync_to_local_file() {
       return 1
     }
     new=$(get_cm_key_new_value "$cur" "$replicas")
+    if [ "$new" != "[$cur]" ]; then
+      candidate=${new#\[}
+      if ! validate_pool_sizes "${candidate%\]}" "$SERVICE_VERSION"; then
+        write_rejected_history "$cur"
+        return $?
+      fi
+    fi
 
     if update_cm_key_value "$name" "$namespace" "$key" "$new" "$resource_version"; then
       confirmed_snapshot=$(get_confirmed_cm_key_value "$name" "$namespace" "$key" "$replicas") || return $?
       confirmed_resource_version=${confirmed_snapshot%%"$tab"*}
       new=${confirmed_snapshot#*"$tab"}
-      printf '%s\n' "$new" >"$replicas_history_file" || {
-        echo "Failed to write $key to local file $replicas_history_file." >&2
-        return 1
-      }
+      write_local_history "$new" || return 1
       if update_cm_key_value "$name" "$namespace" "$key" "$new" "$confirmed_resource_version"; then
         break
       fi
@@ -186,4 +216,6 @@ update_configmap_and_sync_to_local_file() {
 ${__SOURCED__:+false} : || return 0
 
 # main
+# shellcheck source=pool-validation.sh
+. "$(dirname "$0")/pool-validation.sh" || exit 1
 update_configmap_and_sync_to_local_file

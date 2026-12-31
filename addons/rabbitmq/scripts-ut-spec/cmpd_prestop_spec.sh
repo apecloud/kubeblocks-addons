@@ -6,7 +6,12 @@ Describe "RabbitMQ preStop hook"
     helm dependency build "$chart" >/dev/null || return
     cmd=$(helm template rabbitmq "$chart" --show-only templates/cmpd.yaml |
       ruby -ryaml -e '
-        containers = YAML.load(STDIN.read).dig("spec", "runtime", "containers")
+        runtime = YAML.load(STDIN.read).dig("spec", "runtime")
+        abort "expected default termination grace period" if runtime.key?("terminationGracePeriodSeconds")
+        containers = runtime.fetch("containers")
+        rabbitmq = containers.find { |c| c["name"] == "rabbitmq" }
+        args = rabbitmq.fetch("env").select { |e| e["name"] == "RABBITMQ_CTL_ERL_ARGS" }
+        abort "expected CLI schedulers limited to +S 1:1" unless args.map { |e| e["value"] } == ["+S 1:1"]
         hooks = containers.select { |c| c.dig("lifecycle", "preStop") }
         abort "expected one container with preStop" unless hooks.size == 1
         command = hooks.first.dig("lifecycle", "preStop", "exec", "command")

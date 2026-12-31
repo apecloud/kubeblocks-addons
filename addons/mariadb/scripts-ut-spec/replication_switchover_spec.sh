@@ -1454,7 +1454,17 @@ EOF
       : > "${MOCK_UNFENCE_CALLS}"
       cat > "${TEST_DIR}/mariadb" <<'EOF'
 #!/bin/sh
-echo "$@" >> "${MOCK_UNFENCE_CALLS}"
+case "${MOCK_ROLLBACK:-}:$*" in
+  ?*:*"REVOKE ALL PRIVILEGES"*"GRANT SELECT"*)
+    [ ! -f "$DATA_DIR/.primary-read-write-ready" ] || printf 'ready;' >> "$MOCK_UNFENCE_CALLS"
+    printf 'revoke;' >> "$MOCK_UNFENCE_CALLS"
+    case "$MOCK_ROLLBACK" in
+      killed) kill -9 "$(cat "$DATA_DIR/rollback.pid")"; exit 1 ;;
+      disconnect) exit 1 ;;
+    esac
+    printf 'grant;' >> "$MOCK_UNFENCE_CALLS" ;;
+  *) echo "$@" >> "$MOCK_UNFENCE_CALLS" ;;
+esac
 exit 0
 EOF
       chmod +x "${TEST_DIR}/mariadb"
@@ -1466,17 +1476,80 @@ EOF
       The status should be success
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'root'@'%'"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "ON *.* TO 'root'@'%' WITH GRANT OPTION"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should include "SLAVE MONITOR"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "INSERT"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "UPDATE"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "DELETE"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "CREATE"
       The contents of file "${MOCK_UNFENCE_CALLS}" should include "DROP"
       The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT ALL PRIVILEGES ON *.*"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT SUPER"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT READ_ONLY ADMIN"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT BINLOG ADMIN"
-      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "GRANT CONNECTION ADMIN"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "SUPER"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "READ_ONLY ADMIN"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "BINLOG ADMIN"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should not include "CONNECTION ADMIN"
       The output should include "unfence_local_remote_root_for_primary: host=% unfence_apply_rc=0"
+    End
+
+    It "restores BINLOG ADMIN only for local hosts during the same rollback"
+      When call unfence_local_remote_root_for_primary "$(printf '%s\n' localhost 127.0.0.1 '%')"
+      The status should be success
+      The contents of file "${MOCK_UNFENCE_CALLS}" should include "GRANT ${SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY}, BINLOG ADMIN ON *.* TO 'root'@'localhost'"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should include "GRANT ${SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY}, BINLOG ADMIN ON *.* TO 'root'@'127.0.0.1'"
+      The contents of file "${MOCK_UNFENCE_CALLS}" should include "GRANT ${SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY} ON *.* TO 'root'@'%'"
+      The output should include "host=% unfence_apply_rc=0"
+    End
+
+    Describe "primary listener reconciliation after rollback"
+      enumerate_user_facing_root_hosts() { echo "%"; }
+      set_local_read_only() { :; }
+      local_read_only_is() { :; }
+      _verify_host_has_explicit_primary_grant() {
+        printf 'verify;' >> "$MOCK_UNFENCE_CALLS"
+        [ "$MOCK_ROLLBACK" = healthy ] ||
+          { [ "$MOCK_ROLLBACK" = repaired ] && grep -q 'grant;' "$MOCK_UNFENCE_CALLS"; }
+      }
+      query_local_syncer_role() { echo primary; }
+      mariadbd_listen_on_all_interfaces() { return 0; }
+      prestop_watchdog_log() { :; }
+      mark_replication_ready() { :; }
+      expose_sql_listener_for_primary_role() { repairs="${repairs}$1"; }
+
+      rollback_then_reconcile() {
+        export MOCK_ROLLBACK="$1"
+        touch "$DATA_DIR/.sql-listener-ready" "$DATA_DIR/.primary-read-write-ready"
+        printf '%s' primary > "$DATA_DIR/.remote-root-fence-role"
+        rollback_rc=0
+        # Interrupt the rollback itself, not just its SQL client.
+        rollback_current_primary_switchover_guard >/dev/null 2>&1 &
+        rollback_pid=$!
+        echo "$rollback_pid" > "$DATA_DIR/rollback.pid"
+        wait "$rollback_pid" 2>/dev/null || rollback_rc=$?
+        repairs=""
+        eval "$(sed -n '/^reconcile_sql_listener_for_syncer_primary_once() {$/,/^}$/p' ../scripts/replication-entrypoint.sh)"
+        reconcile_sql_listener_for_syncer_primary_once
+      }
+
+      Parameters
+        "healthy"    0   "verify;"
+        "repaired"   0   "verify;revoke;grant;verify;"
+        "disconnect" 1   "verify;revoke;verify;"
+        "verify"     1   "verify;revoke;grant;verify;"
+        "killed"     137 "verify;revoke;"
+      End
+      It "checks write readiness and the next repair after rollback ($1)"
+        When call rollback_then_reconcile "$1"
+        The status should be success
+        The variable rollback_rc should equal "$2"
+        The contents of file "$DATA_DIR/.remote-root-fence-role" should eq "primary"
+        The contents of file "$MOCK_UNFENCE_CALLS" should eq "$3"
+        if [ "$1" = healthy ]; then
+          The variable repairs should eq ""
+          The file "$DATA_DIR/.primary-read-write-ready" should be exist
+        else
+          The path "$DATA_DIR/.primary-read-write-ready" should not be exist
+          The variable repairs should eq "syncer-promoted-primary-existing-listener"
+        fi
+      End
     End
 
     It "alpha.62 v1 grant body invariant: SWITCHOVER_EXPLICIT_PRIMARY_GRANT_BODY contains all 5 core write privs (strong-bind with verifier)"
@@ -2458,6 +2531,21 @@ EOF
         When call _verify_host_has_explicit_primary_grant "%"
         The status should be failure
         The stderr should include "reason=all_privileges_residual"
+      End
+
+      It "keeps authentication hashes out of rollback verifier stderr and trace"
+        SWITCHOVER_TRACE_FILE="${TEST_DIR}/switchover-action.log"
+        cat > "${MARIADB_CLIENT_BIN}" <<'EOF'
+#!/bin/sh
+echo "GRANT SELECT ON *.* TO 'root'@'%' IDENTIFIED BY PASSWORD '*FAKEHASH*'"
+EOF
+        chmod +x "${MARIADB_CLIENT_BIN}"
+        When call _verify_host_has_explicit_primary_grant "%"
+        The status should be failure
+        The stderr should include "reason=core_write_priv_missing"
+        The contents of file "${SWITCHOVER_TRACE_FILE}" should include "reason=core_write_priv_missing"
+        The stderr should not include "*FAKEHASH*"
+        The contents of file "${SWITCHOVER_TRACE_FILE}" should not include "*FAKEHASH*"
       End
 
       It "alpha.62 v1: grants missing core write subset → fail-closed core_write_priv_missing"

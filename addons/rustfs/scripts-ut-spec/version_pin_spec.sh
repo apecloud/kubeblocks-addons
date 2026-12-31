@@ -1,6 +1,6 @@
 # shellcheck shell=sh
 
-Describe "RustFS beta.10 version pin"
+Describe "RustFS version selection"
   repo_root() {
     printf "%s" "${SHELLSPEC_CWD:?}"
   }
@@ -12,17 +12,17 @@ Describe "RustFS beta.10 version pin"
       cluster_chart = YAML.load_file(File.join(root, "addons-cluster/rustfs/Chart.yaml"))
       values = YAML.load_file(File.join(root, "addons/rustfs/values.yaml"))
       releases = values.fetch("versions")
-      abort "expected exactly one RustFS release" unless releases.length == 1
-      release = releases.fetch(0)
+      expected = %w[1.1.0 1.0.7]
+      abort "unexpected versions" unless releases.map { |r| r.fetch("version") } == expected
+      releases.each do |r|
+        abort "inconsistent version mapping" unless r["version"] == r["tag"] && r["version"] == r["serviceVersion"]
+      end
+      abort "expected only 1.1.0 as default" unless releases.first["isDefault"] == true && !releases.last["isDefault"]
       puts [
         addon_chart.fetch("version"),
         cluster_chart.fetch("version"),
         addon_chart.fetch("appVersion"),
-        cluster_chart.fetch("appVersion"),
-        release.fetch("version"),
-        release.fetch("tag"),
-        release.fetch("serviceVersion"),
-        release.fetch("isDefault")
+        cluster_chart.fetch("appVersion")
       ].join("|")
     ' "$(repo_root)"
   }
@@ -56,18 +56,16 @@ Describe "RustFS beta.10 version pin"
       document = YAML.load_stream($stdin.read).find { |item| item.is_a?(Hash) && item["kind"] == "ComponentVersion" }
       abort "ComponentVersion is missing" unless document
       releases = document.dig("spec", "releases")
-      abort "expected exactly one ComponentVersion release" unless releases.is_a?(Array) && releases.length == 1
-      release = releases.fetch(0)
-      expected_image = "docker.io/rustfs/rustfs:1.0.0-beta.10"
-      images = release.fetch("images")
-      actual = [
-        release.fetch("serviceVersion"),
-        images["rustfs"],
-        images["roleProbe"]
-      ]
-      expected = ["1.0.0-beta.10", expected_image, expected_image]
-      abort "unexpected rendered release: #{actual.join("|")}" unless actual == expected
-      puts actual.join("|")
+      expected = %w[1.1.0 1.0.7]
+      abort "unexpected compatible releases" unless document.dig("spec", "compatibilityRules", 0, "releases") == expected
+      abort "unexpected release names" unless releases.map { |r| r.fetch("name") } == expected
+      releases.zip(expected).each do |release, version|
+        image = "docker.io/rustfs/rustfs:#{version}"
+        images = release.fetch("images")
+        actual = [release.fetch("serviceVersion"), images["rustfs"], images["roleProbe"], images["init"]]
+        abort "unexpected rendered release: #{actual.join("|")}" unless actual == [version, image, image, "docker.io/apecloud/kubeblocks-tools:1.0.0"]
+      end
+      puts expected.join("|")
     '
   }
 
@@ -80,11 +78,11 @@ Describe "RustFS beta.10 version pin"
     ' "${tmp_dir}/addons/rustfs/templates/cmpv.yaml"
   }
 
-  replace_role_probe_with_beta9() {
+  replace_role_probe_with_wrong_version() {
     ruby -e '
       path = ARGV.fetch(0)
       source = File.read(path)
-      replacement = "        roleProbe: docker.io/rustfs/rustfs:1.0.0-beta.9\n"
+      replacement = "        roleProbe: docker.io/rustfs/rustfs:1.0.7\n"
       abort "roleProbe image line is missing" unless source.sub!(/^\s+roleProbe:.*\n/, replacement)
       File.write(path, source)
     ' "${tmp_dir}/addons/rustfs/templates/cmpv.yaml"
@@ -95,8 +93,8 @@ Describe "RustFS beta.10 version pin"
     validate_rendered_release
   }
 
-  validate_with_beta9_role_probe_image() {
-    replace_role_probe_with_beta9 || return $?
+  validate_with_wrong_role_probe_image() {
+    replace_role_probe_with_wrong_version || return $?
     validate_rendered_release
   }
 
@@ -116,14 +114,17 @@ Describe "RustFS beta.10 version pin"
       component = cluster.dig("spec", "componentSpecs").fetch(0)
       replica_limit = component_definition.dig("spec", "replicasLimit")
       member_leave = component_definition.dig("spec", "lifecycleActions", "memberLeave", "exec", "command").join("\n")
-      abort "rendered Cluster unexpectedly sets serviceVersion" if component.key?("serviceVersion")
+      abort "unexpected default" unless component["serviceVersion"] == "1.1.0" && component_definition.dig("spec", "serviceVersion") == "1.1.0"
+      version_var = component_definition.dig("spec", "vars").find { |v| v["name"] == "SERVICE_VERSION" }
+      abort "missing runtime service version" unless version_var && version_var.dig("valueFrom", "componentVarRef", "serviceVersion") == "Required"
 
       required = [
         release.fetch("serviceVersion"),
         images.fetch("rustfs"),
         images.fetch("init"),
         "creates #{component.fetch("replicas")} replicas",
-        "does not set `serviceVersion`",
+        "docker.io/rustfs/rustfs:1.0.7",
+        "--set version=1.0.7",
         "Scale-in is rejected",
         "#{replica_limit.fetch("minReplicas")} through #{replica_limit.fetch("maxReplicas")} replicas",
         "`minReplicas: #{replica_limit.fetch("minReplicas")}`"
@@ -159,16 +160,16 @@ Describe "RustFS beta.10 version pin"
   BeforeEach 'prepare_chart'
   AfterEach 'cleanup_chart'
 
-  It "pins beta.10 consistently in both charts and the default release"
+  It "keeps chart versions and defaults both charts to 1.1.0"
     When call read_source_versions
     The status should be success
-    The output should eq "0.1.2|0.1.1|1.0.0-beta.10|1.0.0-beta.10|1.0.0-beta.10|1.0.0-beta.10|1.0.0-beta.10|true"
+    The output should eq "0.1.2|0.1.1|1.1.0|1.1.0"
   End
 
-  It "renders the beta.10 service version and runtime and roleProbe images"
+  It "maps both releases to their runtime, roleProbe and init images"
     When call validate_rendered_release
     The status should be success
-    The output should eq "1.0.0-beta.10|docker.io/rustfs/rustfs:1.0.0-beta.10|docker.io/rustfs/rustfs:1.0.0-beta.10"
+    The output should eq "1.1.0|1.0.7"
   End
 
   It "rejects a release without the roleProbe image mapping"
@@ -178,7 +179,7 @@ Describe "RustFS beta.10 version pin"
   End
 
   It "rejects a roleProbe image pinned to another release"
-    When call validate_with_beta9_role_probe_image
+    When call validate_with_wrong_role_probe_image
     The status should be failure
     The stderr should include "unexpected rendered release"
   End

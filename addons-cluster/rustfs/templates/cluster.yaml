@@ -9,6 +9,9 @@ spec:
   componentSpecs:
     - componentDef: rustfs
       name: rustfs
+      {{- with .Values.version }}
+      serviceVersion: {{ . | quote }}
+      {{- end }}
       replicas: {{ .Values.replicas }}
       {{- with .Values.buckets }}
       env:

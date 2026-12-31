@@ -105,6 +105,8 @@ spec:
           - /bin/sh
           - /scripts/startup.sh
         env:
+        - name: RABBITMQ_CTL_ERL_ARGS
+          value: "+S 1:1"
         - name: RABBITMQ_DATA_DIR
           value: {{ .Values.dataMountPath }}
         - name: POD_NAME

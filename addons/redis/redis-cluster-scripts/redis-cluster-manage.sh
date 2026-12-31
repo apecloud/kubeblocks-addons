@@ -723,7 +723,7 @@ initialize_redis_cluster() {
     echo "Redis cluster initialized secondary node $secondary_pod_name successfully"
     # waiting for all nodes sync the information
     sleep_when_ut_mode_false 5
-    secondary_node="$secondary_pod_name"
+    secondary_node="${secondary_endpoint_with_port%:*}"
     if [ "$network_mode" != "default" ]; then
       secondary_node="${initialize_redis_cluster_secondary_nodes["$secondary_pod_name"]}"
     fi
@@ -851,7 +851,7 @@ scale_out_redis_cluster_shard() {
   local scale_out_shard_secondary_node_with_port
   for secondary_pod_name in "${!scale_out_shard_default_other_nodes[@]}"; do
     scale_out_shard_secondary_node_with_port="${scale_out_shard_default_other_nodes[$secondary_pod_name]}"
-    scale_out_shard_secondary_node="${secondary_pod_name}"
+    scale_out_shard_secondary_node="${scale_out_shard_secondary_node_with_port%:*}"
     if [ "$network_mode" != "default" ]; then
       scale_out_shard_secondary_node=$scale_out_shard_secondary_node_with_port
     fi

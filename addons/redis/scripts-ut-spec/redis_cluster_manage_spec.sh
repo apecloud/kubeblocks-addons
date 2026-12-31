@@ -613,6 +613,88 @@ Describe "Redis Cluster Manage Bash Script Tests"
     End
   End
 
+  Describe "secondary membership during initialization and scale-out"
+    setup_secondary() {
+      SERVICE_PORT=6379
+      CURRENT_SHARD_COMPONENT_NAME=shard-a
+      CURRENT_SHARD_COMPONENT_SHORT_NAME=shard-a
+      CURRENT_SHARD_POD_NAME_LIST=shard-a-0,shard-a-1
+      KB_CLUSTER_POD_NAME_LIST=$CURRENT_SHARD_POD_NAME_LIST
+      KB_CLUSTER_POD_FQDN_LIST=shard-a-0.example,shard-a-1.example
+      network_mode=$1
+      if [ "$network_mode" = default ]; then
+        endpoint=shard-a-1.example:6379
+        neighbor=10.0.0.4:6379@16379,shard-a-10.example
+        exact=10.0.0.3:6379@16379,shard-a-1.example
+      else
+        endpoint=10.0.0.3:7001
+        neighbor=10.0.0.3:7002@17002
+        exact=10.0.0.3:7001@17001
+      fi
+      declare -gA initialize_redis_cluster_primary_nodes=([shard-a-0]=a:6379 [b]=b:6379 [c]=c:6379)
+      declare -gA initialize_pod_name_to_advertise_host_port_map=([shard-a-0]=a:6379)
+      declare -gA initialize_redis_cluster_secondary_nodes=([shard-a-1]="$endpoint")
+      declare -gA scale_out_shard_default_primary_node=([shard-a-0]=a:6379)
+      declare -gA scale_out_shard_default_other_nodes=([shard-a-1]="$endpoint")
+    }
+
+    gen_initialize_redis_cluster_primary_node() { :; }
+    gen_initialize_redis_cluster_secondary_nodes() { :; }
+    check_initialize_nodes_ready() { :; }
+    create_redis_cluster() { :; }
+    check_slots_covered() { :; }
+    init_other_components_and_pods_info() { :; }
+    init_current_comp_default_nodes_for_scale_out() { :; }
+    check_current_shard_other_nodes_are_joined() { return 1; }
+    count_node_slots() { echo 16384; }
+    secondary_replicated_to_primary() { echo "replicate $1"; }
+    get_cluster_nodes_info() {
+      echo "p 10.0.0.1:6379@16379 myself,master - 0 1 1 connected"
+      echo "s $neighbor slave p 0 1 1 connected"
+      if [ "$joined" = true ]; then
+        echo "r $exact slave p 0 1 1 connected"
+      fi
+    }
+
+    Parameters
+      default
+      host_network
+    End
+
+    It "verifies the exact $1 secondary on all primaries"
+      setup_secondary "$1"
+      joined=true
+      When call initialize_redis_cluster
+      The status should be success
+      The output should include "verified in all primaries"
+    End
+
+    It "rejects a different $1 secondary during initialization"
+      setup_secondary "$1"
+      joined=false
+      When call initialize_redis_cluster
+      The status should be failure
+      The stderr should include "Failed to verify secondary node"
+      The stdout should include "initialized secondary node"
+    End
+
+    It "skips replication of the exact $1 secondary"
+      setup_secondary "$1"
+      joined=true
+      When call scale_out_redis_cluster_shard
+      The status should be success
+      The stdout should include "already joined the cluster, skip replicating"
+    End
+
+    It "replicates a missing $1 secondary despite a similar address"
+      setup_secondary "$1"
+      joined=false
+      When call scale_out_redis_cluster_shard
+      The status should be success
+      The stdout should include "replicate $endpoint"
+    End
+  End
+
   Describe "initialize_redis_cluster()"
 
     Context "when failed to get primary nodes or primary nodes count is less than 3"
