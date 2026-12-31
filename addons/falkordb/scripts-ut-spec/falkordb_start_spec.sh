@@ -483,6 +483,9 @@ Describe "FalkorDB Start Bash Script Tests"
           old_s_down) epoch=0; flags=master,s_down ;;
           reconf_slaves) address=db-9.db-headless.ns; flags=master,s_down,failover_in_progress,force_failover; failover_state=reconf_slaves ;;
           update_config) address=db-9.db-headless.ns; flags=master,s_down,failover_in_progress,force_failover; failover_state=update_config ;;
+          stale_reconf_slaves) flags=master,s_down,failover_in_progress,force_failover; failover_state=reconf_slaves ;;
+          stale_update_config) flags=master,s_down,failover_in_progress,force_failover; failover_state=update_config ;;
+          new_o_down) epoch=2; flags=master,s_down,o_down ;;
           select_slave) flags=master,s_down,failover_in_progress; failover_state=select_slave ;;
           o_down) flags=master,s_down,o_down ;;
           failover_in_progress|force_failover) flags="master,s_down,${replies[${2#s}]}" ;;
@@ -560,6 +563,16 @@ Describe "FalkorDB Start Bash Script Tests"
           The variable round should eq "$2"
           The contents of file "$redis_real_conf" should eq ""
         End
+      End
+
+      It "recovers the former primary at a higher epoch despite a lower-epoch decided failover"
+        views=("stale_update_config new_o_down new_o_down" "new_o_down new_o_down stale_reconf_slaves" "stale_reconf_slaves new_o_down new_o_down")
+        When call build_replicaof_config
+        The status should be success
+        The stdout should include "$CURRENT_POD_IP"
+        The variable primary should eq "$CURRENT_POD_IP"
+        The variable round should eq 3
+        The contents of file "$redis_real_conf" should eq ""
       End
 
       It "refuses to initialize after observing a positive epoch in an earlier poll"
@@ -649,6 +662,8 @@ Describe "FalkorDB Start Bash Script Tests"
           "o_down o_down select_slave" slave
           "old_s_down old_s_down reconf_slaves" slave
           "old_s_down old_s_down update_config" slave
+          "o_down o_down stale_reconf_slaves" slave
+          "stale_update_config o_down o_down" slave
           "self self new" slave
           "self self self" slave
           "o_down o_down timeout" master

@@ -184,7 +184,7 @@ peer_has_active_primary() {
 poll_sentinels() {
   local sentinel record ip port flags epoch failover_state key
   local failover=false s_down=0 best_key=""
-  local -A votes=()
+  local -A votes=() stale_addrs=()
   decision="wait"
   absent=0
   max_epoch=-1
@@ -206,14 +206,18 @@ poll_sentinels() {
     if (( epoch > max_epoch )); then
       max_epoch=$epoch
       votes=()
+      stale_addrs=()
       best_votes=0
       best_key=""
       s_down=0
     fi
     (( epoch == max_epoch )) || continue
-    [[ $failover_state != reconf_slaves && $failover_state != update_config ]] || continue
-    [[ ,$flags, == *,s_down,* ]] && s_down=$((s_down + 1))
     key="$ip|$port"
+    if [[ $failover_state == reconf_slaves || $failover_state == update_config ]]; then
+      stale_addrs[$key]=1
+      continue
+    fi
+    [[ ,$flags, == *,s_down,* ]] && s_down=$((s_down + 1))
     votes[$key]=$((${votes[$key]:-0} + 1))
     if (( votes[$key] > best_votes )); then
       best_votes=${votes[$key]}
@@ -225,7 +229,7 @@ poll_sentinels() {
     return 0
   elif (( absent >= quorum && max_epoch <= 0 )); then
     decision=initialize
-  elif (( best_votes >= quorum )); then
+  elif (( best_votes >= quorum )) && [[ -z ${stale_addrs[$best_key]:-} ]]; then
     IFS='|' read -r primary primary_port <<< "$best_key"
     if ! check_current_pod_is_primary >/dev/null; then
       decision=replica
