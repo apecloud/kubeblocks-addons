@@ -16,6 +16,7 @@ spec:
     - auto-compaction-mode
     - auto-compaction-retention
     - log-level
+    - logger
     - quota-backend-bytes
     - heartbeat-interval
     - election-timeout
@@ -31,6 +32,7 @@ spec:
         "auto-compaction-mode"?: string & "periodic" | "revision"
         "auto-compaction-retention"?: string & =~"^([0-9]+|(([0-9]+([.][0-9]*)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$"
         "log-level"?: string & "debug" | "info" | "warn" | "error" | "panic" | "fatal"
+        "logger"?: string & "zap"
         "quota-backend-bytes"?: int & >=0 & <=8589934592
         "heartbeat-interval"?: int & >=1 & <=10000
         "election-timeout"?: int & >=5 & <=50000
@@ -44,5 +46,11 @@ spec:
       configuration: #EtcdParameter & {
         if configuration["heartbeat-interval"] != _|_ {
           "election-timeout"?: >=(5 * configuration["heartbeat-interval"])
+        }
+        if configuration["heartbeat-interval"] == _|_ {
+          "election-timeout"?: >=500
+        }
+        if configuration["election-timeout"] == _|_ {
+          "heartbeat-interval"?: <=200
         }
       }
