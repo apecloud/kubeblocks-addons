@@ -8,7 +8,7 @@ Apache Zookeeper is a centralized service for maintaining configuration informat
 
 | Horizontal<br/>scaling | Vertical <br/>scaling | Expand<br/>volume | Restart   | Stop/Start | Configure | Expose | Switchover |
 |------------------------|-----------------------|-------------------|-----------|------------|-----------|--------|------------|
-| Yes                    | Yes                   | Yes              | Yes       | Yes        | Yes       | Yes    | No      |
+| Yes                    | Yes                   | Yes              | Yes       | Yes        | No        | Yes    | No      |
 
 ### Backup and Restore
 
