@@ -63,7 +63,7 @@ kubectl describe -n demo ops zk-scale-out
 
 During horizontal scaling, the `memberJoin` and `memberLeave` lifecycle actions update
 the `server.N` membership entries in `zoo.cfg.dynamic` without restarting existing pods.
-After scaling out to four replicas, the server list looks like this:
+The following excerpt shows the first four server entries in `zoo.cfg.dynamic` after scaling out.
 
 ```text
 # cluster server list
