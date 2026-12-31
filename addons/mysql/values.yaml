@@ -77,6 +77,13 @@ auth:
     password: "proxysql"
 
 
+## Dedicated per-replica log PVC; see docs/proxy-event-log.md.
+proxyEventLog:
+  enabled: false
+  maxBytes: 104857600
+  archives: 9
+  cleanerImage: python:3.12-alpine
+
 configTemplate:
   ## @param config template name
   ## name: mysql-3node-tpl-8.0

@@ -211,3 +211,14 @@ else
     mysql -uadmin -p${PROXYSQL_ADMIN_PASSWORD} -h127.0.0.1 -P6032 -vvve "insert or replace into mysql_replication_hostgroups (writer_hostgroup,reader_hostgroup,comment) values (1,2,'proxy');LOAD MYSQL SERVERS TO RUNTIME;SAVE MYSQL SERVERS TO DISK;"
     mysql -uadmin -p${PROXYSQL_ADMIN_PASSWORD} -h127.0.0.1 -P6032 -vvve "select * from main.runtime_mysql_replication_hostgroups; select * from main.mysql_replication_hostgroups; select * from mysql_replication_hostgroups;"
 fi
+
+if [[ -n "${KB_EVENT_LOG_BYTES:-}" ]]; then
+    [[ "$KB_EVENT_LOG_BYTES" =~ ^[1-9][0-9]*$ ]] || exit 1
+    # Leave the on-disk admin database untouched. Reapply only on opt-in startup.
+    MYSQL_PWD="$PROXYSQL_ADMIN_PASSWORD" mysql -uadmin -h127.0.0.1 -P6032 -e "
+      SET mysql-eventslog_filename='/var/log/proxysql/events';
+      SET mysql-eventslog_filesize=$KB_EVENT_LOG_BYTES;
+      SET mysql-eventslog_format=2;
+      SET mysql-eventslog_default_log=1;
+      LOAD MYSQL VARIABLES TO RUNTIME;" || exit 1
+fi

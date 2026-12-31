@@ -35,6 +35,10 @@ data:
 */}}
   proxysql-entry.sh: |-
     {{- .Files.Get "scripts/proxysql-entry.sh" | nindent 4 }}
+  {{- if eq .Values.proxyEventLog.enabled true }}
+  retain_events.py: |-
+    {{- .Files.Get "scripts/retain_events.py" | nindent 4 }}
+  {{- end }}
   configure-proxysql.sh: |-
     {{- .Files.Get "scripts/configure-proxysql.sh" | nindent 4 }}
 ---

@@ -12,6 +12,11 @@ spec:
   serviceKind: proxysql
   serviceVersion: 2.4.4
   updateStrategy: BestEffortParallel
+  {{- if eq .Values.proxyEventLog.enabled true }}
+  volumes:
+    - name: proxy-logs
+      needSnapshot: false
+  {{- end }}
   configs:
     - name: proxy-config
       template: proxysql-config
@@ -140,6 +145,10 @@ spec:
           - /scripts/proxysql/proxysql-entry.sh
           - --reload
         volumeMounts:
+          {{- if eq .Values.proxyEventLog.enabled true }}
+          - name: proxy-logs
+            mountPath: /var/log/proxysql
+          {{- end }}
           - mountPath: /config/custom-config
             name: proxy-config
           - mountPath: /scripts/proxysql
@@ -151,6 +160,10 @@ spec:
             value: "false"
           - name: FRONTEND_TLS_ENABLED
             value: "false"
+          {{- if eq .Values.proxyEventLog.enabled true }}
+          - name: KB_EVENT_LOG_BYTES
+            value: {{ int64 .Values.proxyEventLog.maxBytes | quote }}
+          {{- end }}
         ports:
           - containerPort: 6033
             name: db
@@ -161,3 +174,23 @@ spec:
           - containerPort: 6070
             name: metrics
             protocol: TCP
+      {{- if eq .Values.proxyEventLog.enabled true }}
+      {{- if or (not (regexMatch "^[1-9][0-9]*$" (toJson .Values.proxyEventLog.maxBytes))) (lt (int64 .Values.proxyEventLog.maxBytes) 1048576) (gt (int64 .Values.proxyEventLog.maxBytes) 1073741824) }}
+      {{- fail "proxyEventLog.maxBytes must be an integer between 1 MiB and 1 GiB" }}
+      {{- end }}
+      {{- if not (regexMatch "^[1-9][0-9]{0,3}$" (toString .Values.proxyEventLog.archives)) }}
+      {{- fail "proxyEventLog.archives must be between 1 and 9999" }}
+      {{- end }}
+      - name: proxy-event-retention
+        image: {{ required "proxyEventLog.cleanerImage required" .Values.proxyEventLog.cleanerImage | quote }}
+        command: ["python3", "-B", "/scripts/retain_events.py", {{ .Values.proxyEventLog.archives | quote }}]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+        volumeMounts:
+          - name: proxy-logs
+            mountPath: /var/log/proxysql
+          - name: proxysql-scripts
+            mountPath: /scripts
+            readOnly: true
+      {{- end }}
