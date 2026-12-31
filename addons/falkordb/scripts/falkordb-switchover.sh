@@ -80,7 +80,8 @@ bounded_cli() {
   reply=${reply//$'\r'/}
   first=${reply%%$'\n'*}
   if [[ $first != OK && $first =~ ^[A-Z][A-Z_]+(\ |$) ]]; then
-    return 1
+    printf '%s\n' "$reply"
+    return 2
   fi
   [[ -z $reply ]] || printf '%s\n' "$reply"
 }
@@ -134,12 +135,16 @@ check_redis_role() {
 }
 
 check_redis_kernel_status() {
-  local role redis_pod_fqdn
+  local strict=${1:-false} role redis_pod_fqdn
   local current_master=""
   local -a redis_pod_fqdn_list
   IFS=',' read -ra redis_pod_fqdn_list <<< "${REDIS_POD_FQDN_LIST}"
   for redis_pod_fqdn in "${redis_pod_fqdn_list[@]}"; do
-    role=$(check_redis_role "$redis_pod_fqdn" "$redis_service_port") || continue
+    check_budget || return 1
+    if ! role=$(check_redis_role "$redis_pod_fqdn" "$redis_service_port"); then
+      if [[ $strict == true ]]; then return 1; fi
+      continue
+    fi
     if [[ "$role" == "primary" ]]; then
       if [[ -n "$current_master" ]]; then
         echo "Error: Multiple primaries detected" >&2
@@ -158,21 +163,52 @@ check_redis_kernel_status() {
   return 0
 }
 
+# Only an explicit rejection (2) is safe to retry. The outcome may otherwise be unknown (1).
 sentinel_failover() {
-  local reply
-  reply=$(sent_cli "$1" "$SENTINEL_SERVICE_PORT" SENTINEL FAILOVER "$2") || return 1
-  [[ $reply == OK ]]
+  local reply rc=0
+  reply=$(sent_cli "$1" "$SENTINEL_SERVICE_PORT" SENTINEL FAILOVER "$2") || rc=$?
+  if (( rc == 2 )) && [[ $reply != INPROG && $reply != "INPROG "* ]]; then
+    return 2
+  fi
+  [[ $rc == 0 && $reply == OK ]]
 }
 
-# Without a candidate, retain the existing retry and fallback policy.
+wait_new_primary() {
+  local initial_master=$1 current_master
+  while check_budget; do
+    if current_master=$(check_redis_kernel_status true) && [[ $current_master != "$initial_master" ]]; then
+      echo "Confirmed new primary $current_master"
+      return 0
+    fi
+    poll_sleep || break
+  done
+  echo "Sentinel failover outcome unknown; primary change not confirmed" >&2
+  return 1
+}
+
 execute_sentinel_failover() {
-  local master_name=${1:-$REDIS_COMPONENT_NAME} sentinel
+  local master_name=${1:-$REDIS_COMPONENT_NAME} initial_master=$2
+  local attempt sentinel rc
   local -a sentinels
   IFS=, read -ra sentinels <<< "$SENTINEL_POD_FQDN_LIST"
-  for sentinel in "${sentinels[@]}"; do
-    if call_func_with_retry 3 5 sentinel_failover "$sentinel" "$master_name"; then
-      echo "Sentinel failover started with $sentinel"
-      return 0
+  for attempt in 1 2 3; do
+    for sentinel in "${sentinels[@]}"; do
+      sent_cli "$sentinel" "$SENTINEL_SERVICE_PORT" SENTINEL MASTER "$master_name" >/dev/null || continue
+      rc=0
+      sentinel_failover "$sentinel" "$master_name" || rc=$?
+      case $rc in
+        0)
+          echo "Sentinel failover started with $sentinel"
+          return 0 ;;
+        1)
+          echo "Sentinel failover outcome unknown on $sentinel; waiting for new primary" >&2
+          wait_new_primary "$initial_master" || return 1
+          return 0 ;;
+      esac
+    done
+    if (( attempt < 3 )); then
+      check_budget || break
+      sleep_when_ut_mode_false 5
     fi
   done
   echo "All Sentinel failover attempts failed." >&2
@@ -356,10 +392,17 @@ wait_sentinel_priority_sync() {
 }
 
 trigger_failover_on_synced_sentinel() {
-  if ! sentinel_failover "$SYNCED_SENTINEL" "${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}"; then
-    echo "sentinel failover failed" >&2
-    return 1
-  fi
+  local rc=0
+  sentinel_failover "$SYNCED_SENTINEL" "${CUSTOM_SENTINEL_MASTER_NAME:-$REDIS_COMPONENT_NAME}" || rc=$?
+  case $rc in
+    0) return 0 ;;
+    1)
+      echo "sentinel failover outcome unknown on $SYNCED_SENTINEL; waiting for candidate promotion" >&2
+      return 0 ;;
+    *)
+      echo "sentinel failover failed" >&2
+      return 1 ;;
+  esac
 }
 
 wait_candidate_promotion() {
@@ -450,8 +493,11 @@ switchover_with_candidate() {
 }
 
 switchover_without_candidate() {
-  check_redis_kernel_status >/dev/null || return 1
-  execute_sentinel_failover "$CUSTOM_SENTINEL_MASTER_NAME" || return 1
+  local initial_master
+  script_start=$(budget_now)
+  phase_deadline=$((script_start + work_budget))
+  initial_master=$(check_redis_kernel_status) || return 1
+  execute_sentinel_failover "$CUSTOM_SENTINEL_MASTER_NAME" "$initial_master"
 }
 
 # This is magic for shellspec ut framework.
