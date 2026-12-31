@@ -33,7 +33,7 @@ spec:
         "auto-compaction-retention"?: string & =~"^($|[+]?([0-9]+|(([0-9]+([.][0-9]*)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
         "log-level"?: string & "debug" | "info" | "warn" | "error" | "panic" | "fatal"
         "logger"?: string & "zap"
-        "quota-backend-bytes"?: int & >=0 & <=8589934592
+        "quota-backend-bytes"?: int
         "heartbeat-interval"?: int & >=1 & <=10000
         "election-timeout"?: int & >=5 & <=50000
         "strict-reconfig-check"?: bool
