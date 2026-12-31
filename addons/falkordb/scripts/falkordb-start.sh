@@ -199,7 +199,7 @@ poll_sentinels() {
     IFS='|' read -r ip port flags epoch failover_state <<< "$record"
     case ",$flags," in
       *,failover_in_progress,*|*,force_failover,*)
-        [[ $failover_state == reconf_slaves ]] || failover=true
+        [[ $failover_state == reconf_slaves || $failover_state == update_config ]] || failover=true
         ;;
     esac
     epoch=$((10#$epoch))
@@ -211,7 +211,7 @@ poll_sentinels() {
       s_down=0
     fi
     (( epoch == max_epoch )) || continue
-    [[ $failover_state != reconf_slaves ]] || continue
+    [[ $failover_state != reconf_slaves && $failover_state != update_config ]] || continue
     [[ ,$flags, == *,s_down,* ]] && s_down=$((s_down + 1))
     key="$ip|$port"
     votes[$key]=$((${votes[$key]:-0} + 1))

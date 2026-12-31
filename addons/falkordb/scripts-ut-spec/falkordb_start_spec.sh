@@ -482,6 +482,7 @@ Describe "FalkorDB Start Bash Script Tests"
           s_down) flags=master,s_down ;;
           old_s_down) epoch=0; flags=master,s_down ;;
           reconf_slaves) address=db-9.db-headless.ns; flags=master,s_down,failover_in_progress,force_failover; failover_state=reconf_slaves ;;
+          update_config) address=db-9.db-headless.ns; flags=master,s_down,failover_in_progress,force_failover; failover_state=update_config ;;
           select_slave) flags=master,s_down,failover_in_progress; failover_state=select_slave ;;
           o_down) flags=master,s_down,o_down ;;
           failover_in_progress|force_failover) flags="master,s_down,${replies[${2#s}]}" ;;
@@ -522,15 +523,21 @@ Describe "FalkorDB Start Bash Script Tests"
         End
       End
 
-      It "follows the majority primary while a minority Sentinel remains in reconf_slaves"
-        CURRENT_POD_NAME=db-2
-        CURRENT_POD_IP=10.0.0.3
-        views=("conflict conflict reconf_slaves")
-        When call build_replicaof_config
-        The status should be success
-        The variable round should eq 1
-        The stdout should include "Following Sentinel primary db-1.db-headless.ns:6379."
-        The contents of file "$redis_real_conf" should eq "replicaof db-1.db-headless.ns 6379"
+      Context "following a majority primary during decided failover states"
+        Parameters
+          reconf_slaves
+          update_config
+        End
+        It "follows the majority primary while a minority Sentinel remains in $1"
+          CURRENT_POD_NAME=db-2
+          CURRENT_POD_IP=10.0.0.3
+          views=("conflict conflict $1")
+          When call build_replicaof_config
+          The status should be success
+          The variable round should eq 1
+          The stdout should include "Following Sentinel primary db-1.db-headless.ns:6379."
+          The contents of file "$redis_real_conf" should eq "replicaof db-1.db-headless.ns 6379"
+        End
       End
 
       Context "safe startup"
@@ -540,6 +547,7 @@ Describe "FalkorDB Start Bash Script Tests"
           "o_down o_down timeout" 3 10.0.0.1
           "o_down o_down absent" 3 10.0.0.1
           "o_down o_down reconf_slaves" 3 10.0.0.1
+          "o_down o_down update_config" 3 10.0.0.1
           "s_down s_down timeout" 3 10.0.0.1
           "o_down o_down o_down" 3 10.0.0.1
         End
@@ -640,6 +648,7 @@ Describe "FalkorDB Start Bash Script Tests"
           "o_down o_down conflict" slave
           "o_down o_down select_slave" slave
           "old_s_down old_s_down reconf_slaves" slave
+          "old_s_down old_s_down update_config" slave
           "self self new" slave
           "self self self" slave
           "o_down o_down timeout" master
