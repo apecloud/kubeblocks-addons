@@ -8,7 +8,7 @@ Apache Zookeeper is a centralized service for maintaining configuration informat
 
 | Horizontal<br/>scaling | Vertical <br/>scaling | Expand<br/>volume | Restart   | Stop/Start | Configure | Expose | Switchover |
 |------------------------|-----------------------|-------------------|-----------|------------|-----------|--------|------------|
-| Yes                    | Yes                   | Yes              | Yes       | Yes        | Yes       | Yes    | No      |
+| Yes                    | Yes                   | Yes              | Yes       | Yes        | No        | Yes    | No      |
 
 ### Backup and Restore
 
@@ -61,10 +61,9 @@ And you can check the progress of the scaling operation with following command:
 kubectl describe -n demo ops zk-scale-out
 ```
 
-> [!WARNING]
-> As defined, Zookeeper Cluster will be restarted on horizontal scaling. To make sure all config are loaded properly.
-
-After scaling, cluster server list in Zookeeper configuration file `zoo.cfg` will be updated :
+During horizontal scaling, the `memberJoin` and `memberLeave` lifecycle actions update
+the `server.N` membership entries in `zoo.cfg.dynamic` without restarting existing pods.
+The following excerpt shows the first four server entries in `zoo.cfg.dynamic` after scaling out.
 
 ```text
 # cluster server list
@@ -244,24 +243,10 @@ spec:
       replicas: 3
 ```
 
-### [Reconfigure](configure.yaml)
+### Reconfigure
 
-Configure parameters with the specified components in the cluster:
-
-```bash
-kubectl apply -f examples/zookeeper/configure.yaml
-```
-
-`syncLimit` is a configuration parameter that defines the maximum number of ticks a Zookeeper follower can lag behind the leader before it's considered out of sync and must resync with the leader.
-
-In this example updates `syncLimit` to `10` (default to `5` ticks). Increase it for slower networks or larger clusters, and decrease for tighter consistency requirements. Its common range: 2-10 ticks.
-
-To verify the changes, you may log into an Zookeeper instance to check the configuration changes:
-
-```bash
-# 2181 is the clientPort
-echo "conf" | nc localhost 2181
-```
+In open-source KubeBlocks, the ZooKeeper Addon does not support changing static `zoo.cfg` parameters such as `syncLimit` through a `Reconfiguring` OpsRequest.
+`HorizontalScaling` automatically manages the `server.N` membership entries in `zoo.cfg.dynamic`. See [Horizontal scaling](#horizontal-scaling).
 
 ### [Backup](backup.yaml)
 
