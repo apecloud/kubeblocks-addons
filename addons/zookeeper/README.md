@@ -523,6 +523,9 @@ echo "conf" | nc localhost 2181
 > [!NOTE]
 > Before you start, please create a `BackupRepo` to store the backup data. Refer to [BackupRepo](../docs/create-backuprepo.md) for more details.
 
+> [!WARNING]
+> `zoocreeper` is the default and only built-in backup method for the ZooKeeper addon. It connects anonymously. If the ACL of any znode does not grant the anonymous session `READ` access, the backup fails with `NoAuth` during `getACL`. The addon does not provide an alternative such as volume snapshots.
+
 The method `zoocreeper` uses `zoocreeper` tool to create a compressed backup. You may create a backup using:
 
 ```yaml
