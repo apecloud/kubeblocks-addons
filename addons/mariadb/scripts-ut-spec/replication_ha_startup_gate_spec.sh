@@ -66,12 +66,13 @@ Describe "MariaDB replication HA startup gate"
       /^PRIMARY_SID=/ && !sid { sid = NR }
       /^SLAVE_STATUS=/ { status = NR }
       /^start_ha_startup_gate_watcher$/ && !watch { watch = NR }
+      /^wait_for_xtrabackup_restore_complete$/ { restore = NR }
       index($0, "if [ \"${PRIMARY_SID}\" = \"${SERVICE_ID}\" ]; then") == 1 { branch = NR; exit }
-      END { exit !(lock && lock < sid && sid < status && status < watch && watch < branch) }
+      END { exit !(lock && lock < sid && sid < status && status < watch && watch < restore && restore < branch) }
     ' "$ENTRYPOINT"
   }
 
-  It "starts the watcher after the defensive lock and both probes, before role selection"
+  It "starts the watcher after both probes and waits for restore before role selection"
     When call watcher_start_order
     The status should be success
   End
@@ -97,18 +98,21 @@ Describe "MariaDB replication HA startup gate"
 
   Describe "entrypoint functions"
     setup() {
-      DATA_DIR=$(mktemp -d)
-      HA_STARTUP_GATE_FILE="$DATA_DIR/.syncer-ha-ready"
+      DATA_MOUNT=$(mktemp -d)
+      DATA_DIR="$DATA_MOUNT/data"
+      mkdir "$DATA_DIR"
+      eval "$(entrypoint_function wait_for_xtrabackup_restore_complete)"
+      HA_STARTUP_GATE_FILE="$DATA_MOUNT/.syncer-ha-ready"
       eval "$(entrypoint_function open_ha_startup_gate)"
       eval "$(entrypoint_function local_health_check_schema_present)"
       eval "$(entrypoint_function ha_startup_gate_watch_once)"
       eval "$(entrypoint_function start_ha_startup_gate_watcher)"
     }
-    cleanup() { rm -rf "${DATA_DIR:?}"; }
+    cleanup() { rm -rf "${DATA_MOUNT:?}"; }
     BeforeEach "setup"
     AfterEach "cleanup"
 
-    prestop_watchdog_log() { echo "$*" >> "$DATA_DIR/watchdog.log"; }
+    prestop_watchdog_log() { echo "$*" >> "$DATA_MOUNT/watchdog.log"; }
     expect_rc() {
       local expected="$1" rc=0
       shift
@@ -116,16 +120,60 @@ Describe "MariaDB replication HA startup gate"
       [ "$rc" -eq "$expected" ]
     }
 
+    It "leaves the gate untouched without a restore marker"
+      When call wait_for_xtrabackup_restore_complete
+      The status should be success
+      The path "$HA_STARTUP_GATE_FILE" should not be exist
+    End
+
+    It "opens the gate without a heartbeat table and waits for syncer to clear the marker"
+      touch "$DATA_DIR/.xtrabackup_restore"
+      MARIADB_PID=$$
+      sleep() {
+        [ -f "$HA_STARTUP_GATE_FILE" ] && [ -f "$DATA_DIR/.xtrabackup_restore" ] || exit 1
+        rm "$DATA_DIR/.xtrabackup_restore"
+      }
+      When run wait_for_xtrabackup_restore_complete
+      The status should be success
+      The output should equal "ha-startup-gate-open reason=xtrabackup-restore-pending"
+      The path "$DATA_DIR/.xtrabackup_restore" should not be exist
+    End
+
+    check_restore_exit() {
+      touch "$DATA_DIR/.xtrabackup_restore"
+      (exit 23) &
+      MARIADB_PID=$!
+      kill() { [ "$1" = -0 ] && [ "$2" = "$MARIADB_PID" ] && [ -f "$DATA_MOUNT/.prestop-fence-started" ]; }
+      sleep() { exit 1; }
+      wait_for_xtrabackup_restore_complete
+      exit 1
+    }
+
+    It "exits with mariadbd status on preStop without opening the gate or clearing the marker"
+      touch "$DATA_MOUNT/.prestop-fence-started"
+      When run check_restore_exit
+      The status should equal 23
+      The path "$HA_STARTUP_GATE_FILE" should not be exist
+      The path "$DATA_DIR/.xtrabackup_restore" should be exist
+    End
+
+    It "exits with the dead mariadbd status without opening the gate or clearing the marker"
+      When run check_restore_exit
+      The status should equal 23
+      The path "$HA_STARTUP_GATE_FILE" should not be exist
+      The path "$DATA_DIR/.xtrabackup_restore" should be exist
+    End
+
     check_schema_query() {
-      INTERNAL_LOCAL=("$DATA_DIR/mariadb")
-      cat > "$DATA_DIR/mariadb" <<'EOF'
+      INTERNAL_LOCAL=("$DATA_MOUNT/mariadb")
+      cat > "$DATA_MOUNT/mariadb" <<'EOF'
 #!/bin/sh
 [ "$1" = "-e" ] || exit 2
 [ "$2" = "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='kubeblocks' AND TABLE_NAME='kb_health_check';" ] || exit 2
 printf ' \t%s\r\n' "$COUNT"
 exit "${QUERY_RC:-0}"
 EOF
-      chmod +x "$DATA_DIR/mariadb"
+      chmod +x "$DATA_MOUNT/mariadb"
       COUNT=1 expect_rc 0 local_health_check_schema_present &&
         COUNT=0 expect_rc 1 local_health_check_schema_present &&
         COUNT='' expect_rc 1 local_health_check_schema_present &&
@@ -150,7 +198,7 @@ EOF
       When call check_gate_open
       The status should be success
       The output should equal "ha-startup-gate-open reason=primary-path-test"
-      The contents of file "$DATA_DIR/watchdog.log" should equal "ha-startup-gate-open reason=primary-path-test"
+      The contents of file "$DATA_MOUNT/watchdog.log" should equal "ha-startup-gate-open reason=primary-path-test"
     End
 
     check_watch_once() {
@@ -168,7 +216,7 @@ EOF
     End
 
     check_fenced_gate() {
-      touch "$DATA_DIR/.prestop-fence-started"
+      touch "$DATA_MOUNT/.prestop-fence-started"
       local_health_check_schema_present() { return 0; }
       expect_rc 1 open_ha_startup_gate primary-path-test || return 1
       [ ! -f "$HA_STARTUP_GATE_FILE" ] || return 1
@@ -180,8 +228,8 @@ EOF
       The status should be success
       The output should be blank
       The file "$HA_STARTUP_GATE_FILE" should not be exist
-      The contents of file "$DATA_DIR/watchdog.log" should include "skip-ha-startup-gate-open label=primary-path-test reason=prestop-fence-started"
-      The contents of file "$DATA_DIR/watchdog.log" should include "skip-ha-startup-gate-open label=local-health-check-schema-present reason=prestop-fence-started"
+      The contents of file "$DATA_MOUNT/watchdog.log" should include "skip-ha-startup-gate-open label=primary-path-test reason=prestop-fence-started"
+      The contents of file "$DATA_MOUNT/watchdog.log" should include "skip-ha-startup-gate-open label=local-health-check-schema-present reason=prestop-fence-started"
     End
 
     run_watcher() {
@@ -190,23 +238,23 @@ EOF
     }
 
     It "exits without querying the heartbeat table when preStop already started"
-      touch "$DATA_DIR/.prestop-fence-started"
-      local_health_check_schema_present() { touch "$DATA_DIR/queried"; }
+      touch "$DATA_MOUNT/.prestop-fence-started"
+      local_health_check_schema_present() { touch "$DATA_MOUNT/queried"; }
       When call run_watcher
       The status should be success
       The output should be blank
-      The file "$DATA_DIR/queried" should not be exist
+      The file "$DATA_MOUNT/queried" should not be exist
       The file "$HA_STARTUP_GATE_FILE" should not be exist
-      The file "$DATA_DIR/watchdog.log" should not be exist
+      The file "$DATA_MOUNT/watchdog.log" should not be exist
     End
 
     It "exits without opening the gate when preStop starts during the heartbeat table query"
-      local_health_check_schema_present() { touch "$DATA_DIR/.prestop-fence-started"; return 0; }
+      local_health_check_schema_present() { touch "$DATA_MOUNT/.prestop-fence-started"; return 0; }
       When call run_watcher
       The status should be success
       The output should be blank
       The file "$HA_STARTUP_GATE_FILE" should not be exist
-      The contents of file "$DATA_DIR/watchdog.log" should equal "skip-ha-startup-gate-open label=local-health-check-schema-present reason=prestop-fence-started"
+      The contents of file "$DATA_MOUNT/watchdog.log" should equal "skip-ha-startup-gate-open label=local-health-check-schema-present reason=prestop-fence-started"
     End
   End
 End

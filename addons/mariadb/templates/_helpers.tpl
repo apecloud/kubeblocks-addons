@@ -523,10 +523,10 @@ alpha.86 v1 (Helen 2026-05-19) — semisync topology adds a defense-in-depth
 persistence layer on top of the base reconfigureAction body. The base helper
 runs `SET GLOBAL` against the running mysqld; the assignment is runtime-only
 and ANY mariadbd restart erases it. This variant additionally writes one
-`/var/lib/mysql/runtime-overrides.d/<param_name>.cnf` file per parameter,
+`${DATA_MOUNT}/runtime-overrides.d/<param_name>.cnf` file per parameter,
 which mariadbd reads at startup via `--defaults-extra-file=
-/var/lib/mysql/runtime-overrides.cnf` (the loader file is created by
-init-syncer with the single line `!includedir /var/lib/mysql/
+${DATA_MOUNT}/runtime-overrides.cnf` (the loader file is created by
+init-syncer with the single line `!includedir ${DATA_MOUNT}/
 runtime-overrides.d/`).
 
 Why a separate variant and not a flag in the base helper: standalone /
@@ -797,8 +797,9 @@ reconfigure:
         # creates the dir + loader file with correct group/mode; we
         # idempotently re-check existence in case the volume was
         # mounted after init-syncer (defense-in-depth).
-        OVERRIDES_DIR="/var/lib/mysql/runtime-overrides.d"
-        LOADER_FILE="/var/lib/mysql/runtime-overrides.cnf"
+        : "${DATA_MOUNT:?DATA_MOUNT is required}"
+        OVERRIDES_DIR="${DATA_MOUNT}/runtime-overrides.d"
+        LOADER_FILE="${DATA_MOUNT}/runtime-overrides.cnf"
         if ! mkdir -p "${OVERRIDES_DIR}"; then
           echo "Failed to mkdir ${OVERRIDES_DIR}; reconfigure cannot persist runtime overrides" >&2
           exit 1
@@ -1159,6 +1160,7 @@ Common vars for replication and galera
 */}}
 {{- define "mariadb.spec.vars" -}}
 vars:
+  {{- include "mariadb.pathEnv" . | nindent 2 }}
   - name: MARIADB_ROOT_USER
     valueFrom:
       credentialVarRef:
@@ -1252,4 +1254,10 @@ readinessProbe:
   timeoutSeconds: 2
   successThreshold: 1
   failureThreshold: 3
+{{- end -}}
+
+{{/* PVC mount shared by component scripts and DataProtection jobs. */}}
+{{- define "mariadb.pathEnv" -}}
+- name: DATA_MOUNT
+  value: {{ .Values.dataMountPath | quote }}
 {{- end -}}

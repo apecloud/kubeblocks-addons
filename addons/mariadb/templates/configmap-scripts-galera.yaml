@@ -5,8 +5,11 @@ metadata:
   labels:
     {{- include "mariadb.labels" . | nindent 4 }}
 data:
-  galera-start.sh: |-
+  galera-start-layered.sh: |-
     {{- .Files.Get "scripts/galera-start.sh" | nindent 4 }}
+  galera-start.sh: |-
+    #!/bin/bash
+    exec /scripts/galera-start-layered.sh "$@"
   galera-prestop.sh: |-
     {{- .Files.Get "scripts/galera-prestop.sh" | nindent 4 }}
   galera-roleprobe.sh: |-

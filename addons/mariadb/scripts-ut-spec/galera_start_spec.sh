@@ -3,7 +3,8 @@
 Describe "galera-start.sh"
   setup() {
     TEST_DIR=$(mktemp -d)
-    export DATA_DIR="${TEST_DIR}/data"
+    unset DATA_DIR
+    export DATA_MOUNT="$TEST_DIR"
     export GALERA_PROC_ROOT="$TEST_DIR/proc"
     export GALERA_STOP_FLAG="$TEST_DIR/stop"
     SOCK="$TEST_DIR/mysqld.sock"
@@ -12,13 +13,13 @@ Describe "galera-start.sh"
     export MARIADB_ROOT_USER="root"
     export MARIADB_ROOT_PASSWORD="secret"
     export PEER_FQDNS="mdb-galera-mariadb-0.headless.demo.svc.cluster.local,mdb-galera-mariadb-1.headless.demo.svc.cluster.local"
-    mkdir -p "${DATA_DIR}"
+    mkdir -p "${DATA_MOUNT}/data"
   }
   BeforeEach "setup"
 
   cleanup() {
     rm -rf "${TEST_DIR}"
-    unset DATA_DIR POD_NAME MARIADB_ROOT_USER MARIADB_ROOT_PASSWORD PEER_FQDNS
+    unset DATA_MOUNT POD_NAME MARIADB_ROOT_USER MARIADB_ROOT_PASSWORD PEER_FQDNS
     unset GALERA_PRIMARY_PEER_WAIT_SECONDS GALERA_BOOTSTRAP_DEFER_REASON GALERA_PEER_OBSERVATION
     unset GALERA_PRIOR_GRACEFUL_SHUTDOWN GALERA_STOP_FLAG GALERA_PROC_ROOT SOCK GALERA_SELF_HEAL_TERM_GRACE_SECONDS
   }
@@ -34,8 +35,37 @@ Describe "galera-start.sh"
     grep -F "$1" "$(script_file)"
   }
 
+  It "runs the full layered Galera script directly and forwards only the legacy entrypoint"
+    check_entrypoints() {
+      helm template mariadb .. -s templates/cmpd-galera.yaml | ruby -ryaml -e '
+        cmpd = YAML.safe_load(STDIN.read)
+        abort unless cmpd["kind"] == "ComponentDefinition"
+        db = cmpd.dig("spec", "runtime", "containers").find { |c| c["name"] == "mariadb" }
+        abort unless db["command"] == ["bash", "-c", "/scripts/galera-start-layered.sh"]
+      ' || return 1
+      helm template mariadb .. -s templates/configmap-scripts-galera.yaml | ruby -ryaml -e '
+        cm = YAML.safe_load(STDIN.read)
+        abort unless cm["kind"] == "ConfigMap" && cm.dig("metadata", "name") == "mariadb-galera-scripts"
+        data = cm.fetch("data")
+        abort unless data["galera-start-layered.sh"] == File.read(ARGV.fetch(0), encoding: "UTF-8").chomp
+        abort unless data["galera-start.sh"] == "#!/bin/bash\nexec /scripts/galera-start-layered.sh \"$@\""
+      ' "$(script_file)"
+    }
+    When run check_entrypoints
+    The status should be success
+  End
+
+  It "keeps a legacy DATA_DIR as both mount and engine directory"
+    export DATA_DIR="$TEST_DIR"
+    unset DATA_MOUNT
+    When run "$BASH" -c '__SOURCED__=1 source "$1"; echo "$DATA_MOUNT"; engine_data_dir' _ "$(script_file)"
+    The status should be success
+    The line 1 should equal "$TEST_DIR"
+    The line 2 should equal "$TEST_DIR"
+  End
+
   write_grastate() {
-    cat > "${DATA_DIR}/grastate.dat" <<EOF
+    cat > "${DATA_MOUNT}/data/grastate.dat" <<EOF
 uuid:    631a68d0-7697-11f1-923e-42be04dfa95f
 seqno:   ${1}
 safe_to_bootstrap: ${2}
@@ -355,7 +385,7 @@ EOF
         When call should_bootstrap
         The status should be failure
         The output should equal ""
-        The contents of file "${DATA_DIR}/grastate.dat" should include "safe_to_bootstrap: 0"
+        The contents of file "${DATA_MOUNT}/data/grastate.dat" should include "safe_to_bootstrap: 0"
         The variable GALERA_BOOTSTRAP_DEFER_REASON should be undefined
       End
     End
@@ -462,7 +492,7 @@ EOF
         It "defers startup with $1 and $2"
           POD_NAME="mdb-galera-mariadb-0"
           GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
-          printf '%s\n' "$1" "$2" > "${DATA_DIR}/grastate.dat"
+          printf '%s\n' "$1" "$2" > "${DATA_MOUNT}/data/grastate.dat"
           timeout() { return 124; }
           mariadbd() { :; }
 
@@ -485,7 +515,7 @@ EOF
       End
 
       It "accepts spaces and tabs around bootstrap values"
-        printf 'seqno:\t 7 \t\nsafe_to_bootstrap:\t 1 \t\n' > "${DATA_DIR}/grastate.dat"
+        printf 'seqno:\t 7 \t\nsafe_to_bootstrap:\t 1 \t\n' > "${DATA_MOUNT}/data/grastate.dat"
         _any_peer_alive() { return 1; }
 
         When call should_bootstrap
@@ -494,7 +524,7 @@ EOF
       End
 
       It "accepts spaces and tabs around ordinary join values"
-        printf 'seqno:\t -1 \t\nsafe_to_bootstrap:\t 0 \t\n' > "${DATA_DIR}/grastate.dat"
+        printf 'seqno:\t -1 \t\nsafe_to_bootstrap:\t 0 \t\n' > "${DATA_MOUNT}/data/grastate.dat"
         _any_peer_alive() { return 1; }
 
         When call should_bootstrap
@@ -559,7 +589,7 @@ EOF
       The status should be failure
       The output should include "Refusing automatic Galera crash recovery bootstrap"
       The output should include "wsrep-recover: seqno=7"
-      The contents of file "$TEST_DIR/recover.args" should include "--user=mysql --datadir=$DATA_DIR --wsrep-cluster-address=gcomm:// --wsrep-recover"
+      The contents of file "$TEST_DIR/recover.args" should include "--user=mysql --datadir=$DATA_MOUNT/data --wsrep-cluster-address=gcomm:// --wsrep-recover"
     End
   End
 
@@ -606,9 +636,9 @@ EOF
 
   Describe "_report_previous_prestop_outcome()"
     prepare_report() {
-      report_file="$DATA_DIR/.galera-prestop-outcome"
+      report_file="$DATA_MOUNT/.galera-prestop-outcome"
       line="galera-prestop at=2026-01-01T00:00:00Z outcome=tail waited=0 size=3 index=2 status=Primary state=4"
-      touch "$DATA_DIR/.galera-shutting-down"
+      touch "$DATA_MOUNT/.galera-shutting-down"
     }
     BeforeEach prepare_report
 
@@ -622,7 +652,7 @@ EOF
       The status should be success
       The output should equal "Galera previous preStop: $line"
       The contents of file "$report_file" should include "another line"
-      The path "$DATA_DIR/.galera-bootstrap-pending" should be file
+      The path "$DATA_MOUNT/.galera-bootstrap-pending" should be file
     End
 
     It "limits the previous outcome to the first 512 bytes"
@@ -631,7 +661,7 @@ EOF
       When call report_and_capture
       The status should be success
       The output should equal "Galera previous preStop: ${padded:0:512}"
-      The path "$DATA_DIR/.galera-bootstrap-pending" should be file
+      The path "$DATA_MOUNT/.galera-bootstrap-pending" should be file
     End
 
     Context "without a regular outcome file"
@@ -647,7 +677,7 @@ EOF
         When call report_and_capture
         The status should be success
         The output should equal ""
-        The path "$DATA_DIR/.galera-bootstrap-pending" should be file
+        The path "$DATA_MOUNT/.galera-bootstrap-pending" should be file
       End
     End
 
@@ -674,9 +704,47 @@ EOF
         The output should equal "Galera previous preStop: ignored (unexpected content)"
         The error should equal ""
         The path "$report_file" should be file
-        The path "$DATA_DIR/.galera-bootstrap-pending" should be file
+        The path "$DATA_MOUNT/.galera-bootstrap-pending" should be file
       End
     End
+  End
+
+  It "rejects a flat volume before creating layered Galera directories"
+    dir="$TEST_DIR/flat"
+    mkdir -p "$dir/mysql"
+    unset DATA_DIR
+    export DATA_MOUNT="$dir"
+    When run "$BASH" "$(script_file)"
+    The status should equal 1
+    The stderr should include "Legacy flat data found"
+    The stderr should not include "restore a backup"
+    The path "$dir/data" should not be exist
+    The path "$dir/log" should not be exist
+    The path "$dir/binlog" should not be exist
+    The path "$dir/tmp" should not be exist
+  End
+
+  It "keeps the flat datadir for legacy Galera components"
+    dir="$TEST_DIR/flat"
+    mkdir -p "$dir/mysql"
+    printf 'uuid: 00000000-0000-0000-0000-000000000000\nseqno: -1\nsafe_to_bootstrap: 0\n' > "$dir/grastate.dat"
+    start_legacy() {
+      "$BASH" -s -- "$(script_file)" "$dir" <<'LEGACY'
+unset DATA_MOUNT
+export DATA_DIR="$2" POD_NAME=mdb-galera-mariadb-0
+__SOURCED__=1 source "$1"
+chown() { :; }
+_any_peer_alive() { return 1; }
+sleep() { if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then exit 0; fi; }
+_run_mariadbd() { wait; printf '<%s>\n' "$@"; }
+main
+LEGACY
+    }
+    When run start_legacy
+    The status should be success
+    The stderr should not include "Legacy flat data found"
+    The output should include "<--datadir=$dir>"
+    The path "$dir/data" should not be exist
   End
 
   It "starts pod-0 as a joiner when safe_to_bootstrap=0"
@@ -688,19 +756,21 @@ __SOURCED__=1 source "$1"
 setup_data_dir() { :; }
 _any_peer_alive() { return 1; }
 sleep() { if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then exit 0; fi; }
-_run_mariadbd() { wait; echo "$*" > "$DATA_DIR/args"; }
+_run_mariadbd() { wait; echo "$*" > "$DATA_MOUNT/args"; }
 main
 JOINER
     }
     When run start_joiner
     The status should be success
     The output should include "Joining Galera cluster"
-    The contents of file "$DATA_DIR/args" should include "--wsrep-cluster-address=gcomm://mdb-galera-mariadb-0"
-    The contents of file "$DATA_DIR/args" should not include "--wsrep-new-cluster"
+    The contents of file "$DATA_MOUNT/args" should include "--wsrep-cluster-address=gcomm://mdb-galera-mariadb-0"
+    The contents of file "$DATA_MOUNT/args" should include "--datadir=$DATA_MOUNT/data"
+    The contents of file "$DATA_MOUNT/args" should include "--tmpdir=$DATA_MOUNT/tmp"
+    The contents of file "$DATA_MOUNT/args" should not include "--wsrep-new-cluster"
   End
 
   It "clears stale probe markers before shutdown evidence capture fails"
-    touch "$DATA_DIR/.galera-role" "$DATA_DIR/.galera-synced" "$DATA_DIR/.galera-shutting-down"
+    touch "$DATA_MOUNT/.galera-role" "$DATA_MOUNT/.galera-synced" "$DATA_MOUNT/.galera-shutting-down"
     When run "$BASH" -c '
       __SOURCED__=1 source "$1"
       setup_data_dir() { :; }
@@ -709,9 +779,9 @@ JOINER
     ' bash "$(script_file)"
     The status should be failure
     The stderr should include "could not promote graceful-shutdown marker"
-    The path "$DATA_DIR/.galera-role" should not be exist
-    The path "$DATA_DIR/.galera-synced" should not be exist
-    The path "$DATA_DIR/.galera-shutting-down" should be exist
+    The path "$DATA_MOUNT/.galera-role" should not be exist
+    The path "$DATA_MOUNT/.galera-synced" should not be exist
+    The path "$DATA_MOUNT/.galera-shutting-down" should be exist
   End
 
   It "exits on TERM while waiting for Primary without starting mariadbd"
@@ -722,7 +792,7 @@ GALERA_PRIMARY_PEER_WAIT_SECONDS=6
 setup_data_dir() { :; }
 should_bootstrap() { return 1; }
 _any_peer_alive() { return 1; }
-_run_mariadbd() { : > "$DATA_DIR/started"; }
+_run_mariadbd() { : > "$DATA_MOUNT/started"; }
 sleep() {
   if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then exit 0; fi
   wait
@@ -737,7 +807,7 @@ SUPERVISOR
     The status should eq 143
     The output should include "Waiting for bootstrap node"
     The output should include "exit 143"
-    The path "$DATA_DIR/started" should not be exist
+    The path "$DATA_MOUNT/started" should not be exist
   End
 
   Describe "PID 1 supervisor"
@@ -833,7 +903,7 @@ CHILD
         case "$fixture" in
           failure) return 1 ;;
           empty) echo 'total 0' ;;
-          ibdata1|ib_logfile0) echo "3 -> $DATA_DIR/$fixture"; echo '4 -> /dev/null' ;;
+          ibdata1|ib_logfile0) echo "3 -> $DATA_MOUNT/data/$fixture"; echo '4 -> /dev/null' ;;
           *) echo '3 -> /dev/null' ;;
         esac
       }
@@ -842,7 +912,7 @@ CHILD
 
     It "clears a stale SST marker before the watcher and allows socketless self-heal"
       start_then_heal() {
-        : > "$DATA_DIR/sst_in_progress"
+        : > "$DATA_MOUNT/data/sst_in_progress"
         setup_data_dir() { :; }
         # Stop main before it forks the watcher or calls should_bootstrap.
         remove_stale_galera_sst_auth() { return 1; }
@@ -851,7 +921,7 @@ CHILD
       }
       When call start_then_heal
       The status should be success
-      The path "$DATA_DIR/sst_in_progress" should not be exist
+      The path "$DATA_MOUNT/data/sst_in_progress" should not be exist
       The output should include "SIGKILL"
       The contents of file "$TEST_DIR/checks" should equal "$(printf 'check\ncheck')"
       The contents of file "$TEST_DIR/signals" should equal "-KILL 4242"
@@ -929,9 +999,9 @@ CHILD
           echo check >> "$TEST_DIR/checks"
           case "$change" in
             socket) python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$SOCK" ;;
-            sst-file) : > "$DATA_DIR/sst_in_progress" ;;
+            sst-file) : > "$DATA_MOUNT/data/sst_in_progress" ;;
             sst-process) : > "$TEST_DIR/sst-process" ;;
-            preStop) : > "$DATA_DIR/.galera-shutting-down" ;;
+            preStop) : > "$DATA_MOUNT/.galera-shutting-down" ;;
             stop) : > "$GALERA_STOP_FLAG" ;;
           esac
           echo closed
@@ -987,7 +1057,8 @@ CHILD
     # pid lookup and the actual signal so we count kill attempts.
     setup_guard() {
       GUARD_DIR="$(mktemp -d)"
-      export DATA_DIR="${GUARD_DIR}"
+      export DATA_MOUNT="${GUARD_DIR}"
+      mkdir -p "$DATA_MOUNT/data"
       KILL_COUNT_FILE="${GUARD_DIR}/kills"
       : > "${KILL_COUNT_FILE}"
       _mariadbd_pids() { echo 4242; }
@@ -996,12 +1067,12 @@ CHILD
       }
       sleep() { :; }
     }
-    cleanup_guard() { rm -rf "${GUARD_DIR}"; unset DATA_DIR; }
+    cleanup_guard() { rm -rf "${GUARD_DIR}"; unset DATA_MOUNT; }
     BeforeEach setup_guard
     AfterEach cleanup_guard
 
     It "does not kill mariadbd while a graceful shutdown is in progress"
-      touch "${DATA_DIR}/.galera-shutting-down"
+      touch "${DATA_MOUNT}/.galera-shutting-down"
 
       When call _restart_mariadbd_for_self_heal "test-reason"
       The status should be success
@@ -1042,7 +1113,7 @@ CHILD
         GALERA_SELF_HEAL_TERM_GRACE_SECONDS=2
         simulated_seconds=0
         marker="$GALERA_STOP_FLAG"
-        if [ "$1" = preStop ]; then marker="$DATA_DIR/.galera-shutting-down"; fi
+        if [ "$1" = preStop ]; then marker="$DATA_MOUNT/.galera-shutting-down"; fi
         sleep() { simulated_seconds=$((simulated_seconds + $1)); : > "$marker"; }
         When call _restart_mariadbd_for_self_heal non-primary
         The status should be success
@@ -1066,57 +1137,57 @@ CHILD
     # MariaDB failure after exec consumes the only retryable proof of the
     # orderly shutdown and recreates the full-stop deadlock.
     It "clears stale role/synced markers without consuming shutdown evidence"
-      touch "${DATA_DIR}/.galera-synced"
-      touch "${DATA_DIR}/.galera-role"
-      touch "${DATA_DIR}/.galera-bootstrap-pending"
+      touch "${DATA_MOUNT}/.galera-synced"
+      touch "${DATA_MOUNT}/.galera-role"
+      touch "${DATA_MOUNT}/.galera-bootstrap-pending"
 
       When call _clear_stale_markers_on_start
       The status should be success
-      The path "${DATA_DIR}/.galera-synced" should not be exist
-      The path "${DATA_DIR}/.galera-role" should not be exist
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
+      The path "${DATA_MOUNT}/.galera-synced" should not be exist
+      The path "${DATA_MOUNT}/.galera-role" should not be exist
+      The path "${DATA_MOUNT}/.galera-bootstrap-pending" should be exist
     End
 
     It "atomically promotes the prior shutdown marker into retry-pending bootstrap authority"
-      touch "${DATA_DIR}/.galera-shutting-down"
+      touch "${DATA_MOUNT}/.galera-shutting-down"
 
       When call _capture_prior_graceful_shutdown_evidence
       The status should be success
       The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "1"
-      The path "${DATA_DIR}/.galera-shutting-down" should not be exist
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
+      The path "${DATA_MOUNT}/.galera-shutting-down" should not be exist
+      The path "${DATA_MOUNT}/.galera-bootstrap-pending" should be exist
     End
 
     It "recaptures retry-pending bootstrap authority after an earlier launch failure"
-      touch "${DATA_DIR}/.galera-bootstrap-pending"
+      touch "${DATA_MOUNT}/.galera-bootstrap-pending"
 
       When call _capture_prior_graceful_shutdown_evidence
       The status should be success
       The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "1"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
+      The path "${DATA_MOUNT}/.galera-bootstrap-pending" should be exist
     End
 
     It "collapses a retried preStop marker while preserving retry-pending authority"
-      touch "${DATA_DIR}/.galera-bootstrap-pending"
-      touch "${DATA_DIR}/.galera-shutting-down"
+      touch "${DATA_MOUNT}/.galera-bootstrap-pending"
+      touch "${DATA_MOUNT}/.galera-shutting-down"
 
       When call _capture_prior_graceful_shutdown_evidence
       The status should be success
       The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "1"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
-      The path "${DATA_DIR}/.galera-shutting-down" should not be exist
+      The path "${DATA_MOUNT}/.galera-bootstrap-pending" should be exist
+      The path "${DATA_MOUNT}/.galera-shutting-down" should not be exist
     End
 
     It "fails closed when a retried preStop marker cannot be collapsed"
-      touch "${DATA_DIR}/.galera-bootstrap-pending"
-      touch "${DATA_DIR}/.galera-shutting-down"
+      touch "${DATA_MOUNT}/.galera-bootstrap-pending"
+      touch "${DATA_MOUNT}/.galera-shutting-down"
       rm() { return 1; }
 
       When call _capture_prior_graceful_shutdown_evidence
       The status should be failure
       The stderr should include "could not collapse duplicate graceful-shutdown marker"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
-      The path "${DATA_DIR}/.galera-shutting-down" should be exist
+      The path "${DATA_MOUNT}/.galera-bootstrap-pending" should be exist
+      The path "${DATA_MOUNT}/.galera-shutting-down" should be exist
     End
 
     It "records no prior graceful shutdown when the marker is absent"
@@ -1128,7 +1199,7 @@ CHILD
     It "preserves retry-pending authority across a failed launch and re-elects on the next container attempt"
       POD_NAME="mdb-galera-mariadb-0"
       write_grastate 9 1
-      touch "${DATA_DIR}/.galera-shutting-down"
+      touch "${DATA_MOUNT}/.galera-shutting-down"
       timeout() {
         case "$*" in
           *" bash -c "*) return 124 ;;
@@ -1137,7 +1208,7 @@ CHILD
       }
       capture_elect_fail_and_retry() {
         _capture_prior_graceful_shutdown_evidence && should_bootstrap || return 1
-        [ -e "${DATA_DIR}/.galera-bootstrap-pending" ] || return 1
+        [ -e "${DATA_MOUNT}/.galera-bootstrap-pending" ] || return 1
         GALERA_PRIOR_GRACEFUL_SHUTDOWN=0
         _capture_prior_graceful_shutdown_evidence && should_bootstrap
       }
@@ -1145,17 +1216,17 @@ CHILD
       When call capture_elect_fail_and_retry
       The status should be success
       The output should include "safe_to_bootstrap=1 and prior graceful-shutdown marker present"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
+      The path "${DATA_MOUNT}/.galera-bootstrap-pending" should be exist
     End
 
     It "completes retry-pending authority after positive Primary convergence"
-      touch "${DATA_DIR}/.galera-bootstrap-pending"
+      touch "${DATA_MOUNT}/.galera-bootstrap-pending"
       GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
 
       When call _complete_prior_graceful_shutdown_evidence
       The status should be success
       The variable GALERA_PRIOR_GRACEFUL_SHUTDOWN should equal "0"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should not be exist
+      The path "${DATA_MOUNT}/.galera-bootstrap-pending" should not be exist
     End
 
     It "fails closed when retry-pending authority disappears before convergence"
@@ -1167,14 +1238,14 @@ CHILD
     End
 
     It "retries later when converged authority cannot yet be removed"
-      touch "${DATA_DIR}/.galera-bootstrap-pending"
+      touch "${DATA_MOUNT}/.galera-bootstrap-pending"
       GALERA_PRIOR_GRACEFUL_SHUTDOWN=1
       rm() { return 1; }
 
       When call _complete_prior_graceful_shutdown_evidence
       The status should be failure
       The stderr should include "could not complete"
-      The path "${DATA_DIR}/.galera-bootstrap-pending" should be exist
+      The path "${DATA_MOUNT}/.galera-bootstrap-pending" should be exist
     End
 
     It "leaves the filesystem untouched when no prior marker was captured"
@@ -1212,7 +1283,7 @@ CHILD
   End
 
   Describe "wsrep_sst_auth is not persisted (H11)"
-    # rsync SST does not use wsrep_sst_auth; writing it to DATA_DIR (a
+    # rsync SST does not use wsrep_sst_auth; writing it to DATA_MOUNT (a
     # needSnapshot volume) leaked the plaintext root password into snapshots.
 
     It "does not write wsrep_sst_auth to any file"
@@ -1228,21 +1299,21 @@ CHILD
     End
 
     It "removes any stale .galera-sst-auth.cnf left by a previous chart version"
-      When call script_contains "rm -f \"\${DATA_DIR}/.galera-sst-auth.cnf\""
+      When call script_contains "rm -f \"\${DATA_MOUNT}/.galera-sst-auth.cnf\""
       The status should be success
       The output should include ".galera-sst-auth.cnf"
     End
 
     It "deletes an existing stale credential and verifies absence"
-      printf '%s\n' "wsrep_sst_auth=root:secret" > "${DATA_DIR}/.galera-sst-auth.cnf"
+      printf '%s\n' "wsrep_sst_auth=root:secret" > "${DATA_MOUNT}/.galera-sst-auth.cnf"
 
       When call remove_stale_galera_sst_auth
       The status should be success
-      The path "${DATA_DIR}/.galera-sst-auth.cnf" should not be exist
+      The path "${DATA_MOUNT}/.galera-sst-auth.cnf" should not be exist
     End
 
     It "fails startup when deletion of the stale credential fails"
-      printf '%s\n' "wsrep_sst_auth=root:secret" > "${DATA_DIR}/.galera-sst-auth.cnf"
+      printf '%s\n' "wsrep_sst_auth=root:secret" > "${DATA_MOUNT}/.galera-sst-auth.cnf"
       rm() {
         return 1
       }
@@ -1250,11 +1321,11 @@ CHILD
       When call remove_stale_galera_sst_auth
       The status should be failure
       The stderr should include "failed to delete stale SST credential"
-      The path "${DATA_DIR}/.galera-sst-auth.cnf" should be exist
+      The path "${DATA_MOUNT}/.galera-sst-auth.cnf" should be exist
     End
 
     It "fails startup when deletion reports success but readback still finds the credential"
-      printf '%s\n' "wsrep_sst_auth=root:secret" > "${DATA_DIR}/.galera-sst-auth.cnf"
+      printf '%s\n' "wsrep_sst_auth=root:secret" > "${DATA_MOUNT}/.galera-sst-auth.cnf"
       rm() {
         return 0
       }
@@ -1262,7 +1333,7 @@ CHILD
       When call remove_stale_galera_sst_auth
       The status should be failure
       The stderr should include "still exists after deletion"
-      The path "${DATA_DIR}/.galera-sst-auth.cnf" should be exist
+      The path "${DATA_MOUNT}/.galera-sst-auth.cnf" should be exist
     End
   End
 End

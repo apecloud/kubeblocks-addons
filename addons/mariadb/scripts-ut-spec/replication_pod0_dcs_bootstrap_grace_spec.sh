@@ -14,13 +14,15 @@ Describe "MariaDB replication pod-0 DCS bootstrap grace"
 
   Describe "entrypoint functions"
     setup() {
-      DATA_DIR=$(mktemp -d)
+      DATA_MOUNT=$(mktemp -d)
+      DATA_DIR="$DATA_MOUNT/data"
+      mkdir -p "$DATA_DIR"
     }
-    cleanup() { rm -rf "${DATA_DIR:?}"; }
+    cleanup() { rm -rf "${DATA_MOUNT:?}"; }
     BeforeEach "setup"
     AfterEach "cleanup"
 
-    prestop_watchdog_log() { echo "$*" >> "$DATA_DIR/watchdog.log"; }
+    prestop_watchdog_log() { echo "$*" >> "$DATA_MOUNT/watchdog.log"; }
     expect_rc() {
       local expected="$1" rc=0
       shift
@@ -30,7 +32,7 @@ Describe "MariaDB replication pod-0 DCS bootstrap grace"
 
     setup_dcs_probe() {
       eval "$(entrypoint_function syncer_dcs_leader_configmap_absent)"
-      SYNCERCTL_BIN="$DATA_DIR/syncerctl"
+      SYNCERCTL_BIN="$DATA_MOUNT/syncerctl"
       cat > "$SYNCERCTL_BIN" <<'EOF'
 #!/bin/sh
 [ "$1" = dcs-leader-status ] || exit 2
@@ -49,7 +51,7 @@ EOF
         DCS_RC=0 expect_rc 1 syncer_dcs_leader_configmap_absent &&
         DCS_RC=2 expect_rc 1 syncer_dcs_leader_configmap_absent &&
         DCS_RC=124 expect_rc 1 syncer_dcs_leader_configmap_absent &&
-        SYNCERCTL_BIN="$DATA_DIR/missing" expect_rc 1 syncer_dcs_leader_configmap_absent &&
+        SYNCERCTL_BIN="$DATA_MOUNT/missing" expect_rc 1 syncer_dcs_leader_configmap_absent &&
         ( set -e; STDERR_ONLY=1 syncer_dcs_leader_configmap_absent )
     }
 
@@ -150,14 +152,14 @@ EOF
         DCS_MESSAGE="Leader configmap exists but leader is empty." expect_replica_lock &&
         DCS_RC=2 expect_replica_lock &&
         DCS_RC=124 expect_replica_lock &&
-        SYNCERCTL_BIN="$DATA_DIR/missing" expect_replica_lock
+        SYNCERCTL_BIN="$DATA_MOUNT/missing" expect_replica_lock
     }
 
     It "defers the secondary lock only for a newly published pod-0 with no leader ConfigMap"
       When call check_pod0_grace
       The status should be success
       The output should equal "runtime-secondary-listener-reconcile-defer reason=fresh-pod0-dcs-bootstrap-grace"
-      The contents of file "$DATA_DIR/watchdog.log" should include "runtime-secondary-listener-reconcile-defer reason=fresh-pod0-dcs-bootstrap-grace"
+      The contents of file "$DATA_MOUNT/watchdog.log" should include "runtime-secondary-listener-reconcile-defer reason=fresh-pod0-dcs-bootstrap-grace"
     End
   End
 End

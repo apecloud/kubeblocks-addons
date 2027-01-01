@@ -61,7 +61,7 @@ spec:
       targetVolumes:
         volumeMounts:
           - name: data
-            mountPath: /var/lib/mysql
+            mountPath: {{ .Values.dataMountPath | quote }}
   schedules:
     - backupMethod: mariadb-backup
       enabled: false

@@ -11,7 +11,7 @@
 # Therefore we cannot query mariadb from inside this script.
 #
 # Instead, the data plane (galera-start.sh background watcher inside the
-# mariadb container) writes the current role to ${DATA_DIR}/.galera-role
+# mariadb container) writes the current role to ${DATA_MOUNT}/.galera-role
 # every few seconds based on wsrep_local_state. This script just reads it.
 #
 # Mapping from wsrep_local_state to KubeBlocks role:
@@ -25,8 +25,8 @@
 
 set -eu
 
-DATA_DIR="${DATA_DIR:-/var/lib/mysql}"
-ROLE_FILE="${DATA_DIR}/.galera-role"
+DATA_MOUNT="${DATA_MOUNT:-${DATA_DIR:-/var/lib/mysql}}"
+ROLE_FILE="${DATA_MOUNT}/.galera-role"
 # The watcher rewrites .galera-role every ~3s while the mariadb container is
 # alive. If the mariadb container dies (crash-loop, OOM, node loss) the file
 # stops being refreshed but survives on the PV, and kbagent — a separate

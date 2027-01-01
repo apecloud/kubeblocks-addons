@@ -209,7 +209,6 @@ seed_replication_mode_read_existing_timeout() {
 #             back, but the failure exits the action loudly and the
 #             container refuses to start mariadbd).
 seed_replication_mode_overrides() {
-    overrides_dir="${MARIADB_RUNTIME_OVERRIDES_DIR:-/var/lib/mysql/runtime-overrides.d}"
     mode="${MARIADB_REPLICATION_MODE:-}"
 
     if [ -z "${mode}" ]; then
@@ -219,6 +218,7 @@ seed_replication_mode_overrides() {
         return "${SEED_REPLICATION_MODE_EXIT_OK}"
     fi
 
+    overrides_dir="${MARIADB_RUNTIME_OVERRIDES_DIR:-${DATA_MOUNT:?DATA_MOUNT is required}/runtime-overrides.d}"
     if [ ! -d "${overrides_dir}" ]; then
         echo "seed-replication-mode-overrides: overrides dir ${overrides_dir} does not exist (init-syncer should have created it)" >&2
         return "${SEED_REPLICATION_MODE_EXIT_IO}"

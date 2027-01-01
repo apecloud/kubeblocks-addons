@@ -20,10 +20,10 @@ Describe "MariaDB replication shutdown"
 
   fenced_rejoin() {
     bash -s "$scripts/replication-entrypoint.sh" <<'BASH'
-DATA_DIR=$(mktemp -d) || exit 1
-trap 'rm -rf "$DATA_DIR"' EXIT
-LOG="$DATA_DIR/calls"
-fence="$DATA_DIR/.prestop-fence-started"
+DATA_MOUNT=$(mktemp -d) || exit 1
+trap 'rm -rf "$DATA_MOUNT"' EXIT
+LOG="$DATA_MOUNT/calls"
+fence="$DATA_MOUNT/.prestop-fence-started"
 SERVICE_ID=1 PRIMARY_HOST=primary-svc MARIADB_ROOT_USER=root MARIADB_ROOT_PASSWORD=pass
 LOCAL=(fake_local)
 eval "$(sed -n '
@@ -93,10 +93,10 @@ loop_code=$(awk '
   loop && /^  done$/ { exit }
 ' "$1")
 [ -n "$loop_code" ] || exit 1
-DATA_DIR=$(mktemp -d) || exit 1
-trap 'rm -rf "$DATA_DIR"' EXIT
-fence="$DATA_DIR/.prestop-fence-started"
-LOG="$DATA_DIR/calls"
+DATA_MOUNT=$(mktemp -d) || exit 1
+trap 'rm -rf "$DATA_MOUNT"' EXIT
+fence="$DATA_MOUNT/.prestop-fence-started"
+LOG="$DATA_MOUNT/calls"
 SERVICE_ID=1 PRIMARY_HOST=primary-svc MARIADB_ROOT_USER=root MARIADB_ROOT_PASSWORD=pass
 LOCAL=(fake_local)
 sleep() { sleeps=$((sleeps + 1)); if [ "$sleeps" -gt 2 ]; then exit 99; fi; }
@@ -217,7 +217,7 @@ SH
     AfterEach cleanup
 
     prestop() {
-      PATH="$TEST_DIR/bin:$PATH" MARIADB_DATADIR="$TEST_DIR" FAIL_SQL="$1" \
+      PATH="$TEST_DIR/bin:$PATH" DATA_MOUNT="$TEST_DIR" FAIL_SQL="$1" \
         /bin/sh "$scripts/replication-prestop.sh"
     }
 
@@ -263,7 +263,7 @@ SH
 read -r n < "$TICKS"
 if [ "$n" -lt 0 ]; then echo 0 > "$TICKS"; exit 1; fi
 for i in 1 2 3; do
-  file="$MARIADB_DATADIR/$i.pid"
+  file="$DATA_MOUNT/$i.pid"
   if [ "$n" -ge "$(((i - 1) * 10))" ] && [ -s "$file" ]; then cat "$file"; fi
 done
 SH
@@ -372,10 +372,10 @@ TERM"
 
   fenced_publish_after_expose() {
     bash -s "$scripts/replication-entrypoint.sh" <<'BASH'
-DATA_DIR=$(mktemp -d) || exit 1
-trap 'rm -rf "$DATA_DIR"' EXIT
-LOG="$DATA_DIR/calls"
-fence="$DATA_DIR/.prestop-fence-started"
+DATA_MOUNT=$(mktemp -d) || exit 1
+trap 'rm -rf "$DATA_MOUNT"' EXIT
+LOG="$DATA_MOUNT/calls"
+fence="$DATA_MOUNT/.prestop-fence-started"
 LOCAL=(fake_local)
 eval "$(sed -n '/^publish_replica_after_rejoin_ready() {$/,/^}$/p' "$1")"
 
@@ -401,10 +401,10 @@ BASH
 
   fenced_semisync_recovery() {
     bash -s "$scripts/replication-entrypoint.sh" <<'BASH'
-DATA_DIR=$(mktemp -d) || exit 1
-trap 'rm -rf "$DATA_DIR"' EXIT
-LOG="$DATA_DIR/calls"
-fence="$DATA_DIR/.prestop-fence-started"
+DATA_MOUNT=$(mktemp -d) || exit 1
+trap 'rm -rf "$DATA_MOUNT"' EXIT
+LOG="$DATA_MOUNT/calls"
+fence="$DATA_MOUNT/.prestop-fence-started"
 LOCAL=(fake_local)
 eval "$(sed -n '
   /^recover_semisync_slave_health_after_rejoin() {$/,/^}$/p

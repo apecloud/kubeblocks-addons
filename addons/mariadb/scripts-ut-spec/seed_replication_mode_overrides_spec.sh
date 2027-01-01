@@ -50,7 +50,7 @@ Describe "alpha.89 commit 13 v2 seed-replication-mode-overrides.sh"
 
   Describe "empty env (no-op)"
     It "returns 0 and does not create override files when MARIADB_REPLICATION_MODE is unset"
-      unset MARIADB_REPLICATION_MODE
+      unset MARIADB_REPLICATION_MODE DATA_MOUNT MARIADB_RUNTIME_OVERRIDES_DIR
       run_seeder
       rc=$?
       file_count=$(ls "${overrides_dir}" 2>/dev/null | wc -l | tr -d ' ')
@@ -319,4 +319,12 @@ Describe "alpha.89 commit 13 v2 seed-replication-mode-overrides.sh"
     End
   End
 
+  It "seeds the mount root when no explicit override directory is supplied"
+    unset MARIADB_RUNTIME_OVERRIDES_DIR
+    export DATA_MOUNT="$tmpdir" MARIADB_REPLICATION_MODE=semisync
+    mkdir -p "$DATA_MOUNT/runtime-overrides.d"
+    When call run_seeder
+    The status should be success
+    The file "$DATA_MOUNT/runtime-overrides.d/rpl_semi_sync_master_enabled.cnf" should be exist
+  End
 End

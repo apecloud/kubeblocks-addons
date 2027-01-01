@@ -9,7 +9,8 @@ POD_INDEX="${POD_NAME##*-}"
 HEADLESS_HOST="${CLUSTER_NAME}-${COMPONENT_NAME}-headless.${CLUSTER_NAMESPACE}.svc.${CLUSTER_DOMAIN}"
 BOOTSTRAP_PRIMARY_HOST="${CLUSTER_NAME}-${COMPONENT_NAME}-0.${HEADLESS_HOST}"
 ACTIVE_PRIMARY_HOST="${PRIMARY_HOST}"
-DATA_DIR="${MARIADB_DATADIR:-/var/lib/mysql}"
+: "${DATA_MOUNT:?DATA_MOUNT is required}"
+DATA_DIR="${DATA_MOUNT}/data"
 MYSQL_CLIENT_DIR="${MYSQL_CLIENT_DIR:-/tools/mysql-client}"
 PRIMARY_SAMPLE_RETRIES="${PRIMARY_SAMPLE_RETRIES:-3}"
 PRIMARY_SAMPLE_SLEEP_SECONDS="${PRIMARY_SAMPLE_SLEEP_SECONDS:-1}"
@@ -113,26 +114,26 @@ sample_primary_for_divergence() {
 }
 
 mark_replication_ready() {
-  if [ ! -f "${DATA_DIR}/.replication-ready" ]; then
-    touch "${DATA_DIR}/.replication-ready"
+  if [ ! -f "${DATA_MOUNT}/.replication-ready" ]; then
+    touch "${DATA_MOUNT}/.replication-ready"
   fi
-  rm -f "${DATA_DIR}/.replication-pending" "${DATA_DIR}/.replication-divergence-pending"
+  rm -f "${DATA_MOUNT}/.replication-pending" "${DATA_MOUNT}/.replication-divergence-pending"
 }
 
 mark_replication_pending() {
-  rm -f "${DATA_DIR}/.replication-ready" "${DATA_DIR}/.replication-divergence-pending"
-  touch "${DATA_DIR}/.replication-pending"
+  rm -f "${DATA_MOUNT}/.replication-ready" "${DATA_MOUNT}/.replication-divergence-pending"
+  touch "${DATA_MOUNT}/.replication-pending"
 }
 
 mark_replication_divergence_pending() {
   mark_replication_pending
-  touch "${DATA_DIR}/.replication-divergence-pending"
+  touch "${DATA_MOUNT}/.replication-divergence-pending"
 }
 
 replication_marker_state() {
   local state="" marker
   for marker in .replication-ready .replication-pending .replication-divergence-pending; do
-    if [ -f "${DATA_DIR}/${marker}" ]; then
+    if [ -f "${DATA_MOUNT}/${marker}" ]; then
       state="${state}${marker} "
     fi
   done
@@ -148,9 +149,9 @@ persist_gtid_divergence_evidence() {
   local ts marker_state evidence_file marker_file
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   marker_state=$(replication_marker_state)
-  evidence_file="${DATA_DIR}/log/replication-divergence.log"
-  marker_file="${DATA_DIR}/.replication-divergence-pending"
-  mkdir -p "${DATA_DIR}/log" 2>/dev/null || true
+  evidence_file="${DATA_MOUNT}/log/replication-divergence.log"
+  marker_file="${DATA_MOUNT}/.replication-divergence-pending"
+  mkdir -p "${DATA_MOUNT}/log" 2>/dev/null || true
 
   {
     printf 'timestamp=%s\n' "${ts}"
@@ -207,8 +208,8 @@ persist_gtid_sampling_evidence() {
   local ts marker_state evidence_file
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   marker_state=$(replication_marker_state)
-  evidence_file="${DATA_DIR}/log/replication-divergence.log"
-  mkdir -p "${DATA_DIR}/log" 2>/dev/null || true
+  evidence_file="${DATA_MOUNT}/log/replication-divergence.log"
+  mkdir -p "${DATA_MOUNT}/log" 2>/dev/null || true
 
   {
     printf 'timestamp=%s\n' "${ts}"
@@ -246,7 +247,7 @@ persist_gtid_sampling_evidence() {
 }
 
 has_existing_datadir() {
-  [ -d "${DATA_DIR}/mysql" ] || ls "${DATA_DIR}"/binlog/*.bin* >/dev/null 2>&1
+  [ -d "${DATA_DIR}/mysql" ] || ls "${DATA_MOUNT}"/binlog/*.bin* >/dev/null 2>&1
 }
 
 is_gtid_strict_mode_enabled() {
@@ -332,8 +333,8 @@ CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check(type INT, check_ts BIGINT,
 DELETE FROM kubeblocks.kb_health_check;
 SET SESSION sql_log_bin=1;
 " 2>/dev/null; then
-    mkdir -p "${DATA_DIR}/log" 2>/dev/null || true
-    evidence_file="${DATA_DIR}/log/fresh-replica-health-check-cleanup.log"
+    mkdir -p "${DATA_MOUNT}/log" 2>/dev/null || true
+    evidence_file="${DATA_MOUNT}/log/fresh-replica-health-check-cleanup.log"
     table_count=$(local_sql -e "
 SELECT COUNT(*)
 FROM information_schema.TABLES
@@ -620,6 +621,13 @@ ${ready_snapshot}" \
 }
 
 main() {
+  if [ -e "${DATA_DIR}/.xtrabackup_restore" ]; then
+    replication_member_join_diagnose_not_ready \
+      "xtrabackup-restore-gtid-alignment-pending" \
+      "  reason: ${DATA_DIR}/.xtrabackup_restore is still present; waiting for syncer PostStart SetGTIDPurgedIfNeed to align gtid_slave_pos" \
+      "yes"
+    return 1
+  fi
   # Single-shot bootstrap-or-defer per skills/addon-lifecycle-single-shot-bootstrap-or-defer:
   # each invocation either (a) closes positively with rc=0 (replication observably
   # running) or (b) defers with rc=1 + classified diagnose on stderr. No in-process

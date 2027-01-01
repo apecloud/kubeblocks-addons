@@ -40,8 +40,8 @@ _read_view() {
 main() {
   local started now waited=0
   started=$(_now_ms) || started=""
-  local data_dir="${DATA_DIR:-/var/lib/mysql}"
-  touch "$data_dir/.galera-shutting-down" 2>/dev/null || true
+  local DATA_MOUNT="${DATA_MOUNT:-${DATA_DIR:-/var/lib/mysql}}"
+  touch "$DATA_MOUNT/.galera-shutting-down" 2>/dev/null || true
 
   local first max_wait budget=15 limit poll remaining delay initial_size="" failures=0 shrunk=0
   local status=unknown size=unknown index=unknown state=unknown outcome=unreadable
@@ -98,7 +98,7 @@ main() {
   at=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || at=unknown
   line="galera-prestop at=$at outcome=$outcome waited=$waited size=$size index=$index status=$status state=$state"
   # Keep the result for the next startup even if PID 1's stdout is inaccessible.
-  local result_file="$data_dir/.galera-prestop-outcome" mv_flags=-fT
+  local result_file="$DATA_MOUNT/.galera-prestop-outcome" mv_flags=-fT
   # macOS mv uses -h to replace directory symlinks but still accepts real directories.
   if [[ $OSTYPE == darwin* ]]; then mv_flags=-fh; fi
   {

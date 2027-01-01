@@ -123,25 +123,25 @@ mariadb-replication-merged-${version}"
       When call main_container_bash_script
       The status should be success
       The output should include "chown -R mysql:mysql"
-      The output should include 'chgrp 1000 ${DATA_DIR}/runtime-overrides.d'
+      The output should include 'chgrp 1000 "${DATA_MOUNT}/runtime-overrides.d"'
     End
 
     It "main container re-applies chmod 0770 (g+rwx) on runtime-overrides.d AFTER chown -R"
       When call main_container_bash_script
       The status should be success
-      The output should include 'chmod 0770 ${DATA_DIR}/runtime-overrides.d'
+      The output should include 'chmod 0770 "${DATA_MOUNT}/runtime-overrides.d"'
     End
 
     It "main container re-applies chgrp 1000 on runtime-overrides.cnf loader AFTER chown -R"
       When call main_container_bash_script
       The status should be success
-      The output should include 'chgrp 1000 ${DATA_DIR}/runtime-overrides.cnf'
+      The output should include 'chgrp 1000 "${DATA_MOUNT}/runtime-overrides.cnf"'
     End
 
     It "main container re-applies chmod 0660 on runtime-overrides.cnf loader AFTER chown -R"
       When call main_container_bash_script
       The status should be success
-      The output should include 'chmod 0660 ${DATA_DIR}/runtime-overrides.cnf'
+      The output should include 'chmod 0660 "${DATA_MOUNT}/runtime-overrides.cnf"'
     End
 
     It "main container always overwrites loader to canonical content (recovers from corruption; Jack 07:03 B2 follow-up)"
@@ -165,7 +165,7 @@ mariadb-replication-merged-${version}"
         chown_line=$(grep -n "chown -R mysql:mysql" "'${CMPD_ENTRYPOINT}'" | head -1 | cut -d: -f1)
         # Find all chgrp 1000 lines for the runtime-overrides dir and
         # take the LAST one (assumed to be the main container re-fixup).
-        chgrp_line=$(grep -n "chgrp 1000 \${DATA_DIR}/runtime-overrides\.d" "'${CMPD_ENTRYPOINT}'" | tail -1 | cut -d: -f1)
+        chgrp_line=$(grep -n "chgrp 1000 \"\${DATA_MOUNT}/runtime-overrides\.d\"" "'${CMPD_ENTRYPOINT}'" | tail -1 | cut -d: -f1)
         if [ -n "${chown_line}" ] && [ -n "${chgrp_line}" ] && [ "${chgrp_line}" -gt "${chown_line}" ]; then
           echo "OK"
         else
@@ -181,13 +181,13 @@ mariadb-replication-merged-${version}"
     It "creates runtime-overrides.d directory"
       When call extract_init_syncer_command_body
       The status should be success
-      The output should include "mkdir -p {{ .Values.dataMountPath }}/runtime-overrides.d"
+      The output should include 'mkdir -p "${DATA_MOUNT}/runtime-overrides.d"'
     End
 
     It "chgrp the runtime-overrides.d directory to gid 1000 (kbagent group)"
       When call extract_init_syncer_command_body
       The status should be success
-      The output should include "chgrp 1000 {{ .Values.dataMountPath }}/runtime-overrides.d"
+      The output should include 'chgrp 1000 "${DATA_MOUNT}/runtime-overrides.d"'
     End
 
     It "chmod 0770 (g+rwx) on the runtime-overrides.d directory"
@@ -195,7 +195,7 @@ mariadb-replication-merged-${version}"
       # Jack 06:49 design follow-up.
       When call extract_init_syncer_command_body
       The status should be success
-      The output should include "chmod 0770 {{ .Values.dataMountPath }}/runtime-overrides.d"
+      The output should include 'chmod 0770 "${DATA_MOUNT}/runtime-overrides.d"'
     End
 
     It "creates the loader file runtime-overrides.cnf with !includedir directive"
@@ -208,13 +208,13 @@ mariadb-replication-merged-${version}"
     It "chgrp the loader file to gid 1000 (kbagent group)"
       When call extract_init_syncer_command_body
       The status should be success
-      The output should include "chgrp 1000 {{ .Values.dataMountPath }}/runtime-overrides.cnf"
+      The output should include 'chgrp 1000 "${DATA_MOUNT}/runtime-overrides.cnf"'
     End
 
     It "chmod 0660 on the loader file (mariadbd readable, kbagent writable, no execute needed)"
       When call extract_init_syncer_command_body
       The status should be success
-      The output should include "chmod 0660 {{ .Values.dataMountPath }}/runtime-overrides.cnf"
+      The output should include 'chmod 0660 "${DATA_MOUNT}/runtime-overrides.cnf"'
     End
   End
 
@@ -222,7 +222,7 @@ mariadb-replication-merged-${version}"
     It "start_mariadbd_process function body includes the --defaults-extra-file flag"
       When call extract_start_mariadbd_function_body
       The status should be success
-      The output should include '--defaults-extra-file=${DATA_DIR}/runtime-overrides.cnf'
+      The output should include '--defaults-extra-file=${DATA_MOUNT}/runtime-overrides.cnf'
     End
 
     It "the --defaults-extra-file flag appears immediately after the mariadbd command (positional first arg)"

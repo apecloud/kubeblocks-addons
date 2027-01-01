@@ -64,4 +64,23 @@ $1"
     The path "$info" should be file
     The path "$info.exit" should not be exist
   End
+
+  select_datadir() {
+    local mount="$SHELLSPEC_TMPBASE/$1"
+    mkdir -p "$mount/mysql"
+    if [ "$1" = layered ]; then mkdir -p "$mount/data/mysql"; fi
+    DATA_MOUNT="$mount" DATA_DIR="$mount/data" bash -c "
+      $(sed -n '/^          set -eo pipefail;/,/^          BACKUP_DB_USER=/p' "$manifest" | sed '/^          BACKUP_DB_USER=/,$d')
+      echo \"\$DATA_DIR\""
+  }
+
+  It "prefers data/mysql even when a legacy mysql directory exists"
+    When call select_datadir layered
+    The output should equal "$SHELLSPEC_TMPBASE/layered/data"
+  End
+
+  It "can still back up a legacy flat volume"
+    When call select_datadir legacy
+    The output should equal "$SHELLSPEC_TMPBASE/legacy"
+  End
 End

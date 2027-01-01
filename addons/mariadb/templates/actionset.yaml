@@ -7,7 +7,8 @@ metadata:
 spec:
   env:
     - name: DATA_DIR
-      value: /var/lib/mysql
+      value: {{ printf "%s/data" .Values.dataMountPath | quote }}
+    {{- include "mariadb.pathEnv" . | nindent 4 }}
     - name: IMAGE_TAG
       value: {{ .Values.image.tag | quote }}
   backupType: Full
@@ -23,6 +24,10 @@ spec:
           trap 'rc=$?; if [ "$rc" -ne 0 ]; then touch "${DP_BACKUP_INFO_FILE}.exit"; fi; exit "$rc"' EXIT
           export PATH="$PATH:$DP_DATASAFED_BIN_PATH";
           export DATASAFED_BACKEND_BASE_PATH="$DP_BACKUP_BASE_PATH";
+          : "${DATA_MOUNT:?DATA_MOUNT is required}";
+          if [ ! -d "${DATA_DIR}/mysql" ] && [ -d "${DATA_MOUNT}/mysql" ]; then
+            DATA_DIR="${DATA_MOUNT}";
+          fi;
           BACKUP_DB_USER="${DP_DB_USER}";
           BACKUP_DB_PASSWORD="${DP_DB_PASSWORD}";
           if [ -n "${MARIADB_INTERNAL_ROOT_USER:-}" ] && [ -n "${MARIADB_ROOT_PASSWORD:-}" ]; then
@@ -83,12 +88,16 @@ spec:
           set -eo pipefail;
           export PATH="$PATH:$DP_DATASAFED_BIN_PATH";
           export DATASAFED_BACKEND_BASE_PATH="$DP_BACKUP_BASE_PATH";
+          : "${DATA_MOUNT:?DATA_MOUNT is required}";
+          mkdir -p "${DATA_DIR}";
           echo "BACKUP_DIR=${DP_BACKUP_BASE_PATH} BACKUP_NAME=${DP_BACKUP_NAME} DATA_DIR=${DATA_DIR}";
           mkdir -p /tmp/data/ && cd /tmp/data \
           && datasafed pull "${DP_BACKUP_NAME}.mbstream" - | mbstream -x \
           && mariadb-backup --prepare --target-dir=/tmp/data/ \
-          && rm -rf ${DATA_DIR}/* \
-          && mariadb-backup --copy-back --target-dir=/tmp/data/ --datadir=${DATA_DIR} \
+          && find "${DATA_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + \
+          && mariadb-backup --copy-back --target-dir=/tmp/data/ --datadir=${DATA_DIR}/ \
           && rm -rf /tmp/data/ \
-          && chown -R mysql:mysql ${DATA_DIR} \
-          && chmod -R 750 ${DATA_DIR}
+          && if [ "${DATA_DIR}" != "${DATA_MOUNT}" ]; then printf 'Layered MariaDB data lives in %s; do not mount with a legacy flat ComponentDefinition.\n' "${DATA_DIR}" > "${DATA_MOUNT}/mysql"; fi \
+          && chown -R mysql:mysql "${DATA_MOUNT}" \
+          && chmod -R 750 "${DATA_DIR}" \
+          && chmod 755 "${DATA_DIR}"

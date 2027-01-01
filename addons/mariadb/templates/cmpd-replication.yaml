@@ -56,7 +56,7 @@ spec:
       externalManaged: true
       {{- /* Replication CmpD uses the persisted variant of reconfigureAction
              so SET GLOBAL values also land in
-             /var/lib/mysql/runtime-overrides.d/<param>.cnf, which mariadbd
+             ${DATA_MOUNT}/runtime-overrides.d/<param>.cnf, which mariadbd
              loads at startup via --defaults-extra-file. */}}
       {{- include "mariadb.config.reconfigureAction.persisted" . | nindent 6 }}
   scripts:
@@ -133,8 +133,14 @@ spec:
           - /bin/sh
           - -c
           - |
+            : "${DATA_MOUNT:?DATA_MOUNT is required}"
+            if [ ! -d "${DATA_MOUNT}/data/mysql" ] && [ -d "${DATA_MOUNT}/mysql" ]; then
+              echo "Legacy flat data found in ${DATA_MOUNT}; refusing to initialize ${DATA_MOUNT}/data. Use the previous ComponentDefinition or restore a backup into a new cluster." >&2
+              exit 1
+            fi
             cp -r /bin/syncer /bin/syncerctl /tools/
-            mkdir -p {{ .Values.dataMountPath }}
+            mkdir -p "${DATA_MOUNT}/data"
+            chgrp 1000 "${DATA_MOUNT}" && chmod 2775 "${DATA_MOUNT}"
             # alpha.86 v1 (Helen) — runtime override persistence layer.
             # Per-parameter `.cnf` files live under runtime-overrides.d/;
             # mariadbd loads them via --defaults-extra-file pointing at
@@ -145,9 +151,9 @@ spec:
             # so the reconfigureAction.persisted helper running in the
             # mariadb container as the kbagent group can write override
             # files; mariadbd reads via its mysql user.
-            mkdir -p {{ .Values.dataMountPath }}/runtime-overrides.d
-            chgrp 1000 {{ .Values.dataMountPath }}/runtime-overrides.d 2>/dev/null || true
-            chmod 0770 {{ .Values.dataMountPath }}/runtime-overrides.d 2>/dev/null || true
+            mkdir -p "${DATA_MOUNT}/runtime-overrides.d"
+            chgrp 1000 "${DATA_MOUNT}/runtime-overrides.d" 2>/dev/null || true
+            chmod 0770 "${DATA_MOUNT}/runtime-overrides.d" 2>/dev/null || true
             # Loader file is created idempotently with the single
             # `!includedir` directive. mariadbd silently accepts an
             # empty dir; first reconfigure populates per-param files
@@ -155,22 +161,23 @@ spec:
             # treated as immutable shape; we always overwrite to the
             # canonical content so a corrupted prior write cannot
             # block mariadbd startup on the next restart.
-            printf '!includedir %s/runtime-overrides.d/\n' '{{ .Values.dataMountPath }}' > {{ .Values.dataMountPath }}/runtime-overrides.cnf
-            chgrp 1000 {{ .Values.dataMountPath }}/runtime-overrides.cnf 2>/dev/null || true
-            chmod 0660 {{ .Values.dataMountPath }}/runtime-overrides.cnf 2>/dev/null || true
-            rm -f {{ .Values.dataMountPath }}/.replication-ready {{ .Values.dataMountPath }}/.replication-divergence-pending
-            rm -f {{ .Values.dataMountPath }}/.prestop-fence-started \
-              {{ .Values.dataMountPath }}/.prestop-fence-complete \
-              {{ .Values.dataMountPath }}/.prestop-fence-failed
-            rm -f {{ .Values.dataMountPath }}/.sql-listener-ready \
-              {{ .Values.dataMountPath }}/.remote-root-fence-role \
-              {{ .Values.dataMountPath }}/.primary-read-write-ready
+            printf '!includedir %s/runtime-overrides.d/\n' "${DATA_MOUNT}" > "${DATA_MOUNT}/runtime-overrides.cnf"
+            chgrp 1000 "${DATA_MOUNT}/runtime-overrides.cnf" 2>/dev/null || true
+            chmod 0660 "${DATA_MOUNT}/runtime-overrides.cnf" 2>/dev/null || true
+            rm -f "${DATA_MOUNT}/.replication-ready" "${DATA_MOUNT}/.replication-divergence-pending"
+            rm -f "${DATA_MOUNT}/.prestop-fence-started" \
+              "${DATA_MOUNT}/.prestop-fence-complete" \
+              "${DATA_MOUNT}/.prestop-fence-failed"
+            rm -f "${DATA_MOUNT}/.sql-listener-ready" \
+              "${DATA_MOUNT}/.remote-root-fence-role" \
+              "${DATA_MOUNT}/.primary-read-write-ready"
             # alpha.80 v1 (Helen): removed `.switchover-fence-active` from this
             # init rm list. alpha.79 v1 minimalist deleted the marker writer
             # in switchover.sh so the marker file never appears anywhere; the
             # init-syncer rm of it was a no-op safety net. Pure dead-code
             # cleanup, no runtime behavior change.
-            touch {{ .Values.dataMountPath }}/.replication-pending
+            touch "${DATA_MOUNT}/.replication-pending"
+            chgrp 1000 "${DATA_MOUNT}/.replication-pending" && chmod 0664 "${DATA_MOUNT}/.replication-pending"
         imagePullPolicy: {{ default "IfNotPresent" .Values.image.pullPolicy }}
         name: init-syncer
         securityContext:
@@ -325,8 +332,6 @@ spec:
             value: kb_internal_root
           - name: MARIADB_ROLEPROBE_REQUIRE_SQL_LISTENER_READY
             value: "true"
-          - name: MARIADB_DATADIR
-            value: {{ .Values.dataMountPath | quote }}
           - name: POD_NAME
             valueFrom:
               fieldRef:

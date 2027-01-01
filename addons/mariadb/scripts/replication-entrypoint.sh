@@ -1,9 +1,11 @@
 #!/bin/bash
 # shellcheck disable=SC2034
-DATA_DIR="${MARIADB_DATADIR:-/var/lib/mysql}"
+: "${DATA_MOUNT:?DATA_MOUNT is required}"
+DATA_DIR="${DATA_MOUNT}/data"
 
-mkdir -p ${DATA_DIR}/{log,binlog,tmp}
-chown -R mysql:mysql ${DATA_DIR}
+mkdir -p "${DATA_MOUNT}"/{log,binlog,tmp,data}
+chown -R mysql:mysql "${DATA_MOUNT}"
+rm -f "${DATA_MOUNT}/mysql"
 MYSQL_CLIENT_DIR=/tools/mysql-client
 MARIADB_BIN="$(command -v mariadb)"
 MARIADB_LOADER="$(ldd "${MARIADB_BIN}" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^\// && ($i ~ /ld-linux/ || $i ~ /ld-musl/)) { print $i; exit }}')"
@@ -20,9 +22,12 @@ ROOT="\$(CDPATH= cd -- "\$(dirname -- "\$0")"/.. && pwd)"
 exec "\${ROOT}/lib/${MARIADB_LOADER##*/}" --library-path "\${ROOT}/lib" "\${ROOT}/bin/mariadb.bin" "\$@"
 EOF
 chmod 0555 "${MYSQL_CLIENT_DIR}/bin/mariadb"
-# Set data dir group to kbagent's GID (1000) and grant group write so that
-# kbagent can write switchover trigger files. Files inside remain mysql-owned.
-chgrp 1000 ${DATA_DIR} && chmod g+w ${DATA_DIR}
+# Restore kbagent access after chown, including on container restarts.
+chgrp 1000 "${DATA_MOUNT}" && chmod 2775 "${DATA_MOUNT}"
+chgrp 1000 "${DATA_MOUNT}/log" && chmod 0775 "${DATA_MOUNT}/log"
+chmod 755 "${DATA_MOUNT}/binlog"
+# roleProbe needs to stat master.info without reading engine files.
+chmod 755 "${DATA_DIR}"
 # alpha.86 v1 (Helen 2026-05-19) — re-apply runtime-overrides
 # layer permissions AFTER the `chown -R mysql:mysql` above,
 # which would otherwise reset the gid=1000 + g+rwx set by
@@ -32,12 +37,12 @@ chgrp 1000 ${DATA_DIR} && chmod g+w ${DATA_DIR}
 # mariadbd's --defaults-extra-file silently accepts an
 # empty `runtime-overrides.d/` so this block is also safe
 # on fresh bootstrap.
-mkdir -p ${DATA_DIR}/runtime-overrides.d
-printf '!includedir %s/runtime-overrides.d/\n' "${DATA_DIR}" > ${DATA_DIR}/runtime-overrides.cnf
-chgrp 1000 ${DATA_DIR}/runtime-overrides.d 2>/dev/null || true
-chmod 0770 ${DATA_DIR}/runtime-overrides.d 2>/dev/null || true
-chgrp 1000 ${DATA_DIR}/runtime-overrides.cnf 2>/dev/null || true
-chmod 0660 ${DATA_DIR}/runtime-overrides.cnf 2>/dev/null || true
+mkdir -p "${DATA_MOUNT}/runtime-overrides.d"
+printf '!includedir %s/runtime-overrides.d/\n' "${DATA_MOUNT}" > "${DATA_MOUNT}/runtime-overrides.cnf"
+chgrp 1000 "${DATA_MOUNT}/runtime-overrides.d" 2>/dev/null || true
+chmod 0770 "${DATA_MOUNT}/runtime-overrides.d" 2>/dev/null || true
+chgrp 1000 "${DATA_MOUNT}/runtime-overrides.cnf" 2>/dev/null || true
+chmod 0660 "${DATA_MOUNT}/runtime-overrides.cnf" 2>/dev/null || true
 # alpha.89 v1 commit 13 v2 (Helen 2026-05-20, Jack
 # post-commit-13-v1 install-time write-site requirement
 # msg `696e7b16`) — seed runtime-overrides.d/ from
@@ -81,8 +86,9 @@ if [ -n "${MARIADB_REPLICATION_MODE:-}" ]; then
 fi
 # Signal to roleProbe that this pod is initializing — prevents spurious "primary"
 # reports that would cause KubeBlocks to auto-trigger a switchover.
-rm -f ${DATA_DIR}/.replication-ready
-touch ${DATA_DIR}/.replication-pending
+rm -f ${DATA_MOUNT}/.replication-ready
+touch "${DATA_MOUNT}/.replication-pending"
+find "${DATA_MOUNT}" -maxdepth 1 -type f -name ".*" -exec chgrp 1000 {} + -exec chmod 0664 {} +
 
 POD_INDEX="${POD_NAME##*-}"
 SERVICE_ID=$((POD_INDEX + 1))
@@ -207,17 +213,17 @@ LOCAL=("${ROOT_LOCAL[@]}")
 LIFECYCLE_MARKER="/tmp/.mariadb-startup-lifecycle"
 if [ ! -f "${LIFECYCLE_MARKER}" ]; then
   touch "${LIFECYCLE_MARKER}" 2>/dev/null || true
-  if [ -f "${DATA_DIR}/.prestop-fence-started" ] || \
-     [ -f "${DATA_DIR}/.prestop-fence-complete" ] || \
-     [ -f "${DATA_DIR}/.prestop-fence-failed" ]; then
-    mkdir -p ${DATA_DIR}/log 2>/dev/null || true
+  if [ -f "${DATA_MOUNT}/.prestop-fence-started" ] || \
+     [ -f "${DATA_MOUNT}/.prestop-fence-complete" ] || \
+     [ -f "${DATA_MOUNT}/.prestop-fence-failed" ]; then
+    mkdir -p ${DATA_MOUNT}/log 2>/dev/null || true
     {
       printf 'timestamp=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
       printf 'pod_name=%s\n' "${POD_NAME:-unknown}"
       printf 'decision=clear-stale-prestop-fence-on-container-start\n'
       printf 'reason=tmp lifecycle marker absent; this is the first startup attempt in this container\n'
       printf '\n'
-    } >> ${DATA_DIR}/log/startup-fence.log 2>/dev/null || true
+    } >> ${DATA_MOUNT}/log/startup-fence.log 2>/dev/null || true
   fi
   # alpha.12 (r35 T15): preStop can kill mariadbd after a primary
   # reconcile has written .sql-listener-ready, then kbagent starts
@@ -225,24 +231,24 @@ if [ ! -f "${LIFECYCLE_MARKER}" ]; then
   # publish markers describe the old process, not the new one.
   # Clear them together with the stale preStop fence so startup
   # must re-prove listener exposure and role readiness.
-  rm -f ${DATA_DIR}/.prestop-fence-started \
-    ${DATA_DIR}/.prestop-fence-complete \
-    ${DATA_DIR}/.prestop-fence-failed \
-    ${DATA_DIR}/.prestop-fence-watchdog-active \
-    ${DATA_DIR}/.sql-listener-ready \
-    ${DATA_DIR}/.primary-read-write-ready \
-    ${DATA_DIR}/.replication-ready
-elif [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-  mkdir -p ${DATA_DIR}/log 2>/dev/null || true
+  rm -f ${DATA_MOUNT}/.prestop-fence-started \
+    ${DATA_MOUNT}/.prestop-fence-complete \
+    ${DATA_MOUNT}/.prestop-fence-failed \
+    ${DATA_MOUNT}/.prestop-fence-watchdog-active \
+    ${DATA_MOUNT}/.sql-listener-ready \
+    ${DATA_MOUNT}/.primary-read-write-ready \
+    ${DATA_MOUNT}/.replication-ready
+elif [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then
+  mkdir -p ${DATA_MOUNT}/log 2>/dev/null || true
   {
     printf 'timestamp=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     printf 'pod_name=%s\n' "${POD_NAME:-unknown}"
     printf 'decision=refuse-restart-after-prestop\n'
     printf 'reason=prestop-fence-started marker exists in this container lifecycle\n'
     printf '\n'
-  } >> ${DATA_DIR}/log/startup-fence.log 2>/dev/null || true
-  rm -f ${DATA_DIR}/.replication-ready
-  touch ${DATA_DIR}/.replication-pending
+  } >> ${DATA_MOUNT}/log/startup-fence.log 2>/dev/null || true
+  rm -f ${DATA_MOUNT}/.replication-ready
+  touch ${DATA_MOUNT}/.replication-pending
   echo "preStop fence marker exists; refusing to restart mariadbd in terminating pod"
   while true; do
     sleep 3600
@@ -250,7 +256,7 @@ elif [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
 fi
 HAS_EXISTING_DATA=false
 if [ -d "${DATA_DIR}/mysql" ] || \
-   ls ${DATA_DIR}/binlog/*.bin* >/dev/null 2>&1; then
+   ls "${DATA_MOUNT}"/binlog/*.bin* >/dev/null 2>&1; then
   HAS_EXISTING_DATA=true
 fi
 read_only_value() {
@@ -299,7 +305,7 @@ set_replica_read_only() {
   replica_lock_abort_if_syncer_primary "${label}-before-lock"
   syncer_primary_rc=$?
   [ "${syncer_primary_rc}" -eq 2 ] && return 2
-  rm -f ${DATA_DIR}/.primary-read-write-ready
+  rm -f ${DATA_MOUNT}/.primary-read-write-ready
   local rc=0
   lock_remote_root_writes "${label}" || rc=1
   replica_lock_abort_if_syncer_primary "${label}-after-remote-lock"
@@ -343,7 +349,7 @@ primary_internal_root_write_ready() {
       VALUES ('internal-root', UNIX_TIMESTAMP())
       ON DUPLICATE KEY UPDATE ts=VALUES(ts);
     SET SESSION sql_log_bin=1;
-  " >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
+  " >> ${DATA_MOUNT}/log/sql-listener-fence.log 2>&1; then
     prestop_watchdog_log "primary-internal-root-write-ready label=${label} rc=0"
     return 0
   fi
@@ -353,7 +359,7 @@ primary_internal_root_write_ready() {
 fail_primary_read_write_gate() {
   local label="$1"
   local reason="$2"
-  rm -f ${DATA_DIR}/.primary-read-write-ready
+  rm -f ${DATA_MOUNT}/.primary-read-write-ready
   # tier=fail-path-defensive: this is the failure handler for an
   # already-failed primary write gate; defensive locking is
   # best-effort observability. The caller has already concluded
@@ -365,13 +371,13 @@ fail_primary_read_write_gate() {
 }
 set_primary_read_write() {
   local label="${1:-primary-read-write}"
-  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+  if [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then
     prestop_watchdog_log "skip-primary-read-write reason=prestop-fence-started"
     mark_replication_pending
     return 1
   fi
   if ! unlock_local_root_writes "${label}"; then
-    rm -f ${DATA_DIR}/.primary-read-write-ready
+    rm -f ${DATA_MOUNT}/.primary-read-write-ready
     prestop_watchdog_log "primary-read-write local-root-unlock rc=1 label=${label}"
     return 1
   fi
@@ -384,12 +390,12 @@ set_primary_read_write() {
       fail_primary_read_write_gate "${label}" "write-gate"
       return 1
     fi
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    if [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then
       fail_primary_read_write_gate "${label}" "prestop-fence-started"
       return 1
     fi
-    rm -f ${DATA_DIR}/.remote-root-fence-role
-    touch ${DATA_DIR}/.primary-read-write-ready
+    rm -f ${DATA_MOUNT}/.remote-root-fence-role
+    touch ${DATA_MOUNT}/.primary-read-write-ready
     prestop_watchdog_log "primary-read-write rc=0 label=${label}"
     return 0
   fi
@@ -398,12 +404,12 @@ set_primary_read_write() {
       fail_primary_read_write_gate "${label}" "write-gate"
       return 1
     fi
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    if [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then
       fail_primary_read_write_gate "${label}" "prestop-fence-started"
       return 1
     fi
-    rm -f ${DATA_DIR}/.remote-root-fence-role
-    touch ${DATA_DIR}/.primary-read-write-ready
+    rm -f ${DATA_MOUNT}/.remote-root-fence-role
+    touch ${DATA_MOUNT}/.primary-read-write-ready
     prestop_watchdog_log "primary-read-write rc=0 label=${label}"
     return 0
   fi
@@ -412,8 +418,8 @@ set_primary_read_write() {
   return 1
 }
 mark_replication_pending() {
-  rm -f ${DATA_DIR}/.replication-ready
-  rm -f ${DATA_DIR}/.primary-read-write-ready
+  rm -f ${DATA_MOUNT}/.replication-ready
+  rm -f ${DATA_MOUNT}/.primary-read-write-ready
   # DO NOT clear .sql-listener-ready here. That marker represents
   # "mariadbd has been re-bound to 0.0.0.0 (past the bootstrap
   # 127.0.0.1-only phase)" — a per-process state, not a
@@ -425,17 +431,17 @@ mark_replication_pending() {
   # demoted peer to re-acquire leader and write orphan events.
   # Bind-state is only reset by the bootstrap start_mariadbd_process
   # at line 1901 (a fresh container restart will rebuild it).
-  rm -f ${DATA_DIR}/.remote-root-fence-role
-  touch ${DATA_DIR}/.replication-pending
+  rm -f ${DATA_MOUNT}/.remote-root-fence-role
+  touch ${DATA_MOUNT}/.replication-pending
 }
 mark_replication_ready() {
-  touch ${DATA_DIR}/.replication-ready
-  touch ${DATA_DIR}/.sql-listener-ready
-  rm -f ${DATA_DIR}/.replication-pending ${DATA_DIR}/.replication-divergence-pending
+  touch ${DATA_MOUNT}/.replication-ready
+  touch ${DATA_MOUNT}/.sql-listener-ready
+  rm -f ${DATA_MOUNT}/.replication-pending ${DATA_MOUNT}/.replication-divergence-pending
 }
 mark_replication_divergence_pending() {
   mark_replication_pending
-  touch ${DATA_DIR}/.replication-divergence-pending
+  touch ${DATA_MOUNT}/.replication-divergence-pending
 }
 replica_lock_abort_if_syncer_primary() {
   local label="${1:-replica-lock}" role
@@ -488,8 +494,8 @@ gtid_state_is_covered_by() {
 }
 persist_gtid_divergence_evidence() {
   local branch="$1" local_state="$2" primary_state="$3" slave_status="$4"
-  local evidence_file="${DATA_DIR}/log/replication-divergence.log"
-  mkdir -p ${DATA_DIR}/log 2>/dev/null || true
+  local evidence_file="${DATA_MOUNT}/log/replication-divergence.log"
+  mkdir -p ${DATA_MOUNT}/log 2>/dev/null || true
   {
     printf 'timestamp=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     printf 'branch=%s\n' "${branch}"
@@ -525,8 +531,8 @@ block_existing_datadir_self_election_without_primary() {
   set_fail_closed_read_only "no-primary-existing-datadir" || true # tier=fail-path-defensive
   mark_replication_pending
   lock_local_root_writes "no-primary-existing-datadir" || true # tier=fail-path-defensive
-  evidence_file="${DATA_DIR}/log/replication-no-primary-pending.log"
-  mkdir -p ${DATA_DIR}/log 2>/dev/null || true
+  evidence_file="${DATA_MOUNT}/log/replication-no-primary-pending.log"
+  mkdir -p ${DATA_MOUNT}/log 2>/dev/null || true
   {
     printf 'timestamp=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     printf 'decision=no-primary-pending\n'
@@ -571,15 +577,15 @@ fail_closed_for_gtid_divergence() {
   return 0
 }
 prestop_watchdog_log() {
-  mkdir -p ${DATA_DIR}/log 2>/dev/null || true
+  mkdir -p ${DATA_MOUNT}/log 2>/dev/null || true
   printf '%s prestop-watchdog %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$*" \
-    >> ${DATA_DIR}/log/prestop-watchdog.log 2>/dev/null || true
+    >> ${DATA_MOUNT}/log/prestop-watchdog.log 2>/dev/null || true
 }
 open_ha_startup_gate() {
   if [ -z "${HA_STARTUP_GATE_FILE}" ] || [ -f "${HA_STARTUP_GATE_FILE}" ]; then
     return 0
   fi
-  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+  if [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then
     prestop_watchdog_log "skip-ha-startup-gate-open label=$1 reason=prestop-fence-started"
     return 1
   fi
@@ -602,14 +608,24 @@ start_ha_startup_gate_watcher() {
   [ -n "${HA_STARTUP_GATE_FILE}" ] || return 0
   (
     i=0
-    while [ ! -f "${HA_STARTUP_GATE_FILE}" ] && [ ! -f "${DATA_DIR}/.prestop-fence-started" ] && kill -0 $$ 2>/dev/null; do
+    while [ ! -f "${HA_STARTUP_GATE_FILE}" ] && [ ! -f "${DATA_MOUNT}/.prestop-fence-started" ] && kill -0 $$ 2>/dev/null; do
       ha_startup_gate_watch_once && break
-      [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || break
+      [ ! -f "${DATA_MOUNT}/.prestop-fence-started" ] || break
       i=$((i + 1))
       [ $((i % 30)) -eq 0 ] && echo "ha-startup-gate waiting: local kubeblocks.kb_health_check absent"
       sleep 1
     done
   ) &
+}
+wait_for_xtrabackup_restore_complete() {
+  while [ -e "${DATA_DIR}/.xtrabackup_restore" ]; do
+    if [ -f "${DATA_MOUNT}/.prestop-fence-started" ] || ! kill -0 "${MARIADB_PID}" 2>/dev/null; then
+      wait "${MARIADB_PID}"
+      exit $?
+    fi
+    open_ha_startup_gate "xtrabackup-restore-pending" || true
+    sleep 1
+  done
 }
 sql_quote() {
   # Escape backslashes first, then single quotes. MariaDB's default sql_mode
@@ -665,7 +681,7 @@ grant_internal_admin_runtime_privileges() {
   # trap" pattern; INTERNAL_LOCAL self-query is the alpha.109 P0a application
   # of that pattern at the probe layer.
   local label="${1:-internal-local-admin-runtime-privileges}"
-  local sentinel="${DATA_DIR}/.bootstrap-complete"
+  local sentinel="${DATA_MOUNT}/.bootstrap-complete"
 
   # Fast-path: sentinel from prior successful bootstrap
   if [ -f "${sentinel}" ]; then
@@ -700,11 +716,11 @@ grant_internal_admin_runtime_privileges() {
         FLUSH PRIVILEGES;
         SET SESSION sql_log_bin=1;
       "
-      if "${ROOT_LOCAL[@]}" -e "${sql}" >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
+      if "${ROOT_LOCAL[@]}" -e "${sql}" >> ${DATA_MOUNT}/log/sql-listener-fence.log 2>&1; then
         prestop_watchdog_log "internal-local-admin-runtime-privilege privilege=${privilege} label=${label} host=${host} via=root rc=0"
         continue
       fi
-      if "${INTERNAL_LOCAL[@]}" -e "${sql}" >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
+      if "${INTERNAL_LOCAL[@]}" -e "${sql}" >> ${DATA_MOUNT}/log/sql-listener-fence.log 2>&1; then
         prestop_watchdog_log "internal-local-admin-runtime-privilege privilege=${privilege} label=${label} host=${host} via=internal rc=0"
         continue
       fi
@@ -839,7 +855,7 @@ ensure_internal_local_admin() {
   # design.
   local label="${1:-internal-local-admin}"
   local user password sql replication_user
-  mkdir -p ${DATA_DIR}/log 2>/dev/null || true
+  mkdir -p ${DATA_MOUNT}/log 2>/dev/null || true
   user="$(sql_quote "${MARIADB_INTERNAL_ROOT_USER}")"
   password="$(sql_quote "${MARIADB_ROOT_PASSWORD}")"
   # alpha.72 v1 (Jack XP review HOLD blocker #2/#8 — `5a7c68e5`):
@@ -885,12 +901,12 @@ ensure_internal_local_admin() {
     FLUSH PRIVILEGES;
     SET SESSION sql_log_bin=1;
   "
-  if "${ROOT_LOCAL[@]}" -e "${sql}" >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
+  if "${ROOT_LOCAL[@]}" -e "${sql}" >> ${DATA_MOUNT}/log/sql-listener-fence.log 2>&1; then
     grant_internal_admin_runtime_privileges "${label}"
     prestop_watchdog_log "internal-local-admin label=${label} via=root rc=0"
     return 0
   fi
-  if "${INTERNAL_LOCAL[@]}" -e "${sql}" >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
+  if "${INTERNAL_LOCAL[@]}" -e "${sql}" >> ${DATA_MOUNT}/log/sql-listener-fence.log 2>&1; then
     grant_internal_admin_runtime_privileges "${label}"
     prestop_watchdog_log "internal-local-admin label=${label} via=internal rc=0"
     return 0
@@ -1022,7 +1038,7 @@ grant_optional_local_root_privileges() {
       GRANT ${privilege} ON *.* TO '${user}'@'${host}';
       FLUSH PRIVILEGES;
       SET SESSION sql_log_bin=1;
-    " >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
+    " >> ${DATA_MOUNT}/log/sql-listener-fence.log 2>&1; then
       prestop_watchdog_log "local-root-optional-privilege privilege=${privilege} label=${label} host=${host} rc=0 tier=monitor-best-effort"
     else
       # Tier A: best-effort MONITOR grant; log 1227_swallowed for
@@ -1037,7 +1053,7 @@ set_local_root_account_state() {
   local state="$1"
   local label="$2"
   local user password host mode sql
-  mkdir -p ${DATA_DIR}/log 2>/dev/null || true
+  mkdir -p ${DATA_MOUNT}/log 2>/dev/null || true
   user="$(sql_quote "${MARIADB_ROOT_USER}")"
   password="$(sql_quote "${MARIADB_ROOT_PASSWORD}")"
   for host in localhost 127.0.0.1; do
@@ -1103,9 +1119,9 @@ set_local_root_account_state() {
     # @'localhost' would no longer regress this fix; reviewer
     # sees explicit kb_internal_root identity rather than the
     # bootstrap-time ambiguous LOCAL identity).
-    if "${INTERNAL_LOCAL[@]}" -e "${sql}" >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
+    if "${INTERNAL_LOCAL[@]}" -e "${sql}" >> ${DATA_MOUNT}/log/sql-listener-fence.log 2>&1; then
       if [ "${state}" = "LOCK" ]; then
-        rm -f ${DATA_DIR}/.primary-read-write-ready
+        rm -f ${DATA_MOUNT}/.primary-read-write-ready
       fi
       prestop_watchdog_log "local-root-account-${state} mode=${mode} label=${label} host=${host} rc=0 tier=required"
       grant_optional_local_root_privileges "${user}" "${host}" "${label}"
@@ -1122,7 +1138,7 @@ set_remote_root_account_state() {
   local state="$1"
   local label="$2"
   local user host password mode sql
-  mkdir -p ${DATA_DIR}/log 2>/dev/null || true
+  mkdir -p ${DATA_MOUNT}/log 2>/dev/null || true
   user="$(sql_quote "${MARIADB_ROOT_USER}")"
   host="$(sql_quote "${MARIADB_ROOT_HOST:-%}")"
   password="$(sql_quote "${MARIADB_ROOT_PASSWORD}")"
@@ -1171,7 +1187,7 @@ set_remote_root_account_state() {
   # alpha.64 hardening (BINLOG ADMIN dropped, intentionally
   # retained by alpha.108) is ever further tightened.
   if "${INTERNAL_LOCAL[@]}" -e "${sql}" \
-    >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
+    >> ${DATA_MOUNT}/log/sql-listener-fence.log 2>&1; then
     prestop_watchdog_log "remote-root-account-${state} mode=${mode} label=${label} host=${host} rc=0 tier=required"
     return 0
   fi
@@ -1209,7 +1225,7 @@ grant_optional_remote_root_privileges() {
       GRANT ${privilege} ON *.* TO '${user}'@'${host}';
       FLUSH PRIVILEGES;
       SET SESSION sql_log_bin=1;
-    " >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
+    " >> ${DATA_MOUNT}/log/sql-listener-fence.log 2>&1; then
       prestop_watchdog_log "remote-root-optional-privilege privilege=${privilege} label=${label} host=${host} rc=0 tier=monitor-best-effort"
     else
       prestop_watchdog_log "remote-root-optional-privilege privilege=${privilege} label=${label} host=${host} rc=1 tier=monitor-best-effort 1227_swallowed=true"
@@ -1262,14 +1278,14 @@ recover_semisync_slave_health_after_rejoin() {
   local status deadline
   deadline=$((SECONDS + 10))
   while [ $SECONDS -lt $deadline ]; do
-    [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+    [ ! -f "${DATA_MOUNT}/.prestop-fence-started" ] || return 1
     status=$("${LOCAL[@]}" -N -s -e \
       "SHOW STATUS LIKE 'Rpl_semi_sync_slave_status';" 2>/dev/null | awk '{print $2}')
     [ "${status}" = "ON" ] && return 0
     sleep 2
   done
 
-  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+  [ ! -f "${DATA_MOUNT}/.prestop-fence-started" ] || return 1
   echo "Rpl_semi_sync_slave_status=OFF after replication rejoin; restarting IO thread"
   "${LOCAL[@]}" -e "STOP SLAVE IO_THREAD; START SLAVE IO_THREAD;" 2>/dev/null || true
 
@@ -1305,8 +1321,8 @@ wait_for_replication_healthy() {
   local sleep_seconds="${3:-2}"
   local start now elapsed slave_status evidence_file current_syncer_role
   start="$(date +%s)"
-  evidence_file="${DATA_DIR}/log/rejoin-replication-wait.log"
-  mkdir -p ${DATA_DIR}/log 2>/dev/null || true
+  evidence_file="${DATA_MOUNT}/log/rejoin-replication-wait.log"
+  mkdir -p ${DATA_MOUNT}/log 2>/dev/null || true
   while true; do
     # alpha.77 v3 (Helen TL): if syncer has flipped this pod to
     # primary in DCS (e.g. a switchover OpsRequest just promoted
@@ -1381,7 +1397,7 @@ keep_replica_pending_until_healthy() {
   replica_lock_abort_if_syncer_primary "${label}-pending-after-read-only"
   syncer_primary_rc=$?
   [ "${syncer_primary_rc}" -eq 2 ] && return 2
-  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+  [ ! -f "${DATA_MOUNT}/.prestop-fence-started" ] || return 1
   "${LOCAL[@]}" -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
   lock_local_root_writes "${label}-pending" || rc=1
   replica_lock_abort_if_syncer_primary "${label}-pending-after-local-lock"
@@ -1421,7 +1437,7 @@ publish_replica_after_rejoin_ready() {
   if ! expose_sql_listener_for_safe_role "${label}"; then
     return 1
   fi
-  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+  [ ! -f "${DATA_MOUNT}/.prestop-fence-started" ] || return 1
   "${LOCAL[@]}" -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
   set_replica_read_only "${label}-after-expose"
   replica_rejoin_rc=$?
@@ -1475,26 +1491,26 @@ mariadbd_pids() {
 pause_syncer_for_prestop() {
   local rc
   [ -x /tools/syncerctl ] || return 0
-  timeout 3 /tools/syncerctl pause >> ${DATA_DIR}/log/prestop-watchdog.log 2>&1
+  timeout 3 /tools/syncerctl pause >> ${DATA_MOUNT}/log/prestop-watchdog.log 2>&1
   rc=$?
   prestop_watchdog_log "syncerctl-pause rc=${rc}"
   return 0
 }
 fence_read_only_for_prestop() {
   timeout 2 "${LOCAL[@]}" -e "SET GLOBAL read_only = NO_LOCK_NO_ADMIN;" \
-    >> ${DATA_DIR}/log/prestop-watchdog.log 2>&1 \
+    >> ${DATA_MOUNT}/log/prestop-watchdog.log 2>&1 \
     || timeout 2 "${LOCAL[@]}" -e "SET GLOBAL read_only = ON;" \
-    >> ${DATA_DIR}/log/prestop-watchdog.log 2>&1 \
+    >> ${DATA_MOUNT}/log/prestop-watchdog.log 2>&1 \
     || timeout 2 "${LOCAL[@]}" -e "SET GLOBAL read_only = 1;" \
-    >> ${DATA_DIR}/log/prestop-watchdog.log 2>&1 \
+    >> ${DATA_MOUNT}/log/prestop-watchdog.log 2>&1 \
     || true
   timeout 2 "${LOCAL[@]}" \
     -e "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" \
-    >> ${DATA_DIR}/log/prestop-watchdog.log 2>&1 || true
+    >> ${DATA_MOUNT}/log/prestop-watchdog.log 2>&1 || true
 }
 wait_for_mariadb_local() {
   until "${LOCAL[@]}" -e "SELECT 1" >/dev/null 2>&1; do
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    if [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then
       prestop_watchdog_log "connection-wait-exit reason=prestop-fence-started"
       return 1
     fi
@@ -1512,9 +1528,9 @@ start_mariadbd_process() {
   # alpha.86 v1 (Helen) — --defaults-extra-file must be the
   # FIRST mariadbd option (MariaDB requires --defaults-* args
   # to come before any other args). The loader file at
-  # ${DATA_DIR}/runtime-overrides.cnf is
+  # "${DATA_MOUNT}/runtime-overrides.cnf" is
   # created by init-syncer with the single directive
-  # `!includedir ${DATA_DIR}/runtime-overrides.d/`.
+  # `!includedir ${DATA_MOUNT}/runtime-overrides.d/`.
   # mariadbd silently accepts an empty dir, so fresh-bootstrap
   # works before any reconfigure has populated the dir.
   # Each successful reconfigure writes a per-parameter
@@ -1578,10 +1594,12 @@ start_mariadbd_process() {
   # version. The portable boolean ON is used here; set_fail_closed_read_only
   # still upgrades to NO_LOCK_NO_ADMIN post-start where the engine supports it.
   docker-entrypoint.sh mariadbd \
-    --defaults-extra-file=${DATA_DIR}/runtime-overrides.cnf \
+    --defaults-extra-file=${DATA_MOUNT}/runtime-overrides.cnf \
+    "--datadir=${DATA_DIR}" \
+    "--tmpdir=${DATA_MOUNT}/tmp" \
     --server-id=${SERVICE_ID} \
     --gtid-domain-id=${SERVICE_ID} \
-    --log-bin=${DATA_DIR}/binlog/${POD_NAME}-bin \
+    --log-bin=${DATA_MOUNT}/binlog/${POD_NAME}-bin \
     --skip-slave-start=ON \
     --read-only=ON \
     --thread-cache-size=100 \
@@ -1615,6 +1633,13 @@ stop_mariadbd_process() {
   fi
   wait ${MARIADB_PID} 2>/dev/null || true
 }
+handle_shutdown_signal() {
+  trap '' TERM
+  kill -TERM "${MARIADB_PID:-}" 2>/dev/null || true
+  stop_mariadbd_process "signal-TERM"
+  wait "${MARIADB_PID:-}" 2>/dev/null || true
+  exit 143
+}
 expose_sql_listener_for_safe_role() {
   # alpha.64 v2 (Jack 10:32 HOLD blocker 1): Tier B required path.
   # touch .sql-listener-ready below is the publish point that lets
@@ -1622,15 +1647,15 @@ expose_sql_listener_for_safe_role() {
   # MUST hold BEFORE we open the listener. Failure of either MUST
   # return 1 BEFORE touching .sql-listener-ready.
   local label="$1"
-  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+  if [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then
     prestop_watchdog_log "skip-sql-listener-expose label=${label} reason=prestop-fence-started"
     mark_replication_pending
     return 1
   fi
-  if [ -f "${DATA_DIR}/.sql-listener-ready" ] && mariadbd_listen_on_all_interfaces; then
+  if [ -f "${DATA_MOUNT}/.sql-listener-ready" ] && mariadbd_listen_on_all_interfaces; then
     return 0
   fi
-  if [ -f "${DATA_DIR}/.sql-listener-ready" ]; then
+  if [ -f "${DATA_MOUNT}/.sql-listener-ready" ]; then
     prestop_watchdog_log "sql-listener-expose-stale-marker label=${label} reason=listener-not-wildcard"
   fi
   mark_replication_pending
@@ -1649,7 +1674,7 @@ expose_sql_listener_for_safe_role() {
     prestop_watchdog_log "sql-listener-expose label=${label} step=lock-local-root rc=1 tier=required fail_closed=true"
     return 1
   fi
-  touch ${DATA_DIR}/.sql-listener-ready
+  touch ${DATA_MOUNT}/.sql-listener-ready
   prestop_watchdog_log "sql-listener-expose-complete label=${label}"
 }
 # alpha.107 (Doc B Rule 6): direct verify mariadbd is listening on
@@ -1709,7 +1734,7 @@ reset_semisync_master_ack_receiver_if_enabled() {
 }
 expose_sql_listener_for_primary_role() {
   local label="$1"
-  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+  if [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then
     prestop_watchdog_log "skip-sql-listener-primary-expose label=${label} reason=prestop-fence-started"
     mark_replication_pending
     return 1
@@ -1723,7 +1748,7 @@ expose_sql_listener_for_primary_role() {
   # bootstrap — pods can't be reached by Service traffic. If the
   # marker exists but mariadbd is still bootstrap-bound, fall
   # through to the fresh-listener path below.
-  if [ -f "${DATA_DIR}/.sql-listener-ready" ] && mariadbd_listen_on_all_interfaces; then
+  if [ -f "${DATA_MOUNT}/.sql-listener-ready" ] && mariadbd_listen_on_all_interfaces; then
     "${LOCAL[@]}" -e "STOP SLAVE; RESET SLAVE ALL;" 2>/dev/null || true
     reset_semisync_master_ack_receiver_if_enabled "primary-existing-listener-${label}"
     if ! ensure_semisync_primary_role "primary-existing-listener-${label}"; then
@@ -1732,7 +1757,7 @@ expose_sql_listener_for_primary_role() {
       return 1
     fi
     if set_primary_read_write "${label}"; then
-      touch ${DATA_DIR}/.sql-listener-ready
+      touch ${DATA_MOUNT}/.sql-listener-ready
       prestop_watchdog_log "sql-listener-primary-existing-reconciled label=${label}"
       return 0
     fi
@@ -1760,7 +1785,7 @@ expose_sql_listener_for_primary_role() {
     prestop_watchdog_log "sql-listener-primary-expose-failed label=${label}"
     return 1
   fi
-  touch ${DATA_DIR}/.sql-listener-ready
+  touch ${DATA_MOUNT}/.sql-listener-ready
   prestop_watchdog_log "sql-listener-primary-expose-complete label=${label}"
 }
 query_local_syncer_role() {
@@ -1773,8 +1798,8 @@ query_primary_service_server_id() {
 }
 local_primary_role_published() {
   [ ! -f "${DATA_DIR}/master.info" ] && \
-  [ -f "${DATA_DIR}/.primary-read-write-ready" ] && \
-  [ -f "${DATA_DIR}/.sql-listener-ready" ] && \
+  [ -f "${DATA_MOUNT}/.primary-read-write-ready" ] && \
+  [ -f "${DATA_MOUNT}/.sql-listener-ready" ] && \
   mariadbd_listen_on_all_interfaces
 }
 syncer_dcs_leader_configmap_absent() {
@@ -1824,16 +1849,16 @@ local_has_user_tables() {
 }
 reconcile_sql_listener_for_syncer_primary_once() {
   local now primary_sid role
-  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 0
+  [ ! -f "${DATA_MOUNT}/.prestop-fence-started" ] || return 0
   # alpha.80 v1 (Helen): the alpha.76 `switchover_fence_active_is_fresh`
   # early-skip has been removed. alpha.79 v1 minimalist deleted the
   # marker writer in switchover.sh, so this check could never observe
   # a fresh marker and always fell through. Pure dead-code cleanup,
   # no runtime behavior change.
-  if [ -f "${DATA_DIR}/.sql-listener-ready" ]; then
+  if [ -f "${DATA_MOUNT}/.sql-listener-ready" ]; then
     role="$(query_local_syncer_role || true)"
     [ "${role}" = "primary" ] || return 0
-    if [ -f "${DATA_DIR}/.primary-read-write-ready" ] && { [ ! -f "${DATA_DIR}/.remote-root-fence-role" ] || printf '%s' primary | cmp -s - "${DATA_DIR}/.remote-root-fence-role"; } && [ ! -f "${DATA_DIR}/master.info" ] && mariadbd_listen_on_all_interfaces; then
+    if [ -f "${DATA_MOUNT}/.primary-read-write-ready" ] && { [ ! -f "${DATA_MOUNT}/.remote-root-fence-role" ] || printf '%s' primary | cmp -s - "${DATA_MOUNT}/.remote-root-fence-role"; } && [ ! -f "${DATA_DIR}/master.info" ] && mariadbd_listen_on_all_interfaces; then
       return 0
     fi
     prestop_watchdog_log "runtime-primary-listener-reconcile-repair-begin reason=primary-role-state-drift role=${role}"
@@ -1871,7 +1896,7 @@ configure_replication_from_primary_service_once() {
   # this iteration as a successful follow attempt.
   local label="${1:-runtime-secondary-follow}"
   local primary_sid master_gtid local_gtid slave_status replica_rejoin_rc
-  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+  [ ! -f "${DATA_MOUNT}/.prestop-fence-started" ] || return 1
   mark_replication_pending
   set_replica_read_only "${label}-enter"
   replica_rejoin_rc=$?
@@ -1896,7 +1921,7 @@ configure_replication_from_primary_service_once() {
     -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null || echo "")
   local_gtid=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
   prestop_watchdog_log "runtime-secondary-follow-configure-begin label=${label} primary_sid=${primary_sid} service_id=${SERVICE_ID} local_gtid=${local_gtid:-<empty>} primary_gtid=${master_gtid:-<empty>}"
-  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+  [ ! -f "${DATA_MOUNT}/.prestop-fence-started" ] || return 1
   if [ -z "${local_gtid}" ]; then
     if ! "${LOCAL[@]}" -e "
       STOP SLAVE;
@@ -1921,7 +1946,7 @@ configure_replication_from_primary_service_once() {
     # before-image (because it was last set by replication
     # from this same primary lineage), so START SLAVE
     # SQL_THREAD applies cleanly.
-    [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
+    [ ! -f "${DATA_MOUNT}/.prestop-fence-started" ] || return 1
     if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
       # tier=error-recovery: SQL thread start has already failed.
       # mark_replication_pending + best-effort defensive locks +
@@ -1980,7 +2005,7 @@ reconcile_sql_listener_for_syncer_secondary_once() {
   # Tier B required path: a runtime secondary may be published only
   # after replica fencing and the SQL listener gate both converge.
   local role slave_status slave_rejoin_rc
-  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 0
+  [ ! -f "${DATA_MOUNT}/.prestop-fence-started" ] || return 0
   role="$(query_local_syncer_role || true)"
   [ "${role}" = "secondary" ] || return 0
   # Before the first lease, getrole reports secondary even on pod-0.
@@ -2032,12 +2057,12 @@ prestop_fence_watchdog() {
   local fired=false
   local iter=0
   while true; do
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    if [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then
       iter=$((iter + 1))
       if [ "${fired}" = "false" ]; then
         fired=true
         prestop_watchdog_log "marker-detected pod=${POD_NAME:-unknown} mariadb_pid=${MARIADB_PID:-unknown}"
-        touch ${DATA_DIR}/.prestop-fence-watchdog-active 2>/dev/null || true
+        touch ${DATA_MOUNT}/.prestop-fence-watchdog-active 2>/dev/null || true
       fi
       mark_replication_pending
       if [ $((iter % 5)) -eq 1 ]; then
@@ -2068,6 +2093,7 @@ fi
 # so root write privileges are fenced until the pod is a confirmed
 # primary or a healthy replica.
 [ -z "${HA_STARTUP_GATE_FILE}" ] || rm -f "${HA_STARTUP_GATE_FILE}"
+trap 'handle_shutdown_signal' TERM
 start_mariadbd_process "127.0.0.1" "bootstrap-local-only"
 
 # Wait for MariaDB to accept connections
@@ -2098,6 +2124,7 @@ SLAVE_STATUS=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)
 # A restarting node may already have the table. Finish the startup locks and
 # role probes first so a promotion cannot race the wait-primary entry lock.
 start_ha_startup_gate_watcher
+wait_for_xtrabackup_restore_complete
 
 if [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; then
   # Primary service routes to us — we are the current primary.
@@ -2288,7 +2315,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
   lock_local_root_writes "wait-primary-loop-entry" || true # tier=startup-defensive
   _no_primary_iters=0
   while true; do
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
+    if [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
     # Step 1: find primary (timeout 10 prevents hang if primary unresponsive)
     PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>/dev/null || echo "")
@@ -2319,7 +2346,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
     MASTER_GTID=$(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null)
     LOCAL_GTID=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
+    if [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
     if [ -z "${LOCAL_GTID}" ]; then
       if ! "${LOCAL[@]}" -e "
         STOP SLAVE;
@@ -2341,7 +2368,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
       # .kb_health_check on local secondary which directly
       # triggered the 1032 cascade documented in cluster
       # mdb-repro-1032 evidence (2026-05-25 08:03Z).
-      if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
+      if [ -f "${DATA_MOUNT}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
       if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
         # tier=error-recovery: SQL thread start has already failed.
         # mark_replication_pending + best-effort defensive locks +
@@ -2429,8 +2456,8 @@ done) &
 # through syncerctl, which creates the DCS switchover record. Remove
 # stale raw-SQL trigger files from older script versions so they cannot
 # race with syncer's HA loop.
-rm -f ${DATA_DIR}/.switchover-request \
-  ${DATA_DIR}/.switchover-done \
-  ${DATA_DIR}/.switchover-error
+rm -f ${DATA_MOUNT}/.switchover-request \
+  ${DATA_MOUNT}/.switchover-done \
+  ${DATA_MOUNT}/.switchover-error
 
 wait_for_mariadbd_with_role_reconcile

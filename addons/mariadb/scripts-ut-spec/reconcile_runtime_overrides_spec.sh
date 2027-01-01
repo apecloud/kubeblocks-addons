@@ -245,4 +245,12 @@ EOF
     End
   End
 
+  It "defaults to overrides at the mount root"
+    unset MARIADB_RUNTIME_OVERRIDES_DIR
+    export DATA_MOUNT="$tmpdir"
+    mkdir -p "$DATA_MOUNT/runtime-overrides.d"
+    When call run_reconcile
+    The status should be success
+    The variable RECONCILE_OVERRIDES_DIR should equal "$tmpdir/runtime-overrides.d"
+  End
 End

@@ -6,8 +6,8 @@
 Describe "replication-member-join.sh"
   setup() {
     TEST_DIR=$(mktemp -d)
-    export MARIADB_DATADIR="$TEST_DIR"
-    export DATA_DIR="$TEST_DIR"
+    export DATA_MOUNT="$TEST_DIR"
+    DATA_DIR="$DATA_MOUNT/data"
     export CLUSTER_NAME="mdb"
     export COMPONENT_NAME="mariadb"
     export CLUSTER_NAMESPACE="demo"
@@ -21,7 +21,7 @@ Describe "replication-member-join.sh"
 
   cleanup() {
     rm -rf "$TEST_DIR"
-    unset MARIADB_DATADIR DATA_DIR PRIMARY_HOST
+    unset DATA_MOUNT DATA_DIR PRIMARY_HOST
     unset MARIADB_CLI
     unset PRIMARY_SAMPLE_RETRIES PRIMARY_SAMPLE_SLEEP_SECONDS
     unset MYSQL_CLIENT_DIR
@@ -30,6 +30,8 @@ Describe "replication-member-join.sh"
   }
   AfterEach "cleanup"
 
+  # Include runs before the per-example mount is created.
+  DATA_MOUNT="${SHELLSPEC_TMPBASE:?}"
   Include ../scripts/replication-member-join.sh
 
   Describe "is_self_primary()"
@@ -420,7 +422,7 @@ EOF
     Context "when strict mode is ON and existing datadir has diverged GTID lineage"
       It "fails closed and keeps replication pending"
         CHANGE_MASTER_CALLED=""
-        mkdir -p "${TEST_DIR}/mysql"
+        mkdir -p "${TEST_DIR}/data/mysql"
         touch "${TEST_DIR}/.replication-ready" "${TEST_DIR}/.replication-pending"
         primary_sql() {
           case "$*" in
@@ -453,7 +455,7 @@ EOF
       End
 
       It "persists divergence decision evidence for later proof collection"
-        mkdir -p "${TEST_DIR}/mysql"
+        mkdir -p "${TEST_DIR}/data/mysql"
         export POD_NAME="mdb-mariadb-0"
         ACTIVE_PRIMARY_HOST="${PRIMARY_HOST}"
         primary_sql() {
@@ -498,7 +500,7 @@ EOF
       End
 
       It "does not fail closed when primary sampling is unstable across retries"
-        mkdir -p "${TEST_DIR}/mysql"
+        mkdir -p "${TEST_DIR}/data/mysql"
         export POD_NAME="mdb-mariadb-0"
         ACTIVE_PRIMARY_HOST="${PRIMARY_HOST}"
         echo 0 > "${TEST_DIR}/sample-count"
@@ -536,7 +538,7 @@ EOF
 
     Context "when rejoin hits GTID 1950 before primary truth stabilizes"
       It "keeps replication pending for retry instead of latching divergence"
-        mkdir -p "${TEST_DIR}/mysql"
+        mkdir -p "${TEST_DIR}/data/mysql"
         export POD_NAME="mdb-mariadb-1"
         ACTIVE_PRIMARY_HOST="${PRIMARY_HOST}"
         echo 0 > "${TEST_DIR}/sample-count"
@@ -732,6 +734,40 @@ EOF
         The variable ACTIVE_PRIMARY_HOST should eq ""
         The stderr should include "next-retry-safe: yes"
       End
+    End
+  End
+
+  Describe "main() during xtrabackup restore"
+    setup_restore() {
+      mkdir "$DATA_DIR"
+      echo restoring > "$DATA_DIR/.xtrabackup_restore"
+      echo divergence > "$DATA_MOUNT/.replication-divergence-pending"
+    }
+    BeforeEach "setup_restore"
+
+    It "defers safely without SQL or marker writes while GTID alignment is pending"
+      local_sql() { touch "$TEST_DIR/local_sql"; }
+      host_sql() { touch "$TEST_DIR/host_sql"; }
+      is_slave_running() { touch "$TEST_DIR/is_slave_running"; }
+      When call main
+      The status should equal 1
+      The stderr should include "xtrabackup-restore-gtid-alignment-pending"
+      The stderr should include "next-retry-safe: yes"
+      The contents of file "$DATA_DIR/.xtrabackup_restore" should equal restoring
+      The contents of file "$DATA_MOUNT/.replication-divergence-pending" should equal divergence
+      The path "$DATA_MOUNT/.replication-ready" should not be exist
+      The path "$DATA_MOUNT/.replication-pending" should not be exist
+      The path "$TEST_DIR/local_sql" should not be exist
+      The path "$TEST_DIR/host_sql" should not be exist
+      The path "$TEST_DIR/is_slave_running" should not be exist
+    End
+
+    It "checks running replication again once syncer removes the marker"
+      rm "$DATA_DIR/.xtrabackup_restore"
+      is_slave_running() { return 0; }
+      When call main
+      The status should be success
+      The output should include "Nothing to do"
     End
   End
 

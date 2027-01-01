@@ -20,6 +20,20 @@ Describe "MariaDB standalone role probe"
   }
   BeforeAll render_standalone
 
+  It "rejects a flat volume before creating standalone directories"
+    dir="$SHELLSPEC_TMPBASE/flat-standalone"
+    mkdir -p "$dir/mysql"
+    start_flat() {
+      sed -n '/DATA_MOUNT is required}/,/^ *volumeMounts:/ { /volumeMounts:/d; p; }' "$cmpd" |
+        DATA_MOUNT="$dir" "$BASH"
+    }
+    When run start_flat
+    The status should equal 1
+    The stderr should include "Legacy flat data found"
+    The path "$dir/data" should not be exist
+    The path "$dir/tmp" should not be exist
+  End
+
   check_roles() {
     awk '
       /^  [^ ]/ { section = $1 }
@@ -98,6 +112,23 @@ Describe "MariaDB standalone role probe"
 
   It "sets only the TCP 3306 readiness probe on mariadb"
     When call check_readiness
+    The status should be success
+  End
+
+  It "uses the engine and temporary directories with or without TLS"
+    When call grep -E 'DATA_MOUNT|/var/lib/mysql|/binlog' "$cmpd"
+    The output should include 'name: DATA_MOUNT'
+    The output should include 'value: "/var/lib/mysql"'
+    The output should include '--ssl-ca=${DATA_MOUNT}/tls/ca.crt'
+    The output should include '--ssl-cert=${DATA_MOUNT}/tls/tls.crt'
+    The output should include '--ssl-key=${DATA_MOUNT}/tls/tls.key'
+    The output should not include '/var/lib/mysql/tls'
+    The output should not include '/binlog'
+    The output should include 'mkdir -p "${DATA_MOUNT}/data" "${DATA_MOUNT}/tmp"'
+  End
+
+  It "sets datadir and tmpdir on both entrypoint invocations"
+    When call awk '/--datadir=\$\{DATA_MOUNT\}\/data/ {d++} /--tmpdir=\$\{DATA_MOUNT\}\/tmp/ {t++} END {exit !(d==2 && t==2)}' "$cmpd"
     The status should be success
   End
 End

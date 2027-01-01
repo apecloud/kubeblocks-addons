@@ -7,7 +7,7 @@
 #   KB_SWITCHOVER_CURRENT_NAME   - current primary pod name
 #   KB_SWITCHOVER_CANDIDATE_NAME - target replica pod name (may be empty)
 
-DATA_DIR="${MARIADB_DATADIR:-/var/lib/mysql}"
+: "${DATA_MOUNT:?DATA_MOUNT is required}"
 CLUSTER_DOMAIN="${CLUSTER_DOMAIN:-cluster.local}"
 SYNCERCTL_BIN="${SYNCERCTL_BIN:-/tools/syncerctl}"
 SYNCERCTL_HOST="${SYNCERCTL_HOST:-127.0.0.1}"
@@ -174,7 +174,7 @@ append_switchover_trace() {
   local message="$*"
   local trace_file
   local trace_dir
-  trace_file="${SWITCHOVER_TRACE_FILE:-${DATA_DIR}/log/switchover-action.log}"
+  trace_file="${SWITCHOVER_TRACE_FILE:-${DATA_MOUNT}/log/switchover-action.log}"
   trace_dir=$(dirname "${trace_file}" 2>/dev/null || echo "")
   if [ -n "${trace_dir}" ]; then
     mkdir -p "${trace_dir}" 2>/dev/null || true
@@ -1202,7 +1202,7 @@ rollback_current_primary_switchover_guard() {
   fi
   if ! remote_root_has_explicit_primary_grant "${host_list}"; then
     # Invalidate readiness before REVOKE so a killed rollback leaves repair to the entrypoint.
-    if ! rm -f "${DATA_DIR}/.primary-read-write-ready"; then
+    if ! rm -f "${DATA_MOUNT}/.primary-read-write-ready"; then
       failed=1
     else
       if ! unfence_local_remote_root_for_primary "${host_list}"; then

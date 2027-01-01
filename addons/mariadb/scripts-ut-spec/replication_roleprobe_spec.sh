@@ -7,8 +7,8 @@ Describe "replication-roleprobe.sh"
   setup() {
     TEST_DIR=$(mktemp -d)
     TEST_ORIG_PATH="$PATH"
-    export MARIADB_DATADIR="$TEST_DIR"
-    export DATA_DIR="$TEST_DIR"
+    export DATA_MOUNT="$TEST_DIR"
+    mkdir -p "$TEST_DIR/data"
     export SYNCERCTL_BIN="${TEST_DIR}/syncerctl"
     export PATH="${TEST_DIR}:$PATH"
     export MARIADB_ROLEPROBE_SKIP_DB_READY="true"
@@ -19,7 +19,7 @@ Describe "replication-roleprobe.sh"
   cleanup() {
     rm -rf "$TEST_DIR"
     export PATH="$TEST_ORIG_PATH"
-    unset MARIADB_DATADIR DATA_DIR SYNCERCTL_BIN MOCK_SYNCERCTL_ROLE MARIADB_ROLEPROBE_SKIP_DB_READY MARIADB_ROLEPROBE_REQUIRE_SQL_LISTENER_READY TEST_ORIG_PATH MARIADB_ROOT_HOST MARIADB_INTERNAL_ROOT_USER MARIADB_REPLICATION_MODE
+    unset DATA_MOUNT DATA_DIR SYNCERCTL_BIN MOCK_SYNCERCTL_ROLE MARIADB_ROLEPROBE_SKIP_DB_READY MARIADB_ROLEPROBE_REQUIRE_SQL_LISTENER_READY TEST_ORIG_PATH MARIADB_ROOT_HOST MARIADB_INTERNAL_ROOT_USER MARIADB_REPLICATION_MODE
     unset MOCK_MARIADB_SELECT1_RC MOCK_MARIADB_SELECT1_STDOUT
     unset MOCK_MARIADB_SHOW_SLAVE_STATUS_RC MOCK_MARIADB_SHOW_SLAVE_STATUS_STDOUT
     unset MOCK_MARIADB_BIND_ADDRESS MOCK_MARIADB_BIND_ADDRESS_RC
@@ -29,6 +29,18 @@ Describe "replication-roleprobe.sh"
   AfterEach "cleanup"
 
   Include ../scripts/replication-roleprobe.sh
+
+  It "fails before probing when DATA_MOUNT is missing"
+    When run env -u DATA_MOUNT sh ../scripts/replication-roleprobe.sh
+    The status should be failure
+    The stderr should include "DATA_MOUNT is required"
+  End
+
+  It "looks for master.info only inside the engine directory"
+    touch "$TEST_DIR/master.info"
+    When call master_info_file
+    The output should equal "$TEST_DIR/data/master.info"
+  End
 
   make_syncerctl() {
     cat > "${SYNCERCTL_BIN}" <<'EOF'
@@ -241,7 +253,7 @@ EOF
         export MOCK_MARIADB_READ_ONLY="1"
         touch "${TEST_DIR}/.replication-pending"
         touch "${TEST_DIR}/.sql-listener-ready"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         make_syncerctl
         make_mariadb_cli
       }
@@ -259,7 +271,7 @@ EOF
         export MOCK_SYNCERCTL_ROLE="secondary"
         export MOCK_MARIADB_READ_ONLY="0"
         touch "${TEST_DIR}/.replication-pending"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         make_syncerctl
         make_mariadb_cli
       }
@@ -280,7 +292,7 @@ EOF
         export MOCK_MARIADB_SEMISYNC_MASTER="ON"
         export MOCK_MARIADB_SEMISYNC_SLAVE="ON"
         touch "${TEST_DIR}/.replication-pending"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         make_syncerctl
         make_mariadb_cli
       }
@@ -309,7 +321,7 @@ Last_SQL_Errno: 0"
         export MOCK_MARIADB_SEMISYNC_MASTER="OFF"
         export MOCK_MARIADB_SEMISYNC_SLAVE="ON"
         touch "${TEST_DIR}/.replication-pending"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         make_syncerctl
         make_mariadb_cli
       }
@@ -339,7 +351,7 @@ Last_SQL_Errno: 0"
         export MOCK_MARIADB_SEMISYNC_SLAVE="ON"
         touch "${TEST_DIR}/.replication-pending"
         touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         make_syncerctl
         make_mariadb_cli
         mariadbd_listen_on_all_interfaces() { return 0; }
@@ -369,7 +381,7 @@ Last_SQL_Errno: 0"
         export MOCK_MARIADB_SEMISYNC_MASTER="OFF"
         export MOCK_MARIADB_SEMISYNC_SLAVE="ON"
         touch "${TEST_DIR}/.replication-pending"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         make_syncerctl
         make_mariadb_cli
       }
@@ -387,7 +399,7 @@ Last_SQL_Errno: 0"
         export MOCK_SYNCERCTL_ROLE="primary"
         export MOCK_MARIADB_READ_ONLY="1"
         touch "${TEST_DIR}/.replication-pending"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         make_syncerctl
         make_mariadb_cli
       }
@@ -403,7 +415,7 @@ Last_SQL_Errno: 0"
     Context "when master.info exists (no pending flag)"
       setup_secondary() {
         touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
       }
       Before "setup_secondary"
 
@@ -432,7 +444,7 @@ Last_SQL_Errno: 0"
       setup_kbagent_secondary_db_down() {
         unset MARIADB_ROLEPROBE_SKIP_DB_READY
         touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
       }
       Before "setup_kbagent_secondary_db_down"
 
@@ -447,7 +459,7 @@ Last_SQL_Errno: 0"
       setup_secondary_empty_slave_status() {
         unset MARIADB_ROLEPROBE_SKIP_DB_READY
         touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         export MOCK_MARIADB_SELECT1_RC=0
         export MOCK_MARIADB_SELECT1_STDOUT="1"
         export MOCK_MARIADB_SHOW_SLAVE_STATUS_RC=0
@@ -467,7 +479,7 @@ Last_SQL_Errno: 0"
       setup_secondary_value_only_slave_status() {
         unset MARIADB_ROLEPROBE_SKIP_DB_READY
         touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         export MOCK_MARIADB_SELECT1_RC=0
         export MOCK_MARIADB_SELECT1_STDOUT="1"
         export MOCK_MARIADB_SHOW_SLAVE_STATUS_RC=0
@@ -490,7 +502,7 @@ Yes
       setup_secondary_unhealthy_replication() {
         unset MARIADB_ROLEPROBE_SKIP_DB_READY
         touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         export MOCK_MARIADB_SELECT1_RC=0
         export MOCK_MARIADB_SELECT1_STDOUT="1"
         export MOCK_MARIADB_SHOW_SLAVE_STATUS_RC=0
@@ -513,7 +525,7 @@ Last_SQL_Errno: 1062"
       setup_secondary_live_and_healthy() {
         unset MARIADB_ROLEPROBE_SKIP_DB_READY
         touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         export MOCK_MARIADB_SELECT1_RC=0
         export MOCK_MARIADB_SELECT1_STDOUT="1"
         export MOCK_MARIADB_SHOW_SLAVE_STATUS_RC=0
@@ -536,7 +548,7 @@ Last_SQL_Errno: 0"
       setup_secondary_internal_admin_probe() {
         unset MARIADB_ROLEPROBE_SKIP_DB_READY
         touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         export MOCK_MARIADB_SELECT1_RC=0
         export MOCK_MARIADB_SELECT1_STDOUT="1"
         export MOCK_MARIADB_ROOT_SHOW_SLAVE_STATUS_RC=1
@@ -714,7 +726,7 @@ Last_IO_Errno: 0
 Last_SQL_Errno: 0"
         export MOCK_MARIADB_CAPTURE_FILE="${TEST_DIR}/mariadb-sql.log"
         touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         make_mariadb_cli
       }
       Before "setup_secondary_remote_root"
@@ -755,7 +767,7 @@ Last_IO_Errno: 0
 Last_SQL_Errno: 0"
         export MOCK_MARIADB_SQL_RC=1
         touch "${TEST_DIR}/.replication-ready"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
         printf "primary" > "${TEST_DIR}/.remote-root-fence-role"
         make_mariadb_cli
       }
@@ -773,7 +785,7 @@ Last_SQL_Errno: 0"
       setup_both() {
         touch "${TEST_DIR}/.replication-ready"
         touch "${TEST_DIR}/.replication-pending"
-        touch "${TEST_DIR}/master.info"
+        touch "${TEST_DIR}/data/master.info"
       }
       Before "setup_both"
 

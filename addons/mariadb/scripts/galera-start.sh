@@ -1,7 +1,12 @@
 #!/bin/bash
 set -eo pipefail
 
-DATA_DIR="${DATA_DIR:-/var/lib/mysql}"
+DATA_MOUNT="${DATA_MOUNT:-${DATA_DIR:-/var/lib/mysql}}"
+
+# The shared scripts ConfigMap also serves legacy components with a flat DATA_DIR.
+engine_data_dir() {
+  echo "${DATA_DIR:-${DATA_MOUNT}/data}"
+}
 
 # Build wsrep_cluster_address from PEER_FQDNS (comma-separated FQDNs injected by KubeBlocks)
 build_cluster_address() {
@@ -151,7 +156,7 @@ _wait_for_primary_peer() {
 # latest node after a full crash, because this pod cannot read peer PVCs.
 _wsrep_recover_seqno() {
   local recover_output
-  recover_output=$(mariadbd --user=mysql --datadir="${DATA_DIR}" \
+  recover_output=$(mariadbd --user=mysql --datadir="$(engine_data_dir)" \
     --wsrep-cluster-address=gcomm:// --wsrep-recover 2>&1) || true
   local recovered_seqno
   # `|| true`: a no-match grep returns 1 and, under set -eo pipefail, would
@@ -163,11 +168,11 @@ _wsrep_recover_seqno() {
 }
 
 _grastate_seqno() {
-  sed -nE 's/^seqno:[[:space:]]+(-1|[0-9]+)[[:space:]]*$/\1/p' "${DATA_DIR}/grastate.dat"
+  sed -nE 's/^seqno:[[:space:]]+(-1|[0-9]+)[[:space:]]*$/\1/p' "$(engine_data_dir)/grastate.dat"
 }
 
 _grastate_stb() {
-  sed -nE 's/^safe_to_bootstrap:[[:space:]]+([01])[[:space:]]*$/\1/p' "${DATA_DIR}/grastate.dat"
+  sed -nE 's/^safe_to_bootstrap:[[:space:]]+([01])[[:space:]]*$/\1/p' "$(engine_data_dir)/grastate.dat"
 }
 
 _mariadbd_pids() {
@@ -186,8 +191,8 @@ _mariadbd_pids() {
 # Synced in a Primary component.
 _capture_prior_graceful_shutdown_evidence() {
   GALERA_PRIOR_GRACEFUL_SHUTDOWN=0
-  local shutdown_marker="${DATA_DIR}/.galera-shutting-down"
-  local pending_marker="${DATA_DIR}/.galera-bootstrap-pending"
+  local shutdown_marker="${DATA_MOUNT}/.galera-shutting-down"
+  local pending_marker="${DATA_MOUNT}/.galera-bootstrap-pending"
 
   if [ -e "${pending_marker}" ] || [ -L "${pending_marker}" ]; then
     # A previous launch attempt reached exec but never established Primary.
@@ -231,7 +236,7 @@ _complete_prior_graceful_shutdown_evidence() {
     return 0
   fi
 
-  local marker="${DATA_DIR}/.galera-bootstrap-pending"
+  local marker="${DATA_MOUNT}/.galera-bootstrap-pending"
   if [ ! -e "${marker}" ] && [ ! -L "${marker}" ]; then
     echo "Galera startup failed: retry-pending bootstrap authority disappeared before Primary convergence: ${marker}" >&2
     return 1
@@ -257,8 +262,8 @@ _complete_prior_graceful_shutdown_evidence() {
 # inline in the watcher subshell) so the reset is directly callable and
 # unit-testable, and so any future start-up call site stays covered.
 _clear_stale_markers_on_start() {
-  rm -f "${DATA_DIR}/.galera-synced" \
-        "${DATA_DIR}/.galera-role"
+  rm -f "${DATA_MOUNT}/.galera-synced" \
+        "${DATA_MOUNT}/.galera-role"
 }
 
 # The entrypoint and gosu exec in place. Do not interrupt first-time setup
@@ -316,7 +321,7 @@ _innodb_state() {
 }
 
 _shutdown_requested() {
-  [ -f "${DATA_DIR}/.galera-shutting-down" ] || [ -f "${GALERA_STOP_FLAG:-/run/.galera-stop-requested}" ]
+  [ -f "${DATA_MOUNT}/.galera-shutting-down" ] || [ -f "${GALERA_STOP_FLAG:-/run/.galera-stop-requested}" ]
 }
 
 _restart_mariadbd_for_self_heal() {
@@ -353,7 +358,7 @@ _restart_mariadbd_for_self_heal() {
       done
       # Recovery can begin during the SST process check. Inspect the same
       # PIDs again, then use only builtins until KILL to minimize the race.
-      [ -f "${DATA_DIR}/sst_in_progress" ] && return 0
+      [ -f "$(engine_data_dir)/sst_in_progress" ] && return 0
       if [ "${pass}" = 1 ] && pgrep -f 'wsrep_sst_' >/dev/null 2>&1; then
         return 0
       fi
@@ -390,7 +395,7 @@ should_bootstrap() {
   local pod_index="${POD_NAME##*-}"
   unset GALERA_BOOTSTRAP_DEFER_REASON
 
-  if [ -f "${DATA_DIR}/grastate.dat" ]; then
+  if [ -f "$(engine_data_dir)/grastate.dat" ]; then
     # If any peer is already Primary, join instead of bootstrapping.
     if _any_peer_alive; then
       if [ "${GALERA_PEER_OBSERVATION:-primary}" = "primary" ]; then
@@ -433,7 +438,7 @@ should_bootstrap() {
   fi
 
   # (a) Fresh cluster: no data directory, must be pod-0
-  if [ "$pod_index" = "0" ] && [ ! -d "${DATA_DIR}/mysql" ]; then
+  if [ "$pod_index" = "0" ] && [ ! -d "$(engine_data_dir)/mysql" ]; then
     echo "Fresh cluster, pod-0 will bootstrap."
     return 0
   fi
@@ -442,12 +447,12 @@ should_bootstrap() {
 }
 
 setup_data_dir() {
-  mkdir -p "${DATA_DIR}"/{log,binlog,tmp}
-  chown -R mysql:mysql "${DATA_DIR}" || true
+  mkdir -p "${DATA_MOUNT}"/{log,binlog,tmp} "$(engine_data_dir)"
+  chown -R mysql:mysql "${DATA_MOUNT}" || true
 }
 
 _report_previous_prestop_outcome() {
-  local f="${DATA_DIR}/.galera-prestop-outcome" line="" LC_ALL=C
+  local f="${DATA_MOUNT}/.galera-prestop-outcome" line="" LC_ALL=C
   { [ -f "$f" ] && [ ! -L "$f" ]; } || return 0
   # Bash strips NUL in command substitutions. Map it to a byte the ASCII check rejects.
   line=$(head -c 512 -- "$f" 2>/dev/null | head -n 1 | LC_ALL=C tr '\000' '\001') || line=""
@@ -460,14 +465,14 @@ _report_previous_prestop_outcome() {
 }
 
 remove_stale_galera_sst_auth() {
-  local stale_sst_auth="${DATA_DIR}/.galera-sst-auth.cnf"
+  local stale_sst_auth="${DATA_MOUNT}/.galera-sst-auth.cnf"
 
   # A broken symlink is still a credential-path residue, so test both normal
   # existence and symlink existence before deciding there is nothing to scrub.
   if [ ! -e "${stale_sst_auth}" ] && [ ! -L "${stale_sst_auth}" ]; then
     return 0
   fi
-  if ! rm -f "${DATA_DIR}/.galera-sst-auth.cnf" 2>/dev/null; then
+  if ! rm -f "${DATA_MOUNT}/.galera-sst-auth.cnf" 2>/dev/null; then
     echo "Galera startup failed: failed to delete stale SST credential ${stale_sst_auth}" >&2
     return 1
   fi
@@ -480,13 +485,17 @@ remove_stale_galera_sst_auth() {
 main() {
   trap 'exit 143' TERM
   trap 'exit 130' INT
+  if [ ! -d "$(engine_data_dir)/mysql" ] && [ -d "${DATA_MOUNT}/mysql" ]; then
+    echo "Legacy flat data found in ${DATA_MOUNT}; refusing to initialize $(engine_data_dir). Use the previous ComponentDefinition." >&2
+    exit 1
+  fi
   setup_data_dir
   _report_previous_prestop_outcome
   # Clear stale probe markers before capture can fail. The watcher keeps
   # the pending marker until it observes a Synced member in a Primary view.
   _clear_stale_markers_on_start || return 1
   _capture_prior_graceful_shutdown_evidence
-  rm -f "${DATA_DIR}/sst_in_progress" 2>/dev/null || true
+  rm -f "$(engine_data_dir)/sst_in_progress" 2>/dev/null || true
 
   local cluster_address
   cluster_address=$(build_cluster_address)
@@ -494,13 +503,15 @@ main() {
   # Do NOT persist wsrep_sst_auth. It is only consumed by the mariabackup/
   # xtrabackup/mysqldump SST methods; this addon uses `wsrep_sst_method = rsync`
   # (config/mariadb-galera.tpl), which does not authenticate via wsrep_sst_auth,
-  # so the credential was unused. Worse, it was written to DATA_DIR — a
+  # so the credential was unused. Worse, it was written to DATA_MOUNT — a
   # `needSnapshot: true` volume — so the plaintext root password rode into every
   # volume snapshot / backup. Remove any stale file left by a previous chart
   # version; do not recreate it.
   remove_stale_galera_sst_auth || return 1
 
   local wsrep_args=(
+    "--datadir=$(engine_data_dir)"
+    "--tmpdir=${DATA_MOUNT}/tmp"
     "--wsrep-cluster-address=${cluster_address}"
     "--wsrep-cluster-name=${CLUSTER_NAME:-mariadb-galera}"
     "--wsrep-node-name=${POD_NAME}"
@@ -508,7 +519,7 @@ main() {
   )
 
   # Background watcher: persistently write current Galera role/state to files
-  # under DATA_DIR. The kbagent sidecar (kubeblocks-tools image) has no mariadb
+  # under DATA_MOUNT. The kbagent sidecar (kubeblocks-tools image) has no mariadb
   # client binary, so it cannot query wsrep_local_state directly. The new KB
   # main API also dropped ExecAction.container, which means probe/action scripts
   # always run inside kbagent — never inside the mariadb container. Therefore
@@ -516,8 +527,8 @@ main() {
   # the kbagent-side probe reads that file.
   #
   # Files written:
-  #   ${DATA_DIR}/.galera-role    — "primary" when wsrep_local_state=4, otherwise "secondary"
-  #   ${DATA_DIR}/.galera-synced  — touched once after first time state reaches 4
+  #   ${DATA_MOUNT}/.galera-role    — "primary" when wsrep_local_state=4, otherwise "secondary"
+  #   ${DATA_MOUNT}/.galera-synced  — touched once after first time state reaches 4
   #
   # The watcher must be tolerant of failures (mariadbd not yet listening,
   # transient socket errors, SST in progress). Disable set -e inside the
@@ -565,40 +576,40 @@ main() {
       if [ "${STATE}" = "4" ] && [ "${CLUSTER_STATUS}" = "Primary" ]; then
         _complete_prior_graceful_shutdown_evidence \
           || echo "Galera startup: retry-pending bootstrap authority completion deferred; watcher will retry."
-        printf "primary" > "${DATA_DIR}/.galera-role.tmp" \
-          && chown mysql:mysql "${DATA_DIR}/.galera-role.tmp" 2>/dev/null \
-          && mv "${DATA_DIR}/.galera-role.tmp" "${DATA_DIR}/.galera-role"
+        printf "primary" > "${DATA_MOUNT}/.galera-role.tmp" \
+          && chown mysql:mysql "${DATA_MOUNT}/.galera-role.tmp" 2>/dev/null \
+          && mv "${DATA_MOUNT}/.galera-role.tmp" "${DATA_MOUNT}/.galera-role"
         # Re-touch .galera-synced every tick (not once): the roleprobe and
         # memberJoin freshness gates reject markers older than 30s to detect a
         # dead writer, so a live-and-synced node MUST keep refreshing the
         # marker's mtime or memberJoin would wrongly report it stale and never
         # close. SYNCED_ONCE only gates the one-time "first reached Synced" log.
-        touch "${DATA_DIR}/.galera-synced"
-        chown mysql:mysql "${DATA_DIR}/.galera-synced" 2>/dev/null || true
+        touch "${DATA_MOUNT}/.galera-synced"
+        chown mysql:mysql "${DATA_MOUNT}/.galera-synced" 2>/dev/null || true
         if [ "${SYNCED_ONCE}" = "0" ]; then
           SYNCED_ONCE=1
         fi
         NON_PRIMARY_COUNT=0
       else
-        rm -f "${DATA_DIR}/.galera-synced" 2>/dev/null || true
+        rm -f "${DATA_MOUNT}/.galera-synced" 2>/dev/null || true
         SYNCED_ONCE=0
-        printf "secondary" > "${DATA_DIR}/.galera-role.tmp" \
-          && chown mysql:mysql "${DATA_DIR}/.galera-role.tmp" 2>/dev/null \
-          && mv "${DATA_DIR}/.galera-role.tmp" "${DATA_DIR}/.galera-role"
+        printf "secondary" > "${DATA_MOUNT}/.galera-role.tmp" \
+          && chown mysql:mysql "${DATA_MOUNT}/.galera-role.tmp" 2>/dev/null \
+          && mv "${DATA_MOUNT}/.galera-role.tmp" "${DATA_MOUNT}/.galera-role"
         if [ -S "${SOCK}" ] && [ -n "${CLUSTER_STATUS}" ] && [ "${CLUSTER_STATUS}" != "Primary" ]; then
           NON_PRIMARY_COUNT=$((NON_PRIMARY_COUNT + 1))
           if [ ${NON_PRIMARY_COUNT} -ge ${NON_PRIMARY_THRESHOLD} ]; then
             _restart_mariadbd_for_self_heal "wsrep_cluster_status=${CLUSTER_STATUS} for $((NON_PRIMARY_COUNT * 3))s"
             NON_PRIMARY_COUNT=0
           fi
-        elif [ -f "${DATA_DIR}/sst_in_progress" ] || pgrep -f 'wsrep_sst_' >/dev/null 2>&1; then
+        elif [ -f "$(engine_data_dir)/sst_in_progress" ] || pgrep -f 'wsrep_sst_' >/dev/null 2>&1; then
           # A joiner performing SST (State Snapshot Transfer) runs mariadbd
           # WITHOUT a SQL socket until the transfer completes. A large-dataset
           # rsync/mariabackup SST can take much longer than the socketless
           # threshold, so killing mariadbd here would abort a healthy SST,
           # restart, and abort it again — permanent non-convergence, and each
           # round re-blocks the donor. The Galera SST-in-progress marker
-          # (${DATA_DIR}/sst_in_progress, created by wsrep_sst_common) and a
+          # ($(engine_data_dir)/sst_in_progress, created by wsrep_sst_common) and a
           # live wsrep_sst_* helper process both mean SST is underway, not a
           # stall. Do not count these ticks toward the socketless kill.
           NO_SOCKET_COUNT=0
