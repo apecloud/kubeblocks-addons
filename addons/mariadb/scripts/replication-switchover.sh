@@ -1267,7 +1267,7 @@ prepare_current_primary_for_switchover() {
 }
 
 revoke_user_facing_root_admin_privileges_for_secondary() {
-  # alpha.60 v2 hard contract (Jack 23:52 v2 blocker review):
+  # Only hosts with remaining bypass grants need REVOKEs and a second check.
   # Each bypass privilege MUST be revoked individually so 1141 on one cannot
   # mask the continued presence of others. After all per-privilege REVOKEs for
   # a host, we re-issue SHOW GRANTS and assert no bypass privilege remains;
@@ -1328,6 +1328,12 @@ revoke_user_facing_root_admin_privileges_for_secondary() {
           continue
           ;;
       esac
+    fi
+    # NO_LOCK_NO_ADMIN rejects even a redundant REVOKE on a fenced host.
+    if ! printf '%s\n' "${grants}" | grep -qE "$(root_read_only_bypass_pattern_for_host "${host}")"; then
+      log_switchover_info "Switchover post-DCS root revoke: reason=already_fenced ${root_user}@${host}"
+      total_already_fenced=$((total_already_fenced + 1))
+      continue
     fi
     # Per-privilege REVOKE. 1141 on one priv is local-skip, NEVER host-wide.
     local priv privs
@@ -1404,17 +1410,19 @@ EOF_HOSTS
   # FLUSH PRIVILEGES emit). kb_internal_root has BINLOG ADMIN per alpha.66+
   # so SET sql_log_bin=0 succeeds; FLUSH PRIVILEGES still executes against
   # local mysql.user but emit to binlog suppressed.
-  out=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
-    --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
-    -P3306 -h127.0.0.1 -N -s -e "
-      SET SESSION sql_log_bin=0;
-      FLUSH PRIVILEGES;
-      SET SESSION sql_log_bin=1;
-    " 2>&1)
-  rc=$?
-  if [ "${rc}" -ne 0 ]; then
-    log_switchover_error "Switchover failed: post-DCS root revoke: FLUSH PRIVILEGES failed rc=${rc} out=${out}; fail-closed"
-    return 1
+  if [ "${total_revoked}" -gt 0 ]; then
+    out=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
+      --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
+      -P3306 -h127.0.0.1 -N -s -e "
+        SET SESSION sql_log_bin=0;
+        FLUSH PRIVILEGES;
+        SET SESSION sql_log_bin=1;
+      " 2>&1)
+    rc=$?
+    if [ "${rc}" -ne 0 ]; then
+      log_switchover_error "Switchover failed: post-DCS root revoke: FLUSH PRIVILEGES failed rc=${rc} out=${out}; fail-closed"
+      return 1
+    fi
   fi
   snapshot=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
     --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \

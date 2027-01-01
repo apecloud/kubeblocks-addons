@@ -1283,6 +1283,7 @@ EOF
       The output should include "reason=revoked root@127.0.0.1 priv=READ_ONLY ADMIN"
       The output should include "reason=revoked root@localhost priv=READ_ONLY ADMIN"
       The output should include "Switchover post-DCS root revoke summary revoked=7"
+      The contents of file "${MOCK_TMP}/show_count" should eq "6"
       The contents of file "${MOCK_REVOKE_CALLS}" should include "REVOKE READ_ONLY ADMIN"
       The contents of file "${MOCK_REVOKE_CALLS}" should include "REVOKE SUPER"
       The contents of file "${MOCK_REVOKE_CALLS}" should include "REVOKE BINLOG ADMIN"
@@ -1291,13 +1292,21 @@ EOF
       The contents of file "${MOCK_REVOKE_CALLS}" should include "FLUSH PRIVILEGES"
     End
 
-    It "alpha.124: allows local BINLOG ADMIN residual after post-DCS revoke"
+    It "revokes remote BINLOG ADMIN while leaving both local hosts untouched"
       cat > "${TEST_DIR}/mariadb" <<'EOF'
 #!/bin/sh
 echo "$@" >> "${MOCK_REVOKE_CALLS}"
 case "$*" in
   *"SELECT Host FROM mysql.user"*)
-    printf "127.0.0.1\nlocalhost\n"
+    printf "127.0.0.1\n%%\nlocalhost\n"
+    exit 0
+    ;;
+  *"SHOW GRANTS FOR 'root'@'%'"*)
+    if [ -f "${MOCK_TMP}/revoked" ]; then
+      echo "GRANT SELECT ON *.* TO 'root'@'%'"
+    else
+      echo "GRANT SELECT, BINLOG ADMIN ON *.* TO 'root'@'%'"
+    fi
     exit 0
     ;;
   *"SHOW GRANTS FOR 'root'@'127.0.0.1'"*)
@@ -1312,7 +1321,8 @@ case "$*" in
     echo "ERROR 1141 (42000): There is no such grant defined for user 'root' on host" >&2
     exit 1
     ;;
-  *"FLUSH PRIVILEGES"*|*"SELECT CONCAT"*)
+  *"REVOKE BINLOG ADMIN"*)
+    touch "${MOCK_TMP}/revoked"
     exit 0
     ;;
 esac
@@ -1321,9 +1331,11 @@ EOF
       chmod +x "${TEST_DIR}/mariadb"
       When call revoke_user_facing_root_admin_privileges_for_secondary
       The status should be success
-      The output should include "failed_hosts=0"
-      The stderr should not include "revoke_residual_bypass"
-      The contents of file "${MOCK_REVOKE_CALLS}" should not include "REVOKE BINLOG ADMIN"
+      The output should include "reason=revoked root@% priv=BINLOG ADMIN"
+      The output should include "revoked=1 already_fenced=4 failed_hosts=0"
+      The contents of file "${MOCK_REVOKE_CALLS}" should include "FLUSH PRIVILEGES"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "FROM 'root'@'localhost'"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "FROM 'root'@'127.0.0.1'"
     End
 
     It "fails closed when even one host still has bypass priv that REVOKE refuses (non-1141)"
@@ -1445,40 +1457,45 @@ EOF
       The stderr should include "fail-closed"
     End
 
-    It "alpha.60 v2: still calls per-priv REVOKE even when initial SHOW GRANTS shows no bypass priv (defense-in-depth)"
-      # alpha.60 v2 contract: even if initial SHOW GRANTS shows no bypass
-      # priv, we still attempt per-priv REVOKE (each will return 1141, treated
-      # as already-fenced). This is intentional defense-in-depth: the initial
-      # SHOW GRANTS could be stale, and the post-revoke SHOW GRANTS residual
-      # check is the authoritative gate.
+    It "uses only reads when all three root hosts are already fenced under NO_LOCK_NO_ADMIN"
       cat > "${TEST_DIR}/mariadb" <<'EOF'
 #!/bin/sh
 echo "$@" >> "${MOCK_REVOKE_CALLS}"
 case "$*" in
-  *"SELECT Host FROM mysql.user"*)
-    printf "%%\n"
-    exit 0
-    ;;
-  *"SHOW GRANTS FOR 'root'@"*)
-    printf "GRANT SELECT ON *.* TO 'root'@'%%'\n"
-    exit 0
-    ;;
-  *"REVOKE READ_ONLY ADMIN"*|*"REVOKE SUPER"*|*"REVOKE BINLOG ADMIN"*)
-    echo "ERROR 1141 (42000): There is no such grant defined for user 'root' on host '%'" >&2
-    exit 1
-    ;;
-  *"FLUSH PRIVILEGES"*|*"SELECT CONCAT"*)
-    exit 0
-    ;;
+  *"SELECT Host FROM mysql.user"*) printf "%%\n127.0.0.1\nlocalhost\n" ;;
+  *"SHOW GRANTS FOR 'root'@'%'"*) echo "GRANT SELECT ON *.* TO 'root'@'%'" ;;
+  *"SHOW GRANTS FOR 'root'@"*) echo "GRANT SELECT, BINLOG ADMIN ON *.* TO 'root'@'<local>'" ;;
+  *"SELECT CONCAT"*) exit 0 ;;
+  *) echo "ERROR 1290 (HY000): --read-only=NO_LOCK_NO_ADMIN" >&2; exit 1 ;;
 esac
-exit 0
 EOF
       chmod +x "${TEST_DIR}/mariadb"
       When call revoke_user_facing_root_admin_privileges_for_secondary
       The status should be success
-      The output should include "reason=privilege_absent_already_fenced root@% priv=READ_ONLY ADMIN"
-      The output should include "(1141 on REVOKE)"
-      The contents of file "${MOCK_REVOKE_CALLS}" should include "REVOKE READ_ONLY ADMIN"
+      The output should include "revoked=0 already_fenced=3 failed_hosts=0"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "REVOKE"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "FLUSH PRIVILEGES"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "SET SESSION"
+    End
+
+    It "fails closed when NO_LOCK_NO_ADMIN rejects revoking a remaining READ_ONLY ADMIN grant"
+      cat > "${TEST_DIR}/mariadb" <<'EOF'
+#!/bin/sh
+echo "$@" >> "${MOCK_REVOKE_CALLS}"
+case "$*" in
+  *"SELECT Host FROM mysql.user"*) echo "localhost" ;;
+  *"SHOW GRANTS FOR 'root'@'localhost'"*) echo "GRANT READ_ONLY ADMIN ON *.* TO 'root'@'localhost'" ;;
+  *"REVOKE "*) echo "ERROR 1290 (HY000): --read-only=NO_LOCK_NO_ADMIN" >&2; exit 1 ;;
+esac
+EOF
+      chmod +x "${TEST_DIR}/mariadb"
+      When call revoke_user_facing_root_admin_privileges_for_secondary
+      The status should be failure
+      The stderr should include "reason=revoke_failed root@localhost priv=READ_ONLY ADMIN"
+      The stderr should include "ERROR 1290 (HY000)"
+      The stderr should include "failed_hosts=1; fail-closed"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "FLUSH PRIVILEGES"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "SET GLOBAL"
     End
 
     It "fails closed when MARIADB_CLIENT_BIN is unavailable"
