@@ -171,6 +171,7 @@ set-password"
     cat > "$FE_LOG_FILE" <<LOG
 raw $first $second $first
 SQL PASSWORD('hidden one')
+SET PASSWORD = PASSWORD('old value');
 user IdEnTiFiEd BY "hidden two"
 password=hidden3 token=hidden8 retrying
 passwd: hidden4
@@ -187,6 +188,7 @@ LOG
 [fe-post-start] begin budget=2s phase=query file=fe.log
 raw <redacted> <redacted> <redacted>
 SQL PASSWORD(<redacted>)
+SET PASSWORD = PASSWORD(<redacted>);
 user IdEnTiFiEd BY <redacted>
 password=<redacted> token=<redacted> retrying
 passwd: <redacted>
@@ -209,13 +211,38 @@ trace 2"
     The contents of file "$FE_LOG_TARGET" should include "trace 200"
   End
 
-  It "bounds a single long line and keeps its end"
-    printf 'old%20000s end of trace' x > "$FE_LOG_FILE"
+  It "omits a lone truncated line when the password key is outside the byte window"
+    printf 'password=lost-key%16376s' x > "$FE_LOG_FILE"
     When call run_hook hang-query
     The status should equal 1
     The stderr should equal "FE postStart timed out after 2s (phase=query)"
-    The contents of file "$FE_LOG_TARGET" should not include "old"
-    The contents of file "$FE_LOG_TARGET" should include "end of trace"
+    The contents of file "$FE_LOG_TARGET" should not include "lost-key"
+    The contents of file "$FE_LOG_TARGET" should include "truncated"
+  End
+
+  run_with_full_pipe() {
+    mkfifo "$FE_LOG_TARGET"
+    python3 - "$BASH" <<'PYTHON'
+import os, subprocess, sys
+
+fd = os.open(os.environ["FE_LOG_TARGET"], os.O_RDWR | os.O_NONBLOCK)
+try:
+    while True:
+        os.write(fd, b"x" * 4096)
+except BlockingIOError:
+    pass
+env = dict(os.environ, PATH=os.environ["fixture"], POD_NAME="starrocks-fe-0",
+           scenario="hang-query", POST_START_TIMEOUT_SECS="1", STARROCKS_PASSWORD="test")
+hook = subprocess.run([sys.argv[1], "../scripts/fe-post-start.sh"], env=env, timeout=3)
+sys.exit(hook.returncode)
+PYTHON
+  }
+
+  It "abandons diagnostics when the log consumer stops draining a full pipe"
+    When call run_with_full_pipe
+    The status should equal 1
+    The output should equal ""
+    The stderr should equal "FE postStart timed out after 1s (phase=query)"
   End
 
   It "keeps the timeout result if the target cannot be opened"

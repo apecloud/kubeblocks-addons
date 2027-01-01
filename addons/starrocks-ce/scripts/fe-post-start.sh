@@ -65,7 +65,7 @@ while (( SECONDS < deadline )); do
 done
 
 # Hook stderr goes to the event. Only PID 1 stdout survives in logs --previous.
-emit_fe_timeout_log() (
+emit_fe_timeout_log() {
   export PATH=/usr/bin:/bin LC_ALL=C
   set -o pipefail
   local file=${FE_LOG_FILE:-/opt/starrocks/fe/log/fe.log} raw clean context
@@ -78,13 +78,16 @@ emit_fe_timeout_log() (
     return
   fi
 
-  # Read one extra byte to detect a partial first line. Keep a lone long line.
+  # Inspect the preceding byte. A partial line may have lost its password key.
   # Preserve trailing newlines while counting bytes in command substitution.
   raw=$(tail -c 16385 "$file" && printf .) || return 1
   raw=${raw%.}
   if (( ${#raw} > 16384 )); then
-    raw=${raw:1}
-    [[ $raw == *$'\n'?* ]] && raw=${raw#*$'\n'}
+    if [[ $raw != *$'\n'?* ]]; then
+      echo "[fe-post-start] diagnostic log truncated $context"
+      return
+    fi
+    raw=${raw#*$'\n'}
   fi
 
   # Use literal searches for both environment values, never regexes or argv.
@@ -99,7 +102,7 @@ emit_fe_timeout_log() (
     {
       rest = hide(hide($0, ENVIRON["STARROCKS_PASSWORD"]), ENVIRON["MYSQL_PWD"])
       out = ""
-      while (match(tolower(rest), /:\/\/[^\/:[:space:]]+:[^[:space:]]+@|password[[:space:]]*\(|identified[[:space:]]+by[[:space:]]+|(password|passwd|secret|token)["\047]?[[:space:]]*[:=][[:space:]]*/)) {
+      while (match(tolower(rest), /:\/\/[^\/:[:space:]]+:[^[:space:]]+@|(password[[:space:]]*=[[:space:]]*)?password[[:space:]]*\(|identified[[:space:]]+by[[:space:]]+|(password|passwd|secret|token)["\047]?[[:space:]]*[:=][[:space:]]*/)) {
         prefix = substr(rest, 1, RSTART+RLENGTH-1)
         rest = substr(rest, RSTART+RLENGTH)
         if (prefix ~ /@$/) {
@@ -122,8 +125,16 @@ emit_fe_timeout_log() (
   ') || return 1
 
   printf '[fe-post-start] begin %s\n%.16384s\n[fe-post-start] end %s\n' "$context" "$clean" "$context"
-)
+}
 
 echo "FE postStart timed out after ${budget}s (phase=$phase)" >&2
-{ emit_fe_timeout_log >> "${FE_LOG_TARGET:-/proc/1/fd/1}"; } 2>/dev/null || :
+# Bound both open and write if the runtime stops draining PID 1 stdout.
+emit_fe_timeout_log 2>/dev/null >> "${FE_LOG_TARGET:-/proc/1/fd/1}" &
+diag_pid=$!
+for _ in {1..5}; do
+  kill -0 "$diag_pid" 2>/dev/null || exit 1
+  sleep 0.1
+done
+kill -KILL "$diag_pid" 2>/dev/null
+wait "$diag_pid" 2>/dev/null
 exit 1
