@@ -33,6 +33,8 @@ spec:
               mappedValue: "5.0.29-multi"
             - serviceVersions:
               - "4.4"
+              # 4.0 lacks mongodump/mongorestore. 4.4 includes both and a compatible mongo shell.
+              - "4.0"
               mappedValue: "4.4.29-multi"
     - name: datafile
       snapshotVolumes: false
