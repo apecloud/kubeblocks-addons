@@ -79,6 +79,20 @@ Describe "Redis Cluster6 Manage Script Tests"
       }
       After "un_setup"
 
+      It "returns 1 without fix or reshard when target slots are reached but coverage fails"
+        KB_CLUSTER_POD_FQDN_LIST+=",redis-shard-7hy-0,redis-shard-7hy-1"
+        KB_CLUSTER_POD_NAME_LIST="$KB_CLUSTER_POD_FQDN_LIST"
+        count_node_slots() { echo 8192; }
+        checks=0
+        check_slots_covered() { (( ++checks == 1 )); }
+        fix_unstable_cluster_and_defer() { echo "unexpected fix on $1" >&2; }
+        scale_out_shard_reshard() { echo "unexpected reshard" >&2; }
+        When call scale_out_redis_cluster_shard
+        The status should equal 1
+        The stdout should include "other_component_nodes: redis-shard-7hy-0"
+        The stderr should equal "Redis Cluster is not stable, deferring scale out for retry."
+      End
+
       It "detects already-joined secondary by IP:port and skips re-adding"
         When call scale_out_redis_cluster_shard
         The status should be success
