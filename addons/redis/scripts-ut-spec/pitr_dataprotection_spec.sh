@@ -182,6 +182,20 @@ EOF
     The path "$PITR_RM_MARKER" should not be exist
   End
 
+  It "preserves the active manifest when archive upload fails from the data directory"
+    prepare_archive_pair
+    PITR_WORKDIR="$DATA_DIR"
+    manifest="$DATA_DIR/appendonlydir/appendonly.aof.manifest"
+    cp "$manifest" "$PITR_TMP/original.manifest"
+
+    When run run_pitr_backup
+    The status should equal 42
+    The stdout should include "INFO: start to backup"
+    The stderr should include "appendonly.aof.1.incr.aof"
+    The contents of file "$manifest" should include "seq 2 type i"
+    Assert cmp "$PITR_TMP/original.manifest" "$manifest"
+  End
+
   Describe "failed repository listings"
     Parameters
       empty

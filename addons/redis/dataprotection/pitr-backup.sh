@@ -19,6 +19,8 @@ AOF_FILE_PREFIX="${DATA_DIR}/${AOF_DIR}/${APPEND_FILE_NAME}"
 BASE_FILE_SUFFIX="base.$([ "$($connect_url CONFIG GET aof-use-rdb-preamble | awk 'NR==2')" == "no" ] && echo "aof" || echo "rdb")"
 AOF_MANIFEST_FILE="${AOF_FILE_PREFIX}.manifest"
 
+work_dir=$(mktemp -d)
+cd "$work_dir"
 mkdir -p "${AOF_DIR}"
 
 function get_base_file_ctime() {
