@@ -17,6 +17,8 @@ spec:
     - auto-compaction-retention
     - log-level
     - logger
+    - quota-backend-bytes
+    - strict-reconfig-check
     - enable-pprof
     - snapshot-count
     - max-snapshots
@@ -26,9 +28,11 @@ spec:
     cue: |-
       #EtcdParameter: {
         "auto-compaction-mode"?: string & "periodic" | "revision"
-        "auto-compaction-retention"?: string
+        "auto-compaction-retention"?: string & =~"^($|[+]?([0-9]+|(([0-9]+([.][0-9]*)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h))+)|-(0+|((0+([.]0*)?|[.]0+)(ns|us|µs|μs|ms|s|m|h))+))$"
         "log-level"?: string & "debug" | "info" | "warn" | "error" | "panic" | "fatal"
         "logger"?: string & "zap"
+        "quota-backend-bytes"?: int
+        "strict-reconfig-check"?: bool
         "enable-pprof"?: bool
         "snapshot-count"?: int & >=0
         "max-snapshots"?: int & >=0

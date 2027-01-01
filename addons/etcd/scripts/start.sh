@@ -65,53 +65,63 @@ setup_protocols_and_cluster() {
 }
 
 update_etcd_conf() {
-  # retain initial-cluster-state, which may be set by data-load.sh
-  [ -f "$default_conf" ] && initial_cluster_state=$(parse_config_value "initial-cluster-state" "$default_conf")
-  cp "$default_template_conf" "$default_conf"
-  [ -n "$initial_cluster_state" ] && sed -i.bak "s|^initial-cluster-state:.*|initial-cluster-state: $initial_cluster_state|g" "$default_conf"
+  # Preserve the state set by data-load.sh before replacing the runtime file.
+  local initial_cluster_state=""
+  if [ -f "$default_conf" ]; then
+    initial_cluster_state=$(parse_config_value "initial-cluster-state" "$default_conf" || true)
+    case "$initial_cluster_state" in
+      new|existing) ;;
+      *) initial_cluster_state="" ;;
+    esac
+  fi
 
   setup_protocols_and_cluster
 
-  local client_auth="false"
-  local peer_auth="false"
-  [ "$client_protocol" = "https" ] && client_auth="true"
-  [ "$peer_protocol" = "https" ] && peer_auth="true"
+  # The Parameters controller may reorder keys or serialize empty TLS maps as null or {}.
+  awk -v state="$initial_cluster_state" '
+    in_tls && !/^[^[:space:]]/ { next }
+    { in_tls = 0 }
+    /^(client|peer)-transport-security:/ { in_tls = 1; next }
+    /^(name|initial-cluster-token|initial-cluster):/ { next }
+    /^(listen-peer-urls|listen-client-urls|initial-advertise-peer-urls|advertise-client-urls):/ { next }
+    state != "" && /^initial-cluster-state:/ { next }
+    { print }
+  ' "$default_template_conf" > "$default_conf"
 
-  {
-    sed -i.bak "s|^name:.*|name: $CURRENT_POD_NAME|g" "$default_conf"
-    sed -i.bak "s|^initial-cluster-token:.*|initial-cluster-token: $CLUSTER_NAME|g" "$default_conf"
-    sed -i.bak "s|^listen-peer-urls:.*|listen-peer-urls: $peer_protocol://0.0.0.0:2380|g" "$default_conf"
-    sed -i.bak "s|^listen-client-urls:.*|listen-client-urls: $client_protocol://0.0.0.0:2379|g" "$default_conf"
-    sed -i.bak "s|^initial-advertise-peer-urls:.*|initial-advertise-peer-urls: $peer_protocol://$my_peer_endpoint:2380|g" "$default_conf"
-    sed -i.bak "s|^advertise-client-urls:.*|advertise-client-urls: $client_protocol://$my_peer_endpoint:2379|g" "$default_conf"
-    sed -i.bak "s|^initial-cluster:.*|initial-cluster: $cluster_config|g" "$default_conf"
-  }
-
-  if [ "$TLS_ENABLED" = "true" ]; then
-    if [ "$client_protocol" = "https" ]; then
-      sed -i.bak "/^client-transport-security:$/a\\
-  cert-file: $TLS_MOUNT_PATH/cert.pem\\
-  key-file: $TLS_MOUNT_PATH/key.pem\\
-  client-cert-auth: $client_auth\\
-  trusted-ca-file: $TLS_MOUNT_PATH/ca.pem\\
-  auto-tls: false" "$default_conf"
-    fi
-    if [ "$peer_protocol" = "https" ]; then
-      sed -i.bak "/^peer-transport-security:$/a\\
-  cert-file: $TLS_MOUNT_PATH/cert.pem\\
-  key-file: $TLS_MOUNT_PATH/key.pem\\
-  client-cert-auth: $peer_auth\\
-  trusted-ca-file: $TLS_MOUNT_PATH/ca.pem\\
-  auto-tls: false\\
-  allowed-cn:\\
-  allowed-hostname:" "$default_conf"
-    fi
-  else
-    sed -i.bak '/^client-transport-security:/d' "$default_conf"
-    sed -i.bak '/^peer-transport-security:/d' "$default_conf"
+  cat >> "$default_conf" <<EOF
+name: $CURRENT_POD_NAME
+initial-cluster-token: $CLUSTER_NAME
+listen-peer-urls: $peer_protocol://0.0.0.0:2380
+listen-client-urls: $client_protocol://0.0.0.0:2379
+initial-advertise-peer-urls: $peer_protocol://$my_peer_endpoint:2380
+advertise-client-urls: $client_protocol://$my_peer_endpoint:2379
+initial-cluster: $cluster_config
+EOF
+  if [ -n "$initial_cluster_state" ]; then
+    echo "initial-cluster-state: $initial_cluster_state" >> "$default_conf"
   fi
-
-  rm -f "$default_conf.bak"
+  if [ "$client_protocol" = "https" ]; then
+    cat >> "$default_conf" <<EOF
+client-transport-security:
+  cert-file: $TLS_MOUNT_PATH/cert.pem
+  key-file: $TLS_MOUNT_PATH/key.pem
+  client-cert-auth: true
+  trusted-ca-file: $TLS_MOUNT_PATH/ca.pem
+  auto-tls: false
+EOF
+  fi
+  if [ "$peer_protocol" = "https" ]; then
+    cat >> "$default_conf" <<EOF
+peer-transport-security:
+  cert-file: $TLS_MOUNT_PATH/cert.pem
+  key-file: $TLS_MOUNT_PATH/key.pem
+  client-cert-auth: true
+  trusted-ca-file: $TLS_MOUNT_PATH/ca.pem
+  auto-tls: false
+  allowed-cn:
+  allowed-hostname:
+EOF
+  fi
 }
 
 restore() {

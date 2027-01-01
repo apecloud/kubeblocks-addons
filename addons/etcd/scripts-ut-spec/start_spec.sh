@@ -1,187 +1,183 @@
 # shellcheck shell=bash
-# shellcheck disable=SC2034
+# shellcheck disable=SC2329
 
+# shellcheck source=addons/etcd/scripts-ut-spec/utils.sh
 source ./utils.sh
 
-# The unit test needs to rely on the common library functions defined in kblib.
-# Therefore, we first dynamically generate the required common library files from the kblib library chart.
-common_library_file="./common.sh"
-generate_common_library $common_library_file
-
-Describe "Etcd Start Bash Script Tests"
-  # load the scripts to be tested and dependencies
-  Include $common_library_file
-
-  # Mock functions and commands that need external dependencies
-  get_target_pod_fqdn_from_pod_fqdn_vars() {
-    local peer_fqdns="$1"
-    local current_pod_name="$2"
-    echo "$peer_fqdns" | tr ',' '\n' | grep "^$current_pod_name\."
+Describe 'etcd startup configuration'
+  prepare_scripts() {
+    export pod_dir="$SHELLSPEC_TMPBASE/start"
+    mkdir -p "$pod_dir/scripts" "$pod_dir/bin"
+    for script in common.sh start.sh; do
+      sed 's|/scripts/|./scripts/|g' "../scripts/$script" > "$pod_dir/scripts/$script"
+    done
+    generate_common_library "$pod_dir/scripts/kb-common.sh"
+    cat > "$pod_dir/bin/etcd" <<'EOF'
+#!/bin/sh
+[ "$1" = --config-file ] && [ "$2" = "$CONFIG_FILE_PATH" ]
+EOF
+    chmod +x "$pod_dir/bin/etcd"
   }
+  BeforeAll prepare_scripts
 
-  get_endpoint_adapt_lb() {
-    local lb_endpoints="$1"
-    local pod_name="$2"
-    local result_endpoint="$3"
-
-    if [ -n "$lb_endpoints" ]; then
-      echo "$result_endpoint"
-    fi
-    echo "$result_endpoint"
-  }
-
-  get_protocol() {
-    local url_type="$1"
-    local config_file="${config_file:-$default_template_conf}"
-
-    if grep "$url_type" "$config_file" | grep -q 'https'; then
-      echo "https"
-    else
-      echo "http"
-    fi
-  }
-
-  log() {
-    echo "[$(date +'%Y-%m-%d %H:%M:%S')] $1"
-  }
-
-  error_exit() {
-    log "ERROR: $1" >&2
-    if [ "${ut_mode:-false}" = "true" ]; then
-      return 1
-    else
-      exit 1
-    fi
-  }
-
-  parse_config_value() {
-    local key="$1"
-    local config_file="$2"
-    grep "^$key:" "$config_file" | cut -d: -f2- | sed 's/^[[:space:]]*//' | sed 's/[[:space:]]*$//'
-  }
-
-  get_my_endpoint() {
-    my_peer_endpoint=$(get_target_pod_fqdn_from_pod_fqdn_vars "$PEER_FQDNS" "$CURRENT_POD_NAME")
-    [ -z "$my_peer_endpoint" ] && { error_exit "Failed to get current pod: $CURRENT_POD_NAME fqdn from peer fqdn list: $PEER_FQDNS"; return 1; }
-    my_peer_endpoint=$(get_endpoint_adapt_lb "$PEER_ENDPOINT" "$CURRENT_POD_NAME" "$my_peer_endpoint")
-    echo "$my_peer_endpoint"
-  }
-
-  update_etcd_conf() {
-    local default_template_conf="$1"
-    local tpl_conf="$2"
-    local current_pod_name="$3"
-    local my_endpoint="$4"
-
-    if [ ! -e "$tpl_conf" ]; then
-      cp "$default_template_conf" "$tpl_conf"
-    fi
-
-    peer_protocol=$(get_protocol "initial-advertise-peer-urls")
-    client_protocol=$(get_protocol "advertise-client-urls")
-
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-      sed -i '' "s|^name:.*|name: $current_pod_name|g" "$tpl_conf"
-      sed -i '' "s|^initial-advertise-peer-urls:.*|initial-advertise-peer-urls: $peer_protocol://$my_endpoint:2380|g" "$tpl_conf"
-      sed -i '' "s|^advertise-client-urls:.*|advertise-client-urls: $client_protocol://$my_endpoint:2379|g" "$tpl_conf"
-    else
-      sed -i "s|^name:.*|name: $current_pod_name|g" "$tpl_conf"
-      sed -i "s|^initial-advertise-peer-urls:.*|initial-advertise-peer-urls: $peer_protocol://$my_endpoint:2380|g" "$tpl_conf"
-      sed -i "s|^advertise-client-urls:.*|advertise-client-urls: $client_protocol://$my_endpoint:2379|g" "$tpl_conf"
-    fi
-  }
-
-  rebuild_etcd_conf() {
-    my_endpoint=$(get_my_endpoint) || return 1
-    update_etcd_conf "$default_template_conf" "$default_conf" "$CURRENT_POD_NAME" "$my_endpoint"
-
-    log "Updated etcd.conf:"
-    cat "$default_conf"
-  }
-
-  init() {
-    # mock template configuration file
-    default_template_conf="/tmp/default_etcd.conf"
-    # mock real etcd configuration file
-    default_conf="/tmp/etcd.conf"
-    # for parse_config_value tests
-    test_conf_file="/tmp/test_config.conf"
-    # set ut_mode to true to hack control flow in the script
-    ut_mode="true"
-
-    # Create test directories
-    mkdir -p /tmp
-
-    # Create a default template configuration
-    cat > "$default_template_conf" << 'EOF'
-name: default
-data-dir: /var/lib/etcd
-listen-client-urls: http://0.0.0.0:2379
-listen-peer-urls: http://0.0.0.0:2380
-initial-advertise-peer-urls: http://default:2380
-advertise-client-urls: http://default:2379
-initial-cluster-state: new
-initial-cluster-token: etcd-cluster
+  setup() {
+    export CONFIG_TEMPLATE_PATH="$pod_dir/template" CONFIG_FILE_PATH="$pod_dir/etcd.conf"
+    export BACKUP_DIR="" CLUSTER_NAME=test CURRENT_POD_NAME=etcd-0
+    export PEER_FQDNS=etcd-0.headless,etcd-1.headless PEER_ENDPOINT="" COMPONENT_REPLICAS=2
+    export TLS_ENABLED=true CLIENT_TLS=true PEER_TLS=true TLS_MOUNT_PATH=/tls
+    rm -f "$CONFIG_FILE_PATH"
+    cat > "$CONFIG_TEMPLATE_PATH" <<'EOF'
+name: stale
+initial-cluster: stale
+initial-cluster-token: stale
+advertise-client-urls: stale
+initial-advertise-peer-urls: stale
+listen-client-urls: stale
+listen-peer-urls: stale
+initial-cluster-state: 'new'
+client-transport-security:
+peer-transport-security:
 EOF
   }
+  BeforeEach setup
 
-  cleanup() {
-    rm -f "$default_conf"
-    rm -f "$common_library_file"
-    rm -f "$default_template_conf"
-    rm -f "$test_conf_file"
-    unset ut_mode
+  start() {
+    (cd "$pod_dir" && PATH="$pod_dir/bin:$PATH" bash scripts/start.sh) > "$pod_dir/log" 2>&1 || {
+      cat "$pod_dir/log" >&2
+      return 1
+    }
+    cat "$CONFIG_FILE_PATH"
   }
 
-  BeforeAll "init"
-  AfterAll 'cleanup'
+  It 'replaces runtime keys and fills both empty TLS placeholders exactly once'
+    expected=$(cat <<'EOF'
+initial-cluster-state: 'new'
+name: etcd-0
+initial-cluster-token: test
+listen-peer-urls: https://0.0.0.0:2380
+listen-client-urls: https://0.0.0.0:2379
+initial-advertise-peer-urls: https://etcd-0.headless:2380
+advertise-client-urls: https://etcd-0.headless:2379
+initial-cluster: etcd-0=https://etcd-0.headless:2380,etcd-1=https://etcd-1.headless:2380
+client-transport-security:
+  cert-file: /tls/cert.pem
+  key-file: /tls/key.pem
+  client-cert-auth: true
+  trusted-ca-file: /tls/ca.pem
+  auto-tls: false
+peer-transport-security:
+  cert-file: /tls/cert.pem
+  key-file: /tls/key.pem
+  client-cert-auth: true
+  trusted-ca-file: /tls/ca.pem
+  auto-tls: false
+  allowed-cn:
+  allowed-hostname:
+EOF
+)
+    When call start
+    The status should be success
+    The stdout should eq "$expected"
+  End
 
-  Describe "parse_config_value() function"
-    It "parses simple key-value pairs"
-      echo "name:my-etcd" > "$test_conf_file"
-      When call parse_config_value "name" "$test_conf_file"
-      The stdout should eq "my-etcd"
+  It 'preserves reconfigured values and multiline cipher suites after YAML serialization'
+    cat > "$CONFIG_TEMPLATE_PATH" <<'EOF'
+peer-transport-security: {}
+heartbeat-interval: 200
+client-transport-security: null
+cipher-suites: [
+  TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+  TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+]
+logger: zap
+EOF
+    When call start
+    The status should be success
+    The stdout should include "$(grep -v transport-security "$CONFIG_TEMPLATE_PATH")"
+    The stdout should include 'advertise-client-urls: https://etcd-0.headless:2379'
+    The stdout should include 'initial-advertise-peer-urls: https://etcd-0.headless:2380'
+    The stdout should include 'client-transport-security:
+  cert-file: /tls/cert.pem'
+    The stdout should include 'peer-transport-security:
+  cert-file: /tls/cert.pem'
+  End
+
+  Describe 'with existing TLS blocks'
+    old_blocks() {
+      cat > "$CONFIG_TEMPLATE_PATH" <<'EOF'
+client-transport-security:
+  cert-file: stale
+
+  key-file: stale
+peer-transport-security:
+  trusted-ca-file: stale
+snapshot-count: 25000
+EOF
+    }
+    BeforeEach old_blocks
+
+    It 'drops both blocks when TLS is disabled'
+      TLS_ENABLED=false
+      When call start
+      The status should be success
+      The stdout should not include 'transport-security'
+      The stdout should not include 'stale'
+      The stdout should not include 'https://'
+      The stdout should include 'snapshot-count: 25000'
+      The stdout should include 'initial-advertise-peer-urls: http://etcd-0.headless:2380'
     End
 
-    It "trims spaces around values"
-      echo "name:    my-etcd-spaces    " > "$test_conf_file"
-      When call parse_config_value "name" "$test_conf_file"
-      The stdout should eq "my-etcd-spaces"
+    It 'replaces only client TLS when peer TLS is disabled'
+      PEER_TLS=false
+      When call start
+      The status should be success
+      The stdout should not include 'stale'
+      The stdout should not include 'peer-transport-security'
+      The stdout should include 'client-transport-security:
+  cert-file: /tls/cert.pem'
+      The stdout should include 'listen-client-urls: https://'
+      The stdout should include 'listen-peer-urls: http://'
     End
   End
 
-  Describe "get_my_endpoint() function"
-    It "gets my endpoint correctly when PEER_ENDPOINT is empty"
-      export CURRENT_POD_NAME="etcd-0"
-      export PEER_FQDNS="etcd-0.etcd-headless.default.svc.cluster.local,etcd-1.etcd-headless.default.svc.cluster.local"
-      export PEER_ENDPOINT=""
-
-      When call get_my_endpoint
-      The status should be success
-      The stdout should include "etcd-0.etcd-headless.default.svc.cluster.local"
-    End
-
-    It "fails when current pod not found in FQDN list"
-      export CURRENT_POD_NAME="etcd-2"
-      export PEER_FQDNS="etcd-0.etcd-headless.default.svc.cluster.local,etcd-1.etcd-headless.default.svc.cluster.local"
-      export PEER_ENDPOINT=""
-
-      When call get_my_endpoint
-      The status should be failure
-      The stderr should include "Failed to get current pod: etcd-2 fqdn from peer fqdn list:"
-    End
+  It 'adds peer TLS without placeholders and tolerates a missing old state'
+    CLIENT_TLS=false
+    echo 'initial-cluster-state: new' > "$CONFIG_TEMPLATE_PATH"
+    echo 'name: etcd-0' > "$CONFIG_FILE_PATH"
+    When call start
+    The status should be success
+    The stdout should include 'initial-cluster-state: new'
+    The stdout should not include 'client-transport-security'
+    The stdout should include 'peer-transport-security:
+  cert-file: /tls/cert.pem'
+    The stdout should include 'listen-peer-urls: https://'
+    The stdout should include 'listen-client-urls: http://'
   End
 
-  Describe "update_etcd_conf() function"
-    It "updates the etcd configuration file correctly"
-      current_pod_name="etcd-0"
-      my_endpoint="etcd-0.etcd-headless.default.svc.cluster.local"
+  It 'falls back to the template when the old state is null'
+    echo 'initial-cluster-state: null' > "$CONFIG_FILE_PATH"
+    When call start
+    The status should be success
+    The stdout should include "initial-cluster-state: 'new'"
+    The stdout should not include 'initial-cluster-state: null'
+  End
 
-      When call update_etcd_conf "$default_template_conf" "$default_conf" "$current_pod_name" "$my_endpoint"
-      The status should be success
-      The file "$default_conf" should be exist
-      The contents of file "$default_conf" should include "name: etcd-0"
-      The contents of file "$default_conf" should include "initial-advertise-peer-urls: http://etcd-0.etcd-headless.default.svc.cluster.local:2380"
-    End
+  restart_twice() {
+    start >/dev/null && start | grep '^initial-cluster-state:'
+  }
+
+  It 'retains the state from data-load.sh across restarts without duplicates'
+    echo "initial-cluster-state:    'existing'  " > "$CONFIG_FILE_PATH"
+    When call restart_twice
+    The status should be success
+    The stdout should eq 'initial-cluster-state: existing'
+  End
+
+  It 'fails before launching etcd if the current pod is absent from the FQDN list'
+    CURRENT_POD_NAME=etcd-2
+    When call start
+    The status should be failure
+    The stderr should include 'etcd-2'
+    The file "$CONFIG_FILE_PATH" should not be exist
   End
 End
