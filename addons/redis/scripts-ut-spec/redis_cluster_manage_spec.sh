@@ -1784,23 +1784,69 @@ Describe "Redis Cluster Manage Bash Script Tests"
       End
     End
 
-    Context "when a source pod returns ACL rules (happy path)"
-      get_cluster_info_with_retry() {
-        printf 'cluster_state:ok\n'
-        return 0
-      }
+    Context "when ACL sync fails during scale-out"
+      check_cluster_initialized() { return 0; }
+      sync_acl_for_redis_cluster_shard() { return 1; }
+      scale_out_redis_cluster_shard() { echo "unexpected join"; }
+
+      It "returns 1 before joining the shard"
+        When call initialize_or_scale_out_redis_cluster
+        The status should eq 1
+        The stdout should not include "unexpected join"
+      End
+    End
+
+    Context "when the source returns CRLF replies"
+      get_cluster_info_with_retry() { printf 'cluster_state:ok\n'; }
       redis-cli() {
         case "$*" in
-          *"ACL LIST"*) printf 'user default on nopass ~* +@all\nuser appuser on >secret ~* +@all\n' ;;
-          *) echo "OK" ;;
+          *"ACL LIST") printf 'user default on nopass ~* +@all\r\nuser appuser on >rule-secret ~* +@all\r\n' ;;
+          *"ACL SETUSER appuser on >rule-secret ~* +@all") echo "applied user" >&2; printf 'OK\r\n' ;;
+          *"ACL SAVE") echo "saved ACL" >&2; printf 'OK\r\n' ;;
+          *) return 1 ;;
         esac
       }
 
-      It "syncs non-default ACL users without failing"
-        When run sync_acl_for_redis_cluster_shard
+      check_trace() {
+        local flags rc before
+        REDIS_DEFAULT_PASSWORD=login-secret
+        for flags in +x -x; do
+          set "$flags"
+          before=$-
+          rc=0
+          sync_acl_for_redis_cluster_shard || rc=$?
+          [[ $- == "$before" ]] || return 2
+          set +x
+          [[ $rc == "$1" ]] || return 3
+        done
+        echo "trace preserved"
+      }
+
+      It "applies only the non-default user and saves without leaking secrets"
+        When run check_trace 0
         The status should be success
-        The stdout should include "Sync ACL rules for redis cluster shard..."
-        The stderr should not include "Failed to get ACL LIST from other shard pods"
+        The stdout should include "trace preserved"
+        The stderr should include "applied user"
+        The stderr should include "saved ACL"
+        The stdout should not include "secret"
+        The stderr should not include "secret"
+      End
+
+      It "returns 1 and preserves tracing when the target port is unavailable"
+        get_pod_service_port_by_network_mode() { [[ $1 != dst-0 ]] && echo 6379; }
+        When run check_trace 1
+        The status should be success
+        The stdout should include "trace preserved"
+        The stdout should not include "secret"
+        The stderr should not include "secret"
+      End
+
+      It "rejects a default rule whose third field is only a carriage return"
+        redis-cli() { printf 'user default \r\n'; }
+        When run sync_acl_for_redis_cluster_shard
+        The status should eq 1
+        The stderr should include "Failed to get ACL LIST"
+        The stdout should include "Sync ACL rules"
       End
     End
   End

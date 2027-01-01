@@ -902,7 +902,7 @@ scale_out_redis_cluster_shard() {
   check_slots_covered "$primary_node_with_port" "$SERVICE_PORT"
 }
 
-sync_acl_for_redis_cluster_shard() {
+sync_acl_for_redis_cluster_shard() (
   # The legacy manager also serves Redis 5, which predates ACLs.
   if [[ "${SERVICE_VERSION:-}" == 5.* ]]; then
     echo "Redis 5 has no ACLs to synchronize"
@@ -919,7 +919,7 @@ sync_acl_for_redis_cluster_shard() {
   fi
   if [[ -z "${CURRENT_SHARD_POD_FQDN_LIST:-}" ]]; then
     echo "Missing ACL target pods" >&2
-    exit 1
+    return 1
   fi
   IFS=, read -r -a targets <<< "$CURRENT_SHARD_POD_FQDN_LIST"
   IFS=, read -r -a sources <<< "$KB_CLUSTER_POD_FQDN_LIST"
@@ -938,7 +938,7 @@ sync_acl_for_redis_cluster_shard() {
     # Some redis-cli versions report server errors on stdout with status 0.
     # A valid ACL LIST includes the default user, even when no others exist.
     if acl_list=$("${redis_base_cmd[@]}" -p "$pod_service_port" -h "$pod_fqdn" ACL LIST) &&
-       awk '$1 != "user" || NF < 3 {invalid=1} $2 == "default" {found=1}
+       awk '{sub(/\r$/, "")} $1 != "user" || NF < 3 {invalid=1} $2 == "default" {found=1}
             END {exit (!found || invalid)}' <<< "$acl_list"; then
       is_ok=true
       break
@@ -947,32 +947,33 @@ sync_acl_for_redis_cluster_shard() {
 
   if [ "$is_ok" = false ]; then
       echo "Failed to get ACL LIST from other shard pods" >&2
-      exit 1
+      return 1
   fi
 
   # 2. Pass rules as literal arguments and require the server acknowledgement.
   while IFS= read -r user_rule; do
+    user_rule=${user_rule%$'\r'}
     read -r -a rule_args <<< "$user_rule"
     username=${rule_args[1]}
     if [[ "$username" == "default" ]]; then
       continue
     fi
     for pod_fqdn in "${targets[@]}"; do
-      pod_service_port=$(get_pod_service_port_by_network_mode "${pod_fqdn%%.*}") || exit 1
+      pod_service_port=$(get_pod_service_port_by_network_mode "${pod_fqdn%%.*}") || return 1
       if ! reply=$("${redis_base_cmd[@]}" -h "$pod_fqdn" -p "$pod_service_port" ACL SETUSER "$username" "${rule_args[@]:2}") ||
-         [[ "$reply" != OK ]]; then
+         [[ "${reply%$'\r'}" != OK ]]; then
         echo "Failed to apply ACL on $pod_fqdn" >&2
-        exit 1
+        return 1
       fi
       if ! reply=$("${redis_base_cmd[@]}" -h "$pod_fqdn" -p "$pod_service_port" ACL SAVE) ||
-         [[ "$reply" != OK ]]; then
+         [[ "${reply%$'\r'}" != OK ]]; then
         echo "Failed to save ACL on $pod_fqdn" >&2
-        exit 1
+        return 1
       fi
     done
   done <<< "$acl_list"
-  set_xtrace_when_ut_mode_false
-}
+  return 0
+)
 
 scale_in_redis_cluster_shard() {
   if is_empty "$CURRENT_SHARD_COMPONENT_SHORT_NAME" || is_empty "$KB_CLUSTER_POD_FQDN_LIST"; then
@@ -1041,7 +1042,7 @@ initialize_or_scale_out_redis_cluster() {
       return 1
     fi
   else
-    sync_acl_for_redis_cluster_shard
+    sync_acl_for_redis_cluster_shard || return 1
     echo "Redis Cluster already initialized, scaling out the shard..."
     if scale_out_redis_cluster_shard; then
       echo "Redis Cluster scale out shard successfully"
