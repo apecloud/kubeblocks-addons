@@ -27,7 +27,7 @@ PostgreSQL (Postgres) is an open source object-relational database known for rel
 | 14            | 14.7.2, 14.8.0, 14.18.0, 14.23.0, 14.24.0 |
 | 15            | 15.7.0, 15.13.0, 15.18.0, 15.19.0 |
 | 16            | 16.4.0, 16.9.0, 16.14.0, 16.15.0 |
-| 17            | 17.5.0, 17.10.0, 17.11.0 |
+| 17            | 17.5.0, 17.6.0, 17.10.0, 17.11.0 |
 | 18            | 18.1.0, 18.4.0, 18.6.0 |
 
 PostgreSQL 13 reached upstream end of life on November 13, 2025. Version 13.23.0
@@ -110,7 +110,7 @@ spec:
     - name: postgresql
       # ServiceVersion specifies the version of the Service expected to be
       # provisioned by this Component.
-      # Valid options are: [12.14.0,12.14.1,12.15.0,12.22.0,13.23.0,14.7.2,14.8.0,14.18.0,14.23.0,14.24.0,15.7.0,15.13.0,15.18.0,15.19.0,16.4.0,16.9.0,16.14.0,16.15.0,17.5.0,17.10.0,17.11.0,18.1.0,18.4.0,18.6.0]
+      # Valid options are: [12.14.0,12.14.1,12.15.0,12.22.0,13.23.0,14.7.2,14.8.0,14.18.0,14.23.0,14.24.0,15.7.0,15.13.0,15.18.0,15.19.0,16.4.0,16.9.0,16.14.0,16.15.0,17.5.0,17.6.0,17.10.0,17.11.0,18.1.0,18.4.0,18.6.0]
       serviceVersion: "14.7.2"
       # Determines whether metrics exporter information is annotated on the
       # Component's headless Service.
@@ -178,7 +178,7 @@ spec:
     - name: postgresql
       # ServiceVersion specifies the version of the Service expected to be
       # provisioned by this Component.
-      # Valid options are: [12.14.0,12.14.1,12.15.0,12.22.0,13.23.0,14.7.2,14.8.0,14.18.0,14.23.0,14.24.0,15.7.0,15.13.0,15.18.0,15.19.0,16.4.0,16.9.0,16.14.0,16.15.0,17.5.0,17.10.0,17.11.0,18.1.0,18.4.0,18.6.0]
+      # Valid options are: [12.14.0,12.14.1,12.15.0,12.22.0,13.23.0,14.7.2,14.8.0,14.18.0,14.23.0,14.24.0,15.7.0,15.13.0,15.18.0,15.19.0,16.4.0,16.9.0,16.14.0,16.15.0,17.5.0,17.6.0,17.10.0,17.11.0,18.1.0,18.4.0,18.6.0]
       serviceVersion: "14.7.2"
 ```
 
@@ -192,7 +192,7 @@ And the expected output is like:
 
 ```bash
 NAME         VERSIONS                                                                                    STATUS      AGE
-postgresql   18.4.0,18.6.0,18.1.0,17.10.0,17.11.0,17.5.0,16.14.0,16.15.0,16.9.0,16.4.0,15.18.0,15.19.0,15.13.0,15.7.0,14.23.0,14.24.0,14.18.0,14.8.0,14.7.2,13.23.0,12.22.0,12.15.0,12.14.1,12.14.0   Available   Xd
+postgresql   18.4.0,18.6.0,18.1.0,17.10.0,17.11.0,17.5.0,17.6.0,16.14.0,16.15.0,16.9.0,16.4.0,15.18.0,15.19.0,15.13.0,15.7.0,14.23.0,14.24.0,14.18.0,14.8.0,14.7.2,13.23.0,12.22.0,12.15.0,12.14.1,12.14.0   Available   Xd
 ```
 
 ### Horizontal scaling
@@ -1133,7 +1133,7 @@ spec:
     - name: postgresql
       # ServiceVersion specifies the version of the Service expected to be
       # provisioned by this Component.
-      # Valid options are: [12.14.0,12.14.1,12.15.0,12.22.0,13.23.0,14.7.2,14.8.0,14.18.0,14.23.0,14.24.0,15.7.0,15.13.0,15.18.0,15.19.0,16.4.0,16.9.0,16.14.0,16.15.0,17.5.0,17.10.0,17.11.0,18.1.0,18.4.0,18.6.0]
+      # Valid options are: [12.14.0,12.14.1,12.15.0,12.22.0,13.23.0,14.7.2,14.8.0,14.18.0,14.23.0,14.24.0,15.7.0,15.13.0,15.18.0,15.19.0,16.4.0,16.9.0,16.14.0,16.15.0,17.5.0,17.6.0,17.10.0,17.11.0,18.1.0,18.4.0,18.6.0]
       serviceVersion: "14.7.2"
       # Determines whether metrics exporter information is annotated on the
       # Component's headless Service.

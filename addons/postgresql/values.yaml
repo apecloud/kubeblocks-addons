@@ -141,6 +141,8 @@ versions:
       - version: "17.5.0"
         tag: "17.5"
         isDefault: true
+      - version: "17.6.0"
+        tag: "17.6"
       - version: "17.10.0"
         tag: "17.10"
       - version: "17.11.0"
