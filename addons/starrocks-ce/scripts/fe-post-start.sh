@@ -114,7 +114,7 @@ emit_fe_timeout_log() {
         } else {
           out = out prefix "<redacted>"
           # Keep trailing context only when the value has a clear end.
-          if (match(rest, /^(\047([^\047\\]|\\.|\047\047)*\047|"([^"\\]|\\.|"")*"|[^\047"[:space:]]+)/))
+          if (match(rest, /^(\047([^\047\\]|\\.|\047\047)*\047|"([^"\\]|\\.|"")*"|[^\047"[:space:]][^[:space:]]*)/))
             rest = substr(rest, RLENGTH+1)
           else
             rest = ""

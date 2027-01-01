@@ -174,6 +174,10 @@ SQL PASSWORD('hidden one')
 SET PASSWORD = PASSWORD('old value');
 user IdEnTiFiEd BY "hidden two"
 password=hidden3 token=hidden8 retrying
+-Djavax.net.ssl.trustStorePassword=abc'FAKE_SUFFIX -Xmx8g
+password=abc"FAKE_SUFFIX retrying
+password='unterminated secret with spaces
+password="unterminated secret with spaces
 passwd: hidden4
 secret="hidden five"
 token=hidden6
@@ -191,6 +195,10 @@ SQL PASSWORD(<redacted>)
 SET PASSWORD = PASSWORD(<redacted>);
 user IdEnTiFiEd BY <redacted>
 password=<redacted> token=<redacted> retrying
+-Djavax.net.ssl.trustStorePassword=<redacted> -Xmx8g
+password=<redacted> retrying
+password=<redacted>
+password=<redacted>
 passwd: <redacted>
 secret=<redacted>
 token=<redacted>
