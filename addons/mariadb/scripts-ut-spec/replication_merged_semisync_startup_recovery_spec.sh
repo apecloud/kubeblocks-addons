@@ -90,7 +90,7 @@ Describe "cmpd-replication.yaml semisync startup recovery"
 
   no_slave_startup_loop_reconciles_syncer_primary_even_with_stale_listener_marker() {
     awk '
-      index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]; then") { branch = 1 }
+      index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]") { branch = 1 }
       branch && index($0, "while true; do") { loop = 1 }
       loop && index($0, "if [ -z \"${PRIMARY_SID}\" ] || [ \"${PRIMARY_SID}\" = \"${SERVICE_ID}\" ]; then") { no_primary = 1 }
       no_primary && index($0, "if [ ! -f \"${DATA_DIR}/.sql-listener-ready\" ]; then") { stale_guard = 1 }
