@@ -39,6 +39,7 @@ spec:
       spec:
         ## the type can override in cluster componentSpec services, type can be NodePort, LoadBalancer(not support yet)
         type: NodePort
+        publishNotReadyAddresses: true
         ports:
           - name: redis-advertised
             port: 6379
@@ -50,6 +51,7 @@ spec:
       spec:
         ## the type can override in cluster componentSpec services, type can loadBalancer
         type: LoadBalancer
+        publishNotReadyAddresses: true
         # allocateLoadBalancerNodePorts: false
         externalTrafficPolicy: Cluster
         ports:
