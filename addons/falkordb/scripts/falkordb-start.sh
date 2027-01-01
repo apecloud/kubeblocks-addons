@@ -114,6 +114,11 @@ build_redis_service_port() {
 
 build_replicaof_config() {
   init_or_get_primary_from_redis_sentinel
+  if [[ -z "$primary" || "$primary" == *[[:space:]\'\"]* ||
+        ! "$primary_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( primary_port > 65535 )); then
+    echo "Invalid primary target" >&2
+    return 1
+  fi
   if check_current_pod_is_primary; then
     return
   else
@@ -190,8 +195,8 @@ init_or_get_primary_from_redis_sentinel() {
   for host_port in "${!master_count_map[@]}"; do
     if (( ${master_count_map[$host_port]} > max_count )); then
       max_count=${master_count_map[$host_port]}
-      primary=$(echo $host_port | cut -d: -f1)
-      primary_port=$(echo $host_port | cut -d: -f2)
+      primary="${host_port%:*}"
+      primary_port="${host_port##*:}"
     fi
   done
 

@@ -225,6 +225,51 @@ $expected"
       The contents of file "$redis_real_conf" should not include "replicaof"
     End
 
+    It "preserves the IPv6 address when splitting the Sentinel target"
+      SENTINEL_POD_FQDN_LIST=sentinel-0,sentinel-1,sentinel-2
+      retry_get_master_addr_by_name_from_sentinel() { REDIS_SENTINEL_PRIMARY_INFO=(::1 6380); }
+      When run build_redis_conf
+      The status should be success
+      The stdout should include "has master info"
+      The contents of file "$redis_real_conf" should include "replicaof ::1 6380"
+    End
+
+    Context "with an invalid primary target"
+      Parameters:value ':6379' 'bad host:6379' 'bad"host:6379' "bad'host:6379" 'pod-1:' pod-1:abc pod-1:0 pod-0.redis-headless:65536
+      It "rejects '$1' before replacing the config"
+        primary="${1%:*}"
+        primary_port="${1##*:}"
+        init_or_get_primary_from_redis_sentinel() { :; }
+        echo "replicaof pod-1.redis-headless 6380" > "$redis_real_conf"
+        When run build_redis_conf
+        The status should be failure
+        The stdout should include "redis use kb pod fqdn"
+        The stderr should include "Invalid primary target"
+        The contents of file "$redis_real_conf" should eq "replicaof pod-1.redis-headless 6380"
+      End
+    End
+
+    It "keeps the old replica target after an invalid Sentinel reply followed by an outage"
+      echo "replicaof pod-1.redis-headless 6380" > "$redis_real_conf"
+      cp "$redis_real_conf" "$redis_real_conf.orig"
+      restart_twice() {
+        retry_get_master_addr_by_name_from_sentinel() { REDIS_SENTINEL_PRIMARY_INFO=(pod-2.redis-headless 65536); }
+        set +e
+        build_redis_conf >/dev/null
+        first_status=$?
+        set -e
+        test "$first_status" -ne 0
+        cmp -s "$redis_real_conf.orig" "$redis_real_conf"
+        retry_get_master_addr_by_name_from_sentinel() { return 1; }
+        build_redis_conf
+      }
+      When run restart_twice
+      The status should be success
+      The stderr should include "Invalid primary target"
+      The stdout should include "no primary node found"
+      The contents of file "$redis_real_conf" should include "replicaof pod-1.redis-headless 6380"
+    End
+
     It "leaves the original file intact if interrupted during Sentinel lookup"
       echo "replicaof pod-1.redis-headless 6380" > "$redis_real_conf"
       cp "$redis_real_conf" "$redis_real_conf.orig"
