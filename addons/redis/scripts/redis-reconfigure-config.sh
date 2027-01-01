@@ -87,39 +87,56 @@ values_match() {
   return 1
 }
 
+notify_flags_match() {
+  [ "$1" = "$2" ] && return 0
+  case "$1$2" in
+    *'
+'*) return 1 ;;
+  esac
+
+  # Redis folds version-specific events into A. K, E and m stay independent.
+  printf '%s\n%s\n' "$1" "$2" | awk '
+    function expand(s,    i, ch, out) {
+      for (i = 1; i <= length(s); i++) {
+        ch = substr(s, i, 1)
+        out = out (ch == "A" ? "g$lshzxet" ext : ch)
+      }
+      return out
+    }
+    function subset(s, t,    i) {
+      for (i = 1; i <= length(s); i++)
+        if (!index(t, substr(s, i, 1))) return 0
+      return 1
+    }
+    NR == 1 { actual = $0 }
+    NR == 2 {
+      req = $0
+      for (i = 1; i <= 4; i++) {
+        ch = substr("dnco", i, 1)
+        if (index(actual req, ch)) ext = ext ch
+      }
+      a = expand(actual)
+      r = expand(req)
+      exit (subset(a, r) && subset(r, a) ? 0 : 1)
+    }'
+}
+
 # Return a safe rejection code only when the server outcome is known.
 set_rejection_code() {
   case "$1" in
     "(error) "*)
       _src_code=$(printf '%s\n' "$1" | awk 'NR==1 {print $2}')
-      _src_fallback="server error" ;;
-    "")
-      [ "$2" -ne 0 ] || return 1
-      case "$3" in
-        *'
-'*) return 1 ;;
-        "AUTH failed: "*) ;;
-        *) return 1 ;;
+      case "$_src_code" in
+        ''|*[!A-Z]*) _src_code="server error" ;;
       esac
-      # Later clients may send SET even after AUTH failed.
-      case "$(redis-cli --version 2>/dev/null)" in
-        "redis-cli 6.2"|"redis-cli 6.2."*) ;;
-        *) return 1 ;;
-      esac
-      _src_code=$(printf '%s\n' "$3" | awk '{print $3}')
-      _src_fallback=AUTH ;;
+      [ "${#_src_code}" -le 24 ] || _src_code="server error" ;;
     *)
       _src_code=$(printf '%s\n' "$1" | awk 'NR==1 {print $1}')
       case "$_src_code" in
-        ERR|NOAUTH|WRONGPASS|NOPERM|READONLY|BUSY|LOADING|MISCONF|OOM|MASTERDOWN|EXECABORT|CLUSTERDOWN|TRYAGAIN|NOPROTO|DENIED)
-          printf '%s\n' "$_src_code"; return ;;
+        ERR|NOAUTH|WRONGPASS|NOPERM|READONLY|BUSY|LOADING|MISCONF|OOM|MASTERDOWN|EXECABORT|CLUSTERDOWN|TRYAGAIN|NOPROTO|DENIED) ;;
         *) return 1 ;;
       esac ;;
   esac
-  case "$_src_code" in
-    ''|*[!A-Z]*) _src_code=$_src_fallback ;;
-  esac
-  [ "${#_src_code}" -le 24 ] || _src_code=$_src_fallback
   printf '%s\n' "$_src_code"
 }
 
@@ -140,17 +157,10 @@ apply_parameter() {
   esac
 
   _ap_set_rc=0
-  _ap_err=""
-  if _ap_err_file=$(mktemp "${TMPDIR:-/tmp}/redis-reconf.XXXXXX" 2>/dev/null); then
-    _ap_reply=$(redis_config SET "$_ap_key" "$_ap_value" 2>"$_ap_err_file") || _ap_set_rc=$?
-    _ap_err=$(cat "$_ap_err_file" 2>/dev/null) || _ap_err=""
-    rm -f "$_ap_err_file" 2>/dev/null
-  else
-    _ap_reply=$(redis_config SET "$_ap_key" "$_ap_value" 2>/dev/null) || _ap_set_rc=$?
-  fi
+  _ap_reply=$(redis_config SET "$_ap_key" "$_ap_value" 2>/dev/null) || _ap_set_rc=$?
 
   if [ "$_ap_set_rc" -ne 0 ] || [ "$_ap_reply" != OK ]; then
-    if _ap_code=$(set_rejection_code "$_ap_reply" "$_ap_set_rc" "$_ap_err"); then
+    if _ap_code=$(set_rejection_code "$_ap_reply"); then
       reconfigure_error "ERROR: CONFIG SET $_ap_label rejected ($_ap_code)"
       return "$EXIT_REJECTED"
     fi
@@ -161,7 +171,6 @@ apply_parameter() {
     fi
     return "$EXIT_UNKNOWN"
   fi
-  echo OK
 
   _ap_get_output=$(redis_config GET "$_ap_key" 2>/dev/null) || {
     _ap_get_rc=$?
@@ -196,8 +205,7 @@ apply_parameter() {
     [ "$_ap_readback_ok" = 1 ]
   else
     if [ "$_ap_key_lower" = "notify-keyspace-events" ]; then
-      # Redis may reorder event flags. Only compare empty vs non-empty.
-      [ -z "$_ap_actual" ] || [ -n "$_ap_value" ]
+      notify_flags_match "$_ap_actual" "$_ap_value"
     else
       values_match "$_ap_actual" "$_ap_value"
     fi
@@ -205,6 +213,7 @@ apply_parameter() {
     reconfigure_error "ERROR: CONFIG SET $_ap_label readback mismatch"
     return "$EXIT_UNKNOWN"
   }
+  echo OK
   return 0
 }
 

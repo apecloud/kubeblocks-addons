@@ -262,11 +262,9 @@ Describe "Redis Reconfigure Config (argv-based)"
 
     Context "unsuccessful SET replies"
       redis-cli() {
-        if [ "$1" = "--version" ]; then
-          echo "redis-cli $version"
-          return 0
-        fi
-        printf '%s\n' "$(_redis_cli_operation "$@")" >> "$calls"
+        local op
+        op=$(_redis_cli_operation "$@")
+        printf '%s\n' "${op:-unexpected}" >> "$calls"
         printf '%s\n' "$reply"
         printf '%s\n' "$diagnostic" >&2
         return "$cli_status"
@@ -327,21 +325,22 @@ Describe "Redis Reconfigure Config (argv-based)"
 
       Context "authentication failures"
         Parameters
-          6.2.18 "WRONGPASS private" 112 "rejected (WRONGPASS)"
-          6.2 "private" 112 "rejected (AUTH)"
-          6.2.18 $'WRONGPASS private\nError: Server closed' 1 "outcome unknown (client exit 1)"
-          7.4.11 "WRONGPASS private" 1 "outcome unknown (client exit 1)"
-          7.4.11 $'WRONGPASS private\nError: Server closed' 1 "outcome unknown (client exit 1)"
-          8.6.3 "WRONGPASS private" 1 "outcome unknown (client exit 1)"
-          8.6.3 $'WRONGPASS private\nError: Server closed' 1 "outcome unknown (client exit 1)"
+          6.2 "private"
+          6.2 $'private\nError: Server closed'
+          6.2.18 "WRONGPASS private"
+          6.2.18 $'WRONGPASS private\nError: Server closed'
+          7.4.11 "WRONGPASS private"
+          7.4.11 $'WRONGPASS private\nError: Server closed'
+          8.6.3 "WRONGPASS private"
+          8.6.3 $'WRONGPASS private\nError: Server closed'
         End
 
-        It "only treats isolated AUTH errors on redis-cli 6.2 as rejected ($1)"
-          version="$1" reply="" cli_status=1 diagnostic="AUTH failed: $2"
+        It "reports an unknown outcome for client AUTH failures ($1)"
+          reply="" cli_status=1 diagnostic="AUTH failed: $2"
           When call apply_parameter "masterauth" "private-request"
-          The status should eq "$3"
+          The status should eq 1
           The stdout should be blank
-          The stderr should eq "ERROR: CONFIG SET masterauth $4"
+          The stderr should eq "ERROR: CONFIG SET masterauth outcome unknown (client exit 1)"
           The stderr should satisfy short_diagnostic
           The contents of file "$calls" should eq SET
         End
@@ -358,8 +357,8 @@ Describe "Redis Reconfigure Config (argv-based)"
         The contents of file "$calls" should eq SET
       End
 
-      It "fails safely if stderr capture is unavailable"
-        version=6.2.18 reply="" cli_status=1 diagnostic="AUTH failed: WRONGPASS private"
+      It "reports an unknown AUTH outcome without a usable TMPDIR"
+        reply="" cli_status=1 diagnostic="AUTH failed: WRONGPASS private"
         TMPDIR="$trace_dir/missing"
         When call apply_parameter "masterauth" "private-request"
         The status should eq 1
@@ -392,9 +391,71 @@ Describe "Redis Reconfigure Config (argv-based)"
           reply="$3"
           When call apply_parameter "maxclients" "$2"
           The status should eq 1
-          The stdout should eq "OK"
+          The stdout should be blank
           The stderr should eq "ERROR: CONFIG GET maxclients returned empty or unexpected key after SET"
           The stderr should satisfy short_diagnostic
+        End
+      End
+
+      Describe "notify_flags_match()"
+        Context "equivalent flags"
+          Parameters
+            empty "" ""
+            reordered Ex xE
+            repeated KKExx xKE
+            alias KEA AKE
+            redundant AKx AK
+            redis5-6.0 'Kg$lshzxet' AK
+            redis6.2-no-d 'Kg$lshzxet' 'g$lshzxetK'
+            redis6.2 'Kg$lshzxetd' AK
+            redis7 'KEg$lshzxetdnm' AKEm
+            redis8.6 'KEg$lshzxetdnmco' AKEm
+          End
+
+          It "matches the same event set ($1)"
+            When call notify_flags_match "$3" "$2"
+            The status should eq 0
+            The stdout should be blank
+            The stderr should be blank
+          End
+
+          It "confirms matching notify-keyspace-events readback ($1)"
+            reply="notify-keyspace-events"$'\n'"$3"
+            When call apply_parameter notify-keyspace-events "$2"
+            The status should eq 0
+            The stdout should eq "OK"
+            The stderr should be blank
+          End
+        End
+
+        Context "different flags"
+          Parameters
+            unrelated Ex K
+            missing-x Ex E
+            case-sensitive E e
+            missing-m AKm AK
+            extra-m AK AKm
+            missing-t 'Kg$lshzxe' AK
+            missing-d AKd 'g$lshzxetK'
+            unexpected-events "" xE
+            multiline $'Ex\nxE' xE
+          End
+
+          It "distinguishes different event sets ($1)"
+            When call notify_flags_match "$3" "$2"
+            The status should eq 1
+            The stdout should be blank
+            The stderr should be blank
+          End
+
+          It "rejects mismatched notify-keyspace-events readback ($1)"
+            reply="notify-keyspace-events"$'\n'"$3"
+            When call apply_parameter notify-keyspace-events "$2"
+            The status should eq 1
+            The stdout should be blank
+            The stderr should eq "ERROR: CONFIG SET notify-keyspace-events readback mismatch"
+            The stderr should satisfy short_diagnostic
+          End
         End
       End
 
@@ -402,7 +463,6 @@ Describe "Redis Reconfigure Config (argv-based)"
         Parameters
           MaxMemory 2m $'MaxMemory\n2000000'
           MaxMemory 2m $'maxmemory\n2000000'
-          notify-keyspace-events KEA $'notify-keyspace-events\nAKE'
           Notify-Keyspace-Events Ex $'notify-keyspace-events\nxE'
           "client-output-buffer-limit normal" "2m 1m 60" $'client-output-buffer-limit\nnormal 2000000 1000000 60'
           "client-output-buffer-limit slave" "2m 1m 60" $'client-output-buffer-limit\nreplica 2000000 1000000 60'
@@ -419,7 +479,6 @@ Describe "Redis Reconfigure Config (argv-based)"
 
       Context "unequal values"
         Parameters
-          notify-keyspace-events "" $'notify-keyspace-events\nxE'
           notify-keyspace-events Ex "notify-keyspace-events" "GET"
           repl-backlog-size 1 $'repl-backlog-size\n16384'
           "client-output-buffer-limit normal" "2m 1m 6" $'client-output-buffer-limit\nnormal 2000000 1000000 60'
@@ -434,7 +493,7 @@ Describe "Redis Reconfigure Config (argv-based)"
           fi
           When call apply_parameter "$1" "$2"
           The status should eq 1
-          The stdout should eq "OK"
+          The stdout should be blank
           The stderr should eq "$expected"
           The stderr should satisfy short_diagnostic
         End
@@ -446,7 +505,7 @@ Describe "Redis Reconfigure Config (argv-based)"
         reply=$'masterauth\nprivate-readback'
         When call apply_parameter "masterauth" "private-request"
         The status should eq 1
-        The stdout should eq "OK"
+        The stdout should be blank
         The stderr should eq "ERROR: CONFIG SET masterauth readback mismatch"
         The stderr should satisfy short_diagnostic
       End
@@ -502,7 +561,7 @@ Describe "Redis Reconfigure Config (argv-based)"
       It "returns failure when readback does not match"
         When call apply_parameter "maxclients" "10003"
         The status should eq 1
-        The stdout should eq "OK"
+        The stdout should be blank
         The stderr should eq "ERROR: CONFIG SET maxclients readback mismatch"
         The stderr should satisfy short_diagnostic
         The stderr should not include "10001"
@@ -523,7 +582,7 @@ Describe "Redis Reconfigure Config (argv-based)"
       It "returns failure when CONFIG GET returns no value"
         When call apply_parameter "maxclients" "10003"
         The status should eq 1
-        The stdout should eq "OK"
+        The stdout should be blank
         The stderr should eq "ERROR: CONFIG GET maxclients returned empty or unexpected key after SET"
         The stderr should satisfy short_diagnostic
       End
@@ -682,7 +741,7 @@ Describe "Redis Reconfigure Config (argv-based)"
       It "fails when subkey value not found in readback"
         When call apply_parameter "client-output-buffer-limit normal" "999 999 999"
         The status should eq 1
-        The stdout should eq "OK"
+        The stdout should be blank
         The stderr should eq "ERROR: CONFIG SET client-output-buffer-limit normal readback mismatch"
         The stderr should satisfy short_diagnostic
       End
@@ -726,7 +785,7 @@ Describe "Redis Reconfigure Config (argv-based)"
       It "returns failure when CONFIG GET returns error"
         When call apply_parameter "notify-keyspace-events" ""
         The status should eq 1
-        The stdout should eq "OK"
+        The stdout should be blank
         The stderr should eq "ERROR: CONFIG GET notify-keyspace-events failed after SET (client exit 1)"
         The stderr should satisfy short_diagnostic
       End
