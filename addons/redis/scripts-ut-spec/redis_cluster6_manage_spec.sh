@@ -240,7 +240,7 @@ Describe "Redis Cluster6 Manage Script Tests"
 
     Parameters
       1 shard-a 0 "create"    0
-      1 shard-b 0 ""          0
+      1 shard-b 0 ""          1
       1 ""      0 ""          1
       2 shard-a 0 ""          1
       0 shard-a 0 "acl scale" 0
@@ -260,6 +260,56 @@ Describe "Redis Cluster6 Manage Script Tests"
       The stdout should be defined
       The stderr should be defined
     End
+  End
+
+  It "retries a non-first shard after interrupted bootstrap and attaches its missing replica only once"
+    ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-b:b,shard-a:a,shard-c:c"
+    KB_CLUSTER_COMPONENT_LIST="shard-a,shard-b,shard-c"
+    KB_CLUSTER_POD_NAME_LIST="shard-a-0,shard-a-1,shard-b-0,shard-b-1,shard-c-0,shard-c-1"
+    KB_CLUSTER_POD_FQDN_LIST=$KB_CLUSTER_POD_NAME_LIST
+    SERVICE_PORT=6379
+    probe_status=1 joined="" calls=""
+    check_cluster_initialized() { return "$probe_status"; }
+    check_initialize_nodes_ready() { :; }
+    create_redis_cluster() { calls+=" create"; probe_status=0; }
+    check_slots_covered() { :; }
+    count_node_slots() { echo 5461; }
+    redis_config_get() {
+      local -A subnet=([shard-a]=1 [shard-b]=2 [shard-c]=3)
+      printf 'cluster-announce-ip\n10.0.%s.%s\n' "${subnet[${1%-*}]}" "${1##*-}"
+    }
+    get_cluster_id() { echo "id-$1"; }
+    get_cluster_nodes_info() { echo "$joined"; }
+    check_node_in_cluster() { [[ "$3" = "$joined" ]]; }
+    sync_acl_for_redis_cluster_shard() { :; }
+    scale_out_shard_primary_join_cluster() { calls+=" join"; }
+    scale_out_shard_reshard() { calls+=" reshard"; }
+    fix_cluster_slots() { calls+=" fix"; }
+    secondary_replicated_to_primary() {
+      if [[ "$CURRENT_SHARD_COMPONENT_SHORT_NAME" = shard-a ]]; then
+        [[ "$1" != "10.0.2.1:6379" ]]
+        return
+      fi
+      calls+=" add $*"
+      joined=$1
+    }
+
+    retry_bootstrap() {
+      local rc
+      for CURRENT_SHARD_COMPONENT_SHORT_NAME in shard-b shard-a shard-b shard-b; do
+        CURRENT_SHARD_COMPONENT_NAME=$CURRENT_SHARD_COMPONENT_SHORT_NAME
+        CURRENT_SHARD_POD_NAME_LIST="$CURRENT_SHARD_COMPONENT_NAME-0,$CURRENT_SHARD_COMPONENT_NAME-1"
+        CURRENT_SHARD_POD_FQDN_LIST=$CURRENT_SHARD_POD_NAME_LIST
+        rc=0
+        initialize_or_scale_out_redis_cluster || rc=$?
+        calls+=" $CURRENT_SHARD_COMPONENT_SHORT_NAME=$rc"
+      done
+    }
+    When call retry_bootstrap
+    The variable calls should eq " shard-b=1 create shard-a=1 add 10.0.2.1:6379 10.0.2.0:6379 id-10.0.2.0 shard-b=0 shard-b=0"
+    The stderr should include "only shard-a initializes it; waiting for retry"
+    The stderr should include "Failed to initialize the secondary node shard-b-1"
+    The stdout should include "Secondary node shard-b-1 already joined the cluster"
   End
 
   Describe "sync_acl_for_redis_cluster_shard() (Redis 6)"

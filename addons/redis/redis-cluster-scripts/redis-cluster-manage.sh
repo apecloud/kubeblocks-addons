@@ -1045,8 +1045,8 @@ initialize_or_scale_out_redis_cluster() {
       return 1
     fi
     if [ "$CURRENT_SHARD_COMPONENT_SHORT_NAME" != "$first_shard" ]; then
-      echo "Skipping Redis Cluster initialization on this shard, only $first_shard initializes it"
-      return 0
+      echo "Skipping Redis Cluster initialization on this shard, only $first_shard initializes it; waiting for retry" >&2
+      return 1
     fi
     echo "Redis Cluster not initialized, initializing..."
     if initialize_redis_cluster; then
