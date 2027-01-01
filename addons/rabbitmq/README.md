@@ -44,6 +44,14 @@ RabbitMQ is an open-source and lightweight message broker which supports multipl
 - **Recovery**: First confirm that both other nodes are back online, the cluster has quorum and queue replicas are intact. Only then consider deleting the surviving Pod to let Kubernetes recreate it. We have not verified this recovery end to end.
 - **Recommendation**: Use a supported RabbitMQ release and restart one Pod at a time to maintain quorum.
 
+### RabbitMQ 3.11.28: a node may hang during `pause_minority` recovery on a cold start
+
+- **Symptom**: One node logs `BOOT FAILED` with `noproc` for `worker_pool`. The Erlang VM stays up and the container restart count stays `0`, but AMQP port 5672 refuses connections. The community addon defines only a `startupProbe` on the `rabbitmq` container (no `readinessProbe` or `livenessProbe`), so the Pod may still appear Ready. Check port 5672 and run `rabbitmqctl cluster_status` on a healthy node.
+- **Trigger**: We reproduced this during the initial startup of a 3-node cluster with `podManagementPolicy: Parallel` on RabbitMQ 3.11.28 in the enterprise addon. We did not test the community addon separately. The first node started on its own. When the other two failed their startup probes and restarted, the first node entered `pause_minority`. The restarted nodes formed a cluster with a different internal cluster ID.
+- **Root cause**: The first node enabled `listener_records_in_ets`, which dropped the `rabbit_listener` table. A joining node timed out waiting for that table. We infer that it missed feature flag synchronization because the first node was not yet ready. Debug logging was off, so we could not confirm this race. During recovery, the first node tried to enable `direct_exchange_routing_v2` on a restarting peer before its `worker_pool` started. The `rabbit` application failed to restart.
+- **Recovery**: Deleting the stuck Pod alone may leave a cluster ID mismatch on its PVC (unverified). For an empty cluster, consider recreating it. **Before clearing any data, confirm that the healthy nodes have quorum and that no queues or messages will be lost.** To rebuild the stuck node, keep it stopped while clearing only its local Mnesia data on its PVC, then have it rejoin as a new node. We have not verified either recovery procedure end to end in CT.
+- **Recommendation**: RabbitMQ 3.11 has reached end of life. Use a supported RabbitMQ release for new clusters.
+
 ### RabbitMQ with Mnesia: a node may restart repeatedly during scale-out
 
 - **Affected versions**: This issue only affects clusters using Mnesia, the default in RabbitMQ 3.8 through 4.1. Clusters upgraded to 4.2 that still use Mnesia are also at risk. New 4.2 clusters use Khepri by default and are unaffected. RabbitMQ 4.3 and later no longer support Mnesia.
