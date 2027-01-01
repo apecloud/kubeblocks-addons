@@ -146,9 +146,50 @@ $expected"
       The contents of file "$redis_real_conf" should not include "replicaof"
     End
 
+    Context "when pod-0 was following pod-1 before restart"
+      setup_replica() {
+        echo "replicaof pod-1.redis-headless 6380" > "$redis_real_conf"
+      }
+      Before 'setup_replica'
+
+      retry_get_master_addr_by_name_from_sentinel() {
+        case "$3" in
+          local-*) REDIS_SENTINEL_PRIMARY_INFO=(pod-0.redis-headless 6379) ;;
+          remote) REDIS_SENTINEL_PRIMARY_INFO=(pod-1.redis-headless 6380) ;;
+          *) return 1 ;;
+        esac
+      }
+
+      Parameters
+        local-1,down-2,down-3 replica
+        local-1,remote,down-3 replica
+        local-1,local-2,down-3,down-4,down-5 replica
+        local-1 primary
+        local-1,local-2,down-3 primary
+        ,local-1,,local-2,down-3, primary
+        local-1,local-2,local-3 primary
+        local-1,local-2,local-3,down-4,down-5 primary
+      End
+      It "starts as $2 with Sentinel votes $1"
+        SENTINEL_POD_FQDN_LIST="$1"
+        When run build_redis_conf
+        The status should be success
+        The stdout should include "has master info"
+        if [ "$2" = replica ]; then
+          The contents of file "$redis_real_conf" should include "replicaof pod-1.redis-headless 6380"
+        else
+          The contents of file "$redis_real_conf" should not include "replicaof"
+        fi
+      End
+    End
+
     It "uses the new primary reported by Sentinel"
       echo "replicaof old 6379" > "$redis_real_conf"
-      retry_get_master_addr_by_name_from_sentinel() { REDIS_SENTINEL_PRIMARY_INFO=(pod-1.redis-headless 6381); }
+      SENTINEL_POD_FQDN_LIST=sentinel-0,sentinel-1,sentinel-2
+      retry_get_master_addr_by_name_from_sentinel() {
+        [ "$3" = sentinel-0 ] || return 1
+        REDIS_SENTINEL_PRIMARY_INFO=(pod-1.redis-headless 6381)
+      }
       When run build_redis_conf
       The status should be success
       The stdout should include "has master info"

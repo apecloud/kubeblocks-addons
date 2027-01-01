@@ -200,6 +200,12 @@ init_or_get_primary_from_redis_sentinel() {
       primary_port=$(echo $host_port | cut -d: -f2)
     fi
   done
+
+  # Only a majority of configured Sentinels can promote a restarting replica.
+  if [ -n "$previous_primary" ] && (( max_count * 2 <= ${#sentinel_pod_fqdn_list[@]} )) && check_current_pod_is_primary; then
+    primary="$previous_primary"
+    primary_port="$previous_primary_port"
+  fi
 }
 
 build_sentinel_get_master_addr_by_name_command() {
