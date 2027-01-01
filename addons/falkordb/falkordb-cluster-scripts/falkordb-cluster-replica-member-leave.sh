@@ -86,6 +86,7 @@ parse_view_lines() {
         [[ -z ${target_ids[$id]} && ${hostname%%.*} != "$leave_name" ]] || return 1
         continue
       fi
+      if [[ -n $hostname ]]; then named_ids[$id]=1; fi
       if [[ ${hostname%%.*} == "$leave_name" ]]; then target_ids[$id]=1; fi
       row["$owner $id"]="$flags ${f[3]}"
       if [[ $owner == "$seed_id" ]]; then
@@ -238,6 +239,15 @@ check_reachable_quorum() {
 
 guard_slot_owner() {
   local id
+  # An empty target set can mean a replay or a slot owner missing its hostname.
+  if ((${#target_ids[@]} == 0)); then
+    for id in "${!slot_owner_any[@]}"; do
+      if [[ -z ${named_ids[$id]} ]]; then
+        echo "Cannot rule out $leave_name as unnamed slot owner $id" >&2
+        return 1
+      fi
+    done
+  fi
   for id in "${!target_ids[@]}"; do
     if [[ -n ${slot_owner_any[$id]} ]]; then
       echo "Node $id still owns slots, complete switchover first" >&2
@@ -353,7 +363,7 @@ cluster_member_leave() (
   local leave_name leave_fqdn leave_port leave_id leave_view seed_id
   local pv_self_id pv_self_flags pv_self_slots pv_lines
   local -a seed_rows=() # Repeated ID, flags, slot presence, endpoint.
-  local -A row=() slot_owner_any=()
+  local -A row=() slot_owner_any=() named_ids=()
   local -A target_ids=() peer_hosts=() peer_ports=() peer_views=()
   parse_leave_env || return 1
   select_seed || { echo "Cluster seed lookup failed" >&2; return 1; }

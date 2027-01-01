@@ -45,7 +45,7 @@ Describe "FalkorDB Cluster memberLeave"
         printf '%s\n' "$seed_row" "${peer_row/connected/bogus}" ;;
       "b-1.svc 7001 CLUSTER MYID")
         case "$scenario" in
-          unreachable|forgotten|late*) return 1 ;;
+          unreachable|forgotten*|late*) return 1 ;;
           myid_denied) echo "NOAUTH denied"; return 2 ;;
           myid_budget) return 3 ;;
           invalid_id) echo bogus ;;
@@ -53,7 +53,7 @@ Describe "FalkorDB Cluster memberLeave"
         esac ;;
       "b-1.svc 7001 CLUSTER NODES")
         case "$scenario" in
-          unreachable|forgotten|late*) return 1 ;;
+          unreachable|forgotten*|late*) return 1 ;;
           single|unknown) echo "$b 192.0.2.2:7001@17001 myself,master - 0 0 1 connected" ;;
           bad_single) echo "invalid" ;;
           other_became_owner)
@@ -87,7 +87,11 @@ Describe "FalkorDB Cluster memberLeave"
               echo "${leaving_row/,b-1.svc/}"
             fi
           fi
-          echo "$peer_row"
+          if [[ $scenario == forgotten_late_name ]]; then
+            echo "${peer_row/,c-0.svc/}"
+          else
+            echo "$peer_row"
+          fi
         else
           case "$scenario" in
             peer_denied) return 2 ;;
@@ -115,6 +119,10 @@ Describe "FalkorDB Cluster memberLeave"
             upper_id) echo "${dead_row/$d/${d^^}}" ;;
           esac
         fi
+        case "$scenario" in
+          forgotten_down|forgotten_up) echo "$b 192.0.2.2:9001@19001 master - 0 0 3 connected 42" ;;
+          forgotten_empty) echo "${dead_row/,d-0.svc/}" ;;
+        esac
         if [[ $(grep -Fc "$*" "$calls") -gt 1 ]]; then
           case "$scenario" in
             verify_dead) return 1 ;;
@@ -130,7 +138,7 @@ Describe "FalkorDB Cluster memberLeave"
           dead) echo "$leaving_row"; echo "${dead_row/master,fail/slave,fail}" ;;
           minority|majority) echo "$leaving_row"; echo "${dead_row/fail/fail?} 8000" ;;
           no_slots) echo "$leaving_row"; echo "$dead_row" ;;
-          forgotten|unknown|myid_only) return 0 ;;
+          forgotten*|unknown|myid_only) return 0 ;;
           master_down) echo "${leaving_row/$a/$d}"; echo "$dead_row 8000" ;;
           multiple|other_became_owner)
             echo "$leaving_row"
@@ -147,7 +155,8 @@ Describe "FalkorDB Cluster memberLeave"
           late_excluded)
             echo "$b 192.0.2.2:9001@19001 myself,slave $d 0 0 3 connected"
             echo "${seed_row/myself,master/master,fail}" ;;
-          late_self_owner) echo "$b 192.0.2.2:9001@19001 myself,master - 0 0 3 connected 42" ;;
+          forgotten_down) return 1 ;;
+          forgotten_up|late_self_owner) echo "$b 192.0.2.2:9001@19001 myself,master - 0 0 3 connected 42" ;;
           *) echo "$b 192.0.2.2:9001@19001 myself,slave $a 0 0 3 connected" ;;
         esac ;;
       "192.0.2.4 9004 CLUSTER NODES") return 1 ;;
@@ -173,7 +182,7 @@ Describe "FalkorDB Cluster memberLeave"
 
   Context "node hostname"
     check_hostname() {
-      local -A target_ids=() slot_owner_any=() row=()
+      local -A target_ids=() slot_owner_any=() named_ids=() row=()
       local leave_name=${2%%.*} seed_id=$a
       local view="$b $1 myself,slave $a 0 0 3 connected"
       parse_view_lines index "$b" "$view" || return 1
@@ -352,13 +361,31 @@ Describe "FalkorDB Cluster memberLeave"
     End
   End
 
-  It "verifies even when all peers forgot an unreachable target"
-    scenario=forgotten
-    When call cluster_member_leave
-    The status should be success
-    The stderr should include "not reachable"
-    The contents of file "$calls" should not include FORGET
-    The value "$(grep -c 'a-0.svc 7000 CLUSTER NODES' "$calls")" should eq 2
+  Context "unreachable target without a matching hostname"
+    Parameters:value forgotten_down forgotten_up
+    It "rejects an unnamed slot owner regardless of endpoint reachability ($1)"
+      scenario=$1
+      seed_row="${seed_row% *} 0-41 43-8191"
+      When call cluster_member_leave
+      The status should eq 1
+      The stderr should include "Cannot rule out b-1 as unnamed slot owner $b"
+      The contents of file "$calls" should include "192.0.2.2 9001 CLUSTER NODES"
+      The contents of file "$calls" should not include "ACL SAVE"
+      The contents of file "$calls" should not include FORGET
+      The contents of file "$calls" should not include RESET
+    End
+  End
+
+  Context "already forgotten target"
+    Parameters:value forgotten forgotten_late_name forgotten_empty
+    It "verifies a replay when every slot owner is named in at least one view ($1)"
+      scenario=$1
+      When call cluster_member_leave
+      The status should be success
+      The stderr should include "not reachable"
+      The contents of file "$calls" should not include FORGET
+      The value "$(grep -c 'a-0.svc 7000 CLUSTER NODES' "$calls")" should eq 2
+    End
   End
 
   It "accepts Unknown node when replaying after a partial leave"
