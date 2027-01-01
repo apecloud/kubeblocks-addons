@@ -9,21 +9,17 @@
 #   sets the pod's `kubeblocks.io/role` label; **anything that does not match a
 #   role name — an extra whitespace-separated token such as a version, a
 #   sentence, or an empty string — makes the controller DELETE the label**.
-#   So this script prints exactly one of: `primary`, `secondary`, or (only when
-#   no Sentinel answered at all, see rule 2) nothing.
+#   A successful probe prints one role token. A failed probe prints nothing
+#   on stdout and exits non-zero so the sample is skipped.
 #
-#   Role resolution order — a majority vote over the whole Sentinel fleet:
-#     1. Ask EVERY Sentinel for the master address of this component
-#        (`SENTINEL GET-MASTER-ADDR-BY-NAME <VALKEY_COMPONENT_NAME>`; the reply
-#        is two lines: host and port).  The address reported by the MOST
-#        Sentinels is the cluster master.  This Pod is `primary` iff the winning
-#        address is its OWN advertised address, otherwise `secondary`.
-#        Only one address can win a vote, so at most one Pod can call itself
-#        primary — no ping-pong over the exclusive `primary` label.
-#     2. Every Sentinel query FAILED (connection refused / reset / timed out, or
-#        credentials refused) → print NOTHING.  Nobody could tell us who the
-#        master is, so this Pod has no confirmed role.  KubeBlocks 1.0.x turns
-#        that into "no role label on this Pod" (see the output contract above).
+#   Role resolution order:
+#     1. Ask Sentinels for the master address of this component using
+#        `SENTINEL GET-MASTER-ADDR-BY-NAME <VALKEY_COMPONENT_NAME>`.
+#        An address must win a strict majority of attempted targets. Only
+#        the elected pod running as master reports `primary`; others report
+#        `secondary`. If addresses are reported but none wins, a local slave
+#        reports `secondary` and other roles skip the sample.
+#     2. Every Sentinel query failed → report `secondary` (see TLS below).
 #     3. At least one Sentinel ANSWERED but none knows a master (an unknown
 #        master name yields an empty reply) → nothing has been registered as
 #        master yet (cluster bootstrap / registration pending): fall back to
@@ -44,11 +40,9 @@
 #   update never reached the stale pod.  Voting on the Sentinel-reported
 #   address, and refusing to guess when nobody answered, ends that.
 #
-#   Query targets: the Sentinel headless service
-#   (SENTINEL_HEADLESS_SVC_HOST — a serviceVarRef to the sentinel component's
-#   `headless` service) is asked first, then the individual Sentinel pods
-#   (SENTINEL_POD_FQDN_LIST).  All of them are asked (the vote wants every
-#   answer); SENTINEL_MAX_ATTEMPTS can cap the number of hosts when a cluster
+#   Query targets: use SENTINEL_POD_FQDN_LIST when available. Querying
+#   SENTINEL_HEADLESS_SVC_HOST as well could count the same Sentinel twice.
+#   SENTINEL_MAX_ATTEMPTS can cap the number of hosts when a cluster
 #   has a very large Sentinel fleet.  Every attempt is wrapped in `timeout 1`
 #   so a black-holed Sentinel cannot eat the whole roleProbe budget
 #   (timeoutSeconds 3).
@@ -131,15 +125,12 @@ parse_role_line() {
   done <<<"${1}"
 }
 
-# collect_sentinel_targets — print the hosts to ask, one per line: the
-# Sentinel headless service first, then the individual Sentinel pods. Empty
-# entries (trailing commas, unset vars) and duplicates are dropped. Pure bash
-# (no child process), and it prints instead of exporting so the unit tests can
-# assert the order directly.
+# Print unique pod targets in order. Only fall back to the headless service
+# when the pod list contains no usable entries.
 collect_sentinel_targets() {
   local raw part existing seen_it
   local printed=()
-  for raw in "${SENTINEL_HEADLESS_SVC_HOST:-}" "${SENTINEL_POD_FQDN_LIST:-}"; do
+  for raw in "${SENTINEL_POD_FQDN_LIST:-}" "${SENTINEL_HEADLESS_SVC_HOST:-}"; do
     [ -n "${raw}" ] || continue
     local -a parts=()
     IFS=',' read -ra parts <<<"${raw}"
@@ -156,6 +147,9 @@ collect_sentinel_targets() {
       printed+=("${part}")
       printf '%s\n' "${part}"
     done
+    if [ "${#printed[@]}" -gt 0 ]; then
+      break
+    fi
   done
 }
 
@@ -225,12 +219,11 @@ sentinel_query_master_addr() {
   return 0
 }
 
-# vote_master_addr <newline separated "host:port" answers> — print the address
-# the most Sentinels reported, or nothing when there is no answer at all.
-# Ties are broken lexicographically so the outcome is deterministic: exactly one
-# address can win, so at most one Pod can consider itself the primary.
+# vote_master_addr <newline separated "host:port" answers> <attempts>
+# Print only an address backed by a strict majority of attempted targets.
 vote_master_addr() {
-  local answers="$1" line key
+  local answers="$1" total_targets="${2:-0}" line key
+  (( total_targets > 0 )) || return 0
   local -A counts=()
   local best_key="" best_count=0
 
@@ -241,14 +234,13 @@ vote_master_addr() {
   done <<<"${answers}"
 
   for key in "${!counts[@]}"; do
-    if [ "${counts[${key}]}" -gt "${best_count}" ] ||
-      { [ "${counts[${key}]}" -eq "${best_count}" ] && [ -n "${best_key}" ] && [ "${key}" \< "${best_key}" ]; }; then
+    if [ "${counts[${key}]}" -gt "${best_count}" ]; then
       best_key="${key}"
       best_count="${counts[${key}]}"
     fi
   done
 
-  if [ -n "${best_key}" ]; then
+  if (( best_count * 2 > total_targets )); then
     printf '%s' "${best_key}"
   fi
   return 0
@@ -310,25 +302,30 @@ is_own_master_addr() {
 }
 
 # decide_role <local role line> <mode> [detail] — print exactly one role token
-# (or nothing, or exit non-zero to make KubeBlocks skip the sample):
-#   voted          → a Sentinel-majority address is in voted_host/voted_port:
-#                    `primary` when it is this pod's own address, else
-#                    `secondary`.
+# or exit non-zero to make KubeBlocks skip the sample.
+#   voted          → primary only for the elected pod running as master.
+#   no_majority    → report a local slave as secondary, otherwise skip.
 #   local_authority → no Sentinel knows a master (bootstrap), so this pod's own
 #                    INFO replication is the only authority: `role:master` →
 #                    `primary`, `role:slave` → `secondary`.
-#   no_authority   → every Sentinel query failed: print NOTHING.  `detail`
-#                    carries the failure reason for the stderr diagnostic.
+#   no_authority   → every Sentinel query failed: report secondary.
 decide_role() {
   local role_line="$1" mode="$2" detail="${3:-unknown}"
 
   case "${mode}" in
     voted)
-      if is_own_master_addr "${voted_host}" "${voted_port}"; then
+      if [ "${role_line}" = "role:master" ] && is_own_master_addr "${voted_host}" "${voted_port}"; then
         printf '%s' "primary"
       else
         printf '%s' "secondary"
       fi
+      ;;
+    no_majority)
+      if [ "${role_line}" != "role:slave" ]; then
+        echo "Sentinel master vote has no strict majority; skipping role sample" >&2
+        exit 1
+      fi
+      printf '%s' "secondary"
       ;;
     no_authority)
       printf '%s' "secondary"
@@ -363,7 +360,7 @@ __check_role_main() {
   # The pod's own announced address comes from the runtime conf (pure bash read).
   read_own_announce_addr
 
-  # ── 1. Majority vote over the whole Sentinel fleet ──────────────────────
+  # ── 1. Majority vote over attempted targets ────────────────────────────
   voted_host=""
   voted_port=""
   sentinel_mode="local_authority"
@@ -378,9 +375,7 @@ __check_role_main() {
   else
     sentinel_targets_raw=$(collect_sentinel_targets)
     sentinel_answers=""
-    # `answered` counts every Sentinel that REPLYED (with an address, or with
-    # "no master under that name"); `no_master` replies are successes without an
-    # address, and only "did not answer at all" makes this pod role-less.
+    # Attempts include timeouts. Replies include "no master" during bootstrap.
     sentinel_answered=0
     attempts=0
     while IFS= read -r target; do
@@ -401,16 +396,18 @@ __check_role_main() {
     done <<<"${sentinel_targets_raw}"
 
     if [ "${sentinel_answered}" -eq 0 ]; then
-      # Nobody answered: no role claim at all (see rule 2 in the header).
+      # All queries failed, including during a TLS rollout.
       sentinel_mode="no_authority"
     else
-      voted_key=$(vote_master_addr "${sentinel_answers}")
+      voted_key=$(vote_master_addr "${sentinel_answers}" "${attempts}")
       if [ -n "${voted_key}" ]; then
         voted_host="${voted_key%:*}"
         voted_port="${voted_key##*:}"
         sentinel_mode="voted"
+      elif [ -n "${sentinel_answers}" ]; then
+        sentinel_mode="no_majority"
       fi
-      # else: answered, but no master registered yet → local_authority.
+      # Replies without any registered address keep local_authority.
     fi
   fi
   set_xtrace_when_ut_mode_false
