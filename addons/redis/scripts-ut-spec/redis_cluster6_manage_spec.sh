@@ -198,6 +198,203 @@ Describe "Redis Cluster6 Manage Script Tests"
     End
   End
 
+  Describe "fresh cluster preflight"
+    get_configured_announce_ip() { echo "$1"; }
+    check_initialize_nodes_ready() { checks+="ready$# "; }
+    redis_cluster_cli() {
+      [[ $* == *DBSIZE ]] || return 1
+      if [[ $2 == b-0 ]]; then echo 1; else echo 0; fi
+    }
+    create_redis_cluster() { checks+=create; return 1; }
+
+    It "checks readiness and blocks creation on a nonempty primary"
+      KB_CLUSTER_POD_NAME_LIST=a-0,b-0,c-0,a-1
+      KB_CLUSTER_POD_FQDN_LIST=$KB_CLUSTER_POD_NAME_LIST
+      declare -gA initialize_redis_cluster_primary_nodes initialize_redis_cluster_secondary_nodes initialize_pod_name_to_advertise_host_port_map
+      initialize_redis_cluster_primary_nodes[stale]=stale:6379
+      initialize_redis_cluster_secondary_nodes[stale]=stale:6379
+      initialize_pod_name_to_advertise_host_port_map[stale]=stale:6379
+      checks=""
+      When call initialize_redis_cluster
+      The status should eq 1
+      The variable checks should equal "ready3 ready1 "
+      The variable initialize_pod_name_to_advertise_host_port_map[stale] should be blank
+      The stderr should include "b-0:6379"
+    End
+  End
+
+  Describe "initial Redis 5/6 secondaries on a shared host"
+    get_configured_announce_ip() { echo 10.0.0.1; }
+    get_joined_primary_id() { echo primary; }
+    get_cluster_nodes_info() {
+      echo "primary 10.0.0.1:7000@17000 myself,master - 0 1 1 connected 0-5460"
+      echo "other 10.0.0.1:7002@17002 slave primary 0 1 1 connected"
+      if [[ $joined == yes ]]; then
+        echo "replica 10.0.0.1:7001@17001 slave primary 0 1 1 connected"
+      fi
+    }
+    secondary_replicated_to_primary() { echo "$1" >&2; }
+    verify_secondary_in_all_primaries() { [[ "$1" == 10.0.0.1:7001 ]]; }
+
+    Parameters
+      yes ""
+      no 10.0.0.1:7001
+    End
+
+    It "checks the full ip:port on re-entry with replica present=$1"
+      KB_CLUSTER_POD_NAME_LIST=a-0,b-0,c-0,a-1
+      KB_CLUSTER_POD_FQDN_LIST=$KB_CLUSTER_POD_NAME_LIST
+      ALL_SHARDS_ADVERTISED_PORT="a@a-svc-0:7000,a-svc-1:7001.b@b-svc-0:7003.c@c-svc-0:7004"
+      joined=$1
+      When call join_initial_secondary_nodes
+      The status should be success
+      The stderr should eq "$2"
+      The output should include "verified in all primaries"
+    End
+  End
+
+  Describe "postProvision routing"
+    check_cluster_initialized() { return "$probe"; }
+    initialize_redis_cluster() { actions+=create; }
+    sync_acl_for_redis_cluster_shard() { actions+=acl; [[ "$scenario" != acl-failure ]]; }
+    scale_out_redis_cluster_shard() { actions+=" scale"; }
+    join_initial_secondary_nodes() { actions+="join"; [[ "$scenario" != join-failure ]]; }
+    check_slots_covered() { actions+=" check $*"; [[ "$scenario" != unstable ]]; }
+    get_cluster_info_with_retry() {
+      [[ "$1:$2" == a-0.example:7100 ]] || return 1
+      case "$scenario" in
+        down) return 1 ;;
+        fresh) echo cluster_known_nodes:1 ;;
+        *) echo cluster_known_nodes:4 ;;
+      esac
+    }
+    get_cluster_id() { echo owner; }
+    count_node_slots() {
+      case "$scenario" in
+        zero) echo 0 ;;
+        partial) echo 4095 ;;
+        invalid) echo invalid ;;
+        *) echo 4096 ;;
+      esac
+    }
+
+    Parameters
+      a 1 fresh 0 create
+      b 1 fresh 0 ""
+      a 2 down 1 ""
+      b 2 down 1 ""
+      b 0 healthy 0 "acl scale"
+      b 0 acl-failure 1 acl
+      a 0 fresh 0 "acl scale"
+      a 0 zero 0 "acl scale"
+      a 0 partial 0 "acl scale"
+      a 0 healthy 0 "join check a-0.example:7100 7100"
+      a 0 join-failure 1 join
+      a 0 unstable 1 "join check a-0.example:7100 7100"
+      a 0 down 1 ""
+      a 0 invalid 1 ""
+      a 0 bad-port 1 ""
+    End
+
+    It "routes shard $1 with probe $2 and $3"
+      CURRENT_SHARD_COMPONENT_SHORT_NAME=$1
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="d:d,b:b,a:a,c:c"
+      CURRENT_SHARD_POD_FQDN_LIST="a-1.example,a-0.example"
+      REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT="a:7100"
+      probe=$2 scenario=$3 actions=""
+      if [[ "$scenario" == bad-port ]]; then
+        REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT="a:invalid"
+        get_cluster_info_with_retry() { echo cluster_known_nodes:1; }
+      fi
+      When call initialize_or_scale_out_redis_cluster
+      The status should eq "$4"
+      The variable actions should equal "$5"
+      The stdout should not include "Sleeping"
+      The stderr should not include "syntax error"
+    End
+  End
+
+  Describe "scale-out without automatic cluster repair"
+    init_other_components_and_pods_info() { other_component_nodes=(new:6379 old:6379); }
+    init_current_comp_default_nodes_for_scale_out() { scale_out_shard_default_primary_node[x]=x:6379; }
+    get_cluster_id() { echo primary; [[ $scenario != id-failure ]]; }
+    check_slots_covered() {
+      [[ $scenario == unstable && $checked != yes ]] || return 1
+      checked=yes
+    }
+    check_current_shard_other_nodes_are_joined() { :; }
+    count_node_slots() { echo 4096; }
+    find_exist_available_node() { echo old:6379; return 1; }
+    fix_unstable_cluster_and_defer() { echo "unexpected fix" >&2; }
+    scale_out_shard_primary_join_cluster() { echo "unexpected join" >&2; }
+    scale_out_shard_reshard() { echo "unexpected reshard" >&2; }
+    forget_fail_node_when_cluster_is_ok() { echo "unexpected forget" >&2; }
+
+    Parameters
+      unstable "not stable"
+      id-failure "cluster id"
+      anchor-failure "No exist available node"
+    End
+
+    It "stops before repair, join or reshard on $1"
+      scenario=$1
+      CURRENT_SHARD_COMPONENT_SHORT_NAME=x CURRENT_SHARD_COMPONENT_NAME=x
+      CURRENT_SHARD_POD_NAME_LIST=x-0 KB_CLUSTER_POD_NAME_LIST=x-0,b-0,c-0,d-0
+      KB_CLUSTER_POD_FQDN_LIST=$KB_CLUSTER_POD_NAME_LIST
+      When call scale_out_redis_cluster_shard
+      The status should eq 1
+      The stderr should include "$2"
+      The stderr should not include "unexpected"
+      The stdout should include "default primary"
+    End
+  End
+
+  It "avoids POSIX character classes in the ACL parser for mawk 1.3.3"
+    When call declare -f sync_acl_for_redis_cluster_shard
+    The output should not include "[:"
+  End
+
+  Describe "ACL synchronization under xtrace"
+    get_cluster_info_with_retry() {
+      case "$1:$2" in
+        src-0:7100) printf 'cluster_state:ok:extra\r\n' ;;
+        src-1:7100) printf 'other_cluster_state:ok\r\ncluster_state:ok \r\n' ;;
+      esac
+    }
+    redis-cli() {
+      case "$*" in
+        *"src-1"*"ACL LIST") printf 'user default on\r\n\r\nuser app on >rule-secret ~* +get\r\n' ;;
+        *"dst-0 -p 7200 ACL SETUSER app on >rule-secret ~* +get") printf 'OK\r\n' ;;
+        *"dst-0 -p 7200 ACL SAVE") printf '%s\r\n' "$save_reply" ;;
+        *) echo "unexpected ACL command" >&2; return 1 ;;
+      esac
+    }
+    traced_acl() {
+      local ut_mode=false REDIS_DEFAULT_PASSWORD='acl-secret' rc=0
+      local KB_CLUSTER_POD_FQDN_LIST=dst-0,src-0,src-1 CURRENT_SHARD_POD_FQDN_LIST=dst-0
+      local REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT=src:7100,dst:7200
+      set -x
+      sync_acl_for_redis_cluster_shard || rc=$?
+      [[ $- == *x* ]] || return 9
+      set +x
+      echo "ACL returned $rc"
+      return "$rc"
+    }
+    Parameters
+      OK 0
+      ERR 1
+    End
+    It "validates CRLF rules and restores tracing after SAVE replies $1"
+      save_reply=$1
+      When run traced_acl
+      The status should eq "$2"
+      The stdout should include "ACL returned $2"
+      The stdout should not include "secret"
+      The stderr should not include "secret"
+      The stderr should not include "unexpected ACL command"
+    End
+  End
+
   Describe "sync_acl_for_redis_cluster_shard() (Redis 6)"
     # Contract mirrors redis_cluster_manage_spec.sh: only a pod reporting
     # cluster_state "ok" with a successful ACL LIST may be trusted; otherwise

@@ -321,74 +321,220 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "redis-cli exit status before restoring xtrace"
+    redis-cli() { echo PONG; return 7; }
+
+    Parameters
+      check_redis_server_ready
+      get_cluster_info
+      get_cluster_nodes_info
+    End
+
+    It "rejects a failed $1 even with a nonempty reply"
+      When call "$1" node 6379
+      The status should eq 1
+      The stderr should include "Failed to execute"
+      The stdout should be blank
+    End
+  End
+
+  Describe "bootstrap shard selection"
+    It "sorts nonempty short names in the C locale"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-b:b,,shard-2:x,shard-10:y"
+      sort() { [[ "$LC_ALL" == C ]] && command sort; }
+      When call get_first_shard_component
+      The output should eq "shard-10"
+    End
+
+    It "counts nonempty shard names independently of the pod count"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-b:b,:empty,shard-2:x,shard-10:y"
+      When call get_all_shards_count
+      The output should eq 3
+    End
+
+    It "refuses fewer than three shards"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="a:a,,b:b"
+      When call get_all_shards_count
+      The status should eq 1
+      The stdout should be blank
+    End
+  End
+
   Describe "check_cluster_initialized()"
-    Context "returns 0 when cluster is initialized"
-      get_cluster_info() {
-        echo "cluster_state:ok"
-        return 0
-      }
+    get_cluster_info_with_retry() {
+      local state=fail known=1 assigned=0 size=0
+      case "$1" in
+        fresh) ;;
+        ready) state=ok known=6 assigned=16384 size=08 ;;
+        down) return 1 ;;
+        empty) return 0 ;;
+        partial) known=3 ;;
+        alone) assigned=1 ;;
+        small) state=ok known=2 assigned=16384 size=2 ;;
+        incomplete) state=ok known=3 assigned=16383 size=3 ;;
+        unhealthy) known=3 assigned=16384 size=3 ;;
+        invalid) state=unknown ;;
+        bad-known) state=ok known=x assigned=16384 size=3 ;;
+        bad-slots) assigned=0x ;;
+        bad-size) size=x ;;
+        missing) printf 'cluster_state:fail\ncluster_known_nodes:1\n'; return ;;
+      esac
+      printf 'cluster_state:%s\r\ncluster_known_nodes:%s\r\ncluster_slots_assigned:%s\r\ncluster_size:%s\r\n' \
+        "$state" "$known" "$assigned" "$size"
+    }
 
-      setup() {
-        export KB_CLUSTER_POD_IP_LIST="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
+    It "accepts a healthy CRLF response despite earlier uncertain nodes"
+      When call check_cluster_initialized "down,fresh,partial,ready"
+      The status should eq 0
+      The stdout should include "already initialized on ready"
+      The stderr should include "Cannot probe Redis Cluster pod down"
+    End
 
-      un_setup() {
-        unset KB_CLUSTER_POD_IP_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
+    It "stops probing immediately on a healthy response"
+      When call check_cluster_initialized "ready,down"
+      The status should eq 0
+      The stdout should include "already initialized on ready"
+      The stderr should be blank
+    End
 
-      It "returns 0 when cluster is initialized"
-        When call check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$SERVICE_PORT"
-        The status should be success
-        The output should include "Redis Cluster already initialized"
+    It "allows initialization only when all pods are fresh"
+      When call check_cluster_initialized "fresh,fresh"
+      The status should eq 1
+    End
+
+    It "does not classify an empty pod list as fresh"
+      When call check_cluster_initialized ""
+      The status should eq 2
+    End
+
+    Context "incomplete topology or malformed probes"
+      Parameters
+        "down,fresh"
+        "fresh,down"
+        "fresh,empty"
+        "fresh,missing"
+        "partial"
+        "alone"
+        "small"
+        "incomplete"
+        "unhealthy"
+        "invalid"
+        "bad-known"
+        "bad-slots"
+        "bad-size"
+      End
+
+      It "defers initialization for '$1'"
+        When call check_cluster_initialized "$1"
+        The status should eq 2
+        The stderr should not be blank
+      End
+    End
+  End
+
+  Describe "get_joined_primary_id()"
+    get_cluster_info_with_retry() {
+      case "$1" in
+        down) return 1 ;;
+        invalid) echo cluster_known_nodes:bad ;;
+        fresh) echo cluster_known_nodes:1 ;;
+        *) printf 'cluster_known_nodes:3\r\n' ;;
+      esac
+    }
+    get_cluster_id() {
+      case "$1" in
+        id-error) return 1 ;;
+        no-id) return 0 ;;
+        *) echo primary ;;
+      esac
+    }
+    count_node_slots() {
+      case "$1" in
+        zero) echo 0 ;;
+        bad-slots) echo x ;;
+        slot-error) echo 1; return 1 ;;
+        *) echo 08 ;;
+      esac
+    }
+
+    Parameters
+      owner 0 primary
+      fresh 0 ""
+      zero 0 ""
+      down 1 ""
+      invalid 1 ""
+      no-id 1 ""
+      id-error 1 ""
+      bad-slots 1 ""
+      slot-error 1 ""
+    End
+
+    It "distinguishes '$1' from a confirmed slot owner"
+      When call get_joined_primary_id "$1" 6379
+      The status should eq "$2"
+      The output should eq "$3"
+      The stderr should not include "syntax error"
+    End
+  End
+
+  Describe "bootstrap queries with xtrace enabled"
+    redis-cli() {
+      case "$*" in
+        "--tls -h fresh -p 7000 DBSIZE") [[ $REDISCLI_AUTH == "$REDIS_DEFAULT_PASSWORD" ]] || return 1; printf '0\r\n' ;;
+        *"-h data -p 7001"*"DBSIZE") echo 4 ;;
+        *"-h down -p 7001"*"DBSIZE") echo 0; return 7 ;;
+        *"-h fresh -p 7000"*"config get cluster-announce-ip") printf 'cluster-announce-ip\n10.0.0.1\n' ;;
+        *) return 1 ;;
+      esac
+    }
+
+    traced_query() {
+      local ut_mode=false REDIS_DEFAULT_PASSWORD='query-secret' REDIS_CLI_TLS_CMD=--tls rc=0
+      set -x
+      "$@" || rc=$?
+      [[ $- == *x* ]] || return 9
+      set +x
+      return "$rc"
+    }
+
+    Context "DBSIZE"
+      Parameters
+        fresh:7000 0
+        data:7001 1
+        down:7001 1
+      End
+
+      It "requires a successful zero on every primary, including $1"
+        When run traced_query check_initialize_nodes_empty fresh:7000 "$1"
+        The status should eq "$2"
+        The stdout should be blank
+        The stderr should not include "query-secret"
+        The stderr should include "$1"
       End
     End
 
-    Context "returns 1 when cluster is not initialized"
-      get_cluster_info() {
-        echo "cluster_state:fail"
-        return 0
-      }
+    Context "cluster-announce-ip"
+      Parameters
+        fresh 0 10.0.0.1
+        down 1 ""
+      End
 
-      setup() {
-        export KB_CLUSTER_POD_IP_LIST="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_IP_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns 1 when cluster is not initialized"
-        When call check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$SERVICE_PORT"
-        The status should be failure
-        The stderr should include "Redis Cluster not initialized"
+      It "protects the password when querying $1"
+        When run traced_query get_configured_announce_ip "$1" 7000
+        The status should eq "$2"
+        The output should eq "$3"
+        The stderr should not include "query-secret"
       End
     End
+  End
 
-    Context "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST=""
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
-
-      It "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
-        When run check_cluster_initialized "$KB_CLUSTER_POD_FQDN_LIST"
-        The status should be failure
-        The stderr should include "Error: Required environment variable cluster_pod_fqdn_list is not set."
-      End
-    End
+  It "keeps the bootstrap parsers compatible with mawk 1.3.3"
+    bootstrap_parsers() {
+      declare -f check_cluster_initialized get_joined_primary_id get_first_shard_component get_all_shards_count
+    }
+    When call bootstrap_parsers
+    The status should be success
+    The output should not include "[:"
   End
 
   Describe "build_redis_cluster_create_command()"

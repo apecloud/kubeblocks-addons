@@ -593,6 +593,24 @@ Describe "Redis Cluster Manage Bash Script Tests"
       End
     End
 
+    Context "invalid initialization addresses"
+      Parameters
+        "redis-shard-98x-0" "shard-98x@advertised-1:30000"
+        "redis-shard-98x-0" "shard-98x@advertised-0:bad"
+        "redis-shard-98x-0" "shard-98x@advertised-0:"
+        "redis-shard-98x-bad" ""
+      End
+
+      It "rejects an invalid ordinal or missing numeric port for $1 ($2)"
+        KB_CLUSTER_POD_NAME_LIST=redis-shard-98x-0
+        KB_CLUSTER_POD_FQDN_LIST=$1
+        ALL_SHARDS_ADVERTISED_PORT=$2
+        When call gen_initialize_redis_cluster_node true
+        The status should eq 1
+        The stderr should include "$1"
+      End
+    End
+
   Describe "gen_initialize_redis_cluster_primary_node()"
     It "calls gen_initialize_redis_cluster_node with 'true'"
       gen_initialize_redis_cluster_node() {
@@ -631,15 +649,17 @@ Describe "Redis Cluster Manage Bash Script Tests"
         neighbor=10.0.0.3:7002@17002
         exact=10.0.0.3:7001@17001
       fi
-      declare -gA initialize_redis_cluster_primary_nodes=([shard-a-0]=a:6379 [b]=b:6379 [c]=c:6379)
-      declare -gA initialize_pod_name_to_advertise_host_port_map=([shard-a-0]=a:6379)
-      declare -gA initialize_redis_cluster_secondary_nodes=([shard-a-1]="$endpoint")
       declare -gA scale_out_shard_default_primary_node=([shard-a-0]=a:6379)
       declare -gA scale_out_shard_default_other_nodes=([shard-a-1]="$endpoint")
     }
 
-    gen_initialize_redis_cluster_primary_node() { :; }
-    gen_initialize_redis_cluster_secondary_nodes() { :; }
+    gen_initialize_redis_cluster_primary_node() {
+      initialize_redis_cluster_primary_nodes=([shard-a-0]=a:6379 [b]=b:6379 [c]=c:6379)
+      initialize_pod_name_to_advertise_host_port_map[shard-a-0]=a:6379
+    }
+    gen_initialize_redis_cluster_secondary_nodes() { initialize_redis_cluster_secondary_nodes[shard-a-1]=$endpoint; }
+    check_initialize_nodes_empty() { :; }
+    get_cluster_info_with_retry() { echo cluster_known_nodes:3; }
     check_initialize_nodes_ready() { :; }
     create_redis_cluster() { :; }
     check_slots_covered() { :; }
@@ -647,11 +667,14 @@ Describe "Redis Cluster Manage Bash Script Tests"
     init_current_comp_default_nodes_for_scale_out() { :; }
     check_current_shard_other_nodes_are_joined() { return 1; }
     count_node_slots() { echo 16384; }
-    secondary_replicated_to_primary() { echo "replicate $1"; }
+    secondary_replicated_to_primary() {
+      [[ "$joined" == false ]] || return 1
+      echo "replicate $1"
+    }
     get_cluster_nodes_info() {
       echo "p 10.0.0.1:6379@16379 myself,master - 0 1 1 connected"
       echo "s $neighbor slave p 0 1 1 connected"
-      if [ "$joined" = true ]; then
+      if [[ "$joined" == true || ( "$joined" == partial && "$1" == a ) ]]; then
         echo "r $exact slave p 0 1 1 connected"
       fi
     }
@@ -667,6 +690,16 @@ Describe "Redis Cluster Manage Bash Script Tests"
       When call initialize_redis_cluster
       The status should be success
       The output should include "verified in all primaries"
+      The output should not include "initialized secondary node"
+    End
+
+    It "waits for a $1 replica already attached but missing on another primary"
+      setup_secondary "$1"
+      joined=partial
+      When call join_initial_secondary_nodes
+      The status should eq 1
+      The stderr should include "Failed to verify secondary node"
+      The stdout should not include "initialized secondary node"
     End
 
     It "rejects a different $1 secondary during initialization"
@@ -696,6 +729,11 @@ Describe "Redis Cluster Manage Bash Script Tests"
   End
 
   Describe "initialize_redis_cluster()"
+    check_initialize_nodes_empty() { :; }
+    gen_initialize_redis_cluster_secondary_nodes() { :; }
+    get_cluster_info_with_retry() { echo cluster_known_nodes:3; }
+    count_node_slots() { echo 5461; }
+    check_node_in_cluster() { return 1; }
 
     Context "when failed to get primary nodes or primary nodes count is less than 3"
       gen_initialize_redis_cluster_primary_node() {
@@ -907,10 +945,8 @@ Describe "Redis Cluster Manage Bash Script Tests"
       gen_initialize_redis_cluster_secondary_nodes() {
         declare -gA initialize_redis_cluster_secondary_nodes
         initialize_redis_cluster_secondary_nodes["redis-shard-98x-1"]="10.42.0.2:6379"
+        initialize_pod_name_to_advertise_host_port_map["redis-shard-98x-0"]="10.42.0.1:6379"
       }
-
-      declare -gA initialize_pod_name_to_advertise_host_port_map
-      initialize_pod_name_to_advertise_host_port_map["redis-shard-98x-0"]="10.42.0.1:6379"
 
       get_cluster_id() {
         echo ""
@@ -932,7 +968,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
         When run initialize_redis_cluster
         The status should be failure
         The stderr should include "Failed to get the cluster id from cluster nodes of the mapping primary node: 10.42.0.1:6379"
-        The stdout should include "mapping_primary_fqdn: 10.42.0.1, mapping_primary_endpoint_with_port: 10.42.0.1:6379, mapping_primary_cluster_id: "
+        The stdout should include "Redis cluster check primary nodes slots covered successfully"
       End
     End
 
@@ -959,10 +995,8 @@ Describe "Redis Cluster Manage Bash Script Tests"
       gen_initialize_redis_cluster_secondary_nodes() {
         declare -gA initialize_redis_cluster_secondary_nodes
         initialize_redis_cluster_secondary_nodes["redis-shard-98x-1"]="10.42.0.2:6379"
+        initialize_pod_name_to_advertise_host_port_map["redis-shard-98x-0"]="10.42.0.1:6379"
       }
-
-      declare -gA initialize_pod_name_to_advertise_host_port_map
-      initialize_pod_name_to_advertise_host_port_map["redis-shard-98x-0"]="10.42.0.1:6379"
 
       get_cluster_id() {
         echo "cluster_id_123"
@@ -1276,7 +1310,8 @@ Describe "Redis Cluster Manage Bash Script Tests"
       }
 
       fix_unstable_cluster_and_defer() {
-        return 0
+        echo "unexpected cluster fix" >&2
+        return 1
       }
 
       count_node_slots() {
@@ -1519,6 +1554,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
   End
 
   Describe "initialize_or_scale_out_redis_cluster()"
+    ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-98x:a,shard-7hy:b,shard-jwl:c"
 
     Context "when Redis Cluster is not initialized"
       check_cluster_initialized() {
@@ -1530,6 +1566,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
       }
 
       setup() {
+        CURRENT_SHARD_COMPONENT_SHORT_NAME=shard-7hy
         export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
       }
       Before "setup"
@@ -1561,6 +1598,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
       }
 
       setup() {
+        CURRENT_SHARD_COMPONENT_SHORT_NAME=shard-98x
         export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
       }
       Before "setup"
@@ -1588,6 +1626,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
       }
 
       setup() {
+        CURRENT_SHARD_COMPONENT_SHORT_NAME=shard-7hy
         export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
       }
       Before "setup"
@@ -1622,6 +1661,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
       }
 
       setup() {
+        CURRENT_SHARD_COMPONENT_SHORT_NAME=shard-98x
         export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
       }
       Before "setup"
@@ -1637,6 +1677,209 @@ Describe "Redis Cluster Manage Bash Script Tests"
         The stderr should include "Failed to scale out Redis Cluster shard"
         The stdout should include "Redis Cluster already initialized, scaling out the shard..."
       End
+    End
+  End
+
+  Describe "fresh cluster preflight"
+    get_configured_announce_ip() { echo "$1"; }
+    check_initialize_nodes_ready() { checks+="ready$# "; }
+    redis_cluster_cli() {
+      [[ $* == *DBSIZE ]] || return 1
+      if [[ $2 == b-0 ]]; then echo 1; else echo 0; fi
+    }
+    create_redis_cluster() { checks+=create; return 1; }
+
+    It "checks readiness and blocks creation on a nonempty primary"
+      KB_CLUSTER_POD_NAME_LIST=a-0,b-0,c-0,a-1
+      KB_CLUSTER_POD_FQDN_LIST=$KB_CLUSTER_POD_NAME_LIST
+      declare -gA initialize_redis_cluster_primary_nodes initialize_redis_cluster_secondary_nodes initialize_pod_name_to_advertise_host_port_map
+      initialize_redis_cluster_primary_nodes[stale]=stale:6379
+      initialize_redis_cluster_secondary_nodes[stale]=stale:6379
+      initialize_pod_name_to_advertise_host_port_map[stale]=stale:6379
+      checks=""
+      When call initialize_redis_cluster
+      The status should eq 1
+      The variable checks should equal "ready3 ready1 "
+      The variable initialize_pod_name_to_advertise_host_port_map[stale] should be blank
+      The stderr should include "b-0:6379"
+    End
+  End
+
+  Describe "initial replica propagation"
+    get_joined_primary_id() {
+      case "$1" in
+        new) return 0 ;;
+        down) return 1 ;;
+        *) echo owner ;;
+      esac
+    }
+    check_node_in_cluster() { checked+="$1:$2/$3 "; }
+
+    It "leaves replicas of a concurrent zero-slot shard untouched"
+      KB_CLUSTER_POD_NAME_LIST=a-0,b-0,c-0,new-0,new-1
+      KB_CLUSTER_POD_FQDN_LIST=$KB_CLUSTER_POD_NAME_LIST
+      get_joined_primary_id() { [[ $1 == new-0 ]] || return 1; }
+      checked=""
+      When call join_initial_secondary_nodes
+      The status should eq 0
+      The variable checked should be blank
+      The stdout should not include "verified in all primaries"
+    End
+
+    It "only checks the primaries that own slots"
+      checked=""
+      When call verify_secondary_in_all_primaries replica a:6379 new:6379 c:6380
+      The status should be success
+      The variable checked should equal "a:6379/replica c:6380/replica "
+    End
+
+    It "does not treat a failed primary probe as a confirmed standalone node"
+      checked=""
+      When call verify_secondary_in_all_primaries replica down:6379
+      The status should eq 1
+      The variable checked should be blank
+    End
+  End
+
+  Describe "postProvision routing"
+    check_cluster_initialized() { return "$probe"; }
+    initialize_redis_cluster() { actions+=create; }
+    sync_acl_for_redis_cluster_shard() { actions+=acl; [[ "$scenario" != acl-failure ]]; }
+    scale_out_redis_cluster_shard() { actions+=" scale"; }
+    join_initial_secondary_nodes() { actions+="join"; [[ "$scenario" != join-failure ]]; }
+    check_slots_covered() { actions+=" check $*"; [[ "$scenario" != unstable ]]; }
+    get_cluster_info_with_retry() {
+      [[ "$1:$2" == a-0.example:7100 ]] || return 1
+      case "$scenario" in
+        down) return 1 ;;
+        fresh) echo cluster_known_nodes:1 ;;
+        *) echo cluster_known_nodes:4 ;;
+      esac
+    }
+    get_cluster_id() { echo owner; }
+    count_node_slots() {
+      case "$scenario" in
+        zero) echo 0 ;;
+        partial) echo 4095 ;;
+        invalid) echo invalid ;;
+        *) echo 4096 ;;
+      esac
+    }
+
+    Parameters
+      a 1 fresh 0 create
+      b 1 fresh 0 ""
+      a 2 down 1 ""
+      b 2 down 1 ""
+      b 0 healthy 0 "acl scale"
+      b 0 acl-failure 1 acl
+      a 0 fresh 0 "acl scale"
+      a 0 zero 0 "acl scale"
+      a 0 partial 0 "acl scale"
+      a 0 healthy 0 "join check a-0.example:7100 7100"
+      a 0 join-failure 1 join
+      a 0 unstable 1 "join check a-0.example:7100 7100"
+      a 0 down 1 ""
+      a 0 invalid 1 ""
+      a 0 bad-port 1 ""
+    End
+
+    It "routes shard $1 with probe $2 and $3"
+      CURRENT_SHARD_COMPONENT_SHORT_NAME=$1
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="d:d,b:b,a:a,c:c"
+      CURRENT_SHARD_POD_FQDN_LIST="a-1.example,a-0.example"
+      REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT="a:7100"
+      probe=$2 scenario=$3 actions=""
+      if [[ "$scenario" == bad-port ]]; then
+        REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT="a:invalid"
+        get_cluster_info_with_retry() { echo cluster_known_nodes:1; }
+      fi
+      When call initialize_or_scale_out_redis_cluster
+      The status should eq "$4"
+      The variable actions should equal "$5"
+      The stdout should not include "Sleeping"
+      The stderr should not include "syntax error"
+    End
+  End
+
+  Describe "scale-out without automatic cluster repair"
+    init_other_components_and_pods_info() { other_component_nodes=(new:6379 old:6379); }
+    init_current_comp_default_nodes_for_scale_out() { scale_out_shard_default_primary_node[x]=x:6379; }
+    get_cluster_id() { echo primary; [[ $scenario != id-failure ]]; }
+    check_slots_covered() {
+      [[ $scenario == unstable && $checked != yes ]] || return 1
+      checked=yes
+    }
+    check_current_shard_other_nodes_are_joined() { :; }
+    count_node_slots() { echo 4096; }
+    find_exist_available_node() { echo old:6379; return 1; }
+    fix_unstable_cluster_and_defer() { echo "unexpected fix" >&2; }
+    scale_out_shard_primary_join_cluster() { echo "unexpected join" >&2; }
+    scale_out_shard_reshard() { echo "unexpected reshard" >&2; }
+    forget_fail_node_when_cluster_is_ok() { echo "unexpected forget" >&2; }
+
+    Parameters
+      unstable "not stable"
+      id-failure "cluster id"
+      anchor-failure "No exist available node"
+    End
+
+    It "stops before repair, join or reshard on $1"
+      scenario=$1
+      CURRENT_SHARD_COMPONENT_SHORT_NAME=x CURRENT_SHARD_COMPONENT_NAME=x
+      CURRENT_SHARD_POD_NAME_LIST=x-0 KB_CLUSTER_POD_NAME_LIST=x-0,b-0,c-0,d-0
+      KB_CLUSTER_POD_FQDN_LIST=$KB_CLUSTER_POD_NAME_LIST
+      When call scale_out_redis_cluster_shard
+      The status should eq 1
+      The stderr should include "$2"
+      The stderr should not include "unexpected"
+      The stdout should include "default primary"
+    End
+  End
+
+  It "avoids POSIX character classes in the ACL parser for mawk 1.3.3"
+    When call declare -f sync_acl_for_redis_cluster_shard
+    The output should not include "[:"
+  End
+
+  Describe "ACL synchronization under xtrace"
+    get_cluster_info_with_retry() {
+      case "$1:$2" in
+        src-0:7100) printf 'cluster_state:ok:extra\r\n' ;;
+        src-1:7100) printf 'other_cluster_state:ok\r\ncluster_state:ok \r\n' ;;
+      esac
+    }
+    redis-cli() {
+      case "$*" in
+        *"src-1"*"ACL LIST") printf 'user default on\r\n\r\nuser app on >rule-secret ~* +get\r\n' ;;
+        *"dst-0 -p 7200 ACL SETUSER app on >rule-secret ~* +get") printf 'OK\r\n' ;;
+        *"dst-0 -p 7200 ACL SAVE") printf '%s\r\n' "$save_reply" ;;
+        *) echo "unexpected ACL command" >&2; return 1 ;;
+      esac
+    }
+    traced_acl() {
+      local ut_mode=false REDIS_DEFAULT_PASSWORD='acl-secret' rc=0
+      local KB_CLUSTER_POD_FQDN_LIST=dst-0,src-0,src-1 CURRENT_SHARD_POD_FQDN_LIST=dst-0
+      local REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT=src:7100,dst:7200
+      set -x
+      sync_acl_for_redis_cluster_shard || rc=$?
+      [[ $- == *x* ]] || return 9
+      set +x
+      echo "ACL returned $rc"
+      return "$rc"
+    }
+    Parameters
+      OK 0
+      ERR 1
+    End
+    It "validates CRLF rules and restores tracing after SAVE replies $1"
+      save_reply=$1
+      When run traced_acl
+      The status should eq "$2"
+      The stdout should include "ACL returned $2"
+      The stdout should not include "secret"
+      The stderr should not include "secret"
+      The stderr should not include "unexpected ACL command"
     End
   End
 
