@@ -64,5 +64,77 @@ while (( SECONDS < deadline )); do
   (( SECONDS < deadline )) && sleep 1
 done
 
+# Hook stderr goes to the event. Only PID 1 stdout survives in logs --previous.
+emit_fe_timeout_log() {
+  export PATH=/usr/bin:/bin LC_ALL=C
+  set -o pipefail
+  local file=${FE_LOG_FILE:-/opt/starrocks/fe/log/fe.log} raw clean context
+  if [[ ! -f $file || ! -r $file || ! -s $file ]]; then
+    file="${file%/*}/fe.out"
+  fi
+  context="budget=${budget}s phase=$phase file=${file##*/}"
+  if [[ ! -f $file || ! -r $file || ! -s $file ]]; then
+    echo "[fe-post-start] diagnostic log unavailable or empty $context"
+    return
+  fi
+
+  # Inspect the preceding byte. A partial line may have lost its password key.
+  # Preserve trailing newlines while counting bytes in command substitution.
+  raw=$(tail -c 16385 "$file" && printf .) || return 1
+  raw=${raw%.}
+  if (( ${#raw} > 16384 )); then
+    if [[ $raw != *$'\n'?* ]]; then
+      echo "[fe-post-start] diagnostic log truncated $context"
+      return
+    fi
+    raw=${raw#*$'\n'}
+  fi
+
+  # Use literal searches for both environment values, never regexes or argv.
+  clean=$(printf '%s' "$raw" | tail -n 200 | awk '
+    function hide(s, key,    pos, out) {
+      while (length(key) && (pos = index(s, key))) {
+        out = out substr(s, 1, pos-1) "<redacted>"
+        s = substr(s, pos+length(key))
+      }
+      return out s
+    }
+    {
+      rest = hide(hide($0, ENVIRON["STARROCKS_PASSWORD"]), ENVIRON["MYSQL_PWD"])
+      out = ""
+      while (match(tolower(rest), /:\/\/[^\/:[:space:]]+:[^[:space:]]+@|(password[[:space:]]*=[[:space:]]*)?password[[:space:]]*\(|identified[[:space:]]+by[[:space:]]+|(password|passwd|secret|token)["\047]?[[:space:]]*[:=][[:space:]]*/)) {
+        prefix = substr(rest, 1, RSTART+RLENGTH-1)
+        rest = substr(rest, RSTART+RLENGTH)
+        if (prefix ~ /@$/) {
+          # Keep the URI scheme and username through the first colon after ://.
+          prefix = substr(prefix, 1, RSTART+2+index(substr(prefix, RSTART+3), ":"))
+          out = out prefix "<redacted>@"
+        } else if (tolower(prefix) ~ /using password: $/ && tolower(rest) ~ /^(yes|no)\)/) {
+          out = out prefix
+        } else {
+          out = out prefix "<redacted>"
+          # Keep trailing context only when the value has a clear end.
+          if (match(rest, /^(\047([^\047\\]|\\.|\047\047)*\047|"([^"\\]|\\.|"")*"|[^\047"[:space:]][^[:space:]]*)/))
+            rest = substr(rest, RLENGTH+1)
+          else
+            rest = ""
+        }
+      }
+      print out rest
+    }
+  ') || return 1
+
+  printf '[fe-post-start] begin %s\n%.16384s\n[fe-post-start] end %s\n' "$context" "$clean" "$context"
+}
+
 echo "FE postStart timed out after ${budget}s (phase=$phase)" >&2
+# Bound both open and write if the runtime stops draining PID 1 stdout.
+emit_fe_timeout_log 2>/dev/null >> "${FE_LOG_TARGET:-/proc/1/fd/1}" &
+diag_pid=$!
+for _ in {1..5}; do
+  kill -0 "$diag_pid" 2>/dev/null || exit 1
+  sleep 0.1
+done
+kill -KILL "$diag_pid" 2>/dev/null
+wait "$diag_pid" 2>/dev/null
 exit 1
