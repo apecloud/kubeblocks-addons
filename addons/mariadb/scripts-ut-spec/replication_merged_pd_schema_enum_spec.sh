@@ -77,7 +77,7 @@ Describe "MariaDB parameter schema"
     for role in master slave; do
       grep -qF "rpl_semi_sync_${role}_enabled?: "'string & =~"^(?i)(0|1|on|off)$"' "$(cue_path)" || return 1
     done
-    grep -qF 'rpl_semi_sync_master_timeout?: int & >=0 & <=18446744073709551615 @storeResource()' "$(cue_path)"
+    grep -qF 'rpl_semi_sync_master_timeout?: int & >=0 & <=4294967295 @storeResource()' "$(cue_path)"
   }
 
   It "constrains dynamic semisync switches and the unsigned timeout"

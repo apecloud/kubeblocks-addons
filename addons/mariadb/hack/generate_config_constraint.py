@@ -25,6 +25,25 @@ HACK = Path(__file__).resolve().parent
 CONFIG = HACK.parent / "config"
 OUTPUT = CONFIG / "mariadb-config-constraint.cue"
 
+# Only settings measured in bytes accept unit suffixes (not all *_size settings).
+BYTE_SIZE_PARAMETERS = {
+    "binlog_cache_size", "binlog_stmt_cache_size", "bulk_insert_buffer_size",
+    "group_concat_max_len", "innodb_buffer_pool_size", "innodb_log_buffer_size",
+    "innodb_log_file_size", "innodb_page_size", "join_buffer_size", "join_buffer_space_limit",
+    "key_buffer_size", "key_cache_block_size", "max_allowed_packet", "max_heap_table_size",
+    "max_length_for_sort_data", "max_relay_log_size", "max_sort_length", "myisam_mmap_size",
+    "myisam_sort_buffer_size", "net_buffer_length", "optimizer_trace_max_mem_size",
+    "preload_buffer_size", "query_alloc_block_size", "query_cache_limit",
+    "query_cache_min_res_unit", "query_cache_size", "query_prealloc_size",
+    "range_alloc_block_size", "read_buffer_size", "read_rnd_buffer_size",
+    "slave_max_allowed_packet", "sort_buffer_size", "thread_stack", "tmp_table_size",
+    "transaction_alloc_block_size", "transaction_prealloc_size",
+}
+INTEGER_BOUNDS = {
+    "port": (0, 65535),  # MariaDB 10.6 declared UINT_MAX32 for the TCP port.
+    "rpl_semi_sync_master_timeout": (0, 4294967295),  # Enforced by seed-replication-mode-overrides.sh.
+}
+
 
 def read_scope() -> tuple[set[str], set[str]]:
     """Read the three flat YAML lists used by the chart's reconfigure actions."""
@@ -61,6 +80,50 @@ def template_keys(path: Path) -> set[str]:
     return keys
 
 
+def decimal_range(low: int, high: int) -> str:
+    """Match canonical decimal integers in the inclusive range, without anchors."""
+    def same_width(a: str, b: str) -> str:
+        if a == b:
+            return a
+        if a[0] == b[0]:
+            return a[0] + same_width(a[1:], b[1:])
+
+        # Only the two partial edge blocks need recursion.
+        first, last = int(a[0]), int(b[0])
+        n = len(a) - 1
+        parts = []
+        if a[1:] != "0" * n:
+            parts.append(a[0] + same_width(a[1:], "9" * n))
+            first += 1
+        if b[1:] != "9" * n:
+            parts.append(b[0] + same_width("0" * n, b[1:]))
+            last -= 1
+        if first <= last:
+            digit = str(first) if first == last else f"[{first}-{last}]"
+            parts.append(digit + (f"[0-9]{{{n}}}" if n else ""))
+        return "(" + "|".join(parts) + ")"
+
+    a, b = str(low), str(high)
+    if len(a) == len(b):
+        return same_width(a, b)
+    parts = [same_width(a, "9" * len(a))]
+    if len(a) + 1 < len(b):
+        parts.append(f"[1-9][0-9]{{{len(a)},{len(b) - 2}}}")
+    parts.append(same_width("1" + "0" * (len(b) - 1), b))
+    return "(" + "|".join(parts) + ")"
+
+
+def byte_size_pattern(low: int, high: int) -> str:
+    parts = [decimal_range(low, high)]
+    for unit, scale in [("k", 1024), ("m", 1024**2), ("g", 1024**3)]:
+        # The dynamic action's expr multiplication reports failure for suffixed zero.
+        first = max(1, (low + scale - 1) // scale)
+        last = high // scale
+        if first <= last:
+            parts.append(f"{decimal_range(first, last)}{unit}b?")
+    return "^(?i)(" + "|".join(parts) + ")$"
+
+
 def constraint(key: str, param: dict, dynamic: bool) -> str:
     kind = param["kind"]
     if kind == "bool":
@@ -90,8 +153,9 @@ def constraint(key: str, param: dict, dynamic: bool) -> str:
                 pattern = f"default(,{flag})*|{flag}(,{flag})*(,default(,{flag})*)?"
         return "string & =~" + json.dumps(f"^(?i)({pattern})$")
     if kind == "int":
-        # MariaDB 10.6 declared UINT_MAX32 for the TCP port.
-        low, high = (0, 65535) if key == "port" else (param["min"], param["max"])
+        low, high = INTEGER_BOUNDS.get(key, (param["min"], param["max"]))
+        if key in BYTE_SIZE_PARAMETERS:
+            return "string & =~" + json.dumps(byte_size_pattern(low, high))
         return f"int & >={low} & <={high} @storeResource()"
     if kind == "double":
         return f'number & >={param["min"]} & <={param["max"]}'

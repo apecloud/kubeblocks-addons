@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check the MariaDB set and flagset patterns shipped in the chart."""
+"""Check the MariaDB parameter constraints shipped in the chart."""
 
 import json
 import re
@@ -39,6 +39,47 @@ class ConfigConstraintTest(unittest.TestCase):
                 with self.subTest(key=key, value=val):
                     self.assertEqual(bool(compiled.fullmatch(val)), expected)
         self.assertIsNone(compiled.fullmatch(valid[0] + "\n"))
+
+    def test_decimal_range(self):
+        for low, high in [(0, 0), (42, 42), (4, 64), (95, 1002), (1201, 1234), (0, 2**64 - 1)]:
+            pattern = re.compile(generator.decimal_range(low, high))
+            for n in [*range(1250), low - 1, low, high - 1, high, high + 1]:
+                self.assertEqual(bool(pattern.fullmatch(str(n))), low <= n <= high, (low, high, n))
+            self.assertIsNone(pattern.fullmatch("0" + str(low)))
+
+    def test_byte_size_bounds(self):
+        metadata = generator.HACK / "mariadb_engine_metadata.json"
+        params = json.loads(metadata.read_text(encoding="utf-8"))["parameters"]
+        self.assertEqual(len(generator.BYTE_SIZE_PARAMETERS), 36)
+        for key in sorted(generator.BYTE_SIZE_PARAMETERS):
+            low, high = params[key]["min"], params[key]["max"]
+            valid = [str(low), str(high)]
+            invalid = [str(low - 1), str(high + 1), "0" + str(low), "0K", "0M", "0MB"]
+            for unit, scale in [("K", 1024), ("M", 1024**2), ("G", 1024**3)]:
+                first, last = max(1, -(-low // scale)), high // scale
+                for suffix in (unit, unit.lower() + "b"):
+                    if first <= last:
+                        valid.extend([f"{first}{suffix}", f"{last}{suffix}"])
+                    invalid.extend([f"{first - 1}{suffix}", f"{last + 1}{suffix}", f"0{first}{suffix}"])
+            self.check_values(key, valid, invalid)
+
+    def test_buffer_pool_upgrade(self):
+        self.check_values(
+            "innodb_buffer_pool_size",
+            valid=["2097152", "2048K", "256M", "256MB", "256mb", "1GB", "268435456"],
+            invalid=["2097151", "1M", "0", "128Mi", "0256M", "1T", "256M "],
+        )
+
+    def test_integer_bounds(self):
+        lines = generator.OUTPUT.read_text(encoding="utf-8").splitlines()
+        for key, low, high in [
+            ("port", 0, 65535),
+            ("rpl_semi_sync_master_timeout", 0, 4294967295),
+            ("max_connections", 10, 100000),
+            ("innodb_autoextend_increment", 1, 1000),
+            ("myisam_data_pointer_size", 2, 7),
+        ]:
+            self.assertIn(f"\t{key}?: int & >={low} & <={high} @storeResource()", lines, key)
 
     def test_optimizer_switch(self):
         self.check_values(
