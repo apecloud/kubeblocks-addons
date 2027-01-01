@@ -180,12 +180,6 @@ init_or_get_primary_from_redis_sentinel() {
 
   echo "get all primary info from redis sentinel master_count_map: ${master_count_map[*]}"
   if [ ${#master_count_map[@]} -eq 0 ]; then
-    # A former primary may already be a replica after failover.
-    if [ -n "$previous_primary" ]; then
-      primary="$previous_primary"
-      primary_port="$previous_primary_port"
-      return
-    fi
     echo "no primary node found from all redis sentinels, use default primary node."
     get_default_initialize_primary_node
     return
@@ -263,6 +257,12 @@ retry_get_master_addr_by_name_from_sentinel() {
 }
 
 get_default_initialize_primary_node() {
+  # A former primary may already be a replica after failover.
+  if [ -n "$previous_primary" ]; then
+    primary="$previous_primary"
+    primary_port="$previous_primary_port"
+    return
+  fi
   # TODO: if has advertise svc and port, we should use it as default primary node info instead of the fqdn
   min_lex_pod=$(min_lexicographical_order_pod "$REDIS_POD_NAME_LIST")
   min_lex_pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$REDIS_POD_FQDN_LIST" "$min_lex_pod")

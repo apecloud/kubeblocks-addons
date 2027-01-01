@@ -111,6 +111,25 @@ Describe "FalkorDB Start Bash Script Tests"
       The contents of file "$redis_real_conf" should include "replicaof pod-0.redis-headless 6379"
     End
 
+    It "prefers the previous target over the default when the Sentinel component is missing"
+      unset SENTINEL_COMPONENT_NAME
+      rebuild_without_sentinel() {
+        set -e
+        echo "replicaof pod-1.redis-headless 6380" > "$redis_real_conf"
+        build_redis_conf
+        mv "$redis_real_conf" "$conf_dir/pod-0.conf"
+
+        CURRENT_POD_NAME=pod-1
+        : > "$redis_real_conf"
+        build_redis_conf
+      }
+      When run rebuild_without_sentinel
+      The status should be success
+      The stdout should include "SENTINEL_COMPONENT_NAME env is not set"
+      The contents of file "$conf_dir/pod-0.conf" should include "replicaof pod-1.redis-headless 6380"
+      The contents of file "$redis_real_conf" should include "replicaof pod-0.redis-headless 6379"
+    End
+
     It "keeps pod-0 following the last valid target across two restarts without stale directives"
       cat > "$redis_real_conf" <<'EOF'
 loadmodule /var/lib/falkordb/bin/falkordb.so
