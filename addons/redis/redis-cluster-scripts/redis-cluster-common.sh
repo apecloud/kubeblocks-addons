@@ -677,12 +677,6 @@ check_initialize_nodes_empty() (
   done
 )
 
-get_configured_announce_ip() (
-  unset_xtrace_when_ut_mode_false
-  redis_config_get "$1" "$2" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p'
-  return "${PIPESTATUS[0]}"
-)
-
 # Accept only the expected replica or a master without slots or migrations.
 initial_secondary_role() {
   local nodes="$1" node_id="$2" primary_id="$3" self="${4:-}"
@@ -726,25 +720,57 @@ resume_initial_secondary() (
   sleep_when_ut_mode_false 5
 )
 
+# Read the expected target/primary pairs, a blank line, then one primary view.
 check_initial_secondary_replication() {
-  local nodes node_id
+  local nodes
   nodes=$(get_cluster_nodes_info "$1" "$2") || return 1
-  node_id=$(match_cluster_node_ids "$nodes" "$3") || return 1
-  [[ $(initial_secondary_role "$nodes" "$node_id" "$4") == slave ]]
+  awk '
+    function check(target) {
+      if (target == "" || !(target in expected) || seen[target] == NR) return
+      seen[target] = NR
+      if (target in matched || $1 in claimed || NF < 8 || ($4 "") != (expected[target] "") ||
+          flags !~ /,slave,/ || flags ~ /,(fail[?]?|handshake|noaddr),/) bad = 1
+      matched[target] = $1
+      claimed[$1] = 1
+    }
+    { sub(/\r$/, "") }
+    !NF { view = 1; next }
+    !view {
+      if (NF != 2 || $1 in expected) bad = 1
+      expected[$1] = $2
+      pairs++
+      next
+    }
+    {
+      count[$1]++
+      flags = "," $3 ","
+      split($2, parts, ",")
+      addr = parts[1]
+      sub(/@.*$/, "", addr)
+      host = addr
+      sub(/:[^:]*$/, "", host)
+      check($1)
+      check(addr)
+      check(host)
+      check(parts[2])
+    }
+    END {
+      for (target in expected)
+        if (!(target in matched) || count[matched[target]] != 1) bad = 1
+      if (bad || !pairs) exit 1
+    }
+  ' <<< "$3"$'\n\n'"$nodes"
 }
 
-verify_secondary_in_all_primaries() {
-  local secondary_node="$1" mapping_primary_id="$2" primary_node primary_host primary_port primary_id retry_count
-  shift 2
+verify_secondaries_in_all_primaries() {
+  local expected="$1" primary_node retry_count
+  shift
+  (( $# > 0 )) || return 1
   for primary_node in "$@"; do
-    primary_host=${primary_node%:*}
-    primary_port=${primary_node##*:}
-    primary_id=$(get_joined_primary_id "$primary_host" "$primary_port") || return 1
-    [[ -n "$primary_id" ]] || continue
     retry_count=0
-    until check_initial_secondary_replication "$primary_host" "$primary_port" "$secondary_node" "$mapping_primary_id"; do
+    until check_initial_secondary_replication "${primary_node%:*}" "${primary_node##*:}" "$expected"; do
       if (( retry_count >= 30 )); then
-        echo "Primary $primary_node did not confirm $secondary_node as a replica of $mapping_primary_id after retry" >&2
+        echo "Failed to verify secondary nodes on primary $primary_node after retry" >&2
         return 1
       fi
       sleep_when_ut_mode_false 3

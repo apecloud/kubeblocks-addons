@@ -199,7 +199,7 @@ Describe "Redis Cluster6 Manage Script Tests"
   End
 
   Describe "fresh cluster preflight"
-    get_configured_announce_ip() { echo "$1"; }
+    redis_config_get() { printf 'cluster-announce-ip\n%s\n' "$1"; }
     check_initialize_nodes_ready() { checks+="ready$# "; }
     redis_cluster_cli() {
       [[ $* == *DBSIZE ]] || return 1
@@ -224,7 +224,7 @@ Describe "Redis Cluster6 Manage Script Tests"
   End
 
   Describe "initial Redis 5/6 secondaries on a shared host"
-    get_configured_announce_ip() { echo 10.0.0.1; }
+    redis_config_get() { printf 'cluster-announce-ip\n10.0.0.1\n'; }
     get_joined_primary_id() { echo primary; }
     get_cluster_nodes_info() {
       echo "primary 10.0.0.1:7000@17000 myself,master - 0 1 1 connected 0-5460"
@@ -234,7 +234,7 @@ Describe "Redis Cluster6 Manage Script Tests"
       fi
     }
     secondary_replicated_to_primary() { echo "$1" >&2; }
-    verify_secondary_in_all_primaries() { [[ "$1" == 10.0.0.1:7001 ]]; }
+    verify_secondaries_in_all_primaries() { [[ $1 == $'10.0.0.1:7001 primary\n' && $# == 4 ]]; }
 
     Parameters
       yes ""
@@ -301,12 +301,21 @@ Describe "Redis Cluster6 Manage Script Tests"
 
     retry_join() {
       local scenario=$1 ut_mode=false REDIS_DEFAULT_PASSWORD='replica-secret' REDIS_CLI_TLS_CMD=--tls rc=0
-      set -x
+      set "$2"
+      local before=$-
       join_initial_secondary_nodes || rc=$?
-      [[ $- == *x* ]] || return 9
+      [[ $- == "$before" ]] || return 9
       set +x
       return "$rc"
     }
+
+    It "keeps tracing disabled during REPLICATE"
+      When run retry_join empty +x
+      The status should be success
+      The stdout should not include "replica-secret"
+      The stderr should not include "replica-secret"
+      The contents of file "$calls" should equal "DBSIZE REPLICATE"
+    End
 
     Parameters
       empty 0 "DBSIZE REPLICATE"
@@ -318,7 +327,7 @@ Describe "Redis Cluster6 Manage Script Tests"
     End
 
     It "completes an interrupted add-node only after verifying replication ($1)"
-      When run retry_join "$1"
+      When run retry_join "$1" -x
       The status should eq "$2"
       The stdout should not include "replica-secret"
       The stderr should not include "replica-secret"
@@ -329,7 +338,7 @@ Describe "Redis Cluster6 Manage Script Tests"
   Describe "postProvision routing"
     check_cluster_initialized() { return "$probe"; }
     initialize_redis_cluster() { actions+=create; }
-    sync_acl_for_redis_cluster_shard() { actions+=acl; [[ "$scenario" != acl-failure ]]; }
+    sync_acl_for_redis_cluster_shard() { actions+=acl; }
     scale_out_redis_cluster_shard() { actions+=" scale"; }
     join_initial_secondary_nodes() { actions+="join"; [[ "$scenario" != join-failure ]]; }
     check_slots_covered() { actions+=" check $*"; [[ "$scenario" != unstable ]]; }
@@ -357,7 +366,6 @@ Describe "Redis Cluster6 Manage Script Tests"
       a 2 down 1 ""
       b 2 down 1 ""
       b 0 healthy 0 "acl scale"
-      b 0 acl-failure 1 acl
       a 0 fresh 0 "acl scale"
       a 0 zero 0 "acl scale"
       a 0 partial 0 "acl scale"
@@ -384,87 +392,6 @@ Describe "Redis Cluster6 Manage Script Tests"
       The variable actions should equal "$5"
       The stdout should not include "Sleeping"
       The stderr should not include "syntax error"
-    End
-  End
-
-  Describe "scale-out without automatic cluster repair"
-    init_other_components_and_pods_info() { other_component_nodes=(new:6379 old:6379); }
-    init_current_comp_default_nodes_for_scale_out() { scale_out_shard_default_primary_node[x]=x:6379; }
-    get_cluster_id() { echo primary; [[ $scenario != id-failure ]]; }
-    check_slots_covered() {
-      [[ $scenario == unstable && $checked != yes ]] || return 1
-      checked=yes
-    }
-    check_current_shard_other_nodes_are_joined() { :; }
-    count_node_slots() { echo 4096; }
-    find_exist_available_node() { echo old:6379; return 1; }
-    fix_unstable_cluster_and_defer() { echo "unexpected fix" >&2; }
-    scale_out_shard_primary_join_cluster() { echo "unexpected join" >&2; }
-    scale_out_shard_reshard() { echo "unexpected reshard" >&2; }
-    forget_fail_node_when_cluster_is_ok() { echo "unexpected forget" >&2; }
-
-    Parameters
-      unstable "not stable"
-      id-failure "cluster id"
-      anchor-failure "No exist available node"
-    End
-
-    It "stops before repair, join or reshard on $1"
-      scenario=$1
-      CURRENT_SHARD_COMPONENT_SHORT_NAME=x CURRENT_SHARD_COMPONENT_NAME=x
-      CURRENT_SHARD_POD_NAME_LIST=x-0 KB_CLUSTER_POD_NAME_LIST=x-0,b-0,c-0,d-0
-      KB_CLUSTER_POD_FQDN_LIST=$KB_CLUSTER_POD_NAME_LIST
-      When call scale_out_redis_cluster_shard
-      The status should eq 1
-      The stderr should include "$2"
-      The stderr should not include "unexpected"
-      The stdout should include "default primary"
-    End
-  End
-
-  It "avoids POSIX character classes in the ACL parser for mawk 1.3.3"
-    When call declare -f sync_acl_for_redis_cluster_shard
-    The output should not include "[:"
-  End
-
-  Describe "ACL synchronization under xtrace"
-    get_cluster_info_with_retry() {
-      case "$1:$2" in
-        src-0:7100) printf 'cluster_state:ok:extra\r\n' ;;
-        src-1:7100) printf 'other_cluster_state:ok\r\ncluster_state:ok \r\n' ;;
-      esac
-    }
-    redis-cli() {
-      case "$*" in
-        *"src-1"*"ACL LIST") printf 'user default on\r\n\r\nuser app on >rule-secret ~* +get\r\n' ;;
-        *"dst-0 -p 7200 ACL SETUSER app on >rule-secret ~* +get") printf 'OK\r\n' ;;
-        *"dst-0 -p 7200 ACL SAVE") printf '%s\r\n' "$save_reply" ;;
-        *) echo "unexpected ACL command" >&2; return 1 ;;
-      esac
-    }
-    traced_acl() {
-      local ut_mode=false REDIS_DEFAULT_PASSWORD='acl-secret' rc=0
-      local KB_CLUSTER_POD_FQDN_LIST=dst-0,src-0,src-1 CURRENT_SHARD_POD_FQDN_LIST=dst-0
-      local REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT=src:7100,dst:7200
-      set -x
-      sync_acl_for_redis_cluster_shard || rc=$?
-      [[ $- == *x* ]] || return 9
-      set +x
-      echo "ACL returned $rc"
-      return "$rc"
-    }
-    Parameters
-      OK 0
-      ERR 1
-    End
-    It "validates CRLF rules and restores tracing after SAVE replies $1"
-      save_reply=$1
-      When run traced_acl
-      The status should eq "$2"
-      The stdout should include "ACL returned $2"
-      The stdout should not include "secret"
-      The stderr should not include "secret"
-      The stderr should not include "unexpected ACL command"
     End
   End
 

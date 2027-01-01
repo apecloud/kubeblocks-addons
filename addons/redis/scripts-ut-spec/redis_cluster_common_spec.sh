@@ -483,7 +483,6 @@ Describe "Redis Cluster Common Bash Script Tests"
         "--tls -h fresh -p 7000 DBSIZE") [[ $REDISCLI_AUTH == "$REDIS_DEFAULT_PASSWORD" ]] || return 1; printf '0\r\n' ;;
         *"-h data -p 7001"*"DBSIZE") echo 4 ;;
         *"-h down -p 7001"*"DBSIZE") echo 0; return 7 ;;
-        *"-h fresh -p 7000"*"config get cluster-announce-ip") printf 'cluster-announce-ip\n10.0.0.1\n' ;;
         *) return 1 ;;
       esac
     }
@@ -527,32 +526,104 @@ Describe "Redis Cluster Common Bash Script Tests"
         The stderr should not include "query-secret"
       End
     End
+  End
 
-    Context "cluster-announce-ip"
-      Parameters
-        fresh 0 10.0.0.1
-        down 1 ""
-      End
+  Describe "batch replication checks"
+    get_cluster_nodes_info() {
+      printf 'r1 10.0.0.1:7001@17001,one,shard-id=x slave p1 0 1 1 connected\r\n'
+      printf 'r2 10.0.0.1:7002@17002,,shard-id=y %s 0 1 1 connected\r\n' "$role"
+      printf '%s\r\n' "$extra"
+    }
 
-      It "protects the password when querying $1"
-        When run traced_query get_configured_announce_ip "$1" 7000
-        The status should eq "$2"
-        The output should eq "$3"
-        The stderr should not include "query-secret"
-      End
+    Parameters
+      "one p1" "slave p2" "" 0
+      "10.0.0.1:7001 p1" "myself,slave p2" "" 0
+      "r1 p1" "slave p2" "" 0
+      "missing p1" "slave p2" "" 1
+      "shard-id=y p2" "slave p2" "" 1
+      " p1" "slave p2" "" 1
+      "one p1" "slave p1" "" 1
+      "10.0.0.1:7002 p2" "slave p2" "" 1
+      "one p1" "master -" "" 1
+      "one p1" "slave,fail p2" "" 1
+      "one p1" "fail?,slave p2" "" 1
+      "one p1" "slave,handshake p2" "" 1
+      "one p1" "slave,noaddr p2" "" 1
+      "one p1" "slave p2" "r3 x:7003@17003,one slave p1 0 1 1 connected" 1
+      "one p1" "slave p2" "r1 x:7003@17003 slave p1 0 1 1 connected" 1
+      "r2 p2" "slave p2" "" 1
+      "10.0.0.1 p2" "slave p2" "" 1
+    End
 
-      It "leaves tracing disabled after querying $1"
-        When run untraced_query get_configured_announce_ip "$1" 7000
-        The status should eq "$2"
-        The output should eq "$3"
-        The stderr should not include "query-secret"
-      End
+    It "checks both replicas for '$1', '$2', extra row '$3'"
+      role=$2 extra=$3
+      When call check_initial_secondary_replication host 7000 "$1"$'\n10.0.0.1:7002 p2'
+      The status should eq "$4"
+    End
+  End
+
+  Describe "replication retry budget"
+    check_initial_secondary_replication() { ((++attempts)); return 1; }
+    sleep_when_ut_mode_false() { ((delay += $1)); }
+
+    It "allows the initial read and 30 three-second retries"
+      attempts=0 delay=0
+      When call verify_secondaries_in_all_primaries "one p1" a:6379
+      The status should eq 1
+      The variable attempts should eq 31
+      The variable delay should eq 90
+      The stderr should include "a:6379"
+    End
+
+    It "cannot confirm replicas without an active primary"
+      When call verify_secondaries_in_all_primaries "one p1"
+      The status should eq 1
+    End
+  End
+
+  Describe "fully joined replica query counts"
+    cleanup_counts() { rm -f "$calls"; }
+    After "cleanup_counts"
+
+    Parameters
+      redis-cluster-manage.sh 3 1
+      redis-cluster-manage.sh 8 2
+      redis-cluster6-manage.sh 3 1
+      redis-cluster6-manage.sh 8 2
+    End
+
+    It "probes each primary once and reads S + N views in $1 with $2 primaries and $3 replicas each"
+      if [[ $1 == redis-cluster6-manage.sh ]]; then
+        __SOURCED__="$1" source ../redis-cluster-scripts/redis-cluster6-manage.sh
+      else
+        __SOURCED__="$1" source ../redis-cluster-scripts/redis-cluster-manage.sh
+      fi
+      ut_mode=true
+      calls=$(mktemp)
+      topology=""
+      for ((i=1; i<=$2; i++)); do
+        initialize_redis_cluster_primary_nodes["s$i-0"]="p$i:6379"
+        initialize_pod_name_to_advertise_host_port_map["s$i-0"]="p$i:6379"
+        for ((j=1; j<=$3; j++)); do
+          initialize_redis_cluster_secondary_nodes["s$i-$j"]="10.0.0.$i:700$j"
+          topology+="r$i-$j 10.0.0.$i:700$j@1700$j slave p$i 0 1 1 connected"$'\n'
+        done
+      done
+      network_mode=host_network
+      prepare_initialize_nodes() { :; }
+      get_joined_primary_id() { echo probe >> "$calls"; echo "$1"; }
+      get_cluster_nodes_info() { echo view >> "$calls"; echo "$topology"; }
+      When call join_initial_secondary_nodes
+      The status should be success
+      The output should include "verified in all primaries"
+      The value "$(grep -c probe "$calls")" should eq "$2"
+      The value "$(grep -c view "$calls")" should eq "$(($2 * ($3 + 1)))"
     End
   End
 
   It "keeps the bootstrap parsers compatible with mawk 1.3.3"
     bootstrap_parsers() {
-      declare -f check_cluster_initialized get_joined_primary_id get_first_shard_component get_all_shards_count initial_secondary_role
+      declare -f check_cluster_initialized get_joined_primary_id get_first_shard_component get_all_shards_count initial_secondary_role check_initial_secondary_replication
     }
     When call bootstrap_parsers
     The status should be success
