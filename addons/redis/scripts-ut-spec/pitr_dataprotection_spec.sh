@@ -8,7 +8,7 @@ fi
 
 Describe "Redis PITR dataprotection scripts"
   setup_pitr_env() {
-    PITR_REPO_ROOT=$(git rev-parse --show-toplevel)
+    PITR_SCRIPTS=$(cd ../dataprotection && pwd)
     PITR_TMP=$(mktemp -d)
     PITR_WORKDIR="$PITR_TMP/work"
     PITR_BIN="$PITR_TMP/bin"
@@ -33,6 +33,7 @@ Describe "Redis PITR dataprotection scripts"
 #!/bin/sh
 if [ "$1" = "-d" ]; then
   case "$2" in
+    invalid) exit 1 ;;
     *00:20:00*) echo 1200 ;;
     *) echo 2000 ;;
   esac
@@ -88,14 +89,18 @@ case "$1" in
           exit 42
         fi
         ;;
-      directory)
+      directory-*)
         if [ "$2" = "-r" ]; then
+          [ "$PITR_DATASAFED_LIST_MODE" = directory-empty ] && exit 0
           echo "1000.1.dir/appendonlydir/appendonly.aof.1.incr.aof"
-          exit 42
-        fi
-        echo "1000.1.dir/" ;;
+          [ "$PITR_DATASAFED_LIST_MODE" = directory-partial ] && exit 42
+          echo
+          echo "1000.1.dir/appendonlydir/appendonly.aof.manifest"
+        else
+          echo "1000.1.dir/"
+        fi ;;
       partial) echo "1000.1.tar.zst"; exit 42 ;;
-      tar) echo "1000.1.tar.zst" ;;
+      tar|valid-tar) echo "1000.1.tar.zst" ;;
       unknown) echo "1000.1.bad" ;;
       *) : ;;
     esac
@@ -107,7 +112,11 @@ case "$1" in
     ;;
   pull)
     echo "pull $*" >> "$PITR_DATASAFED_LOG"
-    printf 'not-a-tar'
+    case "$PITR_DATASAFED_LIST_MODE" in
+      directory-*) echo "downloading $2" ;;
+      valid-tar) tar -cf - users.acl ;;
+      *) printf 'not-a-tar' ;;
+    esac
     exit "${PITR_PULL_STATUS:-0}"
     ;;
   rm)
@@ -136,17 +145,17 @@ EOF
     (
       cd "$PITR_WORKDIR" || exit 1
       # Stop after one backup cycle, without waiting for the archive interval.
-      sleep() { echo "next sequence: $global_backup_seq"; exit 0; }
-      . "$PITR_REPO_ROOT/addons/redis/dataprotection/common-scripts.sh"
-      . "$PITR_REPO_ROOT/addons/redis/dataprotection/pitr-backup.sh"
+      sleep() { echo "next sequence: ${global_backup_seq:?}"; exit 0; }
+      . "$PITR_SCRIPTS/common-scripts.sh"
+      . "$PITR_SCRIPTS/pitr-backup.sh"
     )
   }
 
   run_pitr_restore() {
     (
       cd "$PITR_WORKDIR" || exit 1
-      . "$PITR_REPO_ROOT/addons/redis/dataprotection/common-scripts.sh"
-      . "$PITR_REPO_ROOT/addons/redis/dataprotection/pitr-restore.sh"
+      . "$PITR_SCRIPTS/common-scripts.sh"
+      . "$PITR_SCRIPTS/pitr-restore.sh"
     )
   }
 
@@ -254,6 +263,15 @@ EOF
     The path "$BACKUP_INCR_FILE" should be exist
   End
 
+  It "stops before selecting an archive if the restore time cannot be parsed"
+    export DP_RESTORE_TIME=invalid PITR_DATASAFED_LIST_MODE=tar
+    When run run_pitr_restore
+    The status should be failure
+    The output should be blank
+    The path "$PITR_DATASAFED_LOG" should not be exist
+    The path "$DATA_DIR/.kb-data-protection" should be exist
+  End
+
   It "fails restore when no PITR archive matches the requested restore time"
     export PITR_DATASAFED_LIST_MODE="empty"
 
@@ -269,16 +287,56 @@ EOF
     When run run_pitr_restore
     The status should be failure
     The stdout should include "Failed to list PITR archives"
+    The path "$DATA_DIR/.kb-data-protection" should be exist
     The path "$PITR_DATASAFED_LOG" should not be exist
     The output should not include "Restore complete."
   End
 
-  It "does not download files from an incomplete directory listing"
-    export PITR_DATASAFED_LIST_MODE="directory"
+  Describe "unusable directory listings"
+    Parameters
+      empty
+      partial
+    End
+    It "does not download files when the directory listing is $1"
+      export PITR_DATASAFED_LIST_MODE="directory-$1"
+      When run run_pitr_restore
+      The status should be failure
+      The stderr should include "Failed to list PITR directory"
+      The stdout should not include "Failed to list PITR directory"
+      The path "$PITR_DATASAFED_LOG" should not be exist
+      The path "$DATA_DIR/.kb-data-protection" should be exist
+      The output should not include "Restore complete."
+    End
+  End
+
+  It "prints only relative paths on stdout while pulling a directory"
+    export PITR_DATASAFED_LIST_MODE=directory-ok
+    . "$PITR_SCRIPTS/common-scripts.sh"
+    When run DP_pull_directory "1000.1.dir/" "$DATA_DIR"
+    The status should be success
+    The stdout should equal "appendonlydir/appendonly.aof.1.incr.aof
+appendonlydir/appendonly.aof.manifest"
+    The stderr should include "downloading 1000.1.dir/"
+  End
+
+  It "stops at the first failed directory download"
+    export PITR_DATASAFED_LIST_MODE=directory-ok PITR_PULL_STATUS=42
     When run run_pitr_restore
     The status should be failure
-    The stdout should include "Failed to list PITR directory"
-    The path "$PITR_DATASAFED_LOG" should not be exist
+    The stderr should include "downloading 1000.1.dir/"
+    The stderr should not include "manifest"
+    The path "$DATA_DIR/.kb-data-protection" should be exist
+    The output should not include "Restore complete."
+  End
+
+  It "stops before truncation when pull fails after writing a valid tar"
+    export PITR_DATASAFED_LIST_MODE=valid-tar PITR_PULL_STATUS=42
+    touch "$PITR_WORKDIR/users.acl"
+    When run run_pitr_restore
+    The status should be failure
+    The path "$DATA_DIR/users.acl" should be exist
+    The output should not include "Expected one incremental AOF"
+    The path "$DATA_DIR/.kb-data-protection" should be exist
     The output should not include "Restore complete."
   End
 
@@ -299,6 +357,7 @@ EOF
     When run run_pitr_restore
     The status should be failure
     The output should include "ERROR: Unknown aof_file type: 1000.1.bad"
+    The path "$DATA_DIR/.kb-data-protection" should be exist
     The output should not include "Restore complete."
   End
 End

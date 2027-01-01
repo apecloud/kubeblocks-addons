@@ -80,12 +80,8 @@ zookeeper:
 clickhouse:
   initClusterName: "default"
 
-## Service configurations
-service:
-  ## ClickHouse service type
-  ## Valid options are ExternalName, ClusterIP, NodePort, and LoadBalancer.
-  ## ref: https://kubernetes.io/docs/concepts/services-networking/service/#publishing-services-service-types
-  type: ClusterIP
+## Use NodePort for ClickHouse shards and embedded Keeper. Defaults to ClusterIP.
+nodePortEnabled: false
 
 ## TLS configuration for ClickHouse cluster
 tls:

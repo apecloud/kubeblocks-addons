@@ -61,6 +61,7 @@ spec:
   lifecycleActions:
     memberLeave:
       exec:
+        targetPodSelector: Any
         container: rabbitmq
         command:
         - /bin/bash
@@ -104,6 +105,8 @@ spec:
           - /bin/sh
           - /scripts/startup.sh
         env:
+        - name: RABBITMQ_CTL_ERL_ARGS
+          value: "+S 1:1"
         - name: RABBITMQ_DATA_DIR
           value: {{ .Values.dataMountPath }}
         - name: POD_NAME
@@ -141,10 +144,9 @@ spec:
               command:
               - /bin/bash
               - -c
-              - if [ ! -z "$(cat /etc/pod-info/skipPreStopChecks)" ]; then exit 0; fi;
-                rabbitmq-upgrade await_online_quorum_plus_one -t 604800 && rabbitmq-upgrade
-                await_online_synchronized_mirror -t 604800 && rabbitmq-upgrade drain -t
-                604800
+              - rabbitmq-upgrade await_online_quorum_plus_one -t 604800 &&
+                if [ "${RABBITMQ_VERSION%%.*}" = "3" ]; then rabbitmq-upgrade await_online_synchronized_mirror -t 604800; fi &&
+                rabbitmq-upgrade drain -t 604800
         startupProbe:
           failureThreshold: 30
           periodSeconds: 10

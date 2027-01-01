@@ -210,6 +210,7 @@ query_frontends() {
 
 LEAVE_HOST=""
 LEAVE_PORT=""
+LEAVE_ROLE=""
 LEADER_HOST=""
 HELPER_ENDPOINTS=""
 CANDIDATE_NAMES=""
@@ -229,6 +230,7 @@ parse_frontends() {
 
   LEAVE_HOST=""
   LEAVE_PORT=""
+  LEAVE_ROLE=""
   LEADER_HOST=""
   HELPER_ENDPOINTS=""
   CANDIDATE_NAMES=""
@@ -266,7 +268,8 @@ parse_frontends() {
       TARGET_MATCH_COUNT=$((TARGET_MATCH_COUNT + 1))
       LEAVE_HOST="${ip}"
       LEAVE_PORT="${edit_log_port}"
-    else
+      LEAVE_ROLE="${role}"
+    elif [ "${role}" = "FOLLOWER" ]; then
       if [ -n "${HELPER_ENDPOINTS}" ]; then
         HELPER_ENDPOINTS="${HELPER_ENDPOINTS},${ip}:${edit_log_port}"
         CANDIDATE_NAMES="${CANDIDATE_NAMES},${name}"
@@ -353,7 +356,7 @@ run_leader_transfer() {
 
   if [ -z "${HELPER_ENDPOINTS}" ] || [ -z "${CANDIDATE_NAMES}" ]; then
     diagnose_failure "leader-transfer-candidates-empty" "false" "1" \
-      "no non-leaving FE is available for leader transfer"
+      "no non-leaving FOLLOWER is available for leader transfer"
     return 1
   fi
 
@@ -402,12 +405,27 @@ wait_for_new_leader() {
   return 1
 }
 
-drop_follower() {
+drop_frontend() {
   local host="$1"
   local port="$2"
   local leader="$3"
-  run_mysql_query "drop-follower-rejected" "${leader}" \
-    "ALTER SYSTEM DROP FOLLOWER '${host}:${port}';"
+  local role="$4"
+
+  case "${role}" in
+    FOLLOWER)
+      run_mysql_query "drop-follower-rejected" "${leader}" \
+        "ALTER SYSTEM DROP FOLLOWER '${host}:${port}';"
+      ;;
+    OBSERVER)
+      run_mysql_query "drop-observer-rejected" "${leader}" \
+        "ALTER SYSTEM DROP OBSERVER '${host}:${port}';"
+      ;;
+    *)
+      diagnose_failure "drop-frontend-invalid-role" "false" "1" \
+        "expected FOLLOWER or OBSERVER before dropping a frontend"
+      return 1
+      ;;
+  esac
 }
 
 verify_member_absent() {
@@ -428,7 +446,7 @@ verify_member_absent() {
 }
 
 member_leave() {
-  local leave_host leave_port
+  local leave_host leave_port leave_role
 
   ACTION_DEADLINE=$((SECONDS + MEMBER_LEAVE_INTERNAL_DEADLINE_SECS))
   validate_required_inputs || return 1
@@ -447,6 +465,7 @@ member_leave() {
 
   leave_host="${LEAVE_HOST}"
   leave_port="${LEAVE_PORT}"
+  leave_role="${LEAVE_ROLE}"
 
   if is_target_host "${LEADER_HOST}"; then
     log "leaving member is the current leader; transferring leadership via BDB JE"
@@ -458,10 +477,11 @@ member_leave() {
     fi
     leave_host="${LEAVE_HOST}"
     leave_port="${LEAVE_PORT}"
+    leave_role="${LEAVE_ROLE}"
   fi
 
-  log "dropping follower ${leave_host}:${leave_port} from FE cluster via leader ${LEADER_HOST}"
-  drop_follower "${leave_host}" "${leave_port}" "${LEADER_HOST}" || return 1
+  log "dropping ${leave_role} ${leave_host}:${leave_port} from FE cluster via leader ${LEADER_HOST}"
+  drop_frontend "${leave_host}" "${leave_port}" "${LEADER_HOST}" "${leave_role}" || return 1
   verify_member_absent "${leave_host}" "${leave_port}" "${LEADER_HOST}" || return 1
 
   log "member leave completed for ${KB_LEAVE_MEMBER_POD_NAME}"

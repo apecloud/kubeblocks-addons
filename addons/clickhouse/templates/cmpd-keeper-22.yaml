@@ -184,6 +184,8 @@ spec:
       value: "9440"
     - name: CLICKHOUSE_KEEPER_RAFT_TLS_PORT
       value: "9444"
+    - name: KEEPER_RAFT_TLS_ENABLE
+      value: {{ .Values.keeperRaftTLSEnabled | quote }}
     - name: CLICKHOUSE_METRICS_PORT
       value: "8001"
     - name: SERVICE_PORT
@@ -221,11 +223,11 @@ spec:
   roles:
     - name: leader
       updatePriority: 3
-      participatesInQuorum: false
+      participatesInQuorum: true
       isExclusive: true
     - name: follower
       updatePriority: 2
-      participatesInQuorum: false
+      participatesInQuorum: true
     - name: observer
       updatePriority: 1
       participatesInQuorum: false

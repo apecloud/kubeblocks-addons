@@ -214,19 +214,51 @@ execute_sentinel_sub_command() {
   fi
 }
 
+is_valid_master_host() {
+  local host=$1
+  local label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+  local pod_fqdn="^($label\.){3}svc(\.$label)*\.?$"
+  local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+  local ipv4="($octet\.){3}$octet"
+  if [[ $host =~ $pod_fqdn || $host =~ ^$ipv4$ ]]; then
+    return 0
+  fi
+
+  # An embedded IPv4 address occupies the last two IPv6 groups.
+  if [[ $host =~ :$ipv4$ ]]; then
+    host=${host%:*}:0:0
+  fi
+  local group='[0-9a-fA-F]{1,4}'
+  local side="($group(:$group)*)?"
+  if [[ $host =~ ^$side::$side$ ]]; then
+    # A single :: must replace at least one of the eight groups.
+    local -a groups
+    read -ra groups <<< "${host//:/ }"
+    (( ${#groups[@]} < 8 ))
+  else
+    [[ $host =~ ^($group:){7}$group$ ]]
+  fi
+}
+
 get_master_addr_by_name(){
   local sentinel_host=$1
   local sentinel_port=$2
   local master_name=$3
   local output
-  output=$(sentinel_cli "$sentinel_host" "$sentinel_port" SENTINEL get-master-addr-by-name "$master_name")
-  local status=$?
-  if [ $status -ne 0 ]; then
-    echo "Command failed with status $status." >&2
+  # Preserve extra blank lines through command substitution so they cannot hide a malformed reply.
+  output=$(sentinel_cli "$sentinel_host" "$sentinel_port" SENTINEL get-master-addr-by-name "$master_name" && printf .) || {
+    echo "Command failed with status $?." >&2
     return 1
-  fi
-  local ip_addr=$(echo "$output" | head -n1)
-  if is_empty "$ip_addr" || echo "$ip_addr" | grep -E '^([a-zA-Z0-9-]+\.[a-zA-Z0-9-]+\.default\.svc|([0-9]{1,3}\.){3}[0-9]{1,3})$' > /dev/null; then
+  }
+  output=${output%.}
+  output=${output%$'\n'}
+
+  # redis-cli can exit successfully for single-line errors such as NOAUTH and ERR.
+  local host=${output%%$'\n'*} port=${output#*$'\n'}
+  if [[ -z $output ]] || {
+    [[ $output == *$'\n'* && $port =~ ^[0-9]{1,5}$ ]] &&
+      (( 10#$port >= 1 && 10#$port <= 65535 )) && is_valid_master_host "$host"
+  }; then
     echo "$output"
     return 0
   else

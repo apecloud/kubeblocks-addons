@@ -169,10 +169,6 @@ reconfigure:
       - --
 {{- end -}}
 
-{{- define "apeDts.reshard.image" -}}
-{{ .Values.image.apeDts.registry | default ( .Values.image.registry | default "docker.io" ) }}/{{ .Values.image.apeDts.repository}}:{{ .Values.image.apeDts.reshardTag }}
-{{- end }}}
-
 {{- define "kblib.syncer.policyRules" -}}
 policyRules:
 - apiGroups:

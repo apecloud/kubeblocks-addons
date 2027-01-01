@@ -18,7 +18,10 @@ spec:
       properties:
         database:
           type: string
-          description: "The database to backup. This parameter is required."
+          description: "The database to backup/restore. This parameter is required. On restore, use the source database name from the backup."
+        databasePairs:
+          type: string
+          description: "Restore: comma-separated source:target database pairs to restore the source database into another database, for instance: test:test1. Tables/schemas still use the source database name. If the target equals the source, pg_restore runs with -C; otherwise it restores into the target database without -C."
         schemas:
           type: string
           description: "The schemas to backup. If not specified, all schemas will be backed up. comma separated list of schemas can be provided."
@@ -66,6 +69,7 @@ spec:
     withParameters:
       - jobs
       - database
+      - databasePairs
       - schemas
       - tables
       - schema_only

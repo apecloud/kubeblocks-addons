@@ -4,7 +4,8 @@
 Describe "NebulaGraph v1 account generation and credential consumers"
   validate_accounts() {
     helm template kb-addon-nebula .. | ruby -ryaml -e '
-      definitions = YAML.load_stream($stdin.read).compact.select { |d| d["kind"] == "ComponentDefinition" }
+      documents = YAML.load_stream($stdin.read).compact
+      definitions = documents.select { |d| d["kind"] == "ComponentDefinition" }
       graphd = definitions.find { |d| d.dig("metadata", "name").start_with?("nebula-graphd-") }
       storaged = definitions.find { |d| d.dig("metadata", "name").start_with?("nebula-storaged-") }
       abort "missing graphd or storaged ComponentDefinition" unless graphd && storaged
@@ -25,6 +26,7 @@ Describe "NebulaGraph v1 account generation and credential consumers"
       end
       post_provision = graphd.dig("spec", "lifecycleActions", "postProvision", "exec", "command").join(" ")
       abort "graphd must initialize the generated password" unless post_provision.include?("ALTER USER root WITH PASSWORD") && post_provision.include?("${NEBULA_ROOT_PASSWORD}")
+      abort "graphd must use the shared console" unless post_provision.include?("/usr/local/nebula/console/nebula-console")
       puts "account generation and credential consumers passed"
     '
   }
@@ -33,5 +35,147 @@ Describe "NebulaGraph v1 account generation and credential consumers"
     When call validate_accounts
     The status should be success
     The output should include "account generation and credential consumers passed"
+  End
+End
+
+Describe "NebulaGraph graphd postProvision"
+  setup_console() {
+    fixture=$(mktemp -d)
+    helm template kb-addon-nebula .. --show-only templates/cmpd-graphd.yaml | ruby -ryaml -e '
+      command = YAML.load($stdin.read).dig("spec", "lifecycleActions", "postProvision", "exec", "command")
+      puts command.fetch(2).gsub("/usr/local/nebula/console/nebula-console", "./console")
+    ' > "$fixture/action.sh" || return 1
+    cat > "$fixture/console" <<'SH'
+#!/bin/sh
+echo "private console diagnostic" >&2
+statement_error() {
+  echo "[ERROR (-1005)]: private statement diagnostic"
+  exit 0
+}
+[ "$1" = --addr ] && [ "$3" = --port ] &&
+  [ "$5" = --user ] && [ "$6" = root ] &&
+  [ "$7" = --password ] && [ "$9" = -e ] || exit 1
+case "$8:${10}" in
+  "$NEBULA_ROOT_PASSWORD:ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';")
+    echo alter-target >> calls
+    case "$scenario" in
+      initialized|noauth_transient|first_error) ;;
+      noauth_retry_error) statement_error ;;
+      *) [ -f changed ] || exit 1 ;;
+    esac
+    ;;
+  "nebula:ALTER USER root WITH PASSWORD '${NEBULA_ROOT_PASSWORD}';")
+    echo alter >> calls
+    case "$scenario" in
+      initial|noauth) ;;
+      first_error) statement_error ;;
+      concurrent) touch changed; exit 1 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  *) echo unexpected >> calls; exit 1 ;;
+esac
+printf 'Execution succeeded (time spent 123µs/1.2ms)\nMon, 02 Jan 2006 15:04:05 UTC\n\n'
+SH
+    chmod +x "$fixture/console"
+  }
+
+  BeforeEach 'setup_console'
+  AfterEach 'rm -rf "$fixture"'
+
+  run_action() (
+    cd "$fixture" || exit 1
+    SVC_NAME=graphd SVC_PORT=9669 NEBULA_ROOT_PASSWORD='test&only' scenario="$1" /bin/sh action.sh
+  )
+
+  It "initializes root with a single successful ALTER"
+    When call run_action initial
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq "alter"
+  End
+
+  It "accepts the generated credential on retry after ALTER fails"
+    When call run_action initialized
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
+  End
+
+  It "accepts a concurrent change even when ALTER fails"
+    When call run_action concurrent
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
+  End
+
+  It "fails when both credentials are denied"
+    When call run_action denied
+    The status should eq 1
+    The stdout should be blank
+    The stderr should eq "root password initialization failed"
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
+  End
+
+  It "retries ALTER after a transient connection failure with authentication disabled"
+    When call run_action noauth_transient
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
+  End
+
+  It "retries when the first ALTER reports a statement error with exit status zero"
+    When call run_action first_error
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
+  End
+
+  It "fails when authentication is disabled and the retry reports an error with exit status zero"
+    When call run_action noauth_retry_error
+    The status should eq 1
+    The stdout should be blank
+    The stderr should eq "root password initialization failed"
+    The contents of file "$fixture/calls" should eq $'alter\nalter-target'
+  End
+
+  It "still runs ALTER when authentication is disabled"
+    When call run_action noauth
+    The status should be success
+    The stdout should be blank
+    The stderr should be blank
+    The contents of file "$fixture/calls" should eq "alter"
+  End
+End
+
+Describe "NebulaGraph kbagent images"
+  validate_kbagent_images() {
+    helm template kb-addon-nebula .. | ruby -ryaml -e '
+      documents = YAML.load_stream($stdin.read).compact
+      definitions = documents.select { |d| d["kind"] == "ComponentDefinition" }
+      images = []
+      %w[graphd metad storaged].each do |component|
+        definition = definitions.find { |d| d.dig("metadata", "name").start_with?("nebula-#{component}-") }
+        spec = definition.fetch("spec")
+        config = spec.fetch("configs").find { |c| c["name"] == "nebula-#{component}-config" }
+        exec = config.fetch("reconfigure").fetch("exec")
+        abort "#{component}: wrong reconfigure container" unless exec["container"] == component
+        abort "#{component}: unexpected reconfigure image" if exec.key?("image")
+        spec.fetch("lifecycleActions", {}).each do |action, settings|
+          images << [component, action] if settings.fetch("exec", {}).key?("image")
+        end
+      end
+      abort "only storaged memberLeave may specify an image" unless images == [["storaged", "memberLeave"]]
+    '
+  }
+
+  It "targets each component for reconfiguration and allows only storaged memberLeave to override the image"
+    When call validate_kbagent_images
+    The status should be success
   End
 End

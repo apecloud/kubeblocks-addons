@@ -67,14 +67,7 @@ tls:
   caFile: ca.pem
   certFile: cert.pem
   keyFile: key.pem
-roles:
-  - name: primary
-    updatePriority: 2
-    participatesInQuorum: false
-    isExclusive: true
-  - name: secondary
-    updatePriority: 1
-    participatesInQuorum: false
+{{ include "mysql.spec.roles" . }}
 vars:
   - name: ORC_TOPOLOGY_USER
     valueFrom:
@@ -166,21 +159,7 @@ accountProvision:
       - bash
       - -c
       - |
-        set -ex
-        ALL_DB='*.*'
-        # Suppress xtrace AND errexit so the password-bearing expansion is not echoed
-        # to pod stderr. KB_ACCOUNT_STATEMENT itself contains CREATE USER ... IDENTIFIED
-        # BY '<password>' (account password), and the mysql -p${MYSQL_ROOT_PASSWORD}
-        # invocation contains the root password; both would land in `kubectl logs` if
-        # xtrace stayed on. errexit is suppressed too so accountProvision failure can be
-        # captured explicitly via $? -- if it stayed on, set -e would exit before the
-        # rc-save line on any non-zero result.
-        { previous_state=$(set +o); set +ex; } 2>/dev/null
-        eval statement=\"${KB_ACCOUNT_STATEMENT}\"
-        mysql -u${MYSQL_ROOT_USER} -p${MYSQL_ROOT_PASSWORD} -P3306 -h127.0.0.1 -e "${statement};"
-        mysql_rc=$?
-        eval "$previous_state"
-        exit $mysql_rc
+{{ include "mysql.accountProvisionScript" . | indent 8 }}
     targetPodSelector: Role
     matchingKey: primary
 roleProbe:
@@ -226,6 +205,7 @@ memberLeave:
           exit 1
         fi
 switchover:
+  timeoutSeconds: 60
   exec:
     command:
       - /bin/sh
@@ -234,6 +214,7 @@ switchover:
         /orc-scripts/switchover.sh 2>> /tmp/switchover.log
         if [ $? -ne 0 ]; then
           echo "ERROR: Failed to switchover"
+          tail -n 1 /tmp/switchover.log >&2
           exit 1
         fi
 
@@ -248,7 +229,7 @@ switchover:
       cp -r /usr/bin/jq /kubeblocks/jq
       cp -r /scripts/orchestrator-client /kubeblocks/orchestrator-client
       cp -r /usr/local/bin/curl /kubeblocks/curl
-  imagePullPolicy: {{ default .Values.image.pullPolicy "IfNotPresent" }}
+  imagePullPolicy: {{ include "mysql.imagePullPolicy" . }}
   name: init-jq
   volumeMounts:
     - mountPath: /kubeblocks
@@ -256,7 +237,7 @@ switchover:
 {{- end }}
 
 {{- define "mysql-orc.spec.runtime.mysql" -}}
-imagePullPolicy: {{ default .Values.image.pullPolicy "IfNotPresent" }}
+imagePullPolicy: {{ include "mysql.imagePullPolicy" . }}
 command:
   - bash
   - -c
@@ -346,7 +327,8 @@ readinessProbe:
       - /bin/bash
       - -c
       - |
-        mysql -u${MYSQL_ROOT_USER} -p${MYSQL_ROOT_PASSWORD} -P3306 -h127.0.0.1 -e "SELECT 1;"
+        { set +x; } 2>/dev/null
+        MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" mysql --user="${MYSQL_ROOT_USER}" --port=3306 --host=127.0.0.1 --execute="SELECT 1;"
   initialDelaySeconds: 30
   periodSeconds: 5
   timeoutSeconds: 2

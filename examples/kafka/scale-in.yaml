@@ -5,15 +5,14 @@ metadata:
   namespace: demo
 spec:
   # Specifies the name of the Cluster resource that this operation is targeting.
-  # NOTE: Combined KRaft mode (kafka-combine) does NOT support scale-in.
-  # Use a separated-topology cluster with broker-only components for scale-in.
+  # Neither kafka-combine nor kafka-controller supports online scaling with static KRaft voters.
+  # For kafka-combine, the request is accepted but scale-in stalls before Pod deletion.
   clusterName: kafka-separated-cluster
   type: HorizontalScaling
   # Lists HorizontalScaling objects, each specifying scaling requirements for a Component, including desired total replica counts, configurations for new instances, modifications for existing instances, and instance downscaling options
   horizontalScaling:
     # Specifies the name of the Component.
-    # Only broker-only components support scale-in; combined (broker+controller) nodes cannot be removed
-    # because quorum voter removal is not yet implemented.
+    # Scale only kafka-broker in a separated cluster.
   - componentName: kafka-broker
     # Specifies the replica changes for scaling in components
     scaleIn:

@@ -31,17 +31,32 @@ Minio is a high performance open source relational database management system th
 
 ## Addon upgrades
 
-Chart 1.2.0-alpha.1 targets KubeBlocks 1.2 and later and uses `passwordConfig`
-for the root account. The compatibility annotation declares support for the
-whole addon, not just the availability of this field in the CRD. Upgrade
-KubeBlocks before installing this chart on older clusters. The addon controller
+Starting with 1.2.0-alpha.1, the chart targets KubeBlocks 1.2 and later and
+uses `passwordConfig` for the root account. The compatibility annotation applies
+to the whole addon. Upgrade KubeBlocks before installing this chart on older
+clusters, even if the CRD already supports this field. The addon controller
 also admits KubeBlocks 1.2 prereleases under the `>=1.2.0` constraint.
 
-The chart creates `minio-1.2.0-alpha.1` instead of changing the immutable
-system accounts of `minio-1.2.0-alpha.0`. The previous ComponentDefinition is
-retained by its `helm.sh/resource-policy: keep` annotation, and the
-ComponentVersion remains compatible with both definitions. An addon upgrade
-does not migrate existing Components or rotate their root credentials.
+Chart 1.2.0-alpha.2 creates `minio-1.2.0-alpha.2` with
+`spec.runtime.enableServiceLinks: false` because `spec.runtime` is immutable.
+Helm retains `minio-1.2.0-alpha.0` and `minio-1.2.0-alpha.1` by default through
+their `helm.sh/resource-policy: keep` annotations. The ComponentVersion remains
+compatible with all three definitions.
+
+KubeBlocks stores the full `componentDef` name in the Cluster spec. Upgrading
+the addon alone does not migrate existing Clusters or rotate root credentials.
+Setting `componentDef: minio-1.2.0-alpha.2` switches to the new definition and
+recreates Pods in a rolling update. Reapplying the prefix `componentDef: minio`
+via GitOps, `kubectl apply`, or `helm upgrade` triggers the same switch. To
+defer migration, pin the current full name in the Cluster manifest before
+reapplying it (for example, `componentDef: minio-1.2.0-alpha.1`).
+
+Plan a maintenance window for multi-replica clusters where Kubernetes injected
+`MINIO_*` service-link variables into the old Pods. While old and new Pods
+coexist, MinIO's environment consistency check can fail. If this happens,
+run [Stop](#stop) then [Start](#start) on the entire cluster or delete all
+remaining old Pods together so every replica starts without the injected
+variables.
 
 ## Examples
 

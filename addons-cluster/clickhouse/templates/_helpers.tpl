@@ -115,7 +115,7 @@ Define clickhouse keeper componentSpec with ComponentDefinition.
   {{- end }}
   services:
   - name: default
-    serviceType: {{ .Values.service.type | default "NodePort" }}
+    serviceType: {{ ternary "NodePort" "ClusterIP" (.Values.nodePortEnabled | default false) }}
   resources:
     limits:
       cpu: {{ .Values.keeper.cpu | quote }}
@@ -166,7 +166,7 @@ Define clickhouse shardingComponentSpec with ComponentDefinition.
     serviceVersion: {{ $.Values.version }}
     services:
     - name: default
-      serviceType: {{ .Values.service.type | default "NodePort" }}
+      serviceType: {{ ternary "NodePort" "ClusterIP" (.Values.nodePortEnabled | default false) }}
     {{- include "clickhouse-cluster.serviceRefs" . | indent 4 }}
     systemAccounts:
     - name: admin

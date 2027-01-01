@@ -262,9 +262,7 @@ build_replicaof_config() {
   # (masterauth on a primary is harmless — only used when connecting upstream.)
   if ! is_empty "${VALKEY_DEFAULT_PASSWORD}"; then
     echo "masteruser ${VALKEY_DEFAULT_USER:-default}" >> "${CONF_RUNTIME}"
-    unset_xtrace_when_ut_mode_false
     echo "masterauth ${VALKEY_DEFAULT_PASSWORD}" >> "${CONF_RUNTIME}"
-    set_xtrace_when_ut_mode_false
   fi
 
   # If this pod is the elected primary, no replicaof directive needed.
@@ -482,7 +480,6 @@ rebuild_acl_file() {
 }
 
 build_acl_entries() {
-  unset_xtrace_when_ut_mode_false
   if ! is_empty "${VALKEY_DEFAULT_PASSWORD}"; then
     local password_sha256
     password_sha256=$(echo -n "${VALKEY_DEFAULT_PASSWORD}" | sha256sum | cut -d' ' -f1)
@@ -492,7 +489,6 @@ build_acl_entries() {
     echo "user default on nopass ~* &* +@all" >> "${ACL_FILE}"
     echo "protected-mode no" >> "${CONF_RUNTIME}"
   fi
-  set_xtrace_when_ut_mode_false
 }
 
 start_valkey_server() {
@@ -517,6 +513,12 @@ start_self_heal_daemon() {
   echo "Started self-heal daemon PID=$!"
 }
 
+start_sentinel_prune_once() {
+  if [[ -n "${SENTINEL_COMPONENT_NAME:-}" && -n "${SENTINEL_POD_FQDN_LIST:-}" ]]; then
+    timeout 300 /scripts/valkey-sentinel-prune.sh &
+  fi
+}
+
 # This is magic for shellspec ut framework, do not modify!
 ${__SOURCED__:+false} : || return 0
 
@@ -524,4 +526,5 @@ ${__SOURCED__:+false} : || return 0
 load_common_library
 build_valkey_conf
 start_self_heal_daemon
+start_sentinel_prune_once
 start_valkey_server

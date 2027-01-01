@@ -78,6 +78,21 @@ API version annotation
 kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
 {{- end }}
 
+{{- define "mysql.accountProvisionScript" -}}
+{ set +ex; } 2>/dev/null
+shopt -u patsub_replacement 2>/dev/null || true
+password=${KB_ACCOUNT_PASSWORD-}
+password=${password//\'/\'\'}
+
+# Insert the password last so placeholder text in it stays literal.
+statement=${KB_ACCOUNT_STATEMENT//'${ALL_DB}'/'*.*'}
+statement=${statement//'${KB_ACCOUNT_NAME}'/"$KB_ACCOUNT_NAME"}
+statement=${statement//'${KB_ACCOUNT_PASSWORD}'/"$password"}
+[[ $statement == *';' ]] || statement+=';'
+printf '%s\n' "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'NO_BACKSLASH_ESCAPES');" "$statement" |
+  MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" mysql --user="${MYSQL_ROOT_USER}" --port=3306 --host=127.0.0.1 --binary-mode
+{{- end }}
+
 {{- define "mysql.spec.common" -}}
 provider: kubeblocks
 serviceKind: mysql
@@ -123,15 +138,15 @@ systemAccounts:
       letterCase: MixedCases
   - name: kbdataprotection
     statement:
-      create: CREATE USER ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}';GRANT RELOAD, LOCK TABLES, PROCESS, REPLICATION CLIENT ON ${ALL_DB} TO ${KB_ACCOUNT_NAME}; GRANT LOCK TABLES,RELOAD,PROCESS,REPLICATION CLIENT, SUPER,SELECT,EVENT,TRIGGER,SHOW VIEW ON ${ALL_DB} TO ${KB_ACCOUNT_NAME};
+      create: CREATE USER IF NOT EXISTS ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}';GRANT RELOAD, LOCK TABLES, PROCESS, REPLICATION CLIENT ON ${ALL_DB} TO ${KB_ACCOUNT_NAME}; GRANT LOCK TABLES,RELOAD,PROCESS,REPLICATION CLIENT, SUPER,SELECT,EVENT,TRIGGER,SHOW VIEW ON ${ALL_DB} TO ${KB_ACCOUNT_NAME};
     passwordConfig: *defaultPasswordConfig
   - name: kbprobe
     statement:
-      create: CREATE USER ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT REPLICATION CLIENT, PROCESS ON ${ALL_DB} TO ${KB_ACCOUNT_NAME}; GRANT SELECT ON performance_schema.* TO ${KB_ACCOUNT_NAME};
+      create: CREATE USER IF NOT EXISTS ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT REPLICATION CLIENT, PROCESS ON ${ALL_DB} TO ${KB_ACCOUNT_NAME}; GRANT SELECT ON performance_schema.* TO ${KB_ACCOUNT_NAME};
     passwordConfig: *defaultPasswordConfig
   - name: kbmonitoring
     statement:
-      create: CREATE USER ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT REPLICATION CLIENT, PROCESS ON ${ALL_DB} TO ${KB_ACCOUNT_NAME}; GRANT SELECT ON performance_schema.* TO ${KB_ACCOUNT_NAME};
+      create: CREATE USER IF NOT EXISTS ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT REPLICATION CLIENT, PROCESS ON ${ALL_DB} TO ${KB_ACCOUNT_NAME}; GRANT SELECT ON performance_schema.* TO ${KB_ACCOUNT_NAME};
     passwordConfig: *defaultPasswordConfig
   - name: kbreplicator
     statement:
@@ -139,7 +154,7 @@ systemAccounts:
     passwordConfig: *defaultPasswordConfig
   - name: proxysql
     statement:
-      create: CREATE USER ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT REPLICATION CLIENT, USAGE ON ${ALL_DB} TO ${KB_ACCOUNT_NAME};
+      create: CREATE USER IF NOT EXISTS ${KB_ACCOUNT_NAME} IDENTIFIED BY '${KB_ACCOUNT_PASSWORD}'; GRANT REPLICATION CLIENT, USAGE ON ${ALL_DB} TO ${KB_ACCOUNT_NAME};
     passwordConfig: *defaultPasswordConfig
 vars:
   - name: CLUSTER_NAME
@@ -206,21 +221,7 @@ lifecycleActions:
         - bash
         - -c
         - |
-          set -ex
-          ALL_DB='*.*'
-          # Suppress xtrace AND errexit so the password-bearing expansion is not echoed
-          # to pod stderr. KB_ACCOUNT_STATEMENT itself contains CREATE USER ... IDENTIFIED
-          # BY '<password>' (account password), and the mysql -p${MYSQL_ROOT_PASSWORD}
-          # invocation contains the root password; both would land in `kubectl logs` if
-          # xtrace stayed on. errexit is suppressed too so accountProvision failure can be
-          # captured explicitly via $? -- if it stayed on, set -e would exit before the
-          # rc-save line on any non-zero result.
-          { previous_state=$(set +o); set +ex; } 2>/dev/null
-          eval statement=\"${KB_ACCOUNT_STATEMENT}\"
-          mysql -u${MYSQL_ROOT_USER} -p${MYSQL_ROOT_PASSWORD} -P3306 -h127.0.0.1 -e "${statement}"
-          mysql_rc=$?
-          eval "$previous_state"
-          exit $mysql_rc
+{{ include "mysql.accountProvisionScript" . | indent 10 }}
       targetPodSelector: Role
       matchingKey: primary
   roleProbe:
@@ -250,14 +251,18 @@ tls:
   caFile: ca.pem
   certFile: cert.pem
   keyFile: key.pem
+{{ include "mysql.spec.roles" . }}
+{{- end }}
+
+{{- define "mysql.spec.roles" -}}
 roles:
   - name: primary
     updatePriority: 2
-    participatesInQuorum: false
+    participatesInQuorum: true
     isExclusive: true
   - name: secondary
     updatePriority: 1
-    participatesInQuorum: false
+    participatesInQuorum: true
 {{- end }}
 
 {{- define "mysql.spec.runtime.entrypoint" -}}
@@ -302,7 +307,7 @@ env:
     value: $(MYSQL_ROOT_PASSWORD)
   - name: EXPORTER_WEB_PORT
     value: "{{ .Values.metrics.service.port }}"
-imagePullPolicy: IfNotPresent
+imagePullPolicy: {{ default (include "mysql.imagePullPolicy" .) .Values.metrics.image.pullPolicy }}
 ports:
   - name: http-metrics
     containerPort: {{ .Values.metrics.service.port }}
@@ -314,7 +319,7 @@ volumeMounts:
 
 {{- define "mysql.spec.runtime.images" -}}
 init-jemalloc: {{ .Values.image.registry | default "docker.io" }}/apecloud/jemalloc:5.3.0
-init-syncer: {{ .Values.image.registry | default "docker.io" }}/{{ .Values.image.syncer.repository }}:{{ .Values.image.syncer.tag }}
+init-syncer: {{ .Values.image.syncer.registry | default ( .Values.image.registry | default "docker.io" ) }}/{{ .Values.image.syncer.repository }}:{{ .Values.image.syncer.tag }}
 mysql-exporter: {{ .Values.metrics.image.registry | default ( .Values.image.registry | default "docker.io" ) }}/{{ .Values.metrics.image.repository }}:{{ default .Values.metrics.image.tag }}
 {{- end -}}
 

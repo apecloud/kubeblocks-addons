@@ -79,7 +79,7 @@
     },
     "tls": {
       "title": "TLS",
-      "description": "RabbitMQ TLS settings. Enabling TLS adds AMQPS and HTTPS management endpoints while preserving plaintext compatibility ports.",
+      "description": "RabbitMQ TLS settings. Enabling TLS adds AMQPS on port 5671 and keeps plaintext AMQP on port 5672; the management API then serves HTTPS on port 15671 only, and plaintext HTTP on port 15672 is no longer available.",
       "type": "object",
       "properties": {
         "enabled": {

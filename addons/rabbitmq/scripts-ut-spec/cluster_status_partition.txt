@@ -1,0 +1,14 @@
+Disk Nodes
+
+rabbit@rabbitmq-0
+rabbit@rabbitmq-1
+rabbit@rabbitmq-2
+
+Running Nodes
+
+rabbit@rabbitmq-0
+rabbit@rabbitmq-1
+
+Network Partitions
+
+Node rabbit@rabbitmq-0 cannot communicate with rabbit@rabbitmq-2

@@ -50,6 +50,10 @@ spec:
     - name: data
       needSnapshot: true
   vars:
+    - name: SERVICE_VERSION
+      valueFrom:
+        componentVarRef:
+          serviceVersion: Required
     - name: RUSTFS_ACCESS_KEY
       valueFrom:
         credentialVarRef:

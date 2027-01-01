@@ -20,7 +20,12 @@ cd ${DATA_DIR}
 if [ -f ./nodes.conf ]; then
   datasafed push ./nodes.conf "nodes.conf"
 fi
-datasafed push ./users.acl "users.acl"
+# Redis 5 has no ACL file, push a blank one to keep the backup layout consistent for restore.
+if [ ! -f ./users.acl ] && [ "${SERVICE_VERSION%%.*}" = "5" ]; then
+  echo | datasafed push - "users.acl"
+else
+  datasafed push ./users.acl "users.acl"
+fi
 echo "INFO: save data file successfully"
 TOTAL_SIZE=$(datasafed stat / | grep TotalSize | awk '{print $2}')
 echo "{\"totalSize\":\"$TOTAL_SIZE\"}" >"${DP_BACKUP_INFO_FILE}" && sync

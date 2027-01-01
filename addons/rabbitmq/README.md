@@ -25,6 +25,42 @@ RabbitMQ is an open-source and lightweight message broker which supports multipl
 | 4.2 | 4.2.1|
 | 4.3 | 4.3.1|
 
+## Known issues
+
+### RabbitMQ 3.9.29: a node may hang after a network partition heals
+
+- **Symptom**: After a network partition isolates a minority node and the partition heals, that node never rejoins the cluster: AMQP port 5672 refuses connections (`connection refused`) and the node is not listed as running in `rabbitmqctl cluster_status` on the other nodes. The container restart count stays `0`. Because this addon defines only a startup probe on the `rabbitmq` container (no readiness or liveness probe), the Pod may still be shown as Ready, so check port 5672 and `cluster_status` instead of the Pod status. The file log `/var/lib/rabbitmq/log/rabbit.log` inside the container stops right after `Global hang workaround: global state on ... seems broken` and two `The global_name_server received an unexpected message` warnings for `{nodedown,...}` and `{nodeup,...}`. These lines are not visible in `kubectl logs` because console logging is disabled.
+- **Trigger**: With `cluster_partition_handling = pause_minority` (the addon default), the minority node stops the `rabbit` application and restarts it in the same Erlang VM once the majority is reachable again. In our chaos tests (90s partition of one node in a 3-node cluster), 4 of 5 runs on 3.9.29 hung. Other events that make nodes reconnect, such as rolling restarts, may also trigger it (not verified).
+- **Root cause**: The official 3.9.29 image runs on Erlang/OTP 25.3. During the restart RabbitMQ calls `global:sync()` without a timeout. The 3.9.x "global hang workaround" sends `{nodedown, Node}` / `{nodeup, Node}` messages that OTP 25.1+ no longer handles, so `global:sync()` never returns. The upstream fix ([rabbitmq/rabbitmq-server#6046](https://github.com/rabbitmq/rabbitmq-server/pull/6046)) was backported to 3.10.x but not to 3.9.x. The addon defines no liveness probe, so the kubelet does not restart the container.
+- **Recovery**: Delete the stuck Pod, for example `kubectl delete pod <cluster-name>-rabbitmq-0 -n <namespace>`. In our tests the recreated node rejoined and the cluster was back to 3 running nodes with no alarms or partitions about 3 to 4 minutes after the deletion. The issue can happen again on the next partition.
+- **Recommendation**: Use RabbitMQ 3.10 or later (3.13.7 recommended) for new clusters.
+
+### RabbitMQ 3.8–3.10: the surviving node may fail to restart after quorum loss
+
+- **Affected versions**: RabbitMQ 3.8, 3.9 and 3.10 are all end of life (EOL) and have no upstream fix for this issue.
+- **Symptom**: The surviving node logs `BOOT FAILED` in `/var/lib/rabbitmq/log/rabbit.log` inside the `rabbitmq` container. During database sync, we saw `do_sync_feature_flags_with_node` with `{badmap, undefined}` on 3.8.34, 3.9.29 and 3.10.25. In a separate run on 3.9.29, the prelaunch compatibility check failed with `incompatible_feature_flags` without a `badmap` error. The addon configures only a `startupProbe` on this container (no readiness or liveness probe), so the Pod may still appear Ready. Check the running nodes in `rabbitmqctl cluster_status` on a peer, test AMQP port 5672 on the surviving node and inspect its file log.
+- **Trigger**: In our tests, we deleted two Pods at once in a three-node cluster. With `cluster_partition_handling = pause_minority` (the default), the surviving node stopped the `rabbit` application and tried to restart it as its peers returned.
+- **Root cause**: Both failures involved v1 feature flag checks. The surviving node may have contacted a peer before its feature flag registry was ready. After the restart failed, `rabbit_node_monitor` did not retry automatically, and the node remained unavailable for the rest of the observation period. Upstream [#8477](https://github.com/rabbitmq/rabbitmq-server/pull/8477) added a `rabbit:is_running` filter to the v2 sync path, backported to 3.11.19 ([#8487](https://github.com/rabbitmq/rabbitmq-server/pull/8487)) and 3.12.1 ([#8479](https://github.com/rabbitmq/rabbitmq-server/pull/8479)). RabbitMQ requires `feature_flags_v2` starting with 3.12.0.
+- **Recovery**: First confirm that both other nodes are back online, the cluster has quorum and queue replicas are intact. Only then consider deleting the surviving Pod to let Kubernetes recreate it. We have not verified this recovery end to end.
+- **Recommendation**: Use a supported RabbitMQ release and restart one Pod at a time to maintain quorum.
+
+### RabbitMQ 3.11.28: a node may hang during `pause_minority` recovery on a cold start
+
+- **Symptom**: One node logs `BOOT FAILED` with `noproc` for `worker_pool`. The Erlang VM stays up and the container restart count stays `0`, but AMQP port 5672 refuses connections. The community addon defines only a `startupProbe` on the `rabbitmq` container (no `readinessProbe` or `livenessProbe`), so the Pod may still appear Ready. Check port 5672 and run `rabbitmqctl cluster_status` on a healthy node.
+- **Trigger**: We reproduced this during the initial startup of a 3-node cluster with `podManagementPolicy: Parallel` on RabbitMQ 3.11.28 in the enterprise addon. We did not test the community addon separately. The first node started on its own. When the other two failed their startup probes and restarted, the first node entered `pause_minority`. The restarted nodes formed a cluster with a different internal cluster ID.
+- **Root cause**: The first node enabled `listener_records_in_ets`, which dropped the `rabbit_listener` table. A joining node timed out waiting for that table. We infer that it missed feature flag synchronization because the first node was not yet ready. Debug logging was off, so we could not confirm this race. During recovery, the first node tried to enable `direct_exchange_routing_v2` on a restarting peer before its `worker_pool` started. The `rabbit` application failed to restart.
+- **Recovery**: Deleting the stuck Pod alone may leave a cluster ID mismatch on its PVC (unverified). For an empty cluster, consider recreating it. **Before clearing any data, confirm that the healthy nodes have quorum and that no queues or messages will be lost.** To rebuild the stuck node, keep it stopped while clearing only its local Mnesia data on its PVC, then have it rejoin as a new node. We have not verified either recovery procedure end to end in CT.
+- **Recommendation**: RabbitMQ 3.11 has reached end of life. Use a supported RabbitMQ release for new clusters.
+
+### RabbitMQ with Mnesia: a node may restart repeatedly during scale-out
+
+- **Affected versions**: This issue only affects clusters using Mnesia, the default in RabbitMQ 3.8 through 4.1. Clusters upgraded to 4.2 that still use Mnesia are also at risk. New 4.2 clusters use Khepri by default and are unaffected. RabbitMQ 4.3 and later no longer support Mnesia.
+- **Symptom**: On each restart, the node logs `FATAL Failed to merge schema: {aborted, {combine_error, schema, Nodes}}` with one node listed twice in `Nodes`, then exits about 10 seconds later. The Pod never becomes Ready.
+- **Trigger**: In our tests, this happened when an existing Pod was deleted while new nodes were joining on 3.11.28 and 3.12.14. On 4.1.6, scaling from 3 to 5 nodes triggered it even without fault injection.
+- **Root cause**: `{combine_error, schema, Nodes}` comes only from Mnesia. Mnesia rejects a merged schema that lists a node twice. The Erlang/OTP 25.3 and 27.3 source strongly suggests that `mnesia_schema:change_storage_type/3` added the joining node to `disc_copies` without removing it from `ram_copies`. We could not confirm this step at runtime because the diagnostics lacked `/MnesiaCore*` and the first boot log.
+- **Workaround and manual recovery**: To reduce the risk, add one node at a time and wait for it to join before adding the next. Avoid restarting existing Pods during scale-out. Deleting the affected Pod alone will not break the restart loop because it reuses the same PVC. **Before removing a node or clearing any PVC, confirm that the remaining healthy nodes have quorum and that no queues or messages will be lost.** Keep the affected node stopped. If it is still a cluster member, run `rabbitmqctl forget_cluster_node <affected-node>` on a healthy node. Clear only the affected node's local Mnesia data on its PVC, then have it rejoin as a new node. We have not verified this recovery end to end in CT.
+- **Recommendation**: Use Khepri for new clusters. For existing Mnesia clusters, plan a migration to Khepri before upgrading to RabbitMQ 4.3.
+
 ## Prerequisites
 
 - Kubernetes cluster >= v1.21
@@ -194,7 +230,17 @@ spec:
 kubectl apply -f examples/rabbitmq/scale-in.yaml
 ```
 
-On scale-in, the replica with the highest number (if not specified in particular) will be stopped, removed and be `forget_cluster_node` from the cluster.
+By default, scale-in stops the RabbitMQ application on the highest-numbered replica and removes that node from the cluster.
+
+**Existing clusters** keep their current ComponentDefinition after an addon upgrade. Once a release includes the updated definition, explicitly set the RabbitMQ component's `spec.componentSpecs[].componentDef` to the new versioned name. With `podUpdatePolicy: PreferInPlace`, switching definitions in tests did not restart any Pods when only a comment in the `memberLeave` script changed. A release that also changes the Pod template may trigger a rolling restart.
+
+**If scale-in stalls on an older definition after the application stops**, let the controller finish removing the node. Do not run `forget_cluster_node` manually first. A node the cluster has already forgotten may fail to rejoin.
+
+1. Run `rabbitmqctl start_app` in the departing Pod's `rabbitmq` container. This lets the old script read local cluster status and retry the removal.
+2. Leave `/tmp/member_leave.lock` in place if the script expires stale locks automatically. On older versions without lock expiry, remove the stale lock from that Pod's `kbagent` container only if the logs keep reporting “already running”.
+3. Wait for the OpsRequest to succeed. Run `rabbitmqctl cluster_status` on each surviving Pod and verify that the departing node is absent from both `Disk Nodes` and `Running Nodes`.
+
+**Khepri (RabbitMQ 4.2+)** clusters should keep at least three replicas for high availability. In tests, healthy clusters scaled from two or three replicas to one. If the cluster is degraded and loses its Raft majority during removal, scale-in may stall.
 
 #### Scale-in/out using Cluster API
 

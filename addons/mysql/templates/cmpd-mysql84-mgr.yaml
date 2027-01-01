@@ -32,7 +32,7 @@ spec:
       {{- include "mysql.spec.runtime.common" . | nindent 6 }}
     containers:
       - name: mysql
-        imagePullPolicy: {{ default .Values.image.pullPolicy "IfNotPresent" }}
+        imagePullPolicy: {{ include "mysql.imagePullPolicy" . }}
         command:
           - syncer
           - --port
@@ -72,6 +72,8 @@ spec:
             value: mysql
           - name: KB_WORKLOAD_TYPE
             value: mgr
+          - name: KB_TTL
+            value: "30"
           - name: MYSQL_INITDB_SKIP_TZINFO
             value: "1"
           - name: MYSQL_ROOT_HOST

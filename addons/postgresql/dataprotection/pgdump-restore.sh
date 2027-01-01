@@ -30,21 +30,61 @@ if [ -z "$jobs" ]; then
   jobs=4
 fi
 
+# Resolve source and target database.
+# databasePairs is a comma-separated list of source:target pairs. Only the pair
+# matching the backed-up database is used; without a matching pair the
+# database is restored with its original name.
+source_database="$database"
+target_database="$database"
+if [ -n "${databasePairs:-}" ]; then
+  databasePairs="${databasePairs// /}"
+  IFS=',' read -ra raw_database_pairs <<< "${databasePairs}"
+  for pair in "${raw_database_pairs[@]}"; do
+    [ -z "${pair}" ] && continue
+    if [[ "${pair}" != *:* ]]; then
+      echo "ERROR: invalid databasePairs entry '${pair}', expected source:target" >&2
+      exit 1
+    fi
+    pair_source="${pair%%:*}"
+    pair_target="${pair#*:}"
+    if [ -z "${pair_source}" ] || [ -z "${pair_target}" ]; then
+      echo "ERROR: invalid databasePairs entry '${pair}', expected source:target" >&2
+      exit 1
+    fi
+    if [ "${pair_source}" == "${source_database}" ]; then
+      target_database="${pair_target}"
+      break
+    fi
+  done
+fi
+
+same_database="false"
+if [ "${target_database}" == "${source_database}" ]; then
+  same_database="true"
+fi
+
 # Build pg_dump parameters
 # Roles are not dumped by pg_dump; the target cluster (e.g. a freshly
 # restored one) usually does not have the roles referenced by ownership and
 # ACL statements, so skip restoring owners and privileges altogether.
-params="-j $jobs -Fd -v -d postgres --no-owner --no-privileges"
-if [ -n "$database" ]; then
-    $psql_cmd -d postgres -Atc "create database $database" || echo "Failed to create database $database"
+# For a same-name restore pg_restore uses -C, which creates the database
+# recorded in the archive and ignores -d for data restoration. For a renamed
+# database it must connect directly to the target database instead.
+if [ "${same_database}" == "true" ]; then
+  params="-j $jobs -Fd -v -d postgres --no-owner --no-privileges"
+else
+  params="-j $jobs -Fd -v -d ${target_database} --no-owner --no-privileges"
+fi
+if [ -n "$target_database" ]; then
+    $psql_cmd -d postgres -Atc "create database $target_database" || echo "Failed to create database $target_database"
 fi
 
 # Handle schema selection
 if [ -n "$schemas" ]; then
   for schema in $(echo "$schemas" | tr ',' '\n'); do
      params="$params -n $schema"
-     if [ -n "$database" ]; then
-        $psql_cmd -d $database -Atc "create schema if not exists $schema" || echo "Failed to create schema $schema"
+     if [ -n "$target_database" ]; then
+        $psql_cmd -d $target_database -Atc "create schema if not exists $schema" || echo "Failed to create schema $schema"
      fi
   done
 fi
@@ -72,8 +112,8 @@ if [ -n "$tables" ]; then
     if ! echo ",$schemas," | grep -qF ",$schema,"; then
       params="$params -n $schema"
     fi
-    if [ -n "$database" ]; then
-      $psql_cmd -d $database -Atc "create schema if not exists $schema" || echo "Failed to create schema $schema"
+    if [ -n "$target_database" ]; then
+      $psql_cmd -d $target_database -Atc "create schema if not exists $schema" || echo "Failed to create schema $schema"
     fi
   done
 fi
@@ -86,12 +126,15 @@ fi
 if [ "$conflict_policy" == "DROP" ]; then
   params="$params --clean --if-exists"
 elif [ "$conflict_policy" == "FAIL" ]; then
-  params="$params --exit-on-error -C"
+  params="$params --exit-on-error"
 else
   set +e
+fi
+if [ "${same_database}" == "true" ]; then
   params="$params -C"
 fi
 
+echo "source database: ${source_database}, target database: ${target_database}"
 echo "parameters: $params"
 
 # Restore; capture the exit code explicitly instead of letting set -e abort,

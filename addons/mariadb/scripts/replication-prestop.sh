@@ -79,17 +79,41 @@ mariadbd_pids() {
 }
 wait_mariadbd_exit() {
   limit="$1"
+  max_wait="${2:-${limit}}"
+  term_new="${3:-0}"
+  termed_pids="${4:-}"
   i=0
-  while [ "${i}" -lt "${limit}" ]; do
+  deadline="${limit}"
+  while [ "${i}" -lt "${deadline}" ]; do
     pids="$(mariadbd_pids | tr '\n' ' ')"
     if [ -z "${pids}" ]; then
       prestop_log "mariadbd exited after ${i}s"
       return 0
     fi
+    if [ "${term_new}" = "1" ]; then
+      new_pids=""
+      for pid in ${pids}; do
+        case " ${termed_pids} " in
+          *" ${pid} "*) ;;
+          *)
+            new_pids="${new_pids:+${new_pids} }${pid}"
+            termed_pids="${termed_pids:+${termed_pids} }${pid}"
+            ;;
+        esac
+      done
+      if [ -n "${new_pids}" ]; then
+        prestop_log "term mariadbd pids=${new_pids}"
+        kill -TERM ${new_pids} 2>/dev/null || true
+        deadline=$((i + limit))
+        if [ "${deadline}" -gt "${max_wait}" ]; then
+          deadline="${max_wait}"
+        fi
+      fi
+    fi
     sleep 1
     i=$((i + 1))
   done
-  prestop_log "mariadbd still running after ${limit}s pids=${pids}"
+  prestop_log "mariadbd still running after ${deadline}s pids=${pids}"
   return 1
 }
 
@@ -121,21 +145,38 @@ fi
 run_sql "socket-state-before" "socket" "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" || true
 fence_read_only "socket-read-only" "socket"
 fence_read_only "tcp-read-only" "tcp"
-# This closes secondary IO with FIN instead of RST and avoids the
-# semi-sync ACK receiver deadlock on the primary. It is harmless on a primary.
-run_sql "socket-stop-slave-io" "socket" "STOP SLAVE IO_THREAD;" || true
-run_sql "tcp-stop-slave-io" "tcp" "STOP SLAVE IO_THREAD;" || true
+# Stop replication IO thread first so the replica stops receiving new
+# events without waiting on slow SQL thread apply (closes secondary IO
+# with FIN instead of RST to avoid primary semi-sync ACK receiver
+# deadlock). Harmless on a primary.
+run_sql "socket-stop-slave-io" "socket" "STOP SLAVE IO_THREAD;" \
+  || run_sql "tcp-stop-slave-io" "tcp" "STOP SLAVE IO_THREAD;" \
+  || true
+# Best-effort stop SQL thread after the current event group to avoid
+# committing new transactions after flushing engine logs. Single socket
+# attempt only so a slow transaction does not waste another 3s TCP retry.
+run_sql "socket-stop-slave-sql" "socket" "STOP SLAVE SQL_THREAD;" || true
+# Flush InnoDB redo log buffer (including MDEV-232 buffered commit redo)
+# before SIGTERM enters clean_up() and clears binlog IN_USE=0.
+# LOCAL suppresses binlog writes so replicas do not generate a local GTID.
+run_sql "socket-flush-engine-logs" "socket" "FLUSH LOCAL ENGINE LOGS;" \
+  || run_sql "tcp-flush-engine-logs" "tcp" "FLUSH LOCAL ENGINE LOGS;" \
+  || true
 run_sql "socket-state-after-fence" "socket" "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" || true
 
+termed_pids=""
 pids="$(mariadbd_pids | tr '\n' ' ')"
 if [ -n "${pids}" ]; then
   prestop_log "term mariadbd pids=${pids}"
   kill -TERM ${pids} 2>/dev/null || true
+  for pid in ${pids}; do
+    termed_pids="${termed_pids:+${termed_pids} }${pid}"
+  done
 else
   prestop_log "mariadbd pid not found before term"
 fi
 
-if ! wait_mariadbd_exit 15; then
+if ! wait_mariadbd_exit 15 30 1 "${termed_pids}"; then
   pids="$(mariadbd_pids | tr '\n' ' ')"
   if [ -n "${pids}" ]; then
     prestop_log "kill mariadbd pids=${pids}"

@@ -186,11 +186,14 @@ CMPD_SECONDARY_FENCE_GRANT_BODY_LOCAL="${CMPD_SECONDARY_FENCE_GRANT_BODY}, BINLO
 # inline quoted list at callsites:
 #   for privilege in "BINLOG MONITOR" "SLAVE MONITOR"; do ...; done
 CMPD_OPTIONAL_MONITOR_PRIVS="BINLOG MONITOR SLAVE MONITOR"
+HA_STARTUP_GATE_FILE="${KB_MARIADB_HA_STARTUP_GATE_FILE:-}"
 # Fresh bootstrap keeps pod-0 as the deterministic first primary.
 # Give its roleProbe/Endpoint publish path a bounded window before a
 # later pod accepts a local syncer primary role.
 SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS="${MARIADB_SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS:-45}"
 SYNCER_PRIMARY_BOOTSTRAP_GRACE_UNTIL="$(($(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS))"
+# Pod-0's own window starts only when its default primary role is published.
+POD0_DCS_BOOTSTRAP_GRACE_UNTIL=0
 # alpha.80 v1 (Helen): the alpha.76 `switchover_fence_active_is_fresh`
 # function + `SWITCHOVER_FENCE_MARKER_MAX_AGE_SECONDS` env are
 # removed. alpha.79 v1 minimalist deleted the marker writer in
@@ -319,87 +322,6 @@ set_replica_read_only() {
     return 1
   fi
 }
-primary_local_root_write_ready() {
-  # alpha.70 v1: replace shell SQL probe with syncerctl writecheck.
-  # alpha.71 v1: bounded retry around syncerctl writecheck so a
-  # syncer-internal startup race (dbManager not yet connected to
-  # mariadbd at chart bootstrap T+15s) self-recovers within budget.
-  #
-  # Before alpha.70, this function ran the kb_health_check INSERT
-  # through ROOT_LOCAL (the cluster's user-facing root). ROOT_LOCAL
-  # is intentionally locked to the read-replication-admin-only-no-
-  # bypass priv set (no BINLOG ADMIN). The probe started its first
-  # statement with `SET SESSION sql_log_bin=0;` which requires
-  # BINLOG ADMIN -> always failed with ERROR 1227 (42000), causing
-  # the chart watchdog to never write `.sql-listener-ready` and
-  # roleProbe to stay in `initializing` indefinitely. Evidence in
-  # alpha.69 v1 5.D-r2 RED: every line of
-  # /var/lib/mysql/log/sql-listener-fence.log was the same 1227.
-  #
-  # alpha.70 v1 replaced the shell SQL probe with `syncerctl
-  # writecheck`, which delegates the probe to syncer engine's
-  # Manager.WriteCheck (operations/replica/writecheck.go calling
-  # engines/mariadb/manager.go). The syncer holds its own DB
-  # connection (built from MARIADB_INTERNAL_ROOT credentials,
-  # which retain full bypass priv), so the probe succeeds without
-  # asking ROOT_LOCAL to do anything beyond its locked-down priv
-  # set. /tools/syncerctl is already installed by the init-syncer
-  # initContainer (see template line 92, also used by
-  # syncerctl_pause and syncerctl_getrole below).
-  #
-  # alpha.70 v1 5.D-r3 N=1 RED surfaced the next-layer race: the
-  # chart bootstrap calls this function ~15s after mariadbd start,
-  # but syncer's engine `dbManager.IsDBStartupReady()` (called by
-  # the WriteCheck.PreCheck path) returns false until syncer's own
-  # *sql.DB has connected to mariadbd and completed its startup
-  # readiness ping. A single attempt fails with
-  # `ERR_PRECHECK_FAILED: database is not ready` and the chart
-  # marks `sql-listener-primary-expose-failed` permanently.
-  # Direct evidence: pod-0
-  # /var/lib/mysql/log/sql-listener-fence.log was 116 bytes (one
-  # error), HA loop continued spinning 8+ minutes but chart
-  # bootstrap never re-invoked the function.
-  #
-  # alpha.71 v1 fix: bounded retry, max_attempts attempts with
-  # sleep_seconds between each. rc-only contract - syncerctl exit
-  # code is the only control-flow signal; stdout/stderr (including
-  # ERR_PRECHECK_FAILED text and any 503 / curl / JSON errors)
-  # are appended to sql-listener-fence.log for postmortem only,
-  # never parsed. Marker files (.replication-ready /
-  # .sql-listener-ready / .primary-read-write-ready) are NOT
-  # touched here; they remain caller-managed in set_primary_read_
-  # write() after ALL gates pass. Each attempt checks
-  # .prestop-fence-started first so termination interrupts the
-  # retry budget immediately; total budget is
-  # max_attempts * sleep_seconds = 30s, well under
-  # terminationGracePeriodSeconds=120.
-  local label="${1:-primary-local-root-write-ready}"
-  if [ ! -x /tools/syncerctl ]; then
-    prestop_watchdog_log "primary-local-root-write-ready label=${label} rc=1 reason=syncerctl-not-available"
-    return 1
-  fi
-  local max_attempts=30
-  local sleep_seconds=1
-  local attempt=1
-  while [ "${attempt}" -le "${max_attempts}" ]; do
-    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
-      prestop_watchdog_log "primary-local-root-write-ready label=${label} rc=1 via=syncerctl-writecheck reason=prestop-fence-started attempt=${attempt}"
-      return 1
-    fi
-    if /tools/syncerctl --host 127.0.0.1 --port 3601 writecheck \
-      >> ${DATA_DIR}/log/sql-listener-fence.log 2>&1; then
-      prestop_watchdog_log "primary-local-root-write-ready label=${label} rc=0 via=syncerctl-writecheck attempt=${attempt}"
-      return 0
-    fi
-    prestop_watchdog_log "primary-local-root-write-ready label=${label} rc=1 via=syncerctl-writecheck attempt=${attempt}/${max_attempts}"
-    if [ "${attempt}" -lt "${max_attempts}" ]; then
-      sleep "${sleep_seconds}"
-    fi
-    attempt=$((attempt + 1))
-  done
-  prestop_watchdog_log "primary-local-root-write-ready label=${label} rc=1 via=syncerctl-writecheck reason=budget-exhausted attempts=${max_attempts}"
-  return 1
-}
 primary_internal_root_write_ready() {
   # alpha.99 (Helen 2026-05-25): write probe uses addon-owned
   # kubeblocks.kb_addon_write_probe scratch table, NOT
@@ -410,8 +332,8 @@ primary_internal_root_write_ready() {
   # (cluster mdb-repro-1032 2026-05-25 08:03Z). Probe upserts a
   # single row keyed on a fixed probe_id; no DELETE, because the
   # next probe just overwrites via ON DUPLICATE KEY UPDATE.
-  # sql_log_bin=0 keeps the probe local-only (the syncerctl
-  # writecheck path is the cluster-wide write verification).
+  # sql_log_bin=0 keeps the probe local-only; syncer owns the
+  # replicated heartbeat/binlog write verification during and after promotion.
   local label="${1:-primary-internal-root-write-ready}"
   if "${INTERNAL_LOCAL[@]}" -e "
     SET SESSION sql_log_bin=0;
@@ -428,44 +350,6 @@ primary_internal_root_write_ready() {
   prestop_watchdog_log "primary-internal-root-write-ready label=${label} rc=1"
   return 1
 }
-primary_write_gates_ready() {
-  # alpha.110 P0a URGENT Direction E (Jack 15:26 + Helen TL 15:34 sealed +
-  # Edward 15:51 + Rocco 15:53 + Lily 15:54 4-cosign LGTM):
-  # Skip primary_local_root_write_ready syncerctl-writecheck step on
-  # reconcile-repair-begin path. Root cause: chart-side
-  # reconcile_sql_listener_for_syncer_primary_once fires
-  # `runtime-primary-listener-reconcile-repair-begin` every ~3s while
-  # syncer-role=primary but chart markers OUT-OF-SYNC; each iteration's
-  # writecheck INSERTs into kb_health_check generating 1 binlog event
-  # per fire → cumulative orphan events on local domain → post-
-  # reconfigure switchover GTID divergence → alpha.60 fail-closed →
-  # HA permanent refuse follow → cluster stuck Updating. Round 1c-G
-  # 2nd mdb-async-10271 saw 18 events accumulate in 2.5min loop fire
-  # window.
-  #
-  # alpha.110 P0a URGENT Direction E preserves alpha.99 Helen
-  # 2026-05-25 design intent (syncer's WriteCheck deliberately writes
-  # to binlog for replication health verification): happy-path
-  # writecheck still runs on normal primary promotion paths (line
-  # 1942/2134/2218/2383 callers use labels without "-no-writecheck"
-  # suffix). Only the reconcile-repair-begin path passes label with
-  # "-no-writecheck" suffix (per Rocco 15:53 stricter suffix-anchored
-  # pattern), triggering this case to skip the writecheck step while
-  # preserving primary_internal_root_write_ready (kb_addon_write_probe
-  # addon-owned + explicit SET sql_log_bin=0 per line 596-602 — NOT
-  # orphan event source) + marker emit + role probe + read_only +
-  # role transition logic in set_primary_read_write happy path.
-  local label="${1:-primary-write-gates-ready}"
-  case "${label}" in
-    *-no-writecheck)
-      prestop_watchdog_log "primary-write-gates-ready label=${label} reason=skip-writecheck-repair-path"
-      primary_internal_root_write_ready "${label}" || return 1
-      return 0
-      ;;
-  esac
-  primary_local_root_write_ready "${label}" || return 1
-  primary_internal_root_write_ready "${label}" || return 1
-}
 fail_primary_read_write_gate() {
   local label="$1"
   local reason="$2"
@@ -480,10 +364,6 @@ fail_primary_read_write_gate() {
   prestop_watchdog_log "primary-read-write ${reason} rc=1"
 }
 set_primary_read_write() {
-  # alpha.110 P0a URGENT Direction E (Jack 15:26 + 4-cosign sealed):
-  # accept label parameter so callers can pass "-no-writecheck" suffix
-  # through to primary_write_gates_ready for repair-path skip.
-  # Default label preserves alpha.109 and earlier behavior.
   local label="${1:-primary-read-write}"
   if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
     prestop_watchdog_log "skip-primary-read-write reason=prestop-fence-started"
@@ -500,8 +380,12 @@ set_primary_read_write() {
     return 1
   fi
   if "${LOCAL[@]}" -e "SET GLOBAL read_only = 0;" 2>/dev/null; then
-    if ! primary_write_gates_ready "${label}"; then
+    if ! primary_internal_root_write_ready "${label}"; then
       fail_primary_read_write_gate "${label}" "write-gate"
+      return 1
+    fi
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+      fail_primary_read_write_gate "${label}" "prestop-fence-started"
       return 1
     fi
     rm -f ${DATA_DIR}/.remote-root-fence-role
@@ -510,8 +394,12 @@ set_primary_read_write() {
     return 0
   fi
   if "${LOCAL[@]}" -e "SET GLOBAL read_only = 'OFF';" 2>/dev/null; then
-    if ! primary_write_gates_ready "${label}"; then
+    if ! primary_internal_root_write_ready "${label}"; then
       fail_primary_read_write_gate "${label}" "write-gate"
+      return 1
+    fi
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+      fail_primary_read_write_gate "${label}" "prestop-fence-started"
       return 1
     fi
     rm -f ${DATA_DIR}/.remote-root-fence-role
@@ -687,6 +575,42 @@ prestop_watchdog_log() {
   printf '%s prestop-watchdog %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$*" \
     >> ${DATA_DIR}/log/prestop-watchdog.log 2>/dev/null || true
 }
+open_ha_startup_gate() {
+  if [ -z "${HA_STARTUP_GATE_FILE}" ] || [ -f "${HA_STARTUP_GATE_FILE}" ]; then
+    return 0
+  fi
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    prestop_watchdog_log "skip-ha-startup-gate-open label=$1 reason=prestop-fence-started"
+    return 1
+  fi
+  local message="ha-startup-gate-open reason=$1"
+  touch "${HA_STARTUP_GATE_FILE}" || return 1
+  echo "${message}"
+  prestop_watchdog_log "${message}"
+}
+local_health_check_schema_present() {
+  local count
+  count=$(timeout 3 "${INTERNAL_LOCAL[@]}" -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='kubeblocks' AND TABLE_NAME='kb_health_check';" 2>/dev/null) || return 1
+  [ "${count//[[:space:]]/}" = "1" ]
+}
+ha_startup_gate_watch_once() {
+  # Follow can advance the heartbeat GTID past the DDL on a fresh replica.
+  local_health_check_schema_present || return 1
+  open_ha_startup_gate local-health-check-schema-present
+}
+start_ha_startup_gate_watcher() {
+  [ -n "${HA_STARTUP_GATE_FILE}" ] || return 0
+  (
+    i=0
+    while [ ! -f "${HA_STARTUP_GATE_FILE}" ] && [ ! -f "${DATA_DIR}/.prestop-fence-started" ] && kill -0 $$ 2>/dev/null; do
+      ha_startup_gate_watch_once && break
+      [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || break
+      i=$((i + 1))
+      [ $((i % 30)) -eq 0 ] && echo "ha-startup-gate waiting: local kubeblocks.kb_health_check absent"
+      sleep 1
+    done
+  ) &
+}
 sql_quote() {
   # Escape backslashes first, then single quotes. MariaDB's default sql_mode
   # (no NO_BACKSLASH_ESCAPES) treats a trailing backslash as escaping the
@@ -843,11 +767,7 @@ ensure_internal_local_admin() {
   #   - IsMemberLagging / ReadCheck (manager.go) — SELECT on
   #     kubeblocks.kb_health_check
   #   - IsMemberHealthy leader-only WriteCheck — INSERT/UPDATE on
-  #     kubeblocks.kb_health_check (CREATE fallback handled by
-  #     primary_local_root_write_ready local bootstrap; cross-
-  #     pod path does not need CREATE because leader has pre-
-  #     created table during local primary bootstrap before role
-  #     publish)
+  #     kubeblocks.kb_health_check. Syncer owns this table.
   #   - setSemiSyncSourceTimeout (semi_sync.go), Follow secondary
   #     -> leader path — REPLICATION MASTER ADMIN required
   #     because `SET GLOBAL rpl_semi_sync_master_timeout = N`
@@ -857,8 +777,8 @@ ensure_internal_local_admin() {
   #   * REPLICATION CLIENT ON *.* (SHOW SLAVE/MASTER STATUS)
   #   * REPLICATION MASTER ADMIN ON *.* (SET GLOBAL
   #     rpl_semi_sync_master_timeout)
-  #   * SELECT, INSERT, UPDATE ON kubeblocks.kb_health_check
-  #     (ReadCheck + WriteCheck)
+  #   * SELECT, INSERT, UPDATE on the health table (now granted
+  #     on kubeblocks.* for ReadCheck and WriteCheck)
   #
   # Refined checkpoint #3 (Jack 15:58): no NEW net capability,
   # no read_only-bypass class. `REPLICATION MASTER ADMIN` is
@@ -872,49 +792,16 @@ ensure_internal_local_admin() {
   # Still forbidden on `kb_internal_root@'%'`: ALL PRIVILEGES /
   # SUPER / READ_ONLY ADMIN / CONNECTION ADMIN / BINLOG ADMIN /
   # REPLICATION SLAVE ADMIN / DELETE / DROP / CREATE USER /
-  # schema-wide DML / CREATE on kubeblocks.* (table is pre-
-  # created by primary_local_root_write_ready).
+  # CREATE on kubeblocks.*.
   #
-  # alpha.69 v1 (Jack 17:57 alpha.68 v2 install/script live-gate
-  # RED 3-evidence-chains closeout + 18:20 alpha.69 v1 design
-  # ACCEPT with runtime-acceptance tightening): the alpha.68 v2
-  # @'%' grant contract above was correct, but
-  # ensure_internal_local_admin had a bootstrap precondition
-  # gap. alpha.68 v2's `GRANT SELECT, INSERT, UPDATE ON
-  # kubeblocks.kb_health_check TO 'kb_internal_root'@'%'`
-  # assumed the table existed, but the function is called
-  # from `wait_for_internal_local_admin
-  # "startup-before-role-decision"` which runs BEFORE the
-  # role-decision branches that invoke
-  # primary_local_root_write_ready (the function that creates
-  # `kubeblocks.kb_health_check`). On a fresh boot the table
-  # therefore does not exist when the @'%' GRANT runs, the
-  # GRANT fails with Error 1146, ensure_internal_local_admin
-  # returns rc=1, wait_for_internal_local_admin loops forever,
-  # role decision never reaches expose_sql_listener_for_*_role,
-  # mariadbd stays bound to 127.0.0.1, and cross-pod TCP
-  # connections see Error 2002.
+  # Before role selection, ensure_internal_local_admin creates the
+  # kubeblocks database and the addon-owned kb_post_dcs_fence_probe
+  # and kb_addon_write_probe tables. The schema-level DML grant does
+  # not require syncer's kb_health_check table to exist. The later
+  # primary write probe uses only kb_addon_write_probe.
   #
-  # alpha.69 v1 changes:
-  #   - Add CREATE DATABASE IF NOT EXISTS kubeblocks BEFORE the
-  #     @'%' grant block (idempotent; ROOT_LOCAL via socket has
-  #     GRANT ALL PRIVILEGES locally so can CREATE).
-  #   - Add CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check
-  #     same area (idempotent). primary_local_root_write_ready
-  #     and primary_internal_root_write_ready still run later
-  #     post-role-decision — both are idempotent on the table.
-  #   - Add GRANT SELECT ON mysql.user TO 'kb_internal_root'@'%'
-  #     AFTER the existing three @'%' grants. syncer's connection
-  #     URL (engines/mysql/config.go line 71) includes `/mysql`
-  #     as the default database, so go-sql-driver issues
-  #     `init_db = mysql` during the handshake. alpha.68 v2
-  #     grants on @'%' are global (REPLICATION CLIENT +
-  #     REPLICATION MASTER ADMIN ON *.*) + table-specific on
-  #     kubeblocks.kb_health_check; the cross-pod init_db
-  #     handshake fails with Error 1044 because the @'%'
-  #     account has no privilege on the `mysql` schema. SELECT
-  #     ON mysql.user is the narrow table-specific privilege
-  #     that satisfies the init_db check.
+  # SELECT on mysql.user lets syncer connect with /mysql as the
+  # default database during the cross-pod handshake (Error 1044).
   #
   # Net attack-surface delta = 0 for SELECT ON mysql.user vs
   # root@'%' (alpha.64 v1 CMPD_EXPLICIT_PRIMARY_GRANT_BODY
@@ -1375,12 +1262,14 @@ recover_semisync_slave_health_after_rejoin() {
   local status deadline
   deadline=$((SECONDS + 10))
   while [ $SECONDS -lt $deadline ]; do
+    [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
     status=$("${LOCAL[@]}" -N -s -e \
       "SHOW STATUS LIKE 'Rpl_semi_sync_slave_status';" 2>/dev/null | awk '{print $2}')
     [ "${status}" = "ON" ] && return 0
     sleep 2
   done
 
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   echo "Rpl_semi_sync_slave_status=OFF after replication rejoin; restarting IO thread"
   "${LOCAL[@]}" -e "STOP SLAVE IO_THREAD; START SLAVE IO_THREAD;" 2>/dev/null || true
 
@@ -1492,6 +1381,7 @@ keep_replica_pending_until_healthy() {
   replica_lock_abort_if_syncer_primary "${label}-pending-after-read-only"
   syncer_primary_rc=$?
   [ "${syncer_primary_rc}" -eq 2 ] && return 2
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   "${LOCAL[@]}" -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
   lock_local_root_writes "${label}-pending" || rc=1
   replica_lock_abort_if_syncer_primary "${label}-pending-after-local-lock"
@@ -1531,6 +1421,7 @@ publish_replica_after_rejoin_ready() {
   if ! expose_sql_listener_for_safe_role "${label}"; then
     return 1
   fi
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   "${LOCAL[@]}" -e "START SLAVE;" 2>/dev/null || true # tier=error-recovery
   set_replica_read_only "${label}-after-expose"
   replica_rejoin_rc=$?
@@ -1557,7 +1448,7 @@ publish_replica_after_rejoin_ready() {
     lock_local_root_writes "${label}-after-expose-not-healthy" || true # tier=fail-path-defensive
     return 1
   fi
-  recover_semisync_slave_health_after_rejoin
+  recover_semisync_slave_health_after_rejoin || return 1
   mark_replication_ready
   return 0
 }
@@ -1600,22 +1491,6 @@ fence_read_only_for_prestop() {
   timeout 2 "${LOCAL[@]}" \
     -e "SELECT NOW(), @@global.read_only, @@global.gtid_binlog_state, @@global.gtid_binlog_pos;" \
     >> ${DATA_DIR}/log/prestop-watchdog.log 2>&1 || true
-}
-stop_mariadbd_for_prestop() {
-  local pids
-  pids="$(mariadbd_pids | tr '\n' ' ')"
-  if [ -z "${pids}" ]; then
-    prestop_watchdog_log "mariadbd pid not found"
-    return 0
-  fi
-  prestop_watchdog_log "term mariadbd pids=${pids}"
-  kill -TERM ${pids} 2>/dev/null || true
-  sleep 1
-  pids="$(mariadbd_pids | tr '\n' ' ')"
-  if [ -n "${pids}" ]; then
-    prestop_watchdog_log "kill mariadbd pids=${pids}"
-    kill -KILL ${pids} 2>/dev/null || true
-  fi
 }
 wait_for_mariadb_local() {
   until "${LOCAL[@]}" -e "SELECT 1" >/dev/null 2>&1; do
@@ -1839,6 +1714,8 @@ expose_sql_listener_for_primary_role() {
     mark_replication_pending
     return 1
   fi
+  # The primary needs syncer Promote to create the heartbeat table.
+  open_ha_startup_gate "primary-path-${label}"
   # alpha.107 (Doc B Rule 6): gate reconciled-existing fast path on
   # direct mariadbd bind verify. Without this, a stale
   # `.sql-listener-ready` marker (reaper bug, PVC residue, etc.)
@@ -1900,6 +1777,32 @@ local_primary_role_published() {
   [ -f "${DATA_DIR}/.sql-listener-ready" ] && \
   mariadbd_listen_on_all_interfaces
 }
+syncer_dcs_leader_configmap_absent() {
+  local out rc=0
+  out=$(timeout 3 "${SYNCERCTL_BIN:-/tools/syncerctl}" dcs-leader-status 2>&1) || rc=$?
+  # An existing ConfigMap with an empty leader also returns 1.
+  [ "${rc}" -eq 1 ] && case "${out}" in
+    *" is not found."*) return 0 ;;
+  esac
+  return 1
+}
+publish_default_pod0_primary() {
+  if expose_sql_listener_for_primary_role "default-pod0-primary"; then
+    mark_replication_ready
+    POD0_DCS_BOOTSTRAP_GRACE_UNTIL=$(( $(date +%s) + SYNCER_PRIMARY_BOOTSTRAP_GRACE_SECONDS ))
+    echo "Starting as primary by default (index=0)"
+  else
+    mark_replication_pending
+    echo "Default pod-0 primary publish failed; entering runtime role reconcile loop"
+  fi
+}
+pod0_dcs_bootstrap_grace_active() {
+  [ "${POD_INDEX}" = 0 ] || return 1
+  [ ! -f "${DATA_DIR}/master.info" ] || return 1
+  local_primary_role_published || return 1
+  [ "$(date +%s)" -lt "${POD0_DCS_BOOTSTRAP_GRACE_UNTIL:-0}" ] || return 1
+  syncer_dcs_leader_configmap_absent
+}
 local_user_table_count() {
   "${LOCAL[@]}" -e "
     SELECT COUNT(*)
@@ -1930,22 +1833,15 @@ reconcile_sql_listener_for_syncer_primary_once() {
   if [ -f "${DATA_DIR}/.sql-listener-ready" ]; then
     role="$(query_local_syncer_role || true)"
     [ "${role}" = "primary" ] || return 0
-    if [ -f "${DATA_DIR}/.primary-read-write-ready" ] && [ ! -f "${DATA_DIR}/.remote-root-fence-role" ] && [ ! -f "${DATA_DIR}/master.info" ] && mariadbd_listen_on_all_interfaces; then
+    if [ -f "${DATA_DIR}/.primary-read-write-ready" ] && { [ ! -f "${DATA_DIR}/.remote-root-fence-role" ] || printf '%s' primary | cmp -s - "${DATA_DIR}/.remote-root-fence-role"; } && [ ! -f "${DATA_DIR}/master.info" ] && mariadbd_listen_on_all_interfaces; then
       return 0
     fi
     prestop_watchdog_log "runtime-primary-listener-reconcile-repair-begin reason=primary-role-state-drift role=${role}"
-    # alpha.110 P0a URGENT Direction E: pass "-no-writecheck" suffix
-    # to skip primary_local_root_write_ready syncerctl-writecheck in
-    # the repair path. Each loop iteration's writecheck INSERTs into
-    # kb_health_check generating 1 binlog event per fire; in Round
-    # 1c-G 2nd this fired 18 times in 2.5min on mdb-async-10271 pod-0
-    # accumulating 18 orphan events that caused post-reconfigure
-    # switchover GTID divergence + alpha.60 fail-closed. Skipping the
-    # writecheck here removes the orphan event source while preserving
-    # primary_internal_root_write_ready (kb_addon_write_probe addon-
-    # owned with explicit SET sql_log_bin=0) + marker emit + role
-    # probe + read_only management + lock/unlock logic.
-    expose_sql_listener_for_primary_role "syncer-promoted-primary-existing-listener-no-writecheck" || return 1
+    # The existing-listener repair path uses the same write gates as
+    # other primary promotion paths. The addon-owned probe is local-only
+    # (sql_log_bin=0), so repeated reconciliation does not generate
+    # orphan replication heartbeat events.
+    expose_sql_listener_for_primary_role "syncer-promoted-primary-existing-listener" || return 1
     mark_replication_ready
     prestop_watchdog_log "runtime-primary-listener-reconcile-repair-complete role=${role}"
     return 0
@@ -1975,6 +1871,7 @@ configure_replication_from_primary_service_once() {
   # this iteration as a successful follow attempt.
   local label="${1:-runtime-secondary-follow}"
   local primary_sid master_gtid local_gtid slave_status replica_rejoin_rc
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   mark_replication_pending
   set_replica_read_only "${label}-enter"
   replica_rejoin_rc=$?
@@ -1999,6 +1896,7 @@ configure_replication_from_primary_service_once() {
     -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null || echo "")
   local_gtid=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
   prestop_watchdog_log "runtime-secondary-follow-configure-begin label=${label} primary_sid=${primary_sid} service_id=${SERVICE_ID} local_gtid=${local_gtid:-<empty>} primary_gtid=${master_gtid:-<empty>}"
+  [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
   if [ -z "${local_gtid}" ]; then
     if ! "${LOCAL[@]}" -e "
       STOP SLAVE;
@@ -2023,6 +1921,7 @@ configure_replication_from_primary_service_once() {
     # before-image (because it was last set by replication
     # from this same primary lineage), so START SLAVE
     # SQL_THREAD applies cleanly.
+    [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 1
     if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
       # tier=error-recovery: SQL thread start has already failed.
       # mark_replication_pending + best-effort defensive locks +
@@ -2084,6 +1983,14 @@ reconcile_sql_listener_for_syncer_secondary_once() {
   [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 0
   role="$(query_local_syncer_role || true)"
   [ "${role}" = "secondary" ] || return 0
+  # Before the first lease, getrole reports secondary even on pod-0.
+  # InitializeDCS needs to observe it writable to create the leader ConfigMap.
+  if pod0_dcs_bootstrap_grace_active; then
+    local message="runtime-secondary-listener-reconcile-defer reason=fresh-pod0-dcs-bootstrap-grace"
+    echo "${message}"
+    prestop_watchdog_log "${message}"
+    return 0
+  fi
   set_replica_read_only "runtime-secondary-reconcile"
   slave_rejoin_rc=$?
   if [ "${slave_rejoin_rc}" -eq 2 ]; then
@@ -2137,7 +2044,6 @@ prestop_fence_watchdog() {
         pause_syncer_for_prestop
       fi
       fence_read_only_for_prestop
-      stop_mariadbd_for_prestop
       sleep 1
       continue
     fi
@@ -2161,6 +2067,7 @@ fi
 # startup, read_only does not block privileged root writes in MariaDB,
 # so root write privileges are fenced until the pod is a confirmed
 # primary or a healthy replica.
+[ -z "${HA_STARTUP_GATE_FILE}" ] || rm -f "${HA_STARTUP_GATE_FILE}"
 start_mariadbd_process "127.0.0.1" "bootstrap-local-only"
 
 # Wait for MariaDB to accept connections
@@ -2187,6 +2094,10 @@ PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASS
 # Check for existing slave config.
 # Use tabular SHOW SLAVE STATUS (not \G) because -N suppresses field names in \G format.
 SLAVE_STATUS=$("${LOCAL[@]}" -e "SHOW SLAVE STATUS;" 2>/dev/null)
+
+# A restarting node may already have the table. Finish the startup locks and
+# role probes first so a promotion cannot race the wait-primary entry lock.
+start_ha_startup_gate_watcher
 
 if [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; then
   # Primary service routes to us — we are the current primary.
@@ -2377,6 +2288,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
   lock_local_root_writes "wait-primary-loop-entry" || true # tier=startup-defensive
   _no_primary_iters=0
   while true; do
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
     # Step 1: find primary (timeout 10 prevents hang if primary unresponsive)
     PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id;" 2>/dev/null || echo "")
@@ -2407,6 +2319,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
     MASTER_GTID=$(mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
       -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null)
     LOCAL_GTID=$("${LOCAL[@]}" -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null || echo "")
+    if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
     if [ -z "${LOCAL_GTID}" ]; then
       if ! "${LOCAL[@]}" -e "
         STOP SLAVE;
@@ -2428,6 +2341,7 @@ elif [ -n "${PRIMARY_SID}" ] || [ "${POD_INDEX}" -gt 0 ]; then
       # .kb_health_check on local secondary which directly
       # triggered the 1032 cascade documented in cluster
       # mdb-repro-1032 evidence (2026-05-25 08:03Z).
+      if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then wait "${MARIADB_PID}"; exit $?; fi
       if ! "${LOCAL[@]}" -e "START SLAVE SQL_THREAD;" 2>/dev/null; then
         # tier=error-recovery: SQL thread start has already failed.
         # mark_replication_pending + best-effort defensive locks +
@@ -2479,13 +2393,7 @@ else
   # reconcile loop observe the syncer/DCS decision: if another pod is
   # elected primary, this pod can configure replication and publish
   # secondary only after replica health is real.
-  if expose_sql_listener_for_primary_role "default-pod0-primary"; then
-    mark_replication_ready
-    echo "Starting as primary by default (index=0)"
-  else
-    mark_replication_pending
-    echo "Default pod-0 primary publish failed; entering runtime role reconcile loop"
-  fi
+  publish_default_pod0_primary
 fi
 
 # Background: clear the semi-sync ACK receiver deadlock when detected.
