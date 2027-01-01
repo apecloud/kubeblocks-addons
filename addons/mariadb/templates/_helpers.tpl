@@ -158,14 +158,15 @@ Define versioned replication script configmap name.
 {{- printf "mariadb-replication-scripts-%s" $version | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{/*
-Define galera script configmap name. Single source for the galera scripts CM
-referenced from configmap-scripts-galera.yaml and cmpd-galera.yaml. Per
-docs/addon-api/01-define-scope.md the resource name must come from one helper
-so that multiple template files do not each stitch the same literal.
-*/}}
+{{/* Keep new Galera definitions isolated from the fixed-name rsync templates. */}}
+{{- define "mariadb.galera.configTemplateName" -}}
+{{- $version := .Chart.Version | replace "+" "-" | replace "." "-" | replace "_" "-" -}}
+{{- printf "mariadb-galera-config-template-%s" $version | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- define "mariadb.galera.scriptConfigMapName" -}}
-mariadb-galera-scripts
+{{- $version := .Chart.Version | replace "+" "-" | replace "." "-" | replace "_" "-" -}}
+{{- printf "mariadb-galera-scripts-%s" $version | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
 {{- define "mariadb.lifecycleActions.accountProvision" -}}
@@ -1084,7 +1085,7 @@ systemAccounts:
 {{- end -}}
 
 {{/*
-System accounts for galera (root only; numSymbols=0 to avoid comment-char bug in wsrep_sst_auth option file)
+Galera root and local SST accounts. Keep comment characters out of wsrep_sst_auth.
 */}}
 {{- define "mariadb.galera.spec.systemAccounts" -}}
 systemAccounts:
@@ -1093,6 +1094,13 @@ systemAccounts:
     passwordConfig:
       length: 10
       numDigits: 3
+      numSymbols: 0
+      letterCase: MixedCases
+  - name: kb_sst
+    initAccount: true
+    passwordConfig:
+      length: 32
+      numDigits: 8
       numSymbols: 0
       letterCase: MixedCases
 {{- end -}}

@@ -2,6 +2,8 @@
 set -eo pipefail
 
 DATA_DIR="${DATA_DIR:-/var/lib/mysql}"
+GALERA_CONF_FILE="${GALERA_CONF_FILE:-/etc/mysql/conf.d/my.cnf}"
+SST_RUN_DIR="${SST_RUN_DIR:-/run/mariadb-sst}"
 
 # Build wsrep_cluster_address from PEER_FQDNS (comma-separated FQDNs injected by KubeBlocks)
 build_cluster_address() {
@@ -477,30 +479,130 @@ remove_stale_galera_sst_auth() {
   fi
 }
 
+# Read the last matching option without rewriting its value. A missing file is
+# normal on older clusters, but a parser failure must stop startup.
+_galera_cnf_value() {
+  local key="$1" defaults
+  shift
+  [ -f "$GALERA_CONF_FILE" ] || return 0
+  defaults=$(my_print_defaults --defaults-file="$GALERA_CONF_FILE" "$@") || return 1
+  printf '%s\n' "$defaults" | awk -v key="$key" '
+    /^--.*=/ {
+      eq = index($0, "=")
+      name = substr($0, 3, eq - 3)
+      gsub(/_/, "-", name)
+      if (key == "wsrep-sst-method") name = tolower(name)
+      sub(/^loose-/, "", name)
+      if (name == key) value = substr($0, eq + 1)
+    }
+    END { print value }
+  '
+}
+
+resolve_effective_sst_method() {
+  local method
+  method=$(_galera_cnf_value wsrep-sst-method --mysqld) || return 1
+  printf '%s\n' "${method:-rsync}"
+}
+
+# Keep the INI and SQL interpretations of the credentials identical.
+_validate_sst_credentials() (
+  LC_ALL=C
+  [ -n "${MARIADB_SST_USER:-}" ] && [ -n "${MARIADB_SST_PASSWORD:-}" ] || return 1
+  case "$MARIADB_SST_USER" in *:*) return 1 ;; esac
+  case "$MARIADB_SST_USER$MARIADB_SST_PASSWORD" in
+    *[[:cntrl:][:space:]]*|*'#'*|*';'*|*'\'*|*'"'*|*"'"*|*'`'*) return 1 ;;
+  esac
+)
+
+_ensure_sst_run_dir() {
+  mkdir -p "$SST_RUN_DIR" && chmod 0700 "$SST_RUN_DIR" || return 1
+  if [ "$(id -u)" = 0 ]; then chown mysql:mysql "$SST_RUN_DIR" || return 1; fi
+}
+
+_write_sst_file() (
+  local file="$1"
+  shift
+  umask 077
+  rm -f "$file" || return 1
+  printf '%s\n' "$@" > "$file" || return 1
+  chmod 0600 "$file" || return 1
+  if [ "$(id -u)" = 0 ]; then chown mysql:mysql "$file" || return 1; fi
+)
+
+generate_sst_cnf() {
+  _validate_sst_credentials || return 1
+  _ensure_sst_run_dir || return 1
+  # Keep upstream exclusions, probe/shutdown markers, and flat PVC non-database
+  # directories. GNU find's Emacs regex needs a literal \+.
+  _write_sst_file "$SST_RUN_DIR/sst.cnf" \
+    '[mysqld]' \
+    "wsrep_sst_auth = $MARIADB_SST_USER:$MARIADB_SST_PASSWORD" \
+    '[sst]' \
+    'cpat = .*\.pem$\|.*/galera\.cache$\|.*/sst_in_progress$\|.*\.sst$\|.*/gvwstate\.dat$\|.*/grastate\.dat$\|.*\.err$\|.*\.log$\|.*/RPM_UPGRADE_MARKER$\|.*/RPM_UPGRADE_HISTORY$\|.*/\.galera-role$\|.*/\.galera-role\.tmp$\|.*/\.galera-synced$\|.*/\.galera-shutting-down$\|.*/\.galera-bootstrap-pending$\|.*/lost\+found$\|.*/log$\|.*/binlog$\|.*/tmp$'
+}
+
+# Reconcile local kb_sst@localhost once after Primary/Synced; non-zero retries next tick.
+ensure_sst_user_once() {
+  local sock="${1:-/run/mysqld/mysqld.sock}" account
+  if [ -z "${MARIADB_SST_USER:-}" ] || [ -z "${MARIADB_SST_PASSWORD:-}" ]; then
+    return 0
+  fi
+  if ! _validate_sst_credentials; then
+    echo "Galera watcher: WARNING: invalid SST credentials." >&2
+    return 1
+  fi
+
+  account="'${MARIADB_SST_USER}'@'localhost'"
+  # Keep passwords out of galera.cache, the binlog, general and slow query logs
+  # by reconciling locally per pod.
+  printf '%s\n' \
+    "SET SESSION wsrep_on=OFF;" \
+    "SET SESSION sql_log_bin=0;" \
+    "SET SESSION sql_log_off=1;" \
+    "SET SESSION slow_query_log=0;" \
+    "CREATE USER IF NOT EXISTS $account IDENTIFIED BY '${MARIADB_SST_PASSWORD}';" \
+    "ALTER USER $account IDENTIFIED BY '${MARIADB_SST_PASSWORD}';" \
+    "GRANT RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR ON *.* TO $account;" | \
+    MYSQL_PWD="$MARIADB_ROOT_PASSWORD" timeout 2 mariadb \
+    --protocol=socket -S "$sock" -u"${MARIADB_ROOT_USER:-root}" 2>/dev/null
+}
+
 main() {
   trap 'exit 143' TERM
   trap 'exit 130' INT
+  rm -f "${DATA_DIR}/sst_in_progress" 2>/dev/null || true
+  rm -rf "${DATA_DIR}/.sst" 2>/dev/null || true
   setup_data_dir
   _report_previous_prestop_outcome
   # Clear stale probe markers before capture can fail. The watcher keeps
   # the pending marker until it observes a Synced member in a Primary view.
   _clear_stale_markers_on_start || return 1
   _capture_prior_graceful_shutdown_evidence
-  rm -f "${DATA_DIR}/sst_in_progress" 2>/dev/null || true
 
   local cluster_address
   cluster_address=$(build_cluster_address)
 
-  # Do NOT persist wsrep_sst_auth. It is only consumed by the mariabackup/
-  # xtrabackup/mysqldump SST methods; this addon uses `wsrep_sst_method = rsync`
-  # (config/mariadb-galera.tpl), which does not authenticate via wsrep_sst_auth,
-  # so the credential was unused. Worse, it was written to DATA_DIR — a
-  # `needSnapshot: true` volume — so the plaintext root password rode into every
-  # volume snapshot / backup. Remove any stale file left by a previous chart
-  # version; do not recreate it.
+  # Never persist SST credentials on the snapshot volume. Only mariabackup
+  # needs wsrep_sst_auth, supplied via the memory-backed SST_RUN_DIR.
   remove_stale_galera_sst_auth || return 1
+  local effective_sst_method wsrep_args
+  effective_sst_method=$(resolve_effective_sst_method) || return 1
+  if [ "$effective_sst_method" = mariabackup ]; then
+    generate_sst_cnf || return 1
+    # Keep the donor from backing up non-database directories as empty schemas.
+    wsrep_args=(
+      "--defaults-extra-file=${SST_RUN_DIR}/sst.cnf"
+      "--ignore-db-dirs=lost+found"
+      "--ignore-db-dirs=log"
+      "--ignore-db-dirs=binlog"
+      "--ignore-db-dirs=tmp"
+    )
+  else
+    wsrep_args=()
+  fi
 
-  local wsrep_args=(
+  wsrep_args+=(
     "--wsrep-cluster-address=${cluster_address}"
     "--wsrep-cluster-name=${CLUSTER_NAME:-mariadb-galera}"
     "--wsrep-node-name=${POD_NAME}"
@@ -540,6 +642,7 @@ main() {
     set +e
     SOCK=/run/mysqld/mysqld.sock
     SYNCED_ONCE=0
+    SST_USER_ENSURED=0
     NON_PRIMARY_COUNT=0
     NON_PRIMARY_THRESHOLD=30  # 30 × 3s = 90s
     NO_SOCKET_COUNT=0
@@ -575,6 +678,10 @@ main() {
         # close. SYNCED_ONCE only gates the one-time "first reached Synced" log.
         touch "${DATA_DIR}/.galera-synced"
         chown mysql:mysql "${DATA_DIR}/.galera-synced" 2>/dev/null || true
+        # Reconcile after a restore and prepare existing rsync clusters for migration.
+        if [ "$SST_USER_ENSURED" = 0 ] && ensure_sst_user_once "$SOCK"; then
+          SST_USER_ENSURED=1
+        fi
         if [ "${SYNCED_ONCE}" = "0" ]; then
           SYNCED_ONCE=1
         fi

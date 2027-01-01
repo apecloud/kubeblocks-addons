@@ -840,10 +840,16 @@ CHILD
     }
     BeforeEach setup_socketless
 
-    It "clears a stale SST marker before the watcher and allows socketless self-heal"
+    It "clears stale SST files before data directory setup and allows socketless self-heal"
       start_then_heal() {
         : > "$DATA_DIR/sst_in_progress"
-        setup_data_dir() { :; }
+        mkdir "$DATA_DIR/.sst"
+        echo partial > "$DATA_DIR/.sst/partial.ibd"
+        setup_data_dir() {
+          if [ ! -e "$DATA_DIR/sst_in_progress" ] && [ ! -e "$DATA_DIR/.sst" ]; then
+            : > "$TEST_DIR/cleaned_before_setup"
+          fi
+        }
         # Stop main before it forks the watcher or calls should_bootstrap.
         remove_stale_galera_sst_auth() { return 1; }
         ( main ) && return 1
@@ -851,10 +857,33 @@ CHILD
       }
       When call start_then_heal
       The status should be success
+      The path "$TEST_DIR/cleaned_before_setup" should be exist
       The path "$DATA_DIR/sst_in_progress" should not be exist
+      The path "$DATA_DIR/.sst" should not be exist
       The output should include "SIGKILL"
       The contents of file "$TEST_DIR/checks" should equal "$(printf 'check\ncheck')"
       The contents of file "$TEST_DIR/signals" should equal "-KILL 4242"
+    End
+
+    It "preserves a database named sst_in_progress and clears .sst before data directory setup"
+      start_with_database() {
+        mkdir -p "$DATA_DIR/sst_in_progress" "$DATA_DIR/.sst"
+        : > "$DATA_DIR/sst_in_progress/db.opt"
+        echo partial > "$DATA_DIR/.sst/partial.ibd"
+        setup_data_dir() {
+          if [ -f "$DATA_DIR/sst_in_progress/db.opt" ] && [ ! -e "$DATA_DIR/.sst" ]; then
+            : > "$TEST_DIR/preserved_before_setup"
+          fi
+        }
+        remove_stale_galera_sst_auth() { return 1; }
+        ( main ) && return 1
+        return 0
+      }
+      When call start_with_database
+      The status should be success
+      The path "$TEST_DIR/preserved_before_setup" should be exist
+      The path "$DATA_DIR/sst_in_progress/db.opt" should be exist
+      The path "$DATA_DIR/.sst" should not be exist
     End
 
     It "kills a TERM-immune child directly after two closed checks"
@@ -1211,26 +1240,53 @@ CHILD
     End
   End
 
-  Describe "wsrep_sst_auth is not persisted (H11)"
-    # rsync SST does not use wsrep_sst_auth; writing it to DATA_DIR (a
-    # needSnapshot volume) leaked the plaintext root password into snapshots.
-
-    It "does not write wsrep_sst_auth to any file"
-      When run sh -c "grep -nE 'wsrep_sst_auth=.*>|> +\"?\\\$?\\{?sst_conf' \"$(script_file)\" || true"
+  Describe "SST credentials stay off the snapshot volume (H11)"
+    It "writes wsrep_sst_auth only outside DATA_DIR"
+      SST_RUN_DIR="${TEST_DIR}/run"
+      GALERA_CONF_FILE="${TEST_DIR}/missing.cnf"
+      MARIADB_SST_USER=kb_sst
+      MARIADB_SST_PASSWORD=testonly
+      chown() { :; }
+      check_auth_location() {
+        generate_sst_cnf || return 1
+        grep -q '^wsrep_sst_auth =' "${SST_RUN_DIR}/sst.cnf" || return 1
+        find "${DATA_DIR}" -type f -exec grep -l wsrep_sst_auth {} +
+      }
+      When call check_auth_location
       The status should be success
       The output should equal ""
     End
 
-    It "does not load a defaults-extra-file for SST auth"
-      When run sh -c "grep -F 'defaults-extra-file=' \"$(script_file)\" | grep -F 'sst' || true"
+    It "removes legacy credentials and passes only the memory-backed file to mariadbd"
+      POD_NAME=mdb-galera-mariadb-0
+      PEER_FQDNS=""
+      SST_RUN_DIR="$TEST_DIR/run"
+      GALERA_CONF_FILE="$TEST_DIR/my.cnf"
+      MARIADB_SST_USER=kb_sst
+      MARIADB_SST_PASSWORD=testonly
+      id() { echo 999; }
+      chown() { :; }
+      my_print_defaults() { echo "--wsrep_sst_method=mariabackup"; }
+      start_with_legacy_file() {
+        local main_depth=$((BASH_SUBSHELL + 1))
+        mariadb() { return 1; }
+        sleep() { if [ "${BASH_SUBSHELL:-0}" -gt "$main_depth" ]; then exit 0; fi; }
+        touch "$GALERA_CONF_FILE"
+        echo "wsrep_sst_auth=stale" > "$DATA_DIR/.galera-sst-auth.cnf"
+        export PATH="$TEST_DIR:$PATH" TEST_DIR
+        printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$@" > "$TEST_DIR/args"' > "$TEST_DIR/docker-entrypoint.sh"
+        chmod +x "$TEST_DIR/docker-entrypoint.sh"
+        ( trap 'wait' EXIT; main ) >/dev/null || return 1
+        [ "$(sed -n '1p' "$TEST_DIR/args")" = mariadbd ] || return 1
+        [ "$(sed -n '2p' "$TEST_DIR/args")" = "--defaults-extra-file=$SST_RUN_DIR/sst.cnf" ] || return 1
+        find "$DATA_DIR" -type f -exec grep -l wsrep_sst_auth {} \;
+      }
+      When call start_with_legacy_file
       The status should be success
       The output should equal ""
-    End
-
-    It "removes any stale .galera-sst-auth.cnf left by a previous chart version"
-      When call script_contains "rm -f \"\${DATA_DIR}/.galera-sst-auth.cnf\""
-      The status should be success
-      The output should include ".galera-sst-auth.cnf"
+      The path "$DATA_DIR/.galera-sst-auth.cnf" should not be exist
+      The contents of file "$TEST_DIR/args" should not include "--defaults-extra-file=$DATA_DIR"
+      The contents of file "$SST_RUN_DIR/sst.cnf" should include "wsrep_sst_auth ="
     End
 
     It "deletes an existing stale credential and verifies absence"
