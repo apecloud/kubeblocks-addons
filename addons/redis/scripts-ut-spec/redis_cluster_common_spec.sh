@@ -58,6 +58,44 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "get_first_shard_component()"
+    It "selects the first nonempty short name in C sort order"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-2:a,:empty,shard-10:z"
+      When call get_first_shard_component
+      The output should eq "shard-10"
+    End
+
+    It "rejects an empty result"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES=":empty"
+      When call get_first_shard_component
+      The status should eq 1
+    End
+
+    It "propagates failure to read the component list"
+      ALL_SHARDS_COMPONENT_SHORT_NAMES=""
+      When call get_first_shard_component
+      The status should eq 1
+      The stderr should include "ALL_SHARDS_COMPONENT_SHORT_NAMES"
+    End
+  End
+
+  Describe "redis-cli exit status"
+    redis-cli() { echo PONG; return 7; }
+
+    Parameters
+      PING    check_redis_server_ready
+      INFO    get_cluster_info
+      NODES   get_cluster_nodes_info
+    End
+
+    It "preserves CLI failure in $1 when restoring xtrace"
+      ut_mode="false"
+      When run "$2" localhost 6379
+      The status should eq 1
+      The stderr should include "Failed to execute"
+    End
+  End
+
   Describe "get_all_shards_pods()"
     setup() {
       export ALL_SHARDS_POD_NAME_LIST_SHARD_98X="redis-shard-98x-0,redis-shard-98x-1"
@@ -322,72 +360,46 @@ Describe "Redis Cluster Common Bash Script Tests"
   End
 
   Describe "check_cluster_initialized()"
-    Context "returns 0 when cluster is initialized"
-      get_cluster_info() {
-        echo "cluster_state:ok"
-        return 0
-      }
+    get_pod_service_port_by_network_mode() { [ "$1" != badport ] && echo 6379; }
+    get_cluster_info_with_retry() {
+      case "$1" in
+        down) return 1 ;;
+        denied) echo "NOAUTH Authentication required."; return ;;
+        missing) echo "cluster_state:ok"; return ;;
+        healthy) set -- ok 6 16384 3 ;;
+        redis5) set -- fail 1 0 1 ;;
+        partial) set -- fail 2 0 1 ;;
+        invalid) set -- ok x 16384 3 ;;
+        *) set -- fail 1 0 0 ;;
+      esac
+      printf 'cluster_state:%s\r\ncluster_known_nodes:%s\r\ncluster_slots_assigned:%s\r\ncluster_size:%s\r\n' "$@"
+    }
 
-      setup() {
-        export KB_CLUSTER_POD_IP_LIST="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_IP_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns 0 when cluster is initialized"
-        When call check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$SERVICE_PORT"
-        The status should be success
-        The output should include "Redis Cluster already initialized"
-      End
+    It "accepts a healthy cluster even after failed probes"
+      When call check_cluster_initialized "badport.svc,down,healthy"
+      The status should eq 0
+      The stdout should include "already initialized"
+      The stderr should include "down"
     End
 
-    Context "returns 1 when cluster is not initialized"
-      get_cluster_info() {
-        echo "cluster_state:fail"
-        return 0
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_IP_LIST="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_IP_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns 1 when cluster is not initialized"
-        When call check_cluster_initialized "$KB_CLUSTER_POD_IP_LIST" "$SERVICE_PORT"
-        The status should be failure
-        The stderr should include "Redis Cluster not initialized"
-      End
+    Parameters
+      1 "redis5,redis7"
+      2 ""
+      2 "redis7,"
+      2 "redis7,,redis5"
+      2 "redis7, ,redis5"
+      2 "badport.svc"
+      2 "down,redis7"
+      2 denied
+      2 "redis5,missing"
+      2 invalid
+      2 partial
     End
 
-    Context "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST=""
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
-
-      It "returns 1 when cluster_node_list or cluster_pod_name_list is empty"
-        When run check_cluster_initialized "$KB_CLUSTER_POD_FQDN_LIST"
-        The status should be failure
-        The stderr should include "Error: Required environment variable cluster_pod_fqdn_list is not set."
-      End
+    It "returns $1 for '$2' when no healthy cluster is found"
+      When call check_cluster_initialized "$2"
+      The status should eq "$1"
+      The stderr should be defined
     End
   End
 

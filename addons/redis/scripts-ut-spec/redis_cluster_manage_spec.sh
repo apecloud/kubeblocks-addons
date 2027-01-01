@@ -792,49 +792,6 @@ Describe "Redis Cluster Manage Bash Script Tests"
       End
     End
 
-    Context "when no secondary nodes to initialize"
-      gen_initialize_redis_cluster_primary_node() {
-        declare -gA initialize_redis_cluster_primary_nodes
-        initialize_redis_cluster_primary_nodes["redis-shard-98x-0"]="10.42.0.1:6379"
-        initialize_redis_cluster_primary_nodes["redis-shard-7hy-0"]="10.42.0.3:6379"
-        initialize_redis_cluster_primary_nodes["redis-shard-jwl-0"]="10.42.0.5:6379"
-      }
-
-      check_initialize_nodes_ready() {
-        return 0
-      }
-
-      create_redis_cluster() {
-        return 0
-      }
-
-      check_slots_covered() {
-        return 0
-      }
-
-      gen_initialize_redis_cluster_secondary_nodes() {
-        declare -gA initialize_redis_cluster_secondary_nodes
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns when no secondary nodes to initialize"
-        When run initialize_redis_cluster
-        The status should be success
-        The output should include "No secondary nodes to initialize"
-      End
-    End
-
     Context "when failed to find the mapping primary node for secondary node"
       gen_initialize_redis_cluster_primary_node() {
         declare -gA initialize_redis_cluster_primary_nodes
@@ -1518,125 +1475,75 @@ Describe "Redis Cluster Manage Bash Script Tests"
     End
   End
 
+  Describe "initial secondary synchronization"
+    gen_initialize_redis_cluster_primary_node() {
+      declare -gA initialize_redis_cluster_primary_nodes=([a-0]=a:6379 [b-0]=b:6379 [c-0]=c:6379)
+      declare -gA initialize_pod_name_to_advertise_host_port_map=([a-0]=a:6379 [b-0]=b:6379)
+    }
+    gen_initialize_redis_cluster_secondary_nodes() { :; }
+    check_initialize_nodes_ready() { :; }
+    create_redis_cluster() { :; }
+    check_slots_covered() { :; }
+    get_cluster_id() { echo id; }
+    secondary_replicated_to_primary() { echo "add $1" >&2; }
+    sleep_when_ut_mode_false() { echo "sleep $1" >&2; }
+    verify_secondary_in_all_primaries() { echo "verify $1" >&2; }
+
+    It "skips the wait without secondaries"
+      declare -gA initialize_redis_cluster_secondary_nodes=()
+      When call initialize_redis_cluster
+      The status should be success
+      The stdout should include "No secondary nodes to initialize"
+      The stderr should be blank
+    End
+
+    Parameters
+      default
+      host_network
+    End
+
+    It "adds both secondaries before one wait and verifies each $1 endpoint"
+      network_mode=$1
+      declare -gA initialize_redis_cluster_secondary_nodes=([a-1]=a-1.example:7001 [b-1]=b-1.example:7002)
+      # Follow the array's iteration order, which varies across Bash versions.
+      endpoints=("${initialize_redis_cluster_secondary_nodes[@]}")
+      targets=("${endpoints[@]}")
+      if [ "$network_mode" = default ]; then targets=("${endpoints[@]%:*}"); fi
+      expected=$(printf 'add %s\nadd %s\nsleep 5\nverify %s\nverify %s' "${endpoints[@]}" "${targets[@]}")
+      When call initialize_redis_cluster
+      The status should be success
+      The stderr should eq "$expected"
+      The stdout should include "initialized all secondary nodes successfully"
+    End
+  End
+
   Describe "initialize_or_scale_out_redis_cluster()"
+    check_cluster_initialized() { return "$probe_status"; }
+    initialize_redis_cluster() { calls+="create"; return "$operation_status"; }
+    sync_acl_for_redis_cluster_shard() { calls+="acl "; }
+    scale_out_redis_cluster_shard() { calls+="scale"; return "$operation_status"; }
 
-    Context "when Redis Cluster is not initialized"
-      check_cluster_initialized() {
-        return 1
-      }
-
-      initialize_redis_cluster() {
-        return 0
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
-
-      It "initializes Redis Cluster successfully"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be success
-        The output should include "Redis Cluster not initialized, initializing..."
-        The output should include "Redis Cluster initialized successfully"
-      End
+    Parameters
+      1 shard-a 0 "create"    0
+      1 shard-b 0 ""          0
+      1 ""      0 ""          1
+      2 shard-a 0 ""          1
+      0 shard-a 0 "acl scale" 0
+      1 shard-a 1 "create"    1
+      0 shard-b 1 "acl scale" 1
     End
 
-    Context "when Redis Cluster is already initialized"
-      check_cluster_initialized() {
-        return 0
-      }
-
-      scale_out_redis_cluster_shard() {
-        return 0
-      }
-
-      sync_acl_for_redis_cluster_shard() {
-        return 0
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
-
-      It "scales out Redis Cluster shard successfully"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be success
-        The output should include "Redis Cluster already initialized, scaling out the shard..."
-        The output should include "Redis Cluster scale out shard successfully"
-      End
-    End
-
-    Context "when failed to initialize Redis Cluster"
-      check_cluster_initialized() {
-        return 1
-      }
-
-      initialize_redis_cluster() {
-        return 1
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
-
-      It "exits with status 1 when failed to initialize Redis Cluster"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be failure
-        The stderr should include "Failed to initialize Redis Cluster"
-        The stdout should include "Redis Cluster not initialized, initializing.."
-      End
-    End
-
-    Context "when failed to scale out Redis Cluster shard"
-      check_cluster_initialized() {
-        return 0
-      }
-
-      # Isolate the scale-out failure path from the redis-cli-dependent ACL
-      # prerequisite (mirrors the sibling Context above). sync_acl now fails
-      # closed without redis-cli, so it must be mocked to reach scale-out.
-      sync_acl_for_redis_cluster_shard() {
-        return 0
-      }
-
-      scale_out_redis_cluster_shard() {
-        return 1
-      }
-
-      setup() {
-        export KB_CLUSTER_POD_FQDN_LIST="redis-shard-98x-0,redis-shard-98x-1,redis-shard-7hy-0,redis-shard-7hy-1,redis-shard-jwl-0,redis-shard-jwl-1"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset KB_CLUSTER_POD_FQDN_LIST
-      }
-      After "un_setup"
-
-      It "exits with status 1 when failed to scale out Redis Cluster shard"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be failure
-        The stderr should include "Failed to scale out Redis Cluster shard"
-        The stdout should include "Redis Cluster already initialized, scaling out the shard..."
-      End
+    It "routes state $1 on '$2' to '$4' and propagates operation status $3"
+      probe_status=$1
+      CURRENT_SHARD_COMPONENT_SHORT_NAME=$2
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-b:b,shard-a:a"
+      operation_status=$3
+      calls=""
+      When call initialize_or_scale_out_redis_cluster
+      The status should eq "$5"
+      The variable calls should eq "$4"
+      The stdout should be defined
+      The stderr should be defined
     End
   End
 

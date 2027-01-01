@@ -198,6 +198,70 @@ Describe "Redis Cluster6 Manage Script Tests"
     End
   End
 
+  Describe "initial secondary synchronization"
+    gen_initialize_redis_cluster_primary_node() {
+      declare -gA initialize_redis_cluster_primary_nodes=([a-0]=a:6379 [b-0]=b:6379 [c-0]=c:6379)
+      declare -gA initialize_pod_name_to_advertise_host_port_map=([a-0]=a:6379 [b-0]=b:6379)
+    }
+    gen_initialize_redis_cluster_secondary_nodes() { :; }
+    check_initialize_nodes_ready() { :; }
+    create_redis_cluster() { :; }
+    check_slots_covered() { :; }
+    get_cluster_id() { echo id; }
+    secondary_replicated_to_primary() { echo "add $1" >&2; }
+    sleep_when_ut_mode_false() { echo "sleep $1" >&2; }
+    verify_secondary_in_all_primaries() { echo "verify $1" >&2; }
+
+    It "skips the wait without secondaries"
+      declare -gA initialize_redis_cluster_secondary_nodes=()
+      When call initialize_redis_cluster
+      The status should be success
+      The stdout should include "No secondary nodes to initialize"
+      The stderr should be blank
+    End
+
+    It "adds both secondaries before one wait and verifies each IP"
+      declare -gA initialize_redis_cluster_secondary_nodes=([a-1]=10.0.0.1:7001 [b-1]=10.0.0.2:7002)
+      # Follow the array's iteration order, which varies across Bash versions.
+      endpoints=("${initialize_redis_cluster_secondary_nodes[@]}")
+      expected=$(printf 'add %s\nadd %s\nsleep 5\nverify %s\nverify %s' "${endpoints[@]}" "${endpoints[@]%:*}")
+      When call initialize_redis_cluster
+      The status should be success
+      The stderr should eq "$expected"
+      The stdout should include "initialized all secondary nodes successfully"
+    End
+  End
+
+  Describe "initialize_or_scale_out_redis_cluster()"
+    check_cluster_initialized() { return "$probe_status"; }
+    initialize_redis_cluster() { calls+="create"; return "$operation_status"; }
+    sync_acl_for_redis_cluster_shard() { calls+="acl "; }
+    scale_out_redis_cluster_shard() { calls+="scale"; return "$operation_status"; }
+
+    Parameters
+      1 shard-a 0 "create"    0
+      1 shard-b 0 ""          0
+      1 ""      0 ""          1
+      2 shard-a 0 ""          1
+      0 shard-a 0 "acl scale" 0
+      1 shard-a 1 "create"    1
+      0 shard-b 1 "acl scale" 1
+    End
+
+    It "routes state $1 on '$2' to '$4' and propagates operation status $3"
+      probe_status=$1
+      CURRENT_SHARD_COMPONENT_SHORT_NAME=$2
+      ALL_SHARDS_COMPONENT_SHORT_NAMES="shard-b:b,shard-a:a"
+      operation_status=$3
+      calls=""
+      When call initialize_or_scale_out_redis_cluster
+      The status should eq "$5"
+      The variable calls should eq "$4"
+      The stdout should be defined
+      The stderr should be defined
+    End
+  End
+
   Describe "sync_acl_for_redis_cluster_shard() (Redis 6)"
     # Contract mirrors redis_cluster_manage_spec.sh: only a pod reporting
     # cluster_state "ok" with a successful ACL LIST may be trusted; otherwise
