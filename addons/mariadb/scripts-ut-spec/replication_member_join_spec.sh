@@ -684,12 +684,14 @@ EOF
     End
 
     Context "when PRIMARY_HOST unreachable on pod-1 and bootstrap primary is writable"
-      It "falls back to BOOTSTRAP_PRIMARY_HOST and returns success"
+      Parameters:value 0 OFF
+      It "falls back to BOOTSTRAP_PRIMARY_HOST for read_only=$1"
+        observed="$1"
         export POD_NAME="mdb-mariadb-1"
         POD_INDEX="1"
         host_sql() {
           case "$*" in
-            *"${BOOTSTRAP_PRIMARY_HOST}"*"read_only"*) echo "0"; return 0 ;;
+            *"${BOOTSTRAP_PRIMARY_HOST}"*"UPPER(CAST(@@global.read_only AS CHAR))"*) echo "$observed"; return 0 ;;
             *) return 1 ;;
           esac
         }
@@ -716,13 +718,15 @@ EOF
       End
     End
 
-    Context "when PRIMARY_HOST unreachable on pod-1 but bootstrap primary is read_only"
-      It "defers because bootstrap is not writable (read_only != 0)"
+    Context "when PRIMARY_HOST is unreachable on pod-1 and bootstrap is not confirmed writable"
+      Parameters:value 1 ON NO_LOCK NO_LOCK_NO_ADMIN '' YES
+      It "defers for bootstrap read_only='$1'"
+        observed="$1"
         export POD_NAME="mdb-mariadb-1"
         POD_INDEX="1"
         host_sql() {
           case "$*" in
-            *"${BOOTSTRAP_PRIMARY_HOST}"*"read_only"*) echo "1"; return 0 ;;
+            *"${BOOTSTRAP_PRIMARY_HOST}"*"read_only"*) echo "$observed"; return 0 ;;
             *) return 1 ;;
           esac
         }
@@ -730,6 +734,7 @@ EOF
         When call probe_primary_or_defer
         The status should be failure
         The variable ACTIVE_PRIMARY_HOST should eq ""
+        The stderr should include "expected writable (0|OFF)"
         The stderr should include "next-retry-safe: yes"
       End
     End

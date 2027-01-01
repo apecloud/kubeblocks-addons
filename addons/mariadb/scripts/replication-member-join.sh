@@ -442,15 +442,17 @@ probe_primary_or_defer() {
   fi
   if [ -n "${POD_INDEX}" ] && [ "${POD_INDEX}" -gt 0 ] 2>/dev/null; then
     local direct_read_only
-    direct_read_only=$(host_sql "${BOOTSTRAP_PRIMARY_HOST}" -e "SELECT @@global.read_only;" 2>/dev/null || echo "")
-    if [ "${direct_read_only}" = "0" ]; then
-      ACTIVE_PRIMARY_HOST="${BOOTSTRAP_PRIMARY_HOST}"
-      echo "Using bootstrap primary ${ACTIVE_PRIMARY_HOST} while primary service has no endpoint."
-      return 0
-    fi
+    direct_read_only=$(host_sql "${BOOTSTRAP_PRIMARY_HOST}" -e "SELECT UPPER(CAST(@@global.read_only AS CHAR));" 2>/dev/null) || direct_read_only=""
+    case "${direct_read_only}" in
+      0|OFF)
+        ACTIVE_PRIMARY_HOST="${BOOTSTRAP_PRIMARY_HOST}"
+        echo "Using bootstrap primary ${ACTIVE_PRIMARY_HOST} while primary service has no endpoint."
+        return 0
+        ;;
+    esac
   fi
   local ctx
-  ctx=$(printf '  probe_primary_host: %s (SELECT 1 unreachable)\n  probe_bootstrap_host: %s (read_only != 0 or unreachable)\n  pod_index: %s' \
+  ctx=$(printf '  probe_primary_host: %s (SELECT 1 unreachable)\n  probe_bootstrap_host: %s (expected writable (0|OFF) or host unreachable)\n  pod_index: %s' \
     "${PRIMARY_HOST}" "${BOOTSTRAP_PRIMARY_HOST}" "${POD_INDEX:-<unset>}")
   replication_member_join_diagnose_not_ready "primary-not-yet-reachable" "${ctx}" "yes"
   return 1
