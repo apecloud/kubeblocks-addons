@@ -107,7 +107,8 @@ EOF
       When run sh "$(script_path)" "work_mem" "nonsense"
       The status should be failure
       The error should include "HTTP 400"
-      The output should include "invalid parameter"
+      The output should be blank
+      The error should not include "invalid parameter"
       The result of function curl_log should not include 'http://localhost:8008/reload'
       The result of function curl_log should not include 'http://localhost:8008/restart'
     End
@@ -141,10 +142,25 @@ EOF
       The error should include "missing param name"
     End
 
-    It "fails when the parameter value is missing"
-      When run sh "$(script_path)" "work_mem"
+    It "removes a top-level DCS setting without changing routing"
+      When run sh "$(script_path)" loop_wait
+      The status should be success
+      The result of function curl_log should include '"loop_wait": null'
+      The result of function curl_log should not include '"postgresql"'
+    End
+
+    It "removes a restart-class GUC and keeps the restart action"
+      When run sh "$(script_path)" shared_buffers
+      The status should be success
+      The result of function curl_log should include '"shared_buffers": null'
+      The result of function curl_log should include 'http://localhost:8008/restart'
+    End
+
+    It "rejects extra arguments before contacting Patroni"
+      When run sh "$(script_path)" work_mem 64MB extra
       The status should be failure
-      The error should include "missing value"
+      The error should include "expected a parameter name"
+      The result of function curl_log should be blank
     End
   End
 End

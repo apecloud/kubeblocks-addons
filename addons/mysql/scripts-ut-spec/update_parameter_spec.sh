@@ -7,6 +7,10 @@ Describe "MySQL online parameter updates"
     cat > "$fixture/mysql" <<'SH'
 #!/bin/bash
 printf '%s\n' "${!#}" >> "$fixture/query"
+if [[ ${!#} == "SHOW GLOBAL VARIABLES "* ]]; then
+  printf '%s' "${sizing_mode:-}"
+  exit 0
+fi
 if [[ -n $mysql_error ]]; then
   printf '%s\n' "$mysql_error" >&2
   exit 1
@@ -52,11 +56,26 @@ SH
     End
   End
 
-  It "rejects a missing value before invoking mysql"
+  It "uses the server default for a single key"
     When run bash ../scripts/update-parameter.sh sql_mode
+    The status should equal 0
+    The stdout should include "Set parameter"
+    The contents of file "$fixture/query" should equal "SET GLOBAL sql_mode = DEFAULT;"
+  End
+
+  It "does not substitute a compiled default for startup sizing"
+    export sizing_mode=$'innodb_dedicated_server\tON'
+    When run bash ../scripts/update-parameter.sh innodb_buffer_pool_size
+    The status should be failure
+    The stderr should include "automatic InnoDB sizing"
+    The contents of file "$fixture/query" should not include "SET GLOBAL"
+  End
+
+  It "accepts absence only for the requested key"
+    mysql_error="ERROR 1193 (HY000) at line 1: Unknown system variable 'other'"
+    When run bash ../scripts/update-parameter.sh expire_logs_days
     The status should equal 1
-    The stderr should include "missing value"
-    The file "$fixture/query" should not be exist
+    The stderr should include "ERROR 1193"
   End
 
   Describe "invalid parameter names"
@@ -86,7 +105,7 @@ SH
       When run bash ../scripts/update-parameter.sh "$1" 1
       The status should equal 1
       The stdout should be blank
-      The stderr should include "ERROR 1045 (28000): Access denied"
+      The stderr should include "ERROR 1045"
     End
   End
 
@@ -116,13 +135,13 @@ SH
       loose_x "ERROR 1238 (HY000): Variable 'x' is a read only variable"
       x "mysql: connection failed"
     End
-    It "warns on stdout without failing the action for $1 on $2"
+    It "fails without echoing the submitted value for $1 on $2"
       mysql_error="$2"
       When run bash ../scripts/update-parameter.sh "$1" 1
-      The status should equal 0
-      The stdout should include "WARNING: failed to set parameter x"
-      The stdout should include "$mysql_error"
-      The stderr should be blank
+      The status should equal 1
+      The stdout should be blank
+      The stderr should include "Failed to set parameter x"
+      The stderr should not include "$mysql_error"
     End
   End
 End

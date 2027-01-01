@@ -6,7 +6,11 @@ function mysql_exec() {
 }
 
 paramName="${1:?missing param name}"
-paramValue="${2?missing value}"
+if (( $# > 2 )); then
+    echo "expected a parameter name and optional value" >&2
+    exit 1
+fi
+paramValue=${2-}
 
 paramName=${paramName//-/_}
 is_loose=false
@@ -19,7 +23,25 @@ if [[ ! ${paramName} =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
     exit 1
 fi
 
-if [[ ${paramValue} =~ ^-?([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]]; then
+# Only a single argument requests the server default. A literal DEFAULT
+# or an empty second argument is still a string assignment.
+if (( $# == 1 )); then
+    # DEFAULT cannot reproduce sizing calculated at startup by InnoDB.
+    # Servers without this startup option return no row.
+    case "$paramName" in
+        innodb_buffer_pool_size|innodb_redo_log_capacity)
+            if ! sizing=$(mysql_exec "SHOW GLOBAL VARIABLES WHERE Variable_name = 'innodb_dedicated_server';" 2>/dev/null); then
+                echo "Cannot determine InnoDB sizing mode" >&2
+                exit 1
+            fi
+            if [[ -n $sizing && $sizing != $'innodb_dedicated_server\tOFF' ]]; then
+                echo "Cannot restore automatic InnoDB sizing online" >&2
+                exit 1
+            fi
+            ;;
+    esac
+    sql_value=DEFAULT
+elif [[ ${paramValue} =~ ^-?([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]]; then
     sql_value=${paramValue}
 elif [[ ${paramValue} =~ ^([0-9]+)(K|KB|k|kb)$ ]]; then
     sql_value=$((10#${BASH_REMATCH[1]} * 1024))
@@ -34,22 +56,24 @@ else
 fi
 
 if ret=$(mysql_exec "SET GLOBAL ${paramName} = ${sql_value};" 2>&1); then
-    printf '%s\n' "Set parameter ${paramName} to value ${paramValue}, result: ${ret}"
+    printf 'Set parameter %s\n' "$paramName"
     exit 0
 fi
 
-# The mysql client may print a password warning before the actual error.
-error_line=$(grep -m 1 '^ERROR ' <<< "${ret}" || true)
-if [[ ${error_line} == 'ERROR 1045 '* ]]; then
-    printf '%s\n' "Failed to set parameter ${paramName} to value ${paramValue}, result: ${ret}" >&2
-    exit 1
-fi
-if [[ ${is_loose} == true && ${error_line} == 'ERROR 1193 '* ]]; then
-    printf '%s\n' "Optional parameter ${paramName} is unknown on this instance; skipped."
-    exit 0
+# Ignore only a server report that this exact variable does not exist.
+# loose_ options are optional even at startup. An ordinary SET must fail.
+error_line=$(grep -m 1 '^ERROR ' <<< "$ret" || true)
+if [[ $error_line == "ERROR 1193 (HY000)"*": Unknown system variable '$paramName'" ]]; then
+    if (( $# == 1 )) || [[ $is_loose == true ]]; then
+        printf 'Unknown parameter %s skipped\n' "$paramName"
+        exit 0
+    fi
 fi
 
-# Until KubeBlocks #10578 is resolved, keep the action successful and log
-# the failure on stdout, the stream kbagent captures on exit 0.
-printf '%s\n' "WARNING: failed to set parameter ${paramName} to value ${paramValue} online, result: ${ret}"
-exit 0
+# Server messages can contain the submitted value.
+error_code="mysql client failure"
+if [[ $error_line =~ ^ERROR\ [0-9]+ ]]; then
+    error_code=${BASH_REMATCH[0]}
+fi
+printf 'Failed to set parameter %s (%s)\n' "$paramName" "$error_code" >&2
+exit 1

@@ -29,10 +29,18 @@ spec:
             - |
               set -eu
 
+              if [ "$#" -ne 2 ] || [ -z "$1" ]; then
+                echo "updateBrokerConfig requires key and value; online removal is unsupported" >&2
+                exit 1
+              fi
               export NAMESRV_ADDR="${ALL_NAMESRV_FQDN//,/:${NAMESRV_PORT};}:${NAMESRV_PORT}"
               export PATH="$PATH:/opt/java/openjdk/bin"
-              /home/rocketmq/rocketmq-"${ROCKETMQ_VERSION}"/bin/mqadmin \
-                updateBrokerConfig -b "127.0.0.1:${BROKER_PORT}" -k "$1" -v "$2"
+              result=$(/home/rocketmq/rocketmq-"${ROCKETMQ_VERSION}"/bin/mqadmin \
+                updateBrokerConfig -b "127.0.0.1:${BROKER_PORT}" -k "$1" -v "$2" 2>&1) || exit 1
+              if ! grep -Fxq "update broker config success, 127.0.0.1:${BROKER_PORT}" <<< "$result"; then
+                echo "RocketMQ broker config update failed" >&2
+                exit 1
+              fi
             - --
     - name: {{ include "rocketmq.jxm-exporter.configurationTemplate" . }}
       template: {{ include "rocketmq.jxm-exporter.configurationTemplate" . }}

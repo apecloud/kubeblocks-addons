@@ -30,12 +30,10 @@ patroni_api() {
         return 1
     fi
     http_code=$(printf '%s\n' "$response" | tail -n 1)
-    body=$(printf '%s\n' "$response" | sed '$d')
-    [ -n "$body" ] && echo "patroni ${method} ${endpoint} response: ${body}"
     case "$http_code" in
         2*) return 0 ;;
         *)
-            echo "ERROR: patroni API ${method} ${endpoint} failed with HTTP ${http_code}: ${body}" >&2
+            echo "ERROR: patroni API ${method} ${endpoint} failed with HTTP ${http_code}" >&2
             return 1
             ;;
     esac
@@ -51,11 +49,11 @@ update_parameter() {
 
     command="reload"
     paramName="${1:?missing param name}"
-    if [ "$#" -lt 2 ]; then
-        echo "missing value" >&2
+    if [ "$#" -gt 2 ]; then
+        echo "expected a parameter name and optional value" >&2
         return 1
     fi
-    paramValue=$2
+    paramValue=${2-}
     case "$paramValue" in
         \'*\')
             paramValue=${paramValue#\'}
@@ -63,12 +61,15 @@ update_parameter() {
             ;;
     esac
 
-    json_params="{}"
-    if in_array "$paramName" "$patroni_params"; then
-        json_params=$(echo "$json_params" | jq --arg k "$paramName" --arg v "$paramValue" '. + {($k): $v}')
+    # Patroni removes a setting on JSON null. Keep every supplied value
+    # (including the string "null") a JSON string.
+    if [ "$#" -eq 1 ]; then
+        json_params=$(jq -n --arg k "$paramName" '{($k): null}')
     else
-        pg_params=$(echo "{}" | jq --arg k "$paramName" --arg v "$paramValue" '. + {($k): $v}')
-        json_params=$(echo "$json_params" | jq --argjson params "$pg_params" '. + {postgresql: {parameters: $params}}')
+        json_params=$(jq -n --arg k "$paramName" --arg v "$paramValue" '{($k): $v}')
+    fi
+    if ! in_array "$paramName" "$patroni_params"; then
+        json_params=$(printf '%s' "$json_params" | jq '{postgresql: {parameters: .}}')
     fi
 
     in_array "$paramName" "$restart_params" && command="restart"

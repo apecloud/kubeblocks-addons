@@ -1,5 +1,9 @@
 #!/bin/sh
-set -ex
+set -eu
+if [ "$#" -ne 2 ] || [ -z "$1" ]; then
+  echo "obtools requires key and value; online removal is unsupported" >&2
+  exit 1
+fi
 
 if [ -x "/kb_reload_tools/obtools" ]; then
   OB_CLI="/kb_reload_tools/obtools"
@@ -7,7 +11,7 @@ else
   OB_CLI="/kb_tools/obtools"
 fi
 paramName="${1:?missing config}"
-paramValue="${2:?missing value}"
+paramValue="$2"
 
 case "$paramName" in
   ""|"_"|KB_*|*[!abcdefghijklmnopqrstuvwxyz0123456789_]*)

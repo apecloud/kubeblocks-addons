@@ -16,6 +16,9 @@ exec "$@"
 SH
     cat > fakebin/valkey-cli <<'SH'
 #!/bin/sh
+case "$*" in
+  *"CONFIG GET "*) printf 'maxmemory-policy\nallkeys-lru\n'; exit 0 ;;
+esac
 case "${FAKE_VALKEY_OUTPUT:-OK}" in
   OK) printf 'OK\n' ;;
   unknown) printf 'ERR Unknown option\n' ;;

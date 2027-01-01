@@ -199,7 +199,7 @@ Describe "Redis Reconfigure Config (argv-based)"
         local op
         op=$(_redis_cli_operation "$@")
         case "$op" in
-          SET) echo "ERR unknown command"; return 1 ;;
+          SET) echo "ERR unknown command"; return 0 ;;
           GET) printf 'maxclients\n10001\n'; return 0 ;;
         esac
       }
@@ -213,7 +213,7 @@ Describe "Redis Reconfigure Config (argv-based)"
       It "returns failure when CONFIG SET returns error"
         When call apply_parameter "maxclients" "10003"
         The status should be failure
-        The stdout should include "ERR unknown command"
+        The stdout should be blank
         The stderr should include "CONFIG SET maxclients failed"
       End
     End
@@ -241,8 +241,6 @@ Describe "Redis Reconfigure Config (argv-based)"
         The status should be failure
         The stdout should include "OK"
         The stderr should include "readback mismatch"
-        The stderr should include "engine='10001'"
-        The stderr should include "expected='10003'"
       End
     End
 
@@ -271,14 +269,13 @@ Describe "Redis Reconfigure Config (argv-based)"
     End
 
     Context "with auth password"
-      _captured_auth=""
       redis-cli() {
         local op
         op=$(_redis_cli_operation "$@")
         for i in $(seq 1 $#); do
           if [ "${!i}" = "-a" ]; then
             local next=$((i + 1))
-            _captured_auth="${!next}"
+            printf "%s" "${!next}" > "$_captured_auth"
             break
           fi
         done
@@ -292,9 +289,10 @@ Describe "Redis Reconfigure Config (argv-based)"
         service_port=6379
         export REDIS_DEFAULT_PASSWORD="secret123"
         auth_arg="-a secret123"
-        _captured_auth=""
+        _captured_auth=$(mktemp)
       }
       Before "setup"
+      After 'rm -f "$_captured_auth"'
 
       cleanup() {
         unset REDIS_DEFAULT_PASSWORD
@@ -306,17 +304,15 @@ Describe "Redis Reconfigure Config (argv-based)"
         The status should be success
         The stdout should include "OK"
         The stderr should include "applied and verified"
-        The variable _captured_auth should eq "secret123"
+        The contents of file "$_captured_auth" should eq "secret123"
       End
     End
 
     Context "with TLS"
-      _captured_tls=""
       redis-cli() {
-        _captured_tls=""
         for arg in "$@"; do
           case "$arg" in
-            --tls|--cert|--key|--cacert) _captured_tls="yes"; break ;;
+            --tls|--cert|--key|--cacert) echo yes > "$_captured_tls"; break ;;
           esac
         done
         local op
@@ -331,9 +327,10 @@ Describe "Redis Reconfigure Config (argv-based)"
         service_port=6379
         auth_arg=""
         export REDIS_CLI_TLS_CMD="--tls --cert /certs/tls.crt --key /certs/tls.key --cacert /certs/ca.crt"
-        _captured_tls=""
+        _captured_tls=$(mktemp)
       }
       Before "setup"
+      After 'rm -f "$_captured_tls"'
 
       cleanup() {
         unset REDIS_CLI_TLS_CMD
@@ -345,17 +342,16 @@ Describe "Redis Reconfigure Config (argv-based)"
         The status should be success
         The stdout should include "OK"
         The stderr should include "applied and verified"
-        The variable _captured_tls should eq "yes"
+        The contents of file "$_captured_tls" should eq "yes"
       End
     End
 
     Context "with custom port"
-      _captured_port=""
       redis-cli() {
         for i in $(seq 1 $#); do
           if [ "${!i}" = "-p" ]; then
             local next=$((i + 1))
-            _captured_port="${!next}"
+            printf "%s" "${!next}" > "$_captured_port"
             break
           fi
         done
@@ -370,21 +366,21 @@ Describe "Redis Reconfigure Config (argv-based)"
       setup() {
         service_port=6380
         auth_arg=""
-        _captured_port=""
+        _captured_port=$(mktemp)
       }
       Before "setup"
+      After 'rm -f "$_captured_port"'
 
       It "uses the configured service port"
         When call apply_parameter "maxclients" "10003"
         The status should be success
         The stdout should include "OK"
         The stderr should include "applied and verified"
-        The variable _captured_port should eq "6380"
+        The contents of file "$_captured_port" should eq "6380"
       End
     End
 
     Context "subkey parameter (e.g. client-output-buffer-limit normal)"
-      _captured_set_args=""
       redis-cli() {
         local op
         op=$(_redis_cli_operation "$@")
@@ -394,7 +390,7 @@ Describe "Redis Reconfigure Config (argv-based)"
             local val="${!n}"
             local prev=$((n - 1))
             local key="${!prev}"
-            _captured_set_args="$key|$val"
+            printf "%s" "$key|$val" > "$_captured_set_args"
             echo "OK"; return 0
             ;;
           GET)
@@ -407,21 +403,21 @@ Describe "Redis Reconfigure Config (argv-based)"
       setup() {
         service_port=6379
         auth_arg=""
-        _captured_set_args=""
+        _captured_set_args=$(mktemp)
       }
       Before "setup"
 
+      After 'rm -f "$_captured_set_args"'
       It "splits subkey from key and prepends to value in CONFIG SET"
         When call apply_parameter "client-output-buffer-limit normal" "0 0 0"
         The status should be success
         The stdout should include "OK"
         The stderr should include "applied and verified"
-        The variable _captured_set_args should eq "client-output-buffer-limit|normal 0 0 0"
+        The contents of file "$_captured_set_args" should eq "client-output-buffer-limit|normal 0 0 0"
       End
     End
 
     Context "subkey replica with slave alias in readback (Redis returns slave for replica)"
-      _captured_set_args=""
       redis-cli() {
         local op
         op=$(_redis_cli_operation "$@")
@@ -431,7 +427,7 @@ Describe "Redis Reconfigure Config (argv-based)"
             local val="${!n}"
             local prev=$((n - 1))
             local key="${!prev}"
-            _captured_set_args="$key|$val"
+            printf "%s" "$key|$val" > "$_captured_set_args"
             echo "OK"; return 0
             ;;
           GET)
@@ -444,16 +440,17 @@ Describe "Redis Reconfigure Config (argv-based)"
       setup() {
         service_port=6379
         auth_arg=""
-        _captured_set_args=""
+        _captured_set_args=$(mktemp)
       }
       Before "setup"
+      After 'rm -f "$_captured_set_args"'
 
       It "matches replica memory-unit value against slave bytes readback"
         When call apply_parameter "client-output-buffer-limit replica" "256mb 64mb 60"
         The status should be success
         The stdout should include "OK"
         The stderr should include "applied and verified"
-        The variable _captured_set_args should eq "client-output-buffer-limit|replica 256mb 64mb 60"
+        The contents of file "$_captured_set_args" should eq "client-output-buffer-limit|replica 256mb 64mb 60"
       End
     End
 

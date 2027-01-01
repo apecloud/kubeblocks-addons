@@ -1,19 +1,17 @@
 #!/bin/bash
 # reload-parameter.sh — hot-reload a single configuration parameter.
-#
-# Learning note:
-#   KubeBlocks calls the reconfigure action when a config parameter changes.
-#   The action script iterates all env vars and calls this script once per
-#   parameter.  This script translates the parameter name from
-#   environment-variable style (MAXMEMORY_POLICY) to Valkey config style
-#   (maxmemory-policy) and runs CONFIG SET on the live server.
-#
-#   Not all parameters support CONFIG SET (e.g., bind, port require restart).
-#   Unsupported/static parameters are ignored, but value validation failures
-#   must fail closed so the reconfigure action cannot report a false success.
+
+if [ "$#" -ne 2 ] || [ -z "$1" ]; then
+  echo "Valkey CONFIG SET requires key and value; online removal is unsupported" >&2
+  exit 1
+fi
 
 param_name="${1}"
 param_value="${2}"
+if [[ $param_value == '"'*'"' ]]; then
+  param_value=${param_value#\"}
+  param_value=${param_value%\"}
+fi
 
 # Convert UPPER_UNDERSCORE to lower-hyphen (Valkey config naming convention)
 valkey_param=$(echo "${param_name}" | tr '[:upper:]_' '[:lower:]-')
@@ -32,16 +30,31 @@ fi
 
 # valkey-cli exits 0 even for protocol errors; capture output and check content.
 # Connection failures also fail closed; the caller should retry the action.
-output=$("${cli_cmd[@]}" CONFIG SET "${valkey_param}" "${param_value}" 2>&1) || true
+output=$("${cli_cmd[@]}" CONFIG SET "${valkey_param}" "${param_value}" 2>&1) || {
+  echo "ERROR: CONFIG SET ${valkey_param} failed" >&2
+  exit 1
+}
 # Exit codes:
-#   0 — CONFIG SET succeeded; caller should verify with CONFIG GET.
+#   0 — CONFIG SET succeeded and readback confirmed the value is present.
 #   2 — static/immutable parameter, silently skipped; no verify needed.
 #   1 — real CONFIG SET error (invalid value, connection failure); fail closed.
 case "${output}" in
-  "OK") exit 0 ;;
+  "OK")
+    # Valkey normalizes units and event flags. Preserve the file reloader's
+    # empty/nonempty check, including the second line of a cleared value.
+    set -o pipefail
+    if ! "${cli_cmd[@]}" --raw CONFIG GET "$valkey_param" 2>/dev/null |
+      awk -v key="$valkey_param" -v length_requested="${#param_value}" '
+        NR == 1 { matched = ($0 == key) }
+        END { exit !(matched && NR == 2 && (length($0) == 0) == (length_requested == 0)) }
+      '; then
+      echo "ERROR: CONFIG GET ${valkey_param} verification failed" >&2
+      exit 1
+    fi
+    ;;
   *"ERR Unknown option"*|*"not allowed"*|*"can't set"*) exit 2 ;;
   *)
-    echo "ERROR: CONFIG SET ${valkey_param} failed: ${output}" >&2
+    echo "ERROR: CONFIG SET ${valkey_param} failed" >&2
     exit 1
     ;;
 esac

@@ -205,6 +205,56 @@ accountProvision:
         mariadb -u"${MARIADB_ROOT_USER}" -p"${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 -e "${statement}"
 {{- end -}}
 
+{{/* Each invocation targets one dynamic key. Never infer an assignment
+from a potentially stale projection or split a value into multiple lines. */}}
+{{- define "mariadb.reconfigureParameter" -}}
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+  echo "expected a parameter name and optional value" >&2
+  exit 1
+fi
+case "$1" in
+{{- range (get .pd "dynamicParameters") }}
+  {{ . }}) ;;
+{{- end }}
+  *) echo "invalid dynamic parameter" >&2; exit 1 ;;
+esac
+use_mode_default=false
+if [ "$#" -eq 1 ]; then
+{{- if .persist }}
+  # A replication-mode override has its own default. Let the existing
+  # mapper regenerate it from the mode, without a user assignment.
+  case "$1" in
+    rpl_semi_sync_master_enabled|rpl_semi_sync_slave_enabled|rpl_semi_sync_master_timeout)
+      if [ -n "${MARIADB_REPLICATION_MODE:-}" ]; then
+        [ -r /scripts/replication-mode-mapper.sh ] || exit 1
+        use_mode_default=true
+      fi
+      ;;
+  esac
+{{- end }}
+  if [ "$use_mode_default" != true ]; then
+    if ! result=$(mariadb_exec "SET GLOBAL \`$1\` = DEFAULT;" 2>&1); then
+      # Remove is also satisfied if this exact variable no longer exists.
+      error=$(printf '%s\n' "$result" | grep -m 1 '^ERROR ' || true)
+      case "$error" in
+        "ERROR 1193 (HY000)"*": Unknown system variable '$1'") ;;
+        *) echo "Failed to reset parameter $1" >&2; exit 1 ;;
+      esac
+    fi
+{{- if .persist }}
+    rm -f "${OVERRIDES_DIR}/$1.cnf"
+{{- end }}
+    exit 0
+  fi
+else
+  if [ "$(printf '%s' "$2" | tr -d '\000-\037\177')" != "$2" ]; then
+    echo "Control character in parameter value" >&2
+    exit 1
+  fi
+  printf '%s=%s\n' "$1" "$2" > "$parameter_file"
+fi
+{{- end -}}
+
 {{/*
 ComponentDefinition reconfigure action for MariaDB
 */}}
@@ -309,150 +359,11 @@ reconfigure:
           expr "${base}" \* "${multiplier}"
         }
 
-        emit_action_parameters() {
-          if [ "$#" -gt 0 ]; then
-            if [ "$#" -ne 2 ]; then
-              echo "Reconfigure action expects key/value arguments, got $#: $*" >&2
-              exit 1
-            fi
-            param_name="$1"
-            param_value="$2"
-            case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-            {{ . }})
-              printf "%s=%s\n" "${param_name}" "${param_value}"
-              ;;
-{{- end }}
-            *)
-              echo "Ignoring non-dynamic reconfigure parameter ${param_name}" >&2
-              ;;
-            esac
-            return 0
-          fi
-
-          env | while IFS='=' read -r param_name param_value; do
-            case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-            {{ . }})
-              printf "%s=%s\n" "${param_name}" "${param_value}"
-              ;;
-{{- end }}
-            esac
-          done | sort -u
-        }
-
-        emit_config_parameters() {
-          for config_file in /etc/mysql/conf.d/my.cnf /etc/mysql/my.cnf /etc/mysql/mariadb.cnf; do
-            [ -r "${config_file}" ] || continue
-            while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
-              case "${raw_line}" in
-              ''|'#'*|';'*|'['*)
-                continue
-                ;;
-              *=*)
-                ;;
-              *)
-                continue
-                ;;
-              esac
-
-              param_name="${raw_line%%=*}"
-              param_value="${raw_line#*=}"
-              param_name="$(printf "%s" "${param_name}" | tr '-' '_' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-              param_value="$(printf "%s" "${param_value}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-              case "${param_value}" in
-              \"*\")
-                param_value="${param_value#\"}"
-                param_value="${param_value%\"}"
-                ;;
-              \'*\')
-                param_value="${param_value#\'}"
-                param_value="${param_value%\'}"
-                ;;
-              esac
-
-              case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-              {{ . }})
-                if ! config_value_is_current "${param_name}" "${param_value}"; then
-                  printf "%s=%s\n" "${param_name}" "${param_value}"
-                fi
-                ;;
-{{- end }}
-              esac
-            done < "${config_file}"
-          done | sort -u
-        }
-
-        sql_value_literal() {
-          value="$1"
-          upper_value="$(printf "%s" "${value}" | tr '[:lower:]' '[:upper:]')"
-          case "${upper_value}" in
-          ON|TRUE)
-            printf "1\n"
-            return 0
-            ;;
-          OFF|FALSE)
-            printf "0\n"
-            return 0
-            ;;
-          esac
-
-          if numeric_value="$(to_numeric_value "${value}" 2>/dev/null)"; then
-            printf "%s\n" "${numeric_value}"
-          else
-            escaped_value="$(printf "%s" "${value}" | sed -e 's/\\/\\\\/g' -e "s/'/''/g")"
-            printf "'%s'\n" "${escaped_value}"
-          fi
-        }
-
-        config_value_is_current() {
-          param_name="$1"
-          param_value="$2"
-          sql_value="$(sql_value_literal "${param_value}")"
-          result="$(mariadb_exec "SELECT IF(@@GLOBAL.\`${param_name}\` <=> ${sql_value}, 1, 0);" 2>/dev/null || true)"
-          [ "${result}" = "1" ]
-        }
-
-        reconfigure_diagnose_not_ready() {
-          phase="$1"
-          ctx="$2"
-          retry_safe="$3"
-          {
-            echo "reconfigure diagnosis:"
-            echo "  action: reconfigure"
-            echo "  phase: ${phase}"
-            echo "${ctx}"
-            echo "  next-retry-safe: ${retry_safe}"
-          } >&2
-        }
-
-        fill_config_parameters_or_defer() {
-          target_file="$1"
-          emit_config_parameters > "${target_file}"
-          if [ -s "${target_file}" ]; then
-            return 0
-          fi
-          ctx="$(printf '  config-files: /etc/mysql/conf.d/my.cnf /etc/mysql/my.cnf /etc/mysql/mariadb.cnf\n  observed: no dynamic config delta between mounted config and current MariaDB runtime')"
-          reconfigure_diagnose_not_ready \
-            "projected-config-not-ready" \
-            "${ctx}" \
-            "yes"
-          return 1
-        }
-
         parameter_file="$(mktemp)"
         trap 'rm -f "${parameter_file}"' EXIT
-        emit_action_parameters "$@" > "${parameter_file}"
-        if [ ! -s "${parameter_file}" ]; then
-          fill_config_parameters_or_defer "${parameter_file}" || exit 1
-        fi
-        if [ ! -s "${parameter_file}" ]; then
-          exit 0
-        fi
+        {{- include "mariadb.reconfigureParameter" (dict "pd" $pd "persist" false) | nindent 8 }}
 
         applied_count=0
-        skipped_count=0
         while IFS= read -r assignment; do
           [ -n "${assignment}" ] || continue
           case "${assignment}" in
@@ -474,42 +385,15 @@ reconfigure:
             query="SET GLOBAL \`${param_name}\` = '${escaped_value}';"
           fi
 
-          if output="$(mariadb_exec "${query}" 2>&1)"; then
-            echo "Set parameter ${param_name} to value ${param_value}"
-            applied_count=$((applied_count + 1))
-          else
-            # Classify MariaDB SQL errors that are caused by bad user input.
-            # These should not be retried indefinitely by the controller.
-            error_code=$(printf '%s' "${output}" | grep -oE 'ERROR [0-9]+' | head -1 | awk '{print $2}')
-            case "${error_code}" in
-              1231|1232|1193|1064)
-                echo "[REJECT] parameter ${param_name}=${param_value} rejected by engine (error ${error_code}): ${output}"
-                echo "[REJECT] parameter ${param_name}=${param_value} rejected by engine (error ${error_code}): ${output}" >&2
-                skipped_count=$((skipped_count + 1))
-                ;;
-              *)
-                echo "Failed to set parameter ${param_name}=${param_value}: ${output}" >&2
-                exit 1
-                ;;
-            esac
+          if ! mariadb_exec "$query" >/dev/null 2>&1; then
+            echo "Failed to set parameter $param_name" >&2
+            exit 1
           fi
+          applied_count=$((applied_count + 1))
         done < "${parameter_file}"
 
-        if [ "${skipped_count}" -gt 0 ]; then
-          echo "${skipped_count} parameter(s) were rejected by engine and skipped"
-          echo "${skipped_count} parameter(s) were rejected by engine and skipped" >&2
-        fi
-        # Fail whenever NOTHING was applied. applied=0 with skipped>0 means
-        # every declared parameter was rejected by the engine (unknown var /
-        # bad value / type / syntax), so no declared value reached the engine
-        # and the reconfigure did not converge — reporting success here would
-        # leave ComponentParameter desired permanently divergent from runtime.
         if [ "${applied_count}" -eq 0 ]; then
-          if [ "${skipped_count}" -gt 0 ]; then
-            echo "All ${skipped_count} parameter(s) were rejected by the engine; no declared value was applied — reconfigure did not converge" >&2
-          else
-            echo "No parameters were applied during reconfigure action" >&2
-          fi
+          echo "No parameters were applied during reconfigure action" >&2
           exit 1
         fi
       - reconfigure
@@ -661,138 +545,6 @@ reconfigure:
           expr "${base}" \* "${multiplier}"
         }
 
-        emit_action_parameters() {
-          if [ "$#" -gt 0 ]; then
-            if [ "$#" -ne 2 ]; then
-              echo "Reconfigure action expects key/value arguments, got $#: $*" >&2
-              exit 1
-            fi
-            param_name="$1"
-            param_value="$2"
-            case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-            {{ . }})
-              printf "%s=%s\n" "${param_name}" "${param_value}"
-              ;;
-{{- end }}
-            *)
-              echo "Ignoring non-dynamic reconfigure parameter ${param_name}" >&2
-              ;;
-            esac
-            return 0
-          fi
-
-          env | while IFS='=' read -r param_name param_value; do
-            case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-            {{ . }})
-              printf "%s=%s\n" "${param_name}" "${param_value}"
-              ;;
-{{- end }}
-            esac
-          done | sort -u
-        }
-
-        emit_config_parameters() {
-          for config_file in /etc/mysql/conf.d/my.cnf /etc/mysql/my.cnf /etc/mysql/mariadb.cnf; do
-            [ -r "${config_file}" ] || continue
-            while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
-              case "${raw_line}" in
-              ''|'#'*|';'*|'['*)
-                continue
-                ;;
-              *=*)
-                ;;
-              *)
-                continue
-                ;;
-              esac
-
-              param_name="${raw_line%%=*}"
-              param_value="${raw_line#*=}"
-              param_name="$(printf "%s" "${param_name}" | tr '-' '_' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-              param_value="$(printf "%s" "${param_value}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-              case "${param_value}" in
-              \"*\")
-                param_value="${param_value#\"}"
-                param_value="${param_value%\"}"
-                ;;
-              \'*\')
-                param_value="${param_value#\'}"
-                param_value="${param_value%\'}"
-                ;;
-              esac
-
-              case "${param_name}" in
-{{- range (get $pd "dynamicParameters") }}
-              {{ . }})
-                if ! config_value_is_current "${param_name}" "${param_value}"; then
-                  printf "%s=%s\n" "${param_name}" "${param_value}"
-                fi
-                ;;
-{{- end }}
-              esac
-            done < "${config_file}"
-          done | sort -u
-        }
-
-        sql_value_literal() {
-          value="$1"
-          upper_value="$(printf "%s" "${value}" | tr '[:lower:]' '[:upper:]')"
-          case "${upper_value}" in
-          ON|TRUE)
-            printf "1\n"
-            return 0
-            ;;
-          OFF|FALSE)
-            printf "0\n"
-            return 0
-            ;;
-          esac
-
-          if numeric_value="$(to_numeric_value "${value}" 2>/dev/null)"; then
-            printf "%s\n" "${numeric_value}"
-          else
-            escaped_value="$(printf "%s" "${value}" | sed -e 's/\\/\\\\/g' -e "s/'/''/g")"
-            printf "'%s'\n" "${escaped_value}"
-          fi
-        }
-
-        config_value_is_current() {
-          param_name="$1"
-          param_value="$2"
-          sql_value="$(sql_value_literal "${param_value}")"
-          result="$(mariadb_exec "SELECT IF(@@GLOBAL.\`${param_name}\` <=> ${sql_value}, 1, 0);" 2>/dev/null || true)"
-          [ "${result}" = "1" ]
-        }
-
-        reconfigure_diagnose_not_ready() {
-          phase="$1"
-          ctx="$2"
-          retry_safe="$3"
-          {
-            echo "reconfigure diagnosis:"
-            echo "  action: reconfigure"
-            echo "  phase: ${phase}"
-            echo "${ctx}"
-            echo "  next-retry-safe: ${retry_safe}"
-          } >&2
-        }
-
-        fill_config_parameters_or_defer() {
-          target_file="$1"
-          emit_config_parameters > "${target_file}"
-          if [ -s "${target_file}" ]; then
-            return 0
-          fi
-          ctx="$(printf '  config-files: /etc/mysql/conf.d/my.cnf /etc/mysql/my.cnf /etc/mysql/mariadb.cnf\n  observed: no dynamic config delta between mounted config and current MariaDB runtime')"
-          reconfigure_diagnose_not_ready \
-            "projected-config-not-ready" \
-            "${ctx}" \
-            "yes"
-          return 1
-        }
-
         # alpha.86 v1 — persistence paths and loader. init-syncer
         # creates the dir + loader file with correct group/mode; we
         # idempotently re-check existence in case the volume was
@@ -810,10 +562,7 @@ reconfigure:
 
         parameter_file="$(mktemp)"
         trap 'rm -f "${parameter_file}"' EXIT
-        emit_action_parameters "$@" > "${parameter_file}"
-        if [ ! -s "${parameter_file}" ]; then
-          fill_config_parameters_or_defer "${parameter_file}" || exit 1
-        fi
+        {{- include "mariadb.reconfigureParameter" (dict "pd" $pd "persist" true) | nindent 8 }}
 
         # alpha.89 v1 commit 12 (Helen 2026-05-20, C3 design mapper) —
         # translate the synthetic `replicationMode` ComponentSpec
@@ -854,10 +603,6 @@ reconfigure:
           fi
         fi
 
-        if [ ! -s "${parameter_file}" ]; then
-          exit 0
-        fi
-
         # alpha.86 v1 — injection defense per Jack guard 3.
         # Param name must match `^[A-Za-z0-9_.-]+$` (mariadb option
         # name spec). Param value rejects newline (\n, \r), NUL, and
@@ -895,7 +640,6 @@ reconfigure:
         }
 
         applied_count=0
-        skipped_count=0
         while IFS= read -r assignment; do
           [ -n "${assignment}" ] || continue
           case "${assignment}" in
@@ -938,26 +682,11 @@ reconfigure:
             esac
           fi
 
-          if output="$(mariadb_exec "${query}" 2>&1)"; then
-            echo "Set parameter ${param_name} to value ${param_value}"
-            applied_count=$((applied_count + 1))
-          else
-            # Classify MariaDB SQL errors that are caused by bad user input.
-            error_code=$(printf '%s' "${output}" | grep -oE 'ERROR [0-9]+' | head -1 | awk '{print $2}')
-            case "${error_code}" in
-              1231|1232|1193|1064)
-                echo "[REJECT] parameter ${param_name}=${param_value} rejected by engine (error ${error_code}): ${output}"
-                echo "[REJECT] parameter ${param_name}=${param_value} rejected by engine (error ${error_code}): ${output}" >&2
-                skipped_count=$((skipped_count + 1))
-                continue
-                ;;
-              *)
-                echo "Failed to set parameter ${param_name}=${param_value}: ${output}" >&2
-                exit 1
-                ;;
-            esac
+          if ! mariadb_exec "$query" >/dev/null 2>&1; then
+            echo "Failed to set parameter $param_name" >&2
+            exit 1
           fi
-
+          applied_count=$((applied_count + 1))
           # alpha.86 v1 — persist the override AFTER SET GLOBAL succeeds.
           # Atomic rename protects against interrupted writes; parse
           # smoke catches mariadb-syntax-invalid input that would
@@ -1018,21 +747,8 @@ reconfigure:
           #     than catching the same issue at write time.
         done < "${parameter_file}"
 
-        if [ "${skipped_count}" -gt 0 ]; then
-          echo "${skipped_count} parameter(s) were rejected by engine and skipped"
-          echo "${skipped_count} parameter(s) were rejected by engine and skipped" >&2
-        fi
-        # Fail whenever NOTHING was applied. applied=0 with skipped>0 means
-        # every declared parameter was rejected by the engine (unknown var /
-        # bad value / type / syntax), so no declared value reached the engine
-        # and the reconfigure did not converge — reporting success here would
-        # leave ComponentParameter desired permanently divergent from runtime.
         if [ "${applied_count}" -eq 0 ]; then
-          if [ "${skipped_count}" -gt 0 ]; then
-            echo "All ${skipped_count} parameter(s) were rejected by the engine; no declared value was applied — reconfigure did not converge" >&2
-          else
-            echo "No parameters were applied during reconfigure action" >&2
-          fi
+          echo "No parameters were applied during reconfigure action" >&2
           exit 1
         fi
       - reconfigure

@@ -104,10 +104,13 @@ spec:
               set -eu
 
               cd /pulsar 2>/dev/null || cd /opt/pulsar
-              client_conf="$(pwd)/conf/client.conf"
-
-              env PULSAR_CLIENT_CONF="$client_conf" \
-                bin/pulsar-admin brokers update-dynamic-config --config "$1" --value "$2"
+              export PULSAR_CLIENT_CONF="$(pwd)/conf/client.conf"
+              : "${1:?missing parameter name}"
+              case $# in
+                1) bin/pulsar-admin brokers delete-dynamic-config --config "$1" ;;
+                2) bin/pulsar-admin brokers update-dynamic-config --config "$1" --value "$2" ;;
+                *) echo "expected a parameter name and optional value" >&2; exit 1 ;;
+              esac
             - --
   scripts:
     - name: pulsar-scripts
