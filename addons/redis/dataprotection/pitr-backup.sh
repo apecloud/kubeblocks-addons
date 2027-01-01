@@ -18,6 +18,7 @@ APPEND_FILE_NAME=$(${connect_url} CONFIG GET appendfilename | awk 'NR==2')
 AOF_FILE_PREFIX="${DATA_DIR}/${AOF_DIR}/${APPEND_FILE_NAME}"
 BASE_FILE_SUFFIX="base.$([ "$($connect_url CONFIG GET aof-use-rdb-preamble | awk 'NR==2')" == "no" ] && echo "aof" || echo "rdb")"
 AOF_MANIFEST_FILE="${AOF_FILE_PREFIX}.manifest"
+BACKUP_MANIFEST_FILE="${AOF_DIR}/${APPEND_FILE_NAME}.manifest"
 
 work_dir=$(mktemp -d)
 cd "$work_dir"
@@ -95,14 +96,12 @@ function get_backup_files_prefix() {
 
 # generate backup manifest file for remote backup
 function generate_backup_manifest() {
-  local backup_manifest="$APPEND_FILE_NAME.manifest"
   local backup_incr_file backup_base_file
   backup_incr_file=$(basename "$(aof_incr_file "$global_backup_seq")")
   backup_base_file=$(basename "$(aof_base_file "$global_backup_seq")")
 
-  echo "file $backup_incr_file seq $global_backup_seq type i" >"$AOF_DIR/$backup_manifest"
-  echo "file $backup_base_file seq $global_backup_seq type b" >>"$AOF_DIR/$backup_manifest"
-  echo "${AOF_DIR}/${backup_manifest}"
+  echo "file $backup_incr_file seq $global_backup_seq type i" >"$BACKUP_MANIFEST_FILE"
+  echo "file $backup_base_file seq $global_backup_seq type b" >>"$BACKUP_MANIFEST_FILE"
 }
 
 # archive aof and rdb file after aof rewrite
@@ -111,7 +110,6 @@ function archive_pair_files() {
   incr_file=$(aof_incr_file "$global_backup_seq")
   base_file=$(aof_base_file "$global_backup_seq")
   backup_files_prefix=$(get_backup_files_prefix $base_file)
-  local backup_manifest="$APPEND_FILE_NAME.manifest"
 
   if [ ! -f "$incr_file" ] || [ ! -f "$base_file" ]; then
     DP_log "archive_pair_files: $incr_file or $base_file do not exist"
@@ -121,7 +119,8 @@ function archive_pair_files() {
   local target_file="${backup_files_prefix}.tar.zst"
   # backup files include manifest file, incr file, base file, users.acl
   # and we retains the original directory hierarchy, which makes the recovery process simpler
-  tar -cvf - "$(generate_backup_manifest)" -C "${DATA_DIR}" \
+  generate_backup_manifest
+  tar -cvf - "${BACKUP_MANIFEST_FILE}" -C "${DATA_DIR}" \
     "${AOF_DIR}/$(basename "${incr_file}")" "${AOF_DIR}/$(basename "${base_file}")" \
     "users.acl" | datasafed push -z zstd - "${target_file}"
 
@@ -142,11 +141,11 @@ function archive_pair_files() {
 }
 
 function update_aof_file() {
-  local incr_file base_file backup_files_prefix backup_manifest
+  local incr_file base_file backup_files_prefix
   incr_file=$(aof_incr_file "$global_backup_seq")
   base_file=$(aof_base_file "$global_backup_seq")
   backup_files_prefix=$(get_backup_files_prefix $base_file)
-  backup_manifest="$(generate_backup_manifest)"
+  generate_backup_manifest
 
   if [ ! -f "$incr_file" ] || [ ! -f "$base_file" ]; then
     DP_log "update_aof_file: $incr_file or $base_file do not exist"
@@ -157,9 +156,9 @@ function update_aof_file() {
 
   if [ "$(get_base_file_ctime "$base_file")" -gt ${global_aof_last_modify_time} ]; then
     datasafed push "${base_file}" "${backup_files_prefix}.dir/${AOF_DIR}/$(basename "${base_file}")"
-    datasafed push "${backup_manifest}" "${backup_files_prefix}.dir/${backup_manifest}"
+    datasafed push "${BACKUP_MANIFEST_FILE}" "${backup_files_prefix}.dir/${BACKUP_MANIFEST_FILE}"
     datasafed push "${DATA_DIR}/users.acl" "${backup_files_prefix}.dir/users.acl"
-    DP_log "Upload file: $base_file $backup_manifest users.acl"
+    DP_log "Upload file: $base_file ${BACKUP_MANIFEST_FILE} users.acl"
   fi
 
   # keep updating the latest aof file

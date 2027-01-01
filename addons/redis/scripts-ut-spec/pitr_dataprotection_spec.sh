@@ -182,6 +182,23 @@ EOF
     The path "$PITR_RM_MARKER" should not be exist
   End
 
+  It "stops before upload or cleanup when the archive manifest cannot be written"
+    prepare_archive_pair
+    export PITR_PUSH_STATUS=0 PITR_DIR_MODE=present
+    mkdir -p "$PITR_WORKDIR/appendonlydir/appendonly.aof.manifest"
+    printf '%s\n' '#!/bin/sh' 'pwd' > "$PITR_BIN/mktemp"
+    chmod +x "$PITR_BIN/mktemp"
+
+    When run run_pitr_backup
+    The status should be failure
+    The stdout should include "INFO: start to backup"
+    The stderr should include "appendonlydir/appendonly.aof.manifest"
+    The path "$PITR_DATASAFED_LOG" should not be exist
+    The path "$PITR_RM_MARKER" should not be exist
+    The path "$BACKUP_BASE_FILE" should be exist
+    The path "$BACKUP_INCR_FILE" should be exist
+  End
+
   It "preserves the active manifest when archive upload fails from the data directory"
     prepare_archive_pair
     PITR_WORKDIR="$DATA_DIR"
