@@ -1508,6 +1508,7 @@ EOF
         [ "$MOCK_ROLLBACK" = healthy ] ||
           { [ "$MOCK_ROLLBACK" = repaired ] && grep -q 'grant;' "$MOCK_UNFENCE_CALLS"; }
       }
+      resume_pending_syncer_ha() { :; }
       query_local_syncer_role() { echo primary; }
       mariadbd_listen_on_all_interfaces() { return 0; }
       prestop_watchdog_log() { :; }

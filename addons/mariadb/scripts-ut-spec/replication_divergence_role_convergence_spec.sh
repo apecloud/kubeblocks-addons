@@ -201,6 +201,18 @@ Describe "MariaDB replication startup role convergence"
     The contents of file "$DATA_DIR/log/replication-divergence.log" should include "primary_gtid_binlog_state=1-1-10,1-3-12"
   End
 
+  It "passes the GTID sample password to timeout through the environment only"
+    timeout() {
+      [ "$1" = 10 ] && [ "$2" = mariadb ] || return 1
+      [[ "$*" != *"$MARIADB_ROOT_PASSWORD"* ]] || record password-in-argv
+      [ "${MYSQL_PWD:-}" = "$MARIADB_ROOT_PASSWORD" ] && record password-from-env
+      return 124
+    }
+    When call fail_closed_for_gtid_divergence
+    The status should equal 2
+    The contents of file "$trace" should equal password-from-env
+  End
+
   Context "untrustworthy comparison"
     Parameters
       local-query
@@ -273,6 +285,55 @@ Describe "MariaDB replication startup role convergence"
       The contents of file "$trace" should not include "no-primary-existing-datadir"
       The file "$DATA_DIR/.replication-ready" should be exist
       The path "$DATA_DIR/master.info" should not be exist
+    End
+  End
+
+  Context "pod-0 restored with a stored replica connection"
+    restored_replica() {
+      pod0
+      unset MARIADB_NO_PRIMARY_RETRY_BUDGET_SECONDS
+      SLAVE_STATUS=configured stored=configured healthy=no sample_rc=124
+      touch "$DATA_DIR/master.info"
+    }
+    BeforeEach "restored_replica"
+
+    It "uses the first confirmed NotFound without a second DCS lookup"
+      dcs=absent
+      When call run_startup
+      The status should be success
+      The contents of file "$trace" should equal "sample 10
+syncer 3 dcs-leader-status --configmap db-mariadb-leader -n ns
+expose stale-slave-no-primary bootstrap"
+      The file "$DATA_DIR/.replication-ready" should be exist
+    End
+
+    Parameters
+      bootstrap ""
+      bootstrap 1
+      replica 2
+    End
+    It "rechecks the Service and DCS after API errors outlast the retry budget (SID '$2')"
+      dcs=error recovered_sid="$2"
+      tick() {
+        if [ -f "$DATA_DIR/.replication-pending" ]; then
+          dcs=absent service_sid="$recovered_sid"
+          if [ "$service_sid" = 2 ]; then healthy=yes; fi
+        else
+          SECONDS=$no_primary_deadline
+        fi
+      }
+      When call run_startup
+      The status should be success
+      The contents of file "$trace" should include "read-only no-primary-existing-datadir"
+      The file "$DATA_DIR/.replication-ready" should be exist
+      if [ "$1" = bootstrap ]; then
+        The contents of file "$trace" should include "expose stale-slave-no-primary bootstrap"
+        The path "$DATA_DIR/master.info" should not be exist
+      else
+        The contents of file "$trace" should include published-replica
+        The contents of file "$trace" should not include expose
+        The file "$DATA_DIR/master.info" should be exist
+      fi
     End
   End
 

@@ -580,7 +580,7 @@ fail_closed_for_gtid_divergence() {
 
   # During an election the Service can still select a demoted server.
   # Take identity, writability and executed GTIDs from the same connection.
-  sample=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
+  sample=$(MYSQL_PWD="${MARIADB_ROOT_PASSWORD}" timeout 10 mariadb "-u${MARIADB_ROOT_USER}" \
     -P3306 -h"${PRIMARY_HOST}" -N -s -e "SELECT @@server_id, @@hostname, UPPER(CAST(@@global.read_only AS CHAR)), CONCAT_WS(',', NULLIF(@@global.gtid_binlog_state, ''), NULLIF(@@global.gtid_slave_pos, ''));" 2>/dev/null) || return 2
   # A whitespace IFS would shift the remaining columns over an empty SID.
   IFS='|' read -r primary_sid primary_pod primary_ro primary_state <<< "${sample//$'\t'/|}"
@@ -1977,7 +1977,6 @@ retry_default_pod0_primary_bootstrap() {
     if [ -n "${PRIMARY_SID}" ] && [ "${PRIMARY_SID}" != "${SERVICE_ID}" ]; then return 0; fi
     # A restored backup can already have master.info before the first pause.
     if [ -z "${SLAVE_STATUS}" ] && [ -f "${DATA_DIR}/master.info" ]; then return 0; fi
-    resume_pending_syncer_ha "runtime-reconcile" || true
     reconcile_sql_listener_for_syncer_primary_once || true
     local_primary_role_published && return 0
     if pod0_dcs_uninitialized_bootstrap_allowed; then
@@ -2015,6 +2014,8 @@ local_has_user_tables() {
 reconcile_sql_listener_for_syncer_primary_once() {
   local now primary_sid role
   [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || return 0
+  # A failed rebind can leave HA paused and getrole reporting secondary.
+  resume_pending_syncer_ha "runtime-reconcile" || true
   # alpha.80 v1 (Helen): the alpha.76 `switchover_fence_active_is_fresh`
   # early-skip has been removed. alpha.79 v1 minimalist deleted the
   # marker writer in switchover.sh, so this check could never observe
@@ -2061,7 +2062,6 @@ hold_divergence_until_promoted_or_exit() {
   # needs the entrypoint to publish the listener and write readiness.
   while kill -0 "${MARIADB_PID}" 2>/dev/null; do
     [ ! -f "${DATA_DIR}/.prestop-fence-started" ] || break
-    resume_pending_syncer_ha "divergence-quarantine" || true
     reconcile_sql_listener_for_syncer_primary_once || true
     if local_primary_role_published; then
       prestop_watchdog_log "divergence-quarantine-exit label=${label} reason=syncer-promoted-primary"
@@ -2423,8 +2423,12 @@ elif [ -n "${SLAVE_STATUS}" ]; then
     # pod-0 past KB's NotReady threshold.
     no_primary_budget="${MARIADB_NO_PRIMARY_RETRY_BUDGET_SECONDS:-180}"
     no_primary_deadline=$((SECONDS + no_primary_budget))
+    stale_slave_bootstrap=false
     while [ $SECONDS -lt $no_primary_deadline ]; do
-      pod0_dcs_uninitialized_bootstrap_allowed && break
+      if pod0_dcs_uninitialized_bootstrap_allowed; then
+        stale_slave_bootstrap=true
+        break
+      fi
       echo "pod-0 startup: no primary visible yet, polling every 5s for up to ${no_primary_budget}s before deciding (alpha.92 bounded rejoin retry)"
       sleep 5
       PRIMARY_SID=$(timeout 10 mariadb "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
@@ -2438,7 +2442,7 @@ elif [ -n "${SLAVE_STATUS}" ]; then
     done
     if [ -z "${PRIMARY_SID}" ] && ! local_primary_role_published; then
       blocked_self_election_resolved=false
-      if pod0_dcs_uninitialized_bootstrap_allowed; then
+      if [ "${stale_slave_bootstrap}" = true ] || pod0_dcs_uninitialized_bootstrap_allowed; then
         # A new cluster restored from a replica still has master.info.
         retry_default_pod0_primary_bootstrap "stale-slave-no-primary"
         blocked_self_election_resolved=true
@@ -2447,6 +2451,13 @@ elif [ -n "${SLAVE_STATUS}" ]; then
           reconcile_sql_listener_for_syncer_primary_once || true
           if local_primary_role_published; then
             echo "pod-0 accepted syncer primary promotion after blocked self-election"
+            blocked_self_election_resolved=true
+            break
+          fi
+          # A DCS lookup failure can outlast the initial retry budget.
+          PRIMARY_SID="$(query_primary_service_server_id || true)"
+          if { [ -z "${PRIMARY_SID}" ] || [ "${PRIMARY_SID}" = "${SERVICE_ID}" ]; } && pod0_dcs_uninitialized_bootstrap_allowed; then
+            retry_default_pod0_primary_bootstrap "stale-slave-no-primary"
             blocked_self_election_resolved=true
             break
           fi

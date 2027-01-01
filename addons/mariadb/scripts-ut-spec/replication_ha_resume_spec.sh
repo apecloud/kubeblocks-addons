@@ -24,8 +24,12 @@ Describe "MariaDB HA pause and primary write publication"
       /^(resume_pending_syncer_ha|pause_syncer_ha_temporarily|local_dcs_leader_is_self|query_local_syncer_role|local_syncer_primary)\(\) \{/ { fn=1 }
       /^(mark_replication_ready|mark_replication_pending|set_primary_read_write|fail_primary_read_write_gate)\(\) \{/ { fn=1 }
       /^(expose_sql_listener_for_primary_role|reconcile_sql_listener_for_syncer_primary_once|local_primary_role_published|hold_divergence_until_promoted_or_exit)\(\) \{/ { fn=1 }
+      /^(replica_lock_abort_if_syncer_primary|reconcile_pod0_ha_startup_gate_without_primary)\(\) \{/ { fn=1 }
       fn { print }
       /^}$/ { fn=0 }
+      /^start_ha_startup_gate_watcher$/ { dispatch=1; print "startup_role_dispatch() {"; next }
+      /^# Background:/ { print "}"; exit }
+      dispatch { print }
     ' "$entry")"
   }
   cleanup() { rm -rf "${DATA_DIR:?}"; }
@@ -64,6 +68,7 @@ Describe "MariaDB HA pause and primary write publication"
   }
   timeout() {
     case "$*" in
+      "10 mariadb "*"SELECT @@server_id;") return 1 ;;
       "30 mock-syncerctl pause")
         [ -f "${SYNCER_HA_RESUME_PENDING_FILE:-$pending}" ] || record missing-pending
         record pause
@@ -145,6 +150,35 @@ Describe "MariaDB HA pause and primary write publication"
     The contents of file "$trace" should not include late-resume
     The path "$pending" should not be exist
     The file "$writable" should be exist
+  End
+
+  retry_during_startup() {
+    local PRIMARY_SID="" SLAVE_STATUS="" failures=3
+    # Lose the control port between rebind and the post-open role check.
+    wait_for_mariadb_local() { answer_rc=124; }
+    sleep() {
+      [ "$1" = 3 ] || return 0
+      case "$answer_rc:$resumes" in
+        124:3)
+          [ "$read_only" = ON ] && [ -f "$pending" ] && [ ! -f "$writable" ] || exit 91
+          answer_rc=0 answer=secondary ;;
+        0:4)
+          # Only a resumed HA cycle can promote the read-only server again.
+          [ "$answer" = secondary ] && [ ! -f "$pending" ] || exit 92
+          answer=primary ;;
+        *) exit 93 ;;
+      esac
+    }
+    ( startup_role_dispatch )
+  }
+  It "resumes HA in the startup wait loop after a failed rebind publication exhausts three retries"
+    When call retry_during_startup
+    The status should be success
+    The output should include "Starting as primary after syncer promoted this pod"
+    The contents of file "$DATA_DIR/watchdog" should include "dcs-primary-changed-after-open"
+    The file "$writable" should be exist
+    The file "$DATA_DIR/.replication-ready" should be exist
+    The path "$pending" should not be exist
   End
 
   check_prestop() {
