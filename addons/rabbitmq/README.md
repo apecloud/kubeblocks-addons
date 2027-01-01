@@ -35,6 +35,15 @@ RabbitMQ is an open-source and lightweight message broker which supports multipl
 - **Recovery**: Delete the stuck Pod, for example `kubectl delete pod <cluster-name>-rabbitmq-0 -n <namespace>`. In our tests the recreated node rejoined and the cluster was back to 3 running nodes with no alarms or partitions about 3 to 4 minutes after the deletion. The issue can happen again on the next partition.
 - **Recommendation**: Use RabbitMQ 3.10 or later (3.13.7 recommended) for new clusters.
 
+### RabbitMQ 3.8–3.10: the surviving node may fail to restart after quorum loss
+
+- **Affected versions**: RabbitMQ 3.8, 3.9 and 3.10 are all end of life (EOL) and have no upstream fix for this issue.
+- **Symptom**: The surviving node logs `BOOT FAILED` in `/var/lib/rabbitmq/log/rabbit.log` inside the `rabbitmq` container. During database sync, we saw `do_sync_feature_flags_with_node` with `{badmap, undefined}` on 3.8.34, 3.9.29 and 3.10.25. In a separate run on 3.9.29, the prelaunch compatibility check failed with `incompatible_feature_flags` without a `badmap` error. The addon configures only a `startupProbe` on this container (no readiness or liveness probe), so the Pod may still appear Ready. Check the running nodes in `rabbitmqctl cluster_status` on a peer, test AMQP port 5672 on the surviving node and inspect its file log.
+- **Trigger**: In our tests, we deleted two Pods at once in a three-node cluster. With `cluster_partition_handling = pause_minority` (the default), the surviving node stopped the `rabbit` application and tried to restart it as its peers returned.
+- **Root cause**: Both failures involved v1 feature flag checks. The surviving node may have contacted a peer before its feature flag registry was ready. After the restart failed, `rabbit_node_monitor` did not retry automatically, and the node remained unavailable for the rest of the observation period. Upstream [#8477](https://github.com/rabbitmq/rabbitmq-server/pull/8477) added a `rabbit:is_running` filter to the v2 sync path, backported to 3.11.19 ([#8487](https://github.com/rabbitmq/rabbitmq-server/pull/8487)) and 3.12.1 ([#8479](https://github.com/rabbitmq/rabbitmq-server/pull/8479)). RabbitMQ requires `feature_flags_v2` starting with 3.12.0.
+- **Recovery**: First confirm that both other nodes are back online, the cluster has quorum and queue replicas are intact. Only then consider deleting the surviving Pod to let Kubernetes recreate it. We have not verified this recovery end to end.
+- **Recommendation**: Use a supported RabbitMQ release and restart one Pod at a time to maintain quorum.
+
 ### RabbitMQ with Mnesia: a node may restart repeatedly during scale-out
 
 - **Affected versions**: This issue only affects clusters using Mnesia, the default in RabbitMQ 3.8 through 4.1. Clusters upgraded to 4.2 that still use Mnesia are also at risk. New 4.2 clusters use Khepri by default and are unaffected. RabbitMQ 4.3 and later no longer support Mnesia.
