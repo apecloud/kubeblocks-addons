@@ -46,6 +46,7 @@ autopurge.purgeInterval=12
 4lw.commands.whitelist=srvr, mntr, ruok, conf, stat, sync
 
 standaloneEnabled=false
+admin.enableServer=true
 
 # dynamic config
 reconfigEnabled=true
