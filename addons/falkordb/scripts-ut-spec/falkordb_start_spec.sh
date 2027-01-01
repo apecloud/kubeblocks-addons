@@ -58,6 +58,25 @@ Describe "FalkorDB Start Bash Script Tests"
     End
   End
 
+  Describe "build_redis_conf()"
+    It "clears stale CONFIG REWRITE directives before rebuilding redis.conf"
+      build_announce_ip_and_port() { :; }
+      build_redis_service_port() { :; }
+      build_replicaof_config() { :; }
+      rebuild_redis_acl_file() { :; }
+      build_redis_default_accounts() { :; }
+
+      echo "loadmodule /var/lib/falkordb/bin/falkordb.so" > "$redis_real_conf"
+      echo "port 9999" >> "$redis_real_conf"
+
+      When call build_redis_conf
+      The status should be success
+      The contents of file "$redis_real_conf" should not include "loadmodule /var/lib/falkordb/bin/falkordb.so"
+      The contents of file "$redis_real_conf" should not include "port 9999"
+      The contents of file "$redis_real_conf" should include "include /etc/conf/redis.conf"
+    End
+  End
+
   Describe "load_redis_template_conf()"
     setup() {
       echo "" > $redis_extra_conf

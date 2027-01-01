@@ -347,6 +347,8 @@ parse_redis_announce_addr() {
 
 # build redis.conf
 build_redis_conf() {
+  # CONFIG REWRITE can leave loadmodule in the emptyDir across container restarts.
+  > "$redis_real_conf"
   load_redis_template_conf
   build_announce_ip_and_port
   build_redis_service_port
