@@ -733,7 +733,10 @@ Describe "Redis Cluster Manage Bash Script Tests"
     gen_initialize_redis_cluster_secondary_nodes() { :; }
     get_cluster_info_with_retry() { echo cluster_known_nodes:3; }
     count_node_slots() { echo 5461; }
-    check_node_in_cluster() { return 1; }
+    get_cluster_nodes_info() {
+      echo "cluster_id_123 10.42.0.1:6379@16379 myself,master - 0 1 1 connected 0-5460"
+      echo "other 10.42.0.3:6379@16379 master - 0 1 1 connected 5461-10921"
+    }
 
     Context "when failed to get primary nodes or primary nodes count is less than 3"
       gen_initialize_redis_cluster_primary_node() {
@@ -1713,7 +1716,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
         *) echo owner ;;
       esac
     }
-    check_node_in_cluster() { checked+="$1:$2/$3 "; }
+    check_initial_secondary_replication() { checked+="$1:$2/$3/$4 "; }
 
     It "leaves replicas of a concurrent zero-slot shard untouched"
       KB_CLUSTER_POD_NAME_LIST=a-0,b-0,c-0,new-0,new-1
@@ -1728,16 +1731,135 @@ Describe "Redis Cluster Manage Bash Script Tests"
 
     It "only checks the primaries that own slots"
       checked=""
-      When call verify_secondary_in_all_primaries replica a:6379 new:6379 c:6380
+      When call verify_secondary_in_all_primaries replica owner a:6379 new:6379 c:6380
       The status should be success
-      The variable checked should equal "a:6379/replica c:6380/replica "
+      The variable checked should equal "a:6379/replica/owner c:6380/replica/owner "
     End
 
     It "does not treat a failed primary probe as a confirmed standalone node"
       checked=""
-      When call verify_secondary_in_all_primaries replica down:6379
+      When call verify_secondary_in_all_primaries replica owner down:6379
       The status should eq 1
       The variable checked should be blank
+    End
+  End
+
+  Describe "initial replica address before init_environment"
+    get_joined_primary_id() { echo owner; }
+    get_configured_announce_ip() { echo 10.0.0.1; }
+    get_cluster_nodes_info() {
+      echo "owner 10.0.0.1:7000@17000 myself,master - 0 1 1 connected 0-5460"
+      echo "replica 10.0.0.1:7001@17001 slave owner 0 1 1 connected"
+    }
+
+    It "keeps the advertised port on a shared host"
+      KB_CLUSTER_POD_NAME_LIST=a-0,b-0,c-0,a-1
+      KB_CLUSTER_POD_FQDN_LIST=$KB_CLUSTER_POD_NAME_LIST
+      ALL_SHARDS_ADVERTISED_PORT="a@a-svc-0:7000,a-svc-1:7001.b@b-svc-0:7003.c@c-svc-0:7004"
+      When call join_initial_secondary_nodes
+      The status should be success
+      The output should include "verified in all primaries"
+    End
+  End
+
+  Describe "interrupted initial replica join"
+    setup_join() {
+      calls=$(mktemp)
+      network_mode=default
+      initialize_redis_cluster_primary_nodes=([a-0]=a:6379 [b-0]=b:6379 [c-0]=c:6379)
+      initialize_redis_cluster_secondary_nodes=([a-1]=a-1.example:6379)
+      initialize_pod_name_to_advertise_host_port_map[a-0]=a:6379
+    }
+    Before "setup_join"
+    cleanup_join() { rm -f "$calls"; }
+    After "cleanup_join"
+
+    prepare_initialize_nodes() { :; }
+    get_joined_primary_id() { echo "$1-id"; }
+    secondary_replicated_to_primary() { echo add-node >> "$calls"; return 1; }
+    sleep_when_ut_mode_false() { :; }
+
+    get_cluster_nodes_info() {
+      local role="master -" id=replica slots=""
+      [[ $scenario != unavailable ]] || return 1
+      if [[ $scenario == denied ]]; then echo 'NOPERM cluster nodes'; return 0; fi
+      echo "a-id 10.0.0.1:6379@16379 master - 0 1 1 connected 0-5460"
+      if [[ "$1:$2" == a-1.example:6379 ]]; then
+        role="myself,master -"
+        case "$scenario" in
+          moved) id=new ;;
+          open) slots=" [12-<-b-id]" ;;
+          other) role="myself,slave b-id" ;;
+          attached) role="myself,slave a-id"; echo "attached" >> "$calls" ;;
+          down) return 1 ;;
+        esac
+      elif [[ $scenario == lag && $1 != b ]] || grep -Eq 'REPLICATE|attached' "$calls"; then
+        role="slave a-id"
+      else
+        case "$scenario" in
+          slots) slots=" 5461" ;;
+          failed-node) role="slave,fail a-id" ;;
+          pending-failure) role="master,fail? -" ;;
+          handshake|noaddr) role="master,$scenario -" ;;
+          wrong) role="slave b-id" ;;
+          ambiguous) echo "stale 10.0.0.3:6379@16379,a-1.example master - 0 1 1 connected" ;;
+        esac
+      fi
+      printf '%s 10.0.0.2:6379@16379,a-1.example %s 0 1 1 connected%s\r\n' "$id" "$role" "$slots"
+    }
+
+    redis-cli() {
+      [[ $REDISCLI_AUTH == "$REDIS_DEFAULT_PASSWORD" ]] || return 1
+      case "$*" in
+        "--tls -h a-1.example -p 6379 DBSIZE")
+          printf 'DBSIZE' >> "$calls"
+          if [[ $scenario == data ]]; then echo 1; else echo 0; fi ;;
+        "--tls -h a-1.example -p 6379 CLUSTER REPLICATE a-id")
+          printf ' REPLICATE' >> "$calls"
+          if [[ $scenario == rejected ]]; then echo ERR; return 0; fi
+          printf 'OK\r\n'
+          [[ $scenario != failed ]] ;;
+        *) return 1 ;;
+      esac
+    }
+
+    retry_join() {
+      local scenario=$1 ut_mode=false REDIS_DEFAULT_PASSWORD='replica-secret' REDIS_CLI_TLS_CMD=--tls rc=0
+      set -x
+      join_initial_secondary_nodes || rc=$?
+      [[ $- == *x* ]] || return 9
+      set +x
+      return "$rc"
+    }
+
+    Parameters
+      empty 0 "DBSIZE REPLICATE"
+      data 1 "DBSIZE"
+      failed 1 "DBSIZE REPLICATE"
+      rejected 1 "DBSIZE REPLICATE"
+      attached 0 "attached"
+      slots 1 ""
+      open 1 ""
+      wrong 1 ""
+      other 1 ""
+      moved 1 ""
+      failed-node 1 ""
+      pending-failure 1 ""
+      handshake 1 ""
+      noaddr 1 ""
+      ambiguous 1 ""
+      down 1 ""
+      unavailable 1 ""
+      denied 1 ""
+      lag 1 ""
+    End
+
+    It "completes an interrupted add-node only after verifying replication ($1)"
+      When run retry_join "$1"
+      The status should eq "$2"
+      The stdout should not include "replica-secret"
+      The stderr should not include "replica-secret"
+      The contents of file "$calls" should equal "$3"
     End
   End
 

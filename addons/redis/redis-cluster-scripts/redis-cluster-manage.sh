@@ -703,6 +703,8 @@ join_initial_secondary_nodes() {
   local secondary_pod_name secondary_endpoint_with_port secondary_node replicated_output
   local mapping_primary_pod_name mapping_primary_endpoint_with_port mapping_primary_endpoint
   local mapping_primary_port mapping_primary_cluster_id all_secondaries_ready=true
+  # check_node_in_cluster saves its CLUSTER NODES reply and command status.
+  local cluster_nodes_info status
   for secondary_pod_name in "${!initialize_redis_cluster_secondary_nodes[@]}"; do
     secondary_endpoint_with_port=${initialize_redis_cluster_secondary_nodes["$secondary_pod_name"]}
     mapping_primary_pod_name="${secondary_pod_name%-*}-0"
@@ -718,10 +720,16 @@ join_initial_secondary_nodes() {
     echo "mapping_primary_fqdn: $mapping_primary_endpoint, mapping_primary_endpoint_with_port: $mapping_primary_endpoint_with_port, mapping_primary_cluster_id: $mapping_primary_cluster_id"
 
     secondary_node="$secondary_endpoint_with_port"
-    if [[ "$network_mode" == default ]]; then
+    if [[ "$network_mode" == default && -z "$ALL_SHARDS_ADVERTISED_PORT" && -z "$REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT" ]]; then
       secondary_node="${secondary_endpoint_with_port%:*}"
     fi
-    if ! check_node_in_cluster "$mapping_primary_endpoint" "$mapping_primary_port" "$secondary_node"; then
+    if check_node_in_cluster "$mapping_primary_endpoint" "$mapping_primary_port" "$secondary_node"; then
+      resume_initial_secondary "$cluster_nodes_info" "$secondary_node" "$secondary_endpoint_with_port" "$mapping_primary_cluster_id" || return 1
+    elif [[ "$status" != 0 || "$cluster_nodes_info" != *$'\n'* ]]; then
+      # A joined slot owner must list multiple nodes, even when this replica is missing.
+      echo "Cannot check membership of $secondary_node on $mapping_primary_endpoint_with_port" >&2
+      return 1
+    else
       if ! replicated_output=$(secondary_replicated_to_primary "$secondary_endpoint_with_port" "$mapping_primary_endpoint_with_port" "$mapping_primary_cluster_id"); then
         echo "Failed to initialize the secondary node $secondary_pod_name, secondary replicated output: $replicated_output" >&2
         return 1
@@ -731,7 +739,7 @@ join_initial_secondary_nodes() {
     fi
 
     # A previous attempt may have attached the replica before gossip converged.
-    if ! verify_secondary_in_all_primaries "$secondary_node" "${initialize_redis_cluster_primary_nodes[@]}"; then
+    if ! verify_secondary_in_all_primaries "$secondary_node" "$mapping_primary_cluster_id" "${initialize_redis_cluster_primary_nodes[@]}"; then
       echo "Failed to verify secondary node $secondary_node in all primary nodes" >&2
       all_secondaries_ready=false
       continue
@@ -744,28 +752,6 @@ join_initial_secondary_nodes() {
     return 1
   fi
   echo "Redis cluster initialized all secondary nodes successfully"
-  return 0
-}
-
-verify_secondary_in_all_primaries() {
-  local secondary_node="$1" primary_node primary_host primary_port primary_id retry_count
-  shift
-  for primary_node in "$@"; do
-    primary_host=${primary_node%:*}
-    primary_port=${primary_node##*:}
-    primary_id=$(get_joined_primary_id "$primary_host" "$primary_port") || return 1
-    [[ -n "$primary_id" ]] || continue
-    retry_count=0
-    while ! check_node_in_cluster "$primary_host" "$primary_port" "$secondary_node" && [ $retry_count -lt 30 ]; do
-      sleep_when_ut_mode_false 3
-      ((retry_count++))
-    done
-    # shellcheck disable=SC2086
-    if [ $retry_count -eq 30 ]; then
-      echo "Secondary node $secondary_node not found in primary $primary_node after retry" >&2
-      return 1
-    fi
-  done
   return 0
 }
 

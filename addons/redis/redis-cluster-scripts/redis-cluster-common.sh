@@ -665,27 +665,92 @@ redis_cluster_cli() {
   redis-cli "${options[@]}" "$@"
 }
 
-check_initialize_nodes_empty() {
+check_initialize_nodes_empty() (
+  unset_xtrace_when_ut_mode_false
   local node reply
   for node in "$@"; do
-    unset_xtrace_when_ut_mode_false
     if ! reply=$(redis_cluster_cli -h "${node%:*}" -p "${node##*:}" DBSIZE) ||
        [[ "${reply//$'\r'/}" != 0 ]]; then
-      set_xtrace_when_ut_mode_false
       echo "Cannot confirm an empty database on $node" >&2
       return 1
     fi
-    set_xtrace_when_ut_mode_false
   done
-}
+)
 
-get_configured_announce_ip() {
-  local rc
+get_configured_announce_ip() (
   unset_xtrace_when_ut_mode_false
   redis_config_get "$1" "$2" "$REDIS_DEFAULT_PASSWORD" "config get cluster-announce-ip" | sed -n '2p'
-  rc=${PIPESTATUS[0]}
-  set_xtrace_when_ut_mode_false
-  return "$rc"
+  return "${PIPESTATUS[0]}"
+)
+
+# Accept only the expected replica or a master without slots or migrations.
+initial_secondary_role() {
+  local nodes="$1" node_id="$2" primary_id="$3" self="${4:-}"
+  [[ -n "$node_id" && "$node_id" != *$'\n'* ]] || return 1
+  awk -v id="$node_id" -v primary="$primary_id" -v self="$self" '
+    $1 == id && NF >= 8 {
+      flags = "," $3 ","
+      if (flags ~ /,(fail[?]?|handshake|noaddr),/ || (self && flags !~ /,myself,/)) next
+      if (flags ~ /,slave,/ && $4 == primary) role = "slave"
+      if (flags ~ /,master,/ && $4 == "-" && NF == 8) role = "master"
+    }
+    END { if (!role) exit 1; print role }
+  ' <<< "${nodes//$'\r'/}"
+}
+
+# add-node may be interrupted after MEET but before REPLICATE. Check the same
+# node ID locally before changing its role, as the primary view may be stale.
+resume_initial_secondary() (
+  unset_xtrace_when_ut_mode_false
+  local nodes="$1" target="$2" endpoint="$3" primary_id="$4" node_id role reply
+  if ! node_id=$(match_cluster_node_ids "$nodes" "$target") ||
+     ! role=$(initial_secondary_role "$nodes" "$node_id" "$primary_id"); then
+    echo "Cannot confirm a unique eligible secondary $target for primary $primary_id" >&2
+    return 1
+  fi
+  [[ "$role" == slave ]] && return 0
+
+  if ! nodes=$(get_cluster_nodes_info "${endpoint%:*}" "${endpoint##*:}") ||
+     ! role=$(initial_secondary_role "$nodes" "$node_id" "$primary_id" myself); then
+    echo "Cannot confirm the local role of secondary $node_id on $endpoint" >&2
+    return 1
+  fi
+  [[ "$role" == slave ]] && return 0
+
+  check_initialize_nodes_empty "$endpoint" || return 1
+  if ! reply=$(redis_cluster_cli -h "${endpoint%:*}" -p "${endpoint##*:}" CLUSTER REPLICATE "$primary_id") ||
+     [[ "${reply//$'\r'/}" != OK ]]; then
+    echo "Failed to replicate secondary $endpoint to primary $primary_id" >&2
+    return 1
+  fi
+  sleep_when_ut_mode_false 5
+)
+
+check_initial_secondary_replication() {
+  local nodes node_id
+  nodes=$(get_cluster_nodes_info "$1" "$2") || return 1
+  node_id=$(match_cluster_node_ids "$nodes" "$3") || return 1
+  [[ $(initial_secondary_role "$nodes" "$node_id" "$4") == slave ]]
+}
+
+verify_secondary_in_all_primaries() {
+  local secondary_node="$1" mapping_primary_id="$2" primary_node primary_host primary_port primary_id retry_count
+  shift 2
+  for primary_node in "$@"; do
+    primary_host=${primary_node%:*}
+    primary_port=${primary_node##*:}
+    primary_id=$(get_joined_primary_id "$primary_host" "$primary_port") || return 1
+    [[ -n "$primary_id" ]] || continue
+    retry_count=0
+    until check_initial_secondary_replication "$primary_host" "$primary_port" "$secondary_node" "$mapping_primary_id"; do
+      if (( retry_count >= 30 )); then
+        echo "Primary $primary_node did not confirm $secondary_node as a replica of $mapping_primary_id after retry" >&2
+        return 1
+      fi
+      sleep_when_ut_mode_false 3
+      ((++retry_count))
+    done
+  done
 }
 
 build_redis_cluster_create_command() {

@@ -253,6 +253,79 @@ Describe "Redis Cluster6 Manage Script Tests"
     End
   End
 
+  Describe "interrupted initial replica join"
+    setup_join() {
+      calls=$(mktemp)
+      network_mode=default
+      initialize_redis_cluster_primary_nodes=([a-0]=a:6379 [b-0]=b:6379 [c-0]=c:6379)
+      initialize_redis_cluster_secondary_nodes=([a-1]=10.0.0.1:7001)
+      initialize_pod_name_to_advertise_host_port_map[a-0]=a:6379
+    }
+    Before "setup_join"
+    cleanup_join() { rm -f "$calls"; }
+    After "cleanup_join"
+
+    prepare_initialize_nodes() { :; }
+    get_joined_primary_id() { echo "$1-id"; }
+    secondary_replicated_to_primary() { echo add-node >> "$calls"; return 1; }
+    sleep_when_ut_mode_false() {
+      if [[ $scenario == catchup && $1 == 3 ]]; then echo polled >> "$calls"; fi
+    }
+
+    get_cluster_nodes_info() {
+      local role="master -"
+      echo "a-id 10.0.0.1:6379@16379 master - 0 1 1 connected 0-5460"
+      if [[ "$1:$2" == 10.0.0.1:7001 ]]; then
+        role="myself,master -"
+      elif [[ $scenario == wrong && $1 == b ]]; then
+        role="slave b-id"
+      elif [[ $scenario == wrong || ( $scenario == @(lag|catchup) && $1 != b ) ]] || grep -Eq 'REPLICATE|polled' "$calls"; then
+        role="slave a-id"
+      fi
+      printf 'replica 10.0.0.1:7001@17001 %s 0 1 1 connected\r\n' "$role"
+    }
+
+    redis-cli() {
+      [[ $REDISCLI_AUTH == "$REDIS_DEFAULT_PASSWORD" ]] || return 1
+      case "$*" in
+        "--tls -h 10.0.0.1 -p 7001 DBSIZE")
+          printf 'DBSIZE' >> "$calls"
+          if [[ $scenario == data ]]; then echo 1; else echo 0; fi ;;
+        "--tls -h 10.0.0.1 -p 7001 CLUSTER REPLICATE a-id")
+          printf ' REPLICATE' >> "$calls"
+          printf 'OK\r\n'
+          [[ $scenario != failed ]] ;;
+        *) return 1 ;;
+      esac
+    }
+
+    retry_join() {
+      local scenario=$1 ut_mode=false REDIS_DEFAULT_PASSWORD='replica-secret' REDIS_CLI_TLS_CMD=--tls rc=0
+      set -x
+      join_initial_secondary_nodes || rc=$?
+      [[ $- == *x* ]] || return 9
+      set +x
+      return "$rc"
+    }
+
+    Parameters
+      empty 0 "DBSIZE REPLICATE"
+      data 1 "DBSIZE"
+      failed 1 "DBSIZE REPLICATE"
+      lag 1 ""
+      catchup 0 polled
+      wrong 1 ""
+    End
+
+    It "completes an interrupted add-node only after verifying replication ($1)"
+      When run retry_join "$1"
+      The status should eq "$2"
+      The stdout should not include "replica-secret"
+      The stderr should not include "replica-secret"
+      The contents of file "$calls" should equal "$3"
+    End
+  End
+
   Describe "postProvision routing"
     check_cluster_initialized() { return "$probe"; }
     initialize_redis_cluster() { actions+=create; }

@@ -477,7 +477,7 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
-  Describe "bootstrap queries with xtrace enabled"
+  Describe "bootstrap queries preserve xtrace"
     redis-cli() {
       case "$*" in
         "--tls -h fresh -p 7000 DBSIZE") [[ $REDISCLI_AUTH == "$REDIS_DEFAULT_PASSWORD" ]] || return 1; printf '0\r\n' ;;
@@ -497,6 +497,14 @@ Describe "Redis Cluster Common Bash Script Tests"
       return "$rc"
     }
 
+    untraced_query() {
+      local ut_mode=false REDIS_DEFAULT_PASSWORD='query-secret' REDIS_CLI_TLS_CMD=--tls rc=0
+      set +x
+      "$@" || rc=$?
+      [[ $- != *x* ]] || return 9
+      return "$rc"
+    }
+
     Context "DBSIZE"
       Parameters
         fresh:7000 0
@@ -510,6 +518,13 @@ Describe "Redis Cluster Common Bash Script Tests"
         The stdout should be blank
         The stderr should not include "query-secret"
         The stderr should include "$1"
+      End
+
+      It "leaves tracing disabled after checking $1"
+        When run untraced_query check_initialize_nodes_empty fresh:7000 "$1"
+        The status should eq "$2"
+        The stdout should be blank
+        The stderr should not include "query-secret"
       End
     End
 
@@ -525,12 +540,19 @@ Describe "Redis Cluster Common Bash Script Tests"
         The output should eq "$3"
         The stderr should not include "query-secret"
       End
+
+      It "leaves tracing disabled after querying $1"
+        When run untraced_query get_configured_announce_ip "$1" 7000
+        The status should eq "$2"
+        The output should eq "$3"
+        The stderr should not include "query-secret"
+      End
     End
   End
 
   It "keeps the bootstrap parsers compatible with mawk 1.3.3"
     bootstrap_parsers() {
-      declare -f check_cluster_initialized get_joined_primary_id get_first_shard_component get_all_shards_count
+      declare -f check_cluster_initialized get_joined_primary_id get_first_shard_component get_all_shards_count initial_secondary_role
     }
     When call bootstrap_parsers
     The status should be success
