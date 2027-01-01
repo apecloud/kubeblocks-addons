@@ -198,6 +198,77 @@ Describe "Redis Cluster6 Manage Script Tests"
     End
   End
 
+  Describe "bootstrap address lookups (Redis 5/6 default)"
+    setup_lookups() {
+      lookups=$(mktemp)
+      ut_mode=false
+      REDIS_DEFAULT_PASSWORD=lookup-secret
+      REDIS_CLI_TLS_CMD=""
+      SERVICE_PORT=6379
+      ALL_SHARDS_ADVERTISED_PORT=""
+      REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT=""
+      KB_CLUSTER_POD_NAME_LIST=shard-1-0,shard-2-0,shard-3-0
+      KB_CLUSTER_POD_FQDN_LIST=$KB_CLUSTER_POD_NAME_LIST
+    }
+    Before "setup_lookups"
+    cleanup_lookups() { rm -f "$lookups"; }
+    After "cleanup_lookups"
+
+    timeout() { shift; "$@"; }
+    redis-cli() {
+      case "$*" in
+        *"config get cluster-announce-ip")
+          echo "$2" >> "$lookups"
+          [[ $2 != shard-1-1 ]] || return 1
+          printf 'cluster-announce-ip\n10.0.0.%s\n' "${2:6:1}" ;;
+        *ping) echo PONG ;;
+        *DBSIZE) echo 0 ;;
+        "--cluster create "*) return 0 ;;
+        "--cluster check "*) echo "All 16384 slots covered" ;;
+        *) return 1 ;;
+      esac
+    }
+
+    run_with_trace() {
+      local rc=0
+      set "$2"
+      local before=$-
+      "$1" || rc=$?
+      [[ $- == "$before" ]] || return 9
+      set +x
+      return "$rc"
+    }
+
+    It "reuses the first address map after checking slots"
+      When run run_with_trace initialize_redis_cluster +x
+      The status should be success
+      The stdout should include "slots covered successfully"
+      The stdout should not include "lookup-secret"
+      # Exclude only the existing create command builder's traced echo.
+      The stderr should satisfy awk '/lookup-secret/ && !/echo .*timeout .*redis-cli .*--cluster create .*--cluster-yes/ {exit 1}'
+      The contents of file "$lookups" should equal $'shard-1-0\nshard-2-0\nshard-3-0'
+    End
+
+    It "restores tracing when a secondary address lookup fails"
+      KB_CLUSTER_POD_FQDN_LIST+=,shard-1-1
+      When run run_with_trace join_initial_secondary_nodes -x
+      The status should eq 1
+      The stdout should not include "lookup-secret"
+      The stderr should not include "lookup-secret"
+      The stderr should include "shard-1-1"
+    End
+
+    Parameters:value +x -x
+
+    It "rebuilds addresses once on retry and preserves $1"
+      When run run_with_trace join_initial_secondary_nodes "$1"
+      The status should be success
+      The stdout should not include "lookup-secret"
+      The stderr should not include "lookup-secret"
+      The contents of file "$lookups" should equal $'shard-1-0\nshard-2-0\nshard-3-0'
+    End
+  End
+
   Describe "fresh cluster preflight"
     redis_config_get() { printf 'cluster-announce-ip\n%s\n' "$1"; }
     check_initialize_nodes_ready() { checks+="ready$# "; }

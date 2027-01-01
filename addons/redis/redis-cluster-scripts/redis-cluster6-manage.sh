@@ -646,12 +646,19 @@ prepare_initialize_nodes() {
   initialize_redis_cluster_primary_nodes=()
   initialize_redis_cluster_secondary_nodes=()
   initialize_pod_name_to_advertise_host_port_map=()
-  gen_initialize_redis_cluster_primary_node || return 1
-  gen_initialize_redis_cluster_secondary_nodes || return 1
-  if (( ${#initialize_redis_cluster_primary_nodes[@]} < 3 )); then
+  # Populate the caller's maps without tracing CONFIG GET credentials.
+  local flags=$- rc=0
+  unset_xtrace_when_ut_mode_false
+  if ! gen_initialize_redis_cluster_primary_node || ! gen_initialize_redis_cluster_secondary_nodes; then
+    rc=1
+  elif (( ${#initialize_redis_cluster_primary_nodes[@]} < 3 )); then
     echo "Failed to get primary nodes or the primary nodes count is less than 3" >&2
-    return 1
+    rc=1
   fi
+  if [[ $flags == *x* ]]; then
+    set_xtrace_when_ut_mode_false
+  fi
+  return "$rc"
 }
 
 initialize_redis_cluster() {
@@ -677,19 +684,21 @@ initialize_redis_cluster() {
 
   # get the first primary node to check the cluster
   first_primary_node=$(echo "$primary_nodes" | awk '{print $1}')
-  if check_slots_covered "$first_primary_node" "$SERVICE_PORT"; then
+  if (check_slots_covered "$first_primary_node" "$SERVICE_PORT"); then
     echo "Redis cluster check primary nodes slots covered successfully."
   else
     echo "Failed to create redis cluster when checking slots covered" >&2
     return 1
   fi
 
-  join_initial_secondary_nodes
+  join_initial_secondary_nodes --prepared
 }
 
 join_initial_secondary_nodes() {
   # A retry after create starts in a new process without the original node maps.
-  prepare_initialize_nodes || return 1
+  if [[ ${1:-} != --prepared ]]; then
+    prepare_initialize_nodes || return 1
+  fi
   if [ ${#initialize_redis_cluster_secondary_nodes[@]} -eq 0 ]; then
     echo "No secondary nodes to initialize"
     return 0
