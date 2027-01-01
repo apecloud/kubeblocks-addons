@@ -1633,6 +1633,13 @@ stop_mariadbd_process() {
   fi
   wait ${MARIADB_PID} 2>/dev/null || true
 }
+handle_shutdown_signal() {
+  trap '' TERM
+  kill -TERM "${MARIADB_PID:-}" 2>/dev/null || true
+  stop_mariadbd_process "signal-TERM"
+  wait "${MARIADB_PID:-}" 2>/dev/null || true
+  exit 143
+}
 expose_sql_listener_for_safe_role() {
   # alpha.64 v2 (Jack 10:32 HOLD blocker 1): Tier B required path.
   # touch .sql-listener-ready below is the publish point that lets
@@ -2086,6 +2093,7 @@ fi
 # so root write privileges are fenced until the pod is a confirmed
 # primary or a healthy replica.
 [ -z "${HA_STARTUP_GATE_FILE}" ] || rm -f "${HA_STARTUP_GATE_FILE}"
+trap 'handle_shutdown_signal' TERM
 start_mariadbd_process "127.0.0.1" "bootstrap-local-only"
 
 # Wait for MariaDB to accept connections
