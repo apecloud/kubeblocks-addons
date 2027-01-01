@@ -92,7 +92,7 @@ build_announce_ip_and_port() {
   elif [ "$FIXED_POD_IP_ENABLED" == "true" ]; then
       echo "" > /data/.fixed_pod_ip_enabled
       echo "redis use immutable pod ip $CURRENT_POD_IP to announce"
-      echo "replica-announce-ip $CURRENT_POD_IP" >> /etc/redis/redis.conf
+      echo "replica-announce-ip $CURRENT_POD_IP" >> "$redis_real_conf"
   else
     current_pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$REDIS_POD_FQDN_LIST" "$CURRENT_POD_NAME")
     if is_empty "$current_pod_fqdn"; then
@@ -178,9 +178,14 @@ init_or_get_primary_from_redis_sentinel() {
     fi
   done
 
-  # if there is no primary node found, use the default primary node
   echo "get all primary info from redis sentinel master_count_map: ${master_count_map[*]}"
   if [ ${#master_count_map[@]} -eq 0 ]; then
+    # A former primary may already be a replica after failover.
+    if [ -n "$previous_primary" ]; then
+      primary="$previous_primary"
+      primary_port="$previous_primary_port"
+      return
+    fi
     echo "no primary node found from all redis sentinels, use default primary node."
     get_default_initialize_primary_node
     return
@@ -345,17 +350,42 @@ parse_redis_announce_addr() {
   fi
 }
 
-# build redis.conf
-build_redis_conf() {
-  # CONFIG REWRITE can leave loadmodule in the emptyDir across container restarts.
-  > "$redis_real_conf"
+read_previous_replicaof() {
+  [ -e "$1" ] || return 0
+  awk '
+    function unquote(s) {
+      if (s ~ /^"[^"]*"$/ || s ~ /^\047[^\047]*\047$/) return substr(s, 2, length(s)-2)
+      return s
+    }
+    NF == 3 && tolower(unquote($1)) ~ /^(replicaof|slaveof)$/ {
+      host = unquote($2)
+      port = unquote($3)
+      if (tolower(host) == "no" && tolower(port) == "one")
+        target = ""
+      else if (host != "" && host !~ /["\047]/ && port ~ /^[0-9]+$/ && port+0 >= 1 && port+0 <= 65535)
+        target = host " " port
+    }
+    END { print target }
+  ' "$1"
+}
+
+build_redis_conf() (
+  set -e
+  local target_conf="$redis_real_conf" previous previous_primary previous_primary_port
+  previous=$(read_previous_replicaof "$target_conf")
+  read -r previous_primary previous_primary_port <<< "$previous"
+
+  # Discard CONFIG REWRITE leftovers, but keep the old file intact until startup config is complete.
+  redis_real_conf=$(mktemp "$target_conf.XXXXXX")
+  trap 'rm -f "$redis_real_conf"' EXIT
   load_redis_template_conf
   build_announce_ip_and_port
   build_redis_service_port
   build_replicaof_config
   rebuild_redis_acl_file
   build_redis_default_accounts
-}
+  mv -f "$redis_real_conf" "$target_conf"
+)
 
 # This is magic for shellspec ut framework.
 # Sometime, functions are defined in a single shell script.
@@ -367,5 +397,6 @@ ${__SOURCED__:+false} : || return 0
 # main
 load_common_library
 parse_redis_announce_addr "$CURRENT_POD_NAME"
+set -e
 build_redis_conf
 start_redis_server

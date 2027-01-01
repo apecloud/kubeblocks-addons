@@ -77,6 +77,115 @@ Describe "FalkorDB Start Bash Script Tests"
     End
   End
 
+  Describe "build_redis_conf() with Sentinel"
+    setup() {
+      REDIS_COMPONENT_NAME=redis
+      REDIS_POD_NAME_LIST=pod-1,pod-0
+      REDIS_POD_FQDN_LIST=pod-1.redis-headless,pod-0.redis-headless
+      CURRENT_POD_NAME=pod-0
+      SENTINEL_COMPONENT_NAME=sentinel
+      SENTINEL_POD_FQDN_LIST=sentinel-0,sentinel-1
+      conf_dir=$(mktemp -d)
+      redis_real_conf="$conf_dir/redis.conf"
+    }
+    Before 'setup'
+    cleanup_conf() { rm -rf "$conf_dir"; }
+    After 'cleanup_conf'
+
+    retry_get_master_addr_by_name_from_sentinel() { return 1; }
+    rebuild_redis_acl_file() { :; }
+    build_redis_default_accounts() { :; }
+
+    It "initializes pod-0 as primary without an existing config"
+      When run build_redis_conf
+      The status should be success
+      The stdout should include "use default primary node"
+      The contents of file "$redis_real_conf" should not include "replicaof"
+    End
+
+    It "initializes other pods as replicas of pod-0"
+      CURRENT_POD_NAME=pod-1
+      When run build_redis_conf
+      The status should be success
+      The stdout should include "use default primary node"
+      The contents of file "$redis_real_conf" should include "replicaof pod-0.redis-headless 6379"
+    End
+
+    It "keeps pod-0 following the last valid target across two restarts without stale directives"
+      cat > "$redis_real_conf" <<'EOF'
+loadmodule /var/lib/falkordb/bin/falkordb.so
+port 9999
+replicaof old 6379
+  SlAvEoF "pod-1.redis-headless" '6380'
+
+# replicaof commented 6379
+replicaof "" 6379
+replicaof invalid 65536
+EOF
+      restart_twice() {
+        for restart in 1 2; do
+          (build_redis_conf) > /dev/null
+          cat "$redis_real_conf"
+        done
+      }
+      expected="include /etc/conf/redis.conf
+replica-announce-ip pod-0.redis-headless
+port 6379
+replicaof pod-1.redis-headless 6380"
+      When run restart_twice
+      The status should be success
+      The stdout should eq "$expected
+$expected"
+    End
+
+    It "clears the previous target after NO ONE"
+      printf '%s\n' 'replicaof old 6379' 'REPLICAOF "No" "One"' > "$redis_real_conf"
+      When run build_redis_conf
+      The status should be success
+      The stdout should include "use default primary node"
+      The contents of file "$redis_real_conf" should not include "replicaof"
+    End
+
+    It "uses the new primary reported by Sentinel"
+      echo "replicaof old 6379" > "$redis_real_conf"
+      retry_get_master_addr_by_name_from_sentinel() { REDIS_SENTINEL_PRIMARY_INFO=(pod-1.redis-headless 6381); }
+      When run build_redis_conf
+      The status should be success
+      The stdout should include "has master info"
+      The contents of file "$redis_real_conf" should include "replicaof pod-1.redis-headless 6381"
+      The contents of file "$redis_real_conf" should not include "replicaof old"
+    End
+
+    It "drops the previous target when Sentinel reports this pod as primary"
+      echo "replicaof old 6379" > "$redis_real_conf"
+      retry_get_master_addr_by_name_from_sentinel() { REDIS_SENTINEL_PRIMARY_INFO=(pod-0.redis-headless 6379); }
+      When run build_redis_conf
+      The status should be success
+      The stdout should include "current pod is primary"
+      The contents of file "$redis_real_conf" should not include "replicaof"
+    End
+
+    It "leaves the original file intact if interrupted during Sentinel lookup"
+      echo "replicaof pod-1.redis-headless 6380" > "$redis_real_conf"
+      cp "$redis_real_conf" "$redis_real_conf.orig"
+      retry_get_master_addr_by_name_from_sentinel() { exit 42; }
+      When run build_redis_conf
+      The status should eq 42
+      The stdout should include "redis use kb pod fqdn"
+      Assert cmp -s "$redis_real_conf.orig" "$redis_real_conf"
+    End
+
+    It "stops without replacing the file if a build step fails"
+      echo "replicaof pod-1.redis-headless 6380" > "$redis_real_conf"
+      cp "$redis_real_conf" "$redis_real_conf.orig"
+      build_redis_service_port() { return 43; }
+      When run build_redis_conf
+      The status should eq 43
+      The stdout should include "redis use kb pod fqdn"
+      Assert cmp -s "$redis_real_conf.orig" "$redis_real_conf"
+    End
+  End
+
   Describe "load_redis_template_conf()"
     setup() {
       echo "" > $redis_extra_conf
