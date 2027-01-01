@@ -699,7 +699,6 @@ initialize_redis_cluster() {
     return 0
   fi
 
-  all_secondaries_ready=true
   for secondary_pod_name in "${!initialize_redis_cluster_secondary_nodes[@]}"; do
     secondary_endpoint_with_port=${initialize_redis_cluster_secondary_nodes["$secondary_pod_name"]}
     # shellcheck disable=SC2001
@@ -724,8 +723,12 @@ initialize_redis_cluster() {
       return 1
     fi
     echo "Redis cluster initialized secondary node $secondary_pod_name successfully"
-    # waiting for all nodes sync the information
-    sleep_when_ut_mode_false 5
+  done
+
+  sleep_when_ut_mode_false 5
+  all_secondaries_ready=true
+  for secondary_pod_name in "${!initialize_redis_cluster_secondary_nodes[@]}"; do
+    secondary_endpoint_with_port=${initialize_redis_cluster_secondary_nodes["$secondary_pod_name"]}
 
     # verify secondary node is already in all primary nodes
     secondary_pod_ip=$(echo "$secondary_endpoint_with_port" | cut -d':' -f1)
@@ -1028,11 +1031,22 @@ scale_in_redis_cluster_shard() {
 }
 
 initialize_or_scale_out_redis_cluster() {
-  # TODO: remove random sleep, it's a workaround for the multi components initialization parallelism issue
-  sleep_random_second_when_ut_mode_false 10 1
+  local cluster_state_code first_shard
+  if check_cluster_initialized "$KB_CLUSTER_POD_FQDN_LIST"; then
+    cluster_state_code=0
+  else
+    cluster_state_code=$?
+  fi
 
-  # if the cluster is not initialized, initialize it
-  if ! check_cluster_initialized "$KB_CLUSTER_POD_FQDN_LIST"; then
+  if [ "$cluster_state_code" -eq 1 ]; then
+    if is_empty "$CURRENT_SHARD_COMPONENT_SHORT_NAME" || ! first_shard=$(get_first_shard_component); then
+      echo "Cannot determine current or first Redis shard" >&2
+      return 1
+    fi
+    if [ "$CURRENT_SHARD_COMPONENT_SHORT_NAME" != "$first_shard" ]; then
+      echo "Skipping Redis Cluster initialization on this shard, only $first_shard initializes it; waiting for retry" >&2
+      return 1
+    fi
     echo "Redis Cluster not initialized, initializing..."
     if initialize_redis_cluster; then
       echo "Redis Cluster initialized successfully"
@@ -1040,7 +1054,7 @@ initialize_or_scale_out_redis_cluster() {
       echo "Failed to initialize Redis Cluster" >&2
       return 1
     fi
-  else
+  elif [ "$cluster_state_code" -eq 0 ]; then
     sync_acl_for_redis_cluster_shard
     echo "Redis Cluster already initialized, scaling out the shard..."
     if scale_out_redis_cluster_shard; then
@@ -1049,6 +1063,9 @@ initialize_or_scale_out_redis_cluster() {
       echo "Failed to scale out Redis Cluster shard" >&2
       return 1
     fi
+  else
+    echo "Redis Cluster state is uncertain, waiting for retry" >&2
+    return 1
   fi
   return 0
 }

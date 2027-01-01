@@ -48,17 +48,6 @@ if ! command -v timeout >/dev/null 2>&1; then
   }
 fi
 
-# usage: sleep_random_second_when_ut_mode_false <max_time> <min_time>
-sleep_random_second_when_ut_mode_false() {
-  if [ "false" == "$ut_mode" ]; then
-    local max_time="$1"
-    local min_time="$2"
-    local random_time=$((RANDOM % (max_time - min_time + 1) + min_time))
-    echo "Sleeping for $random_time seconds"
-    sleep "$random_time"
-  fi
-}
-
 ## the component names of all shard
 ## the value format of ALL_SHARDS_COMPONENT_SHORT_NAMES is like "shard-98x:shard-98x,shard-cq7:shard-cq7,shard-hy7:shard-hy7"
 ## return the component names of all shards with the format "shard-98x,shard-cq7,shard-hy7"
@@ -76,6 +65,14 @@ get_all_shards_components() {
   all_shards_components="${all_shards_components#,}"
   echo "$all_shards_components"
   return 0
+}
+
+get_first_shard_component() {
+  local components first
+  components=$(get_all_shards_components) || return 1
+  first=$(tr ',' '\n' <<< "$components" | LC_ALL=C sort | sed -n '/./{p;q;}')
+  [[ -n "$first" ]] || return 1
+  echo "$first"
 }
 
 ## the pod names of all shard, there are some environment variables name prefix with "ALL_SHARDS_POD_NAME_LIST" and
@@ -155,8 +152,8 @@ check_redis_server_ready() {
   fi
   logging_check_ready_cmd=${check_ready_cmd/$REDIS_DEFAULT_PASSWORD/********}
   output=$($check_ready_cmd)
-  set_xtrace_when_ut_mode_false
   status=$?
+  set_xtrace_when_ut_mode_false
   if [ $status -ne 0 ] || [ "$output" != "PONG" ] ; then
     echo "Failed to execute the check ready command: $logging_check_ready_cmd" >&2
     return 1
@@ -249,8 +246,8 @@ get_cluster_info() {
     command="redis-cli $REDIS_CLI_TLS_CMD -h $cluster_node -p $cluster_node_port -a $REDIS_DEFAULT_PASSWORD cluster info"
   fi
   cluster_info=$($command)
-  set_xtrace_when_ut_mode_false
   status=$?
+  set_xtrace_when_ut_mode_false
   if [ $status -ne 0 ]; then
     echo "Failed to execute the get cluster info command" >&2
     return 1
@@ -268,8 +265,8 @@ get_cluster_nodes_info() {
     command="redis-cli $REDIS_CLI_TLS_CMD -h $cluster_node -p $cluster_node_port -a $REDIS_DEFAULT_PASSWORD cluster nodes"
   fi
   cluster_nodes_info=$($command)
-  set_xtrace_when_ut_mode_false
   status=$?
+  set_xtrace_when_ut_mode_false
   if [ $status -ne 0 ]; then
     echo "Failed to execute the get cluster nodes info command" >&2
     return 1
@@ -579,32 +576,51 @@ count_node_slots() {
     }'
 }
 
-# check if the cluster has been initialized
+# 0: healthy cluster, 1: all nodes isolated and slotless, 2: uncertain.
 check_cluster_initialized() {
-  local cluster_pod_fqdn_list="$1"
-  if is_empty "$cluster_pod_fqdn_list"; then
-    echo "Error: Required environment variable cluster_pod_fqdn_list is not set." >&2
-    return 1
+  if [[ -z "$1" ]]; then
+    echo "Empty cluster pod FQDN list" >&2
+    return 2
   fi
 
-  local service_port
-  for pod_fqdn in $(echo "$cluster_pod_fqdn_list" | tr ',' ' '); do
-    pod_name=${pod_fqdn%%.*}
-    service_port=$(get_pod_service_port_by_network_mode "${pod_name}")
-    cluster_info=$(get_cluster_info_with_retry "$pod_fqdn" "$service_port")
-    status=$?
-    if [ $status -ne 0 ]; then
-      echo "Failed to get cluster info in check_cluster_initialized" >&2
-      return 1
+  local result=1 pods pod port info key value
+  # read drops the last empty field. A healthy node still takes precedence.
+  if [[ "$1" == *, ]]; then
+    echo "Empty trailing entry in cluster pod FQDN list" >&2
+    result=2
+  fi
+  IFS=, read -ra pods <<< "$1"
+  (( ${#pods[@]} > 0 )) || return 2
+  for pod in "${pods[@]}"; do
+    if [[ -z "$pod" || "$pod" == *[$' \t']* ]] ||
+       ! port=$(get_pod_service_port_by_network_mode "${pod%%.*}") ||
+       ! info=$(get_cluster_info_with_retry "$pod" "$port"); then
+      echo "Failed to probe cluster pod '$pod'" >&2
+      result=2
+      continue
     fi
-    cluster_state=$(echo "$cluster_info" | awk -F: '/cluster_state/{print $2}' | tr -d '[:space:]')
-    if is_empty "$cluster_state" || equals "$cluster_state" "ok"; then
-      echo "Redis Cluster already initialized"
-      return 0
+
+    local state="" known="" assigned="" size=""
+    while IFS=: read -r key value; do
+      case "$key" in
+        cluster_state) state=$value ;;
+        cluster_known_nodes) known=$value ;;
+        cluster_slots_assigned) assigned=$value ;;
+        cluster_size) size=$value ;;
+      esac
+    done <<< "${info//$'\r'/}"
+
+    if [[ "$state" =~ ^(ok|fail)$ && "$known" =~ ^[0-9]+$ && "$assigned" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ ]]; then
+      if [[ "$state" == "ok" ]] && (( 10#$assigned == 16384 && 10#$size >= 3 )); then
+        echo "Redis Cluster already initialized"
+        return 0
+      fi
+      (( 10#$known == 1 && 10#$assigned == 0 )) && continue
     fi
+    echo "Uncertain Redis Cluster state on $pod" >&2
+    result=2
   done
-  echo "Redis Cluster not initialized" >&2
-  return 1
+  return "$result"
 }
 
 build_redis_cluster_create_command() {
