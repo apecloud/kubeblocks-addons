@@ -1716,21 +1716,38 @@ Describe "Redis Cluster Manage Bash Script Tests"
       }
       After "un_setup"
 
-      It "repairs unstable slots via the first undeleted peer and defers scale-in"
+      fix_cluster_slots() {
+        fix_calls=$((fix_calls + 1))
+        echo "fix $1 $2"
+      }
+
+      It "repairs open slots via the first undeleted peer and defers scale-in"
         CLUSTER_NAMESPACE="kb-system"
         CLUSTER_DOMAIN="cluster.local"
-        check_slots_covered() { return 1; }
-        fix_cluster_slots() { echo "fix $1 $2"; }
+        check_slots_covered() { return 2; }
+        fix_calls=0
 
         When call scale_in_redis_cluster_shard
         The status should equal 1
+        The variable fix_calls should equal 1
         The stdout should include "fix redis-shard-7hy-0.redis-shard-7hy-headless.kb-system.svc.cluster.local:6379 6379"
         The stderr should include "Redis Cluster fix completed; defer current lifecycle action"
+      End
+
+      It "defers unsafe scale-in without fixing slots or selecting a node"
+        check_slots_covered() { return 1; }
+        find_exist_available_node() { echo "unexpected node selection" >&2; }
+
+        When call scale_in_redis_cluster_shard
+        The status should equal 1
+        The stdout should not include "fix "
+        The stderr should equal ""
       End
 
       It "returns 0 when scaling in redis cluster shard successfully"
         When call scale_in_redis_cluster_shard
         The status should be success
+        The stdout should not include "fix "
         The output should include "Redis cluster scale in shard rebalance to zero successfully"
         The output should include "Redis cluster scale in shard delete node redis-shard-98x-0.namespace.svc.cluster.local:6379 successfully"
         The output should include "Redis cluster scale in shard delete node redis-shard-98x-1.namespace.svc.cluster.local:6379 successfully"

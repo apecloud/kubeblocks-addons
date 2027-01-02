@@ -238,6 +238,54 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "check_slots_covered()"
+    REDIS_CLI_TLS_CMD=""
+    REDIS_DEFAULT_PASSWORD=""
+    covered="[OK] All 16384 slots covered."
+    open_slots="[WARNING] The following slots are open: 42"
+
+    It "returns 0 for a healthy cluster without overwriting the caller's check"
+      check="unchanged"
+      redis-cli() { echo "$covered"; }
+
+      When call check_slots_covered "172.16.0.2:6379" 6379
+      The status should equal 0
+      The variable check should equal "unchanged"
+    End
+
+    Parameters
+      # expected status, CLI exit status, stdout, stderr, password
+      2 1 "$covered" "$open_slots" ""
+      2 0 "$covered" "Node A has slots in importing state 42" "test"
+      2 1 "Node B has slots in migrating state 42. $covered" "" ""
+      1 1 "Only 12288 slots covered" "$open_slots" ""
+      1 1 "[ERR] Not all 16384 slots are covered by nodes." "" ""
+      1 0 "$covered" "[ERR] Nodes disagree" ""
+      1 1 "$open_slots $covered" "[ERR] Nodes disagree" "test"
+      1 1 "" "Could not connect to Redis: Connection refused" ""
+      1 1 "M: 172.16.0.2:6379 slots: (0 slots) master" "" ""
+      1 0 "" "" ""
+      1 1 "$covered" "" ""
+      1 137 "$covered" "$open_slots" ""
+    End
+
+    It "returns $1 for '$3' with '$4' and CLI status $2"
+      cli_output="$3"
+      cli_error="$4"
+      cli_status="$2"
+      REDIS_DEFAULT_PASSWORD="$5"
+      redis-cli() {
+        echo "$cli_output"
+        echo "$cli_error" >&2
+        return "$cli_status"
+      }
+
+      When call check_slots_covered "172.16.0.2:6379" 6379
+      The status should equal "$1"
+      The stderr should not equal ""
+    End
+  End
+
   Describe "fix_cluster_slots()"
       setup() {
         export REDIS_DEFAULT_PASSWORD=""

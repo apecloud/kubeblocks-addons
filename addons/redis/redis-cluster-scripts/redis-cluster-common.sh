@@ -525,32 +525,37 @@ check_redis_server_ready_with_retry() {
   return 0
 }
 
-# check redis cluster all slots are covered
+# Return 0 for healthy slots, 2 for repairable open slots, or 1 if repair is unsafe.
 check_slots_covered() {
   # cluster_node_endpoint_wth_port is the target node endpoint with port, for example 172.0.0.1:6379
   local node_endpoint_wth_port="$1"
   local cluster_service_port="$2"
+  local check check_rc=0
   unset_xtrace_when_ut_mode_false
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    check=$(redis-cli $REDIS_CLI_TLS_CMD --cluster check "$node_endpoint_wth_port" -p "$cluster_service_port")
+    check=$(redis-cli $REDIS_CLI_TLS_CMD --cluster check "$node_endpoint_wth_port" -p "$cluster_service_port" 2>&1) || check_rc=$?
   else
-    check=$(redis-cli $REDIS_CLI_TLS_CMD --cluster check "$node_endpoint_wth_port" -p "$cluster_service_port" -a "$REDIS_DEFAULT_PASSWORD")
+    check=$(redis-cli $REDIS_CLI_TLS_CMD --cluster check "$node_endpoint_wth_port" -p "$cluster_service_port" -a "$REDIS_DEFAULT_PASSWORD" 2>&1) || check_rc=$?
   fi
   set_xtrace_when_ut_mode_false
-  if contains "$check" "All 16384 slots covered"; then
-    if contains "$check" "[ERR]" || \
-       contains "$check" "[WARNING] The following slots are open" || \
-       contains "$check" "has slots in importing state" || \
-       contains "$check" "has slots in migrating state"; then
-      echo "Redis Cluster slots are covered but cluster check is not stable:" >&2
-      echo "$check" >&2
-      return 1
-    fi
-    return 0
+  # redis-cli can exit 1 for open slots even when all slots are covered.
+  if ! contains "$check" "All 16384 slots covered" || contains "$check" "[ERR]" || [ "$check_rc" -gt 1 ]; then
+    echo "Redis Cluster slot check failed (exit $check_rc):" >&2
+    echo "$check" >&2
+    return 1
   fi
-  echo "Redis Cluster slots are not fully covered:" >&2
-  echo "$check" >&2
-  return 1
+  if contains "$check" "[WARNING] The following slots are open" || \
+     contains "$check" "has slots in importing state" || \
+     contains "$check" "has slots in migrating state"; then
+    echo "Redis Cluster slots are covered but cluster check is not stable:" >&2
+    echo "$check" >&2
+    return 2
+  fi
+  if [ "$check_rc" -ne 0 ]; then
+    echo "$check" >&2
+    return 1
+  fi
+  return 0
 }
 
 fix_cluster_slots() {

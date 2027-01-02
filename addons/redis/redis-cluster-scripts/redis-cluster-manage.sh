@@ -186,6 +186,8 @@ fix_unstable_cluster_and_defer() {
   node_port=$(echo "$node_with_port" | cut -d':' -f2)
   if check_slots_covered "$node_with_port" "$node_port"; then
     return 0
+  elif [ "$?" -ne 2 ]; then
+    return 1
   fi
 
   echo "Redis Cluster is not stable; run cluster fix and defer lifecycle action for retry." >&2
