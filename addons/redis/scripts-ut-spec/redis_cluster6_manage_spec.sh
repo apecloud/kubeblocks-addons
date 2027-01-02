@@ -26,6 +26,30 @@ Describe "Redis Cluster6 Manage Script Tests"
   }
   AfterAll 'cleanup'
 
+  Describe "scale_in_redis_cluster_shard()"
+    It "repairs unstable slots via the first undeleted peer and defers scale-in"
+      KB_CLUSTER_COMPONENT_IS_SCALING_IN="true"
+      CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-a"
+      KB_CLUSTER_COMPONENT_LIST="redis-shard-a,redis-shard-b,redis-shard-c,redis-shard-d"
+      KB_CLUSTER_COMPONENT_UNDELETED_LIST="redis-shard-b,redis-shard-c,redis-shard-d"
+      KB_CLUSTER_POD_NAME_LIST="redis-shard-a-0,redis-shard-b-0,redis-shard-c-0,redis-shard-d-0"
+      KB_CLUSTER_POD_HOST_IP_LIST="10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4"
+      KB_CLUSTER_COMPONENT_POD_NAME_LIST="redis-shard-a-0"
+      KB_CLUSTER_COMPONENT_POD_HOST_IP_LIST="10.0.0.1"
+      KB_CLUSTER_POD_IP_LIST="172.16.0.1,172.16.0.2,172.16.0.3,172.16.0.4"
+      SERVICE_PORT="6379"
+      forget_fail_node_when_cluster_is_ok() { return 0; }
+      check_slots_covered() { return 1; }
+      fix_cluster_slots() { echo "fix $1 $2"; }
+      find_exist_available_node() { return 1; }
+
+      When call scale_in_redis_cluster_shard
+      The status should equal 1
+      The stdout should include "fix 172.16.0.2:6379 6379"
+      The stderr should include "Redis Cluster fix completed; defer current lifecycle action"
+    End
+  End
+
   Describe "scale_out_redis_cluster_shard() secondary membership detection"
     # mock init_other_components_and_pods_info as it is not the focus of these tests
     init_other_components_and_pods_info() {

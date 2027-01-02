@@ -1605,6 +1605,8 @@ Describe "Redis Cluster Manage Bash Script Tests"
     End
 
     Context "when the number of shards in the cluster is less than 3 after scaling down"
+      check_slots_covered() { return 0; }
+
       find_exist_available_node() {
         echo "redis-shard-98x-0.namespace.svc.cluster.local:6379"
       }
@@ -1654,7 +1656,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
       End
     End
 
-    Context "when scaling in redis cluster shard successfully"
+    Context "when scaling in from four shards"
       find_exist_available_node() {
         echo "redis-shard-98x-0.namespace.svc.cluster.local:6379"
       }
@@ -1713,6 +1715,18 @@ Describe "Redis Cluster Manage Bash Script Tests"
         unset KB_CLUSTER_COMPONENT_UNDELETED_LIST
       }
       After "un_setup"
+
+      It "repairs unstable slots via the first undeleted peer and defers scale-in"
+        CLUSTER_NAMESPACE="kb-system"
+        CLUSTER_DOMAIN="cluster.local"
+        check_slots_covered() { return 1; }
+        fix_cluster_slots() { echo "fix $1 $2"; }
+
+        When call scale_in_redis_cluster_shard
+        The status should equal 1
+        The stdout should include "fix redis-shard-7hy-0.redis-shard-7hy-headless.kb-system.svc.cluster.local:6379 6379"
+        The stderr should include "Redis Cluster fix completed; defer current lifecycle action"
+      End
 
       It "returns 0 when scaling in redis cluster shard successfully"
         When call scale_in_redis_cluster_shard

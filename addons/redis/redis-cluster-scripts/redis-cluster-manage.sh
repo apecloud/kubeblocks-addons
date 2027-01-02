@@ -1055,8 +1055,8 @@ scale_in_redis_cluster_shard() {
   # forget_fail_node_when_cluster_is_ok "127.0.0.1" "$SERVICE_PORT"
   # init information for the other components and pods
   init_other_components_and_pods_info "$CURRENT_SHARD_COMPONENT_SHORT_NAME" "$KB_CLUSTER_POD_IP_LIST" "$KB_CLUSTER_POD_NAME_LIST" "$KB_CLUSTER_COMPONENT_LIST" "$KB_CLUSTER_COMPONENT_DELETING_LIST" "$KB_CLUSTER_COMPONENT_UNDELETED_LIST"
-  if [ ${#other_component_nodes[@]} -gt 0 ]; then
-    fix_unstable_cluster_and_defer "${other_component_nodes[0]}" || return 1
+  if [ ${#other_undeleted_component_nodes[@]} -gt 0 ]; then
+    fix_unstable_cluster_and_defer "${other_undeleted_component_nodes[0]}" || return 1
   fi
   available_node=$(find_exist_available_node)
   if is_empty "$available_node"; then
