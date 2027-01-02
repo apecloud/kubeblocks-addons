@@ -308,19 +308,31 @@ get_scaling_nodes() {
 }
 
 get_current_shard_master_id() {
-  awk -v prefix="$CURRENT_SHARD_COMPONENT_NAME-" '
+  # Only the initial membership check supplies a default primary. It may
+  # also return a replica left as an empty master between MEET and REPLICATE.
+  awk -v prefix="$CURRENT_SHARD_COMPONENT_NAME-" -v primary="${2:-}" -v pods=",$CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE," '
     {
       split($2, addr, ",")
       flags = "," $3 ","
       if (index(addr[2], prefix) == 1 && flags ~ /,master,/) {
         if ($8 != "connected" || flags ~ /,(fail|fail\?|noaddr|handshake),/) { bad = 1; exit }
-        master = $1
+        split(addr[2], host, ".")
+        pod = host[1]
+        if (pod in master || !index(pods, "," pod ",")) ambiguous = 1
+        if (NF > 8) { owner = pod; owners++ }
+        master[pod] = $1
         count++
       }
     }
     END {
-      if (bad || count > 1) exit 1
-      if (count == 1) print master
+      if (bad || count > 2 || owners > 1) exit 1
+      if (count == 1) print master[pod]
+      if (count == 2) {
+        if (!primary || ambiguous) exit 1
+        if (!owner) owner = primary
+        if (!(owner in master)) exit 1
+        for (pod in master) if (pod != owner) print master[owner], pod
+      }
     }
   ' <<< "$1"
 }
@@ -841,6 +853,7 @@ get_scaling_seed() {
 
 scale_out_redis_cluster_shard() {
   local available_node nodes master_id pod endpoint target current remaining round selected from_id surplus
+  local pending reply
   local -a shards pods
   available_node=$(get_scaling_seed) || return 1
   [[ -n "$available_node" ]] || return 1
@@ -853,7 +866,14 @@ scale_out_redis_cluster_shard() {
   (( ${#scale_out_shard_default_primary_node[@]} == 1 )) || return 1
   ensure_cluster_slots_stable "$available_node" || return 1
   nodes=$(get_scaling_nodes "$available_node") || return 1
-  master_id=$(get_current_shard_master_id "$nodes") || return 1
+  selected=$(get_current_shard_master_id "$nodes" "${!scale_out_shard_default_primary_node[@]}") || return 1
+  read -r master_id pending <<< "$selected"
+  if [[ -n "$pending" ]]; then
+    endpoint=${scale_out_shard_default_primary_node[$pending]:-${scale_out_shard_default_other_nodes[$pending]}}
+    [[ -n "$endpoint" ]] || return 1
+    reply=$(redis_cli_with_auth -h "${endpoint%:*}" -p "${endpoint##*:}" CLUSTER REPLICATE "$master_id" 2>/dev/null) || return 1
+    [[ "$reply" == OK ]] || return 1
+  fi
   if [[ -z "$master_id" ]]; then
     scale_out_shard_primary_join_cluster "${scale_out_shard_default_primary_node[@]}" "$available_node" || return 1
     sleep_when_ut_mode_false 5

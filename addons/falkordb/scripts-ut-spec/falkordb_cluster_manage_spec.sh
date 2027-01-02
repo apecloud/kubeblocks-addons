@@ -1123,7 +1123,9 @@ d-98x-redis-advertised-1:31318.shard-7hy@falkordb-shard-7hy-redis-advertised-0:3
         if (( slots > 0 )); then range="0-$((slots-1))"; fi
         echo "x x:1@2,db-shard-x-${primary_ordinal:-0}.svc master - 0 0 1 connected $range"
       fi
-      if [[ "$replica" == yes ]]; then
+      if [[ "$replica" == pending && ! -e "$replicated" ]]; then
+        echo "r r:1@2,db-shard-x-${replica_ordinal:-1}.svc master - 0 0 1 connected ${replica_slots:-}"
+      elif [[ "$replica" != no ]]; then
         echo "r r:1@2,db-shard-x-${replica_ordinal:-1}.svc slave x 0 0 1 ${link:-connected}"
       fi
     }
@@ -1211,6 +1213,62 @@ d-98x-redis-advertised-1:31318.shard-7hy@falkordb-shard-7hy-redis-advertised-0:3
         When call scale_out_redis_cluster_shard
         The status should be success
         The variable actions should eq " check add-db-shard-x-1.svc:6379-x check"
+      End
+
+      Describe "interrupted replica join after MEET"
+        open=""
+        slots=0
+        replica=pending
+        replica_path() { replicated="$SHELLSPEC_TMPBASE/replicated-$SHELLSPEC_EXAMPLE_ID"; }
+        BeforeEach "replica_path"
+        redis-cli() {
+          touch "$replicated"
+          [[ "$*" == "-h db-shard-x-${replica_ordinal:-1}.svc -p 6379 CLUSTER REPLICATE x" ]] || return 1
+          [[ "$actions" == " check" ]] || return 1
+          echo "${replicate_reply:-OK}"
+        }
+
+        It "completes REPLICATE before moving slots to the default primary"
+          When call scale_out_redis_cluster_shard
+          The status should be success
+          The path "$replicated" should be exist
+          The variable actions should eq " check move-all-x-4096 check"
+        End
+
+        It "keeps a promoted owner and finishes rejoining pod zero"
+          slots=3775
+          primary_ordinal=1
+          replica_ordinal=0
+          When call scale_out_redis_cluster_shard
+          The status should be success
+          The path "$replicated" should be exist
+          The variable actions should eq " check move-all-x-321 check"
+        End
+
+        It "does not migrate when REPLICATE returns an error with exit zero"
+          replicate_reply="ERR rejected"
+          When call scale_out_redis_cluster_shard
+          The status should eq 1
+          The path "$replicated" should be exist
+          The variable actions should eq " check"
+        End
+
+        It "refuses two slot owners"
+          slots=3775
+          replica_slots=3775
+          When call scale_out_redis_cluster_shard
+          The status should eq 1
+          The path "$replicated" should not be exist
+          The variable actions should eq " check"
+        End
+
+        It "does not reconfigure a pod outside the expected membership"
+          replica_ordinal=2
+          When call scale_out_redis_cluster_shard
+          The status should eq 1
+          The path "$replicated" should not be exist
+          The variable actions should eq " check"
+        End
       End
 
       It "uses a promoted master and rejoins pod zero as a replica before resuming"
