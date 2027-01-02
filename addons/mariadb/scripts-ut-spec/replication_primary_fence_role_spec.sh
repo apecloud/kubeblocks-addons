@@ -11,7 +11,6 @@ Describe "MariaDB existing primary listener reconciliation"
   BeforeEach "setup"
   AfterEach "cleanup"
 
-  resume_pending_syncer_ha() { :; }
   query_local_syncer_role() { echo primary; }
   mariadbd_listen_on_all_interfaces() { return 0; }
   prestop_watchdog_log() { :; }

@@ -219,9 +219,56 @@ EOF
     End
   End
 
+  Describe "read_only_state() and local_read_only_is()"
+    Parameters
+      # State, SQL value, status when requiring read_only, status when requiring writable
+      read_only 1                0 1
+      read_only ON               0 1
+      read_only NO_LOCK          0 1
+      read_only NO_LOCK_NO_ADMIN 0 1
+      read_only ' no_lock '      0 1
+      writable  0                1 0
+      writable  OFF              1 0
+      writable  ' Off '          1 0
+      unknown   ''               1 1
+      unknown   2                1 1
+      unknown   YES              1 1
+      unknown   'ERROR 2013'     1 1
+      unknown   'O FF'           1 1
+    End
+
+    query_value() { echo "$observed"; }
+
+    It "classifies '$2' as $1"
+      When call read_only_state "$2"
+      The output should eq "$1"
+    End
+
+    It "checks '$2' against the read-only requirement"
+      observed="$2"
+      When call local_read_only_is read_only
+      The status should eq "$3"
+    End
+
+    It "checks '$2' against the writable requirement"
+      observed="$2"
+      When call local_read_only_is writable
+      The status should eq "$4"
+    End
+  End
+
   Describe "run_switchover()"
     Context "when syncerctl creates DCS switchover and DB truth converges"
-      It "returns success"
+      Parameters
+        1                0
+        ON               OFF
+        NO_LOCK          OFF
+        NO_LOCK_NO_ADMIN OFF
+      End
+      It "returns success with current read_only=$1 and candidate read_only=$2"
+        current_ro="$1"
+        candidate_ro="$2"
+        sleep() { :; }
         make_syncerctl
         prepare_current_primary_for_switchover() {
           return 0
@@ -253,9 +300,9 @@ EOF
         query_value() {
           case "$1:$2" in
             "mdb-mariadb-1.mdb-mariadb-headless.demo.svc.cluster.local:SELECT @@server_id;"*) echo "2" ;;
-            "mdb-mariadb-1.mdb-mariadb-headless.demo.svc.cluster.local:SELECT @@global.read_only;"*) echo "0" ;;
+            "mdb-mariadb-1.mdb-mariadb-headless.demo.svc.cluster.local:SELECT @@global.read_only;"*) echo "$candidate_ro" ;;
             "mdb-mariadb.demo.svc.cluster.local:SELECT @@server_id;"*) echo "2" ;;
-            "127.0.0.1:SELECT @@global.read_only;"*) echo "1" ;;
+            "127.0.0.1:SELECT @@global.read_only;"*) echo "$current_ro" ;;
           esac
         }
         query_slave_status() {
@@ -275,7 +322,9 @@ EOF
         The output should include "Switchover candidate remote root primary-readiness probe converged for mdb-mariadb-1"
         The output should include "candidate root primary-readiness observed without mutating probe"
       End
+    End
 
+    Context "when syncerctl creates DCS switchover"
       It "passes pod names to syncerctl instead of candidate FQDN"
         make_syncerctl
         prepare_current_primary_for_switchover() {
@@ -527,8 +576,22 @@ EOF
         The stderr should include "Switchover failed: syncerctl could not create DCS switchover"
         The contents of file "${TEST_DIR}/calls" should include "rollback"
       End
+    End
 
-      It "treats duplicate post-success invocation as idempotent success when final state is already reached"
+    Context "when a duplicate switchover checks the final database state"
+      Parameters
+        1                0   0
+        ON               OFF 0
+        NO_LOCK          OFF 0
+        NO_LOCK_NO_ADMIN OFF 0
+        OFF              OFF 1
+        ON               ON  1
+        YES              OFF 1
+        ON               YES 1
+      End
+      It "checks current read_only=$1 and candidate read_only=$2 before skipping rollback"
+        current_ro="$1"
+        candidate_ro="$2"
         make_zero_status_failing_syncerctl
         : > "${TEST_DIR}/calls"
         prepare_current_primary_for_switchover() {
@@ -540,8 +603,8 @@ EOF
         }
         query_value() {
           case "$1:$2" in
-            "mdb-mariadb-1.mdb-mariadb-headless.demo.svc.cluster.local:SELECT @@global.read_only;"*) echo "0" ;;
-            "127.0.0.1:SELECT @@global.read_only;"*) echo "1" ;;
+            "mdb-mariadb-1.mdb-mariadb-headless.demo.svc.cluster.local:SELECT @@global.read_only;"*) echo "$candidate_ro" ;;
+            "127.0.0.1:SELECT @@global.read_only;"*) echo "$current_ro" ;;
           esac
         }
         query_slave_status() {
@@ -567,11 +630,16 @@ EOF
           return 1
         }
         When call run_switchover "mdb-mariadb-1" "mdb-mariadb-1.mdb-mariadb-headless.demo.svc.cluster.local"
-        The status should be success
+        The status should eq "$3"
         The output should include "Switchover syncerctl output: switchover failed: operation precheck failed: mdb-mariadb-0 is not the primary"
-        The output should include "Switchover idempotent success: desired final state already reached"
         The stderr should include "Switchover failed: syncerctl did not report success"
-        The contents of file "${TEST_DIR}/calls" should not include "rollback"
+        if [ "$3" = 0 ]; then
+          The output should include "Switchover idempotent success: desired final state already reached"
+          The contents of file "${TEST_DIR}/calls" should not include "rollback"
+        else
+          The output should include "Switchover idempotent closeout not satisfied"
+          The contents of file "${TEST_DIR}/calls" should include "rollback"
+        fi
       End
     End
 
@@ -619,7 +687,20 @@ EOF_MOCK
         Pending "alpha.79 minimalist removes fence + verify_fence calls from prepare; obsolete tracker pending alpha.80 cleanup"
       End
 
-      It "fails closed when post-DCS local write fence does not close"
+      It "[alpha.79 v1: obsolete; prepare cannot fail by fence-chain failure anymore (it's a no-op)]"
+        # alpha.61-.78 contract: prepare guard fails when fence_local_remote_root_
+        # for_secondary returns non-zero. alpha.79 minimalist prepare returns 0
+        # unconditionally; this failure path is unreachable.
+        Pending "alpha.79 minimalist prepare unconditionally returns 0; obsolete tracker pending alpha.80 cleanup"
+      End
+    End
+
+    Context "when the post-DCS local write fence does not close"
+      Parameters:value 0 OFF '' YES
+      It "fails closed for read_only='$1' after setting ON"
+        observed="$1"
+        sleep() { :; }
+        query_value() { echo "$observed"; }
         prepare_current_primary_for_switchover() {
           record_call "prepare"
           return 0
@@ -639,23 +720,40 @@ EOF_MOCK
         When call run_switchover "mdb-mariadb-1" "mdb-mariadb-1.mdb-mariadb-headless.demo.svc.cluster.local"
         The status should be failure
         The output should include "Switchover post-DCS guard"
+        The stderr should include "expected read_only=1|ON|NO_LOCK|NO_LOCK_NO_ADMIN"
         The stderr should include "Switchover failed: current primary local write fence did not close after DCS switchover"
         The contents of file "${TEST_DIR}/calls" should include "prepare"
         The contents of file "${TEST_DIR}/calls" should include "syncerctl"
         The contents of file "${TEST_DIR}/calls" should include "set_read_only=ON"
         The contents of file "${TEST_DIR}/calls" should not include "rollback"
       End
-
-      It "[alpha.79 v1: obsolete; prepare cannot fail by fence-chain failure anymore (it's a no-op)]"
-        # alpha.61-.78 contract: prepare guard fails when fence_local_remote_root_
-        # for_secondary returns non-zero. alpha.79 minimalist prepare returns 0
-        # unconditionally; this failure path is unreachable.
-        Pending "alpha.79 minimalist prepare unconditionally returns 0; obsolete tracker pending alpha.80 cleanup"
-      End
     End
   End
 
   Describe "current_follows_candidate()"
+    Context "when the old primary is a healthy secondary"
+      Parameters
+        1                0
+        ON               0
+        NO_LOCK          0
+        NO_LOCK_NO_ADMIN 0
+        0                1
+        OFF              1
+        YES              1
+      End
+      It "requires read-only mode with read_only=$1"
+        observed="$1"
+        query_value() { echo "$observed"; }
+        syncer_role_is() { return 0; }
+        query_slave_status() {
+          printf '%s\n' "Slave_IO_Running: Yes" "Slave_SQL_Running: Yes" \
+            "Last_IO_Errno: 0" "Last_SQL_Errno: 0" "Master_Host: mdb-mariadb-1"
+        }
+        When call current_follows_candidate "mdb-mariadb-1" "mdb-mariadb-1.mdb-mariadb-headless.demo.svc.cluster.local"
+        The status should eq "$2"
+      End
+    End
+
     It "repairs kubeblocks health check SQL-thread errors before deciding old-primary follow failed"
       export MARIADB_ROOT_USER="root"
       export MARIADB_ROOT_PASSWORD="pw"
@@ -1185,6 +1283,7 @@ EOF
       The output should include "reason=revoked root@127.0.0.1 priv=READ_ONLY ADMIN"
       The output should include "reason=revoked root@localhost priv=READ_ONLY ADMIN"
       The output should include "Switchover post-DCS root revoke summary revoked=7"
+      The contents of file "${MOCK_TMP}/show_count" should eq "6"
       The contents of file "${MOCK_REVOKE_CALLS}" should include "REVOKE READ_ONLY ADMIN"
       The contents of file "${MOCK_REVOKE_CALLS}" should include "REVOKE SUPER"
       The contents of file "${MOCK_REVOKE_CALLS}" should include "REVOKE BINLOG ADMIN"
@@ -1193,13 +1292,21 @@ EOF
       The contents of file "${MOCK_REVOKE_CALLS}" should include "FLUSH PRIVILEGES"
     End
 
-    It "alpha.124: allows local BINLOG ADMIN residual after post-DCS revoke"
+    It "revokes remote BINLOG ADMIN while leaving both local hosts untouched"
       cat > "${TEST_DIR}/mariadb" <<'EOF'
 #!/bin/sh
 echo "$@" >> "${MOCK_REVOKE_CALLS}"
 case "$*" in
   *"SELECT Host FROM mysql.user"*)
-    printf "127.0.0.1\nlocalhost\n"
+    printf "127.0.0.1\n%%\nlocalhost\n"
+    exit 0
+    ;;
+  *"SHOW GRANTS FOR 'root'@'%'"*)
+    if [ -f "${MOCK_TMP}/revoked" ]; then
+      echo "GRANT SELECT ON *.* TO 'root'@'%'"
+    else
+      echo "GRANT SELECT, BINLOG ADMIN ON *.* TO 'root'@'%'"
+    fi
     exit 0
     ;;
   *"SHOW GRANTS FOR 'root'@'127.0.0.1'"*)
@@ -1214,7 +1321,8 @@ case "$*" in
     echo "ERROR 1141 (42000): There is no such grant defined for user 'root' on host" >&2
     exit 1
     ;;
-  *"FLUSH PRIVILEGES"*|*"SELECT CONCAT"*)
+  *"REVOKE BINLOG ADMIN"*)
+    touch "${MOCK_TMP}/revoked"
     exit 0
     ;;
 esac
@@ -1223,9 +1331,11 @@ EOF
       chmod +x "${TEST_DIR}/mariadb"
       When call revoke_user_facing_root_admin_privileges_for_secondary
       The status should be success
-      The output should include "failed_hosts=0"
-      The stderr should not include "revoke_residual_bypass"
-      The contents of file "${MOCK_REVOKE_CALLS}" should not include "REVOKE BINLOG ADMIN"
+      The output should include "reason=revoked root@% priv=BINLOG ADMIN"
+      The output should include "revoked=1 already_fenced=4 failed_hosts=0"
+      The contents of file "${MOCK_REVOKE_CALLS}" should include "FLUSH PRIVILEGES"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "FROM 'root'@'localhost'"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "FROM 'root'@'127.0.0.1'"
     End
 
     It "fails closed when even one host still has bypass priv that REVOKE refuses (non-1141)"
@@ -1347,40 +1457,45 @@ EOF
       The stderr should include "fail-closed"
     End
 
-    It "alpha.60 v2: still calls per-priv REVOKE even when initial SHOW GRANTS shows no bypass priv (defense-in-depth)"
-      # alpha.60 v2 contract: even if initial SHOW GRANTS shows no bypass
-      # priv, we still attempt per-priv REVOKE (each will return 1141, treated
-      # as already-fenced). This is intentional defense-in-depth: the initial
-      # SHOW GRANTS could be stale, and the post-revoke SHOW GRANTS residual
-      # check is the authoritative gate.
+    It "uses only reads when all three root hosts are already fenced under NO_LOCK_NO_ADMIN"
       cat > "${TEST_DIR}/mariadb" <<'EOF'
 #!/bin/sh
 echo "$@" >> "${MOCK_REVOKE_CALLS}"
 case "$*" in
-  *"SELECT Host FROM mysql.user"*)
-    printf "%%\n"
-    exit 0
-    ;;
-  *"SHOW GRANTS FOR 'root'@"*)
-    printf "GRANT SELECT ON *.* TO 'root'@'%%'\n"
-    exit 0
-    ;;
-  *"REVOKE READ_ONLY ADMIN"*|*"REVOKE SUPER"*|*"REVOKE BINLOG ADMIN"*)
-    echo "ERROR 1141 (42000): There is no such grant defined for user 'root' on host '%'" >&2
-    exit 1
-    ;;
-  *"FLUSH PRIVILEGES"*|*"SELECT CONCAT"*)
-    exit 0
-    ;;
+  *"SELECT Host FROM mysql.user"*) printf "%%\n127.0.0.1\nlocalhost\n" ;;
+  *"SHOW GRANTS FOR 'root'@'%'"*) echo "GRANT SELECT ON *.* TO 'root'@'%'" ;;
+  *"SHOW GRANTS FOR 'root'@"*) echo "GRANT SELECT, BINLOG ADMIN ON *.* TO 'root'@'<local>'" ;;
+  *"SELECT CONCAT"*) exit 0 ;;
+  *) echo "ERROR 1290 (HY000): --read-only=NO_LOCK_NO_ADMIN" >&2; exit 1 ;;
 esac
-exit 0
 EOF
       chmod +x "${TEST_DIR}/mariadb"
       When call revoke_user_facing_root_admin_privileges_for_secondary
       The status should be success
-      The output should include "reason=privilege_absent_already_fenced root@% priv=READ_ONLY ADMIN"
-      The output should include "(1141 on REVOKE)"
-      The contents of file "${MOCK_REVOKE_CALLS}" should include "REVOKE READ_ONLY ADMIN"
+      The output should include "revoked=0 already_fenced=3 failed_hosts=0"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "REVOKE"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "FLUSH PRIVILEGES"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "SET SESSION"
+    End
+
+    It "fails closed when NO_LOCK_NO_ADMIN rejects revoking a remaining READ_ONLY ADMIN grant"
+      cat > "${TEST_DIR}/mariadb" <<'EOF'
+#!/bin/sh
+echo "$@" >> "${MOCK_REVOKE_CALLS}"
+case "$*" in
+  *"SELECT Host FROM mysql.user"*) echo "localhost" ;;
+  *"SHOW GRANTS FOR 'root'@'localhost'"*) echo "GRANT READ_ONLY ADMIN ON *.* TO 'root'@'localhost'" ;;
+  *"REVOKE "*) echo "ERROR 1290 (HY000): --read-only=NO_LOCK_NO_ADMIN" >&2; exit 1 ;;
+esac
+EOF
+      chmod +x "${TEST_DIR}/mariadb"
+      When call revoke_user_facing_root_admin_privileges_for_secondary
+      The status should be failure
+      The stderr should include "reason=revoke_failed root@localhost priv=READ_ONLY ADMIN"
+      The stderr should include "ERROR 1290 (HY000)"
+      The stderr should include "failed_hosts=1; fail-closed"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "FLUSH PRIVILEGES"
+      The contents of file "${MOCK_REVOKE_CALLS}" should not include "SET GLOBAL"
     End
 
     It "fails closed when MARIADB_CLIENT_BIN is unavailable"
@@ -1423,7 +1538,7 @@ EOF
   Describe "fence_current_primary_local_writes_after_dcs() revoke fail-closed"
     It "fails closed when revoke step fails (does not call verify probe)"
       set_local_read_only() { return 0; }
-      local_read_only_is() { [ "$1" = "1" ]; }
+      query_value() { echo NO_LOCK_NO_ADMIN; }
       revoke_user_facing_root_admin_privileges_for_secondary() {
         record_call "revoke_called"
         return 1
@@ -1499,16 +1614,39 @@ EOF
       The output should include "host=% unfence_apply_rc=0"
     End
 
+    Describe "rollback_current_primary_switchover_guard()"
+      Parameters
+        0 0
+        0 OFF
+        1 ON
+        1 NO_LOCK
+        1 YES
+        1 ''
+      End
+      It "requires writable mode after restoring grants with read_only='$2'"
+        observed="$2"
+        enumerate_user_facing_root_hosts() { echo "%"; }
+        remote_root_has_explicit_primary_grant() { return 0; }
+        set_local_read_only() { [ "$1" = OFF ]; }
+        query_value() { echo "$observed"; }
+        When call rollback_current_primary_switchover_guard
+        The status should eq "$1"
+        The output should include "Switchover rollback: restoring"
+        if [ "$1" = 1 ]; then
+          The stderr should include "expected writable (0|OFF)"
+        fi
+      End
+    End
+
     Describe "primary listener reconciliation after rollback"
       enumerate_user_facing_root_hosts() { echo "%"; }
       set_local_read_only() { :; }
-      local_read_only_is() { :; }
+      query_value() { echo OFF; }
       _verify_host_has_explicit_primary_grant() {
         printf 'verify;' >> "$MOCK_UNFENCE_CALLS"
         [ "$MOCK_ROLLBACK" = healthy ] ||
           { [ "$MOCK_ROLLBACK" = repaired ] && grep -q 'grant;' "$MOCK_UNFENCE_CALLS"; }
       }
-      resume_pending_syncer_ha() { :; }
       query_local_syncer_role() { echo primary; }
       mariadbd_listen_on_all_interfaces() { return 0; }
       prestop_watchdog_log() { :; }

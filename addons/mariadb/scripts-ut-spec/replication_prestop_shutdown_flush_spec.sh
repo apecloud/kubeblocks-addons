@@ -28,7 +28,6 @@ SERVICE_ID=1 PRIMARY_HOST=primary-svc MARIADB_ROOT_USER=root MARIADB_ROOT_PASSWO
 LOCAL=(fake_local)
 eval "$(sed -n '
   /^keep_replica_pending_until_healthy() {$/,/^}$/p
-  /^query_aligned_slave_pos() {$/,/^}$/p
   /^configure_replication_from_primary_service_once() {$/,/^}$/p
 ' "$1")"
 
@@ -86,9 +85,8 @@ BASH
 
   fenced_startup() {
     bash -s "$scripts/replication-entrypoint.sh" <<'BASH'
-eval "$(sed -n '/^query_aligned_slave_pos() {$/,/^}$/p' "$1")"
 loop_code=$(awk '
-  index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]") == 1 { replica = 1 }
+  index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]; then") == 1 { replica = 1 }
   replica && /^else$/ { exit }
   replica && /^  while true; do$/ { loop = 1 }
   loop { print }
@@ -109,15 +107,13 @@ timeout() {
 reconcile_sql_listener_for_syncer_primary_once() { return 0; }
 local_primary_role_published() { return 1; }
 fail_closed_for_gtid_divergence() { return 1; }
-replica_lock_abort_if_syncer_primary() { return 0; }
-prestop_watchdog_log() { :; }
 mariadb() { echo 0-2-1; }
 fake_local() {
   echo "$2" >> "$LOG"
   case "$2" in
     "SELECT @@global.gtid_slave_pos;") if [ "$scenario" = query ]; then touch "$fence"; fi ;;
     *"START SLAVE IO_THREAD;"*) if [ "$scenario" = io_sql ]; then touch "$fence"; fi ;;
-    "SHOW SLAVE STATUS;") if grep -q "CHANGE MASTER" "$LOG"; then echo configured; fi ;;
+    "SHOW SLAVE STATUS;") echo configured ;;
   esac
 }
 publish_replica_after_rejoin_ready() {

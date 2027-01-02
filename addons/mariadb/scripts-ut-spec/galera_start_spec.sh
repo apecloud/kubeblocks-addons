@@ -699,6 +699,60 @@ JOINER
     The contents of file "$DATA_DIR/args" should not include "--wsrep-new-cluster"
   End
 
+  Describe "SST PID cleanup"
+    start_with_sst_locks() {
+      POD_NAME=mdb-galera-mariadb-0 "$BASH" -s -- "$(script_file)" <<'START'
+__SOURCED__=1 source "$1"
+setup_data_dir() { :; }
+sleep() { exit 0; }
+should_bootstrap() {
+  touch "$DATA_DIR/checked"
+  for lock in wsrep_sst.pid rsync_sst.pid stunnel.pid; do
+    if [ -e "$DATA_DIR/$lock" ]; then exit 114; fi
+  done
+  return 1
+}
+_run_mariadbd() { wait; touch "$DATA_DIR/started"; }
+main || exit "$?"
+START
+    }
+
+    It "clears reused PIDs before bootstrap selection"
+      DATA_DIR="$TEST_DIR/custom data"
+      mkdir "$DATA_DIR"
+      for lock in wsrep_sst.pid rsync_sst.pid stunnel.pid; do
+        echo "$$" > "$DATA_DIR/$lock"
+      done
+      When run start_with_sst_locks
+      The status should be success
+      The output should include "Joining Galera cluster"
+      The path "$DATA_DIR/checked" should be file
+      The path "$DATA_DIR/started" should be file
+    End
+
+    It "unlinks SST PID symlinks without following them"
+      echo keep > "$DATA_DIR/target"
+      ln -s target "$DATA_DIR/rsync_sst.pid"
+      ln -s missing "$DATA_DIR/stunnel.pid"
+      When run start_with_sst_locks
+      The status should be success
+      The output should include "Joining Galera cluster"
+      The path "$DATA_DIR/rsync_sst.pid" should not be symlink
+      The path "$DATA_DIR/stunnel.pid" should not be symlink
+      The contents of file "$DATA_DIR/target" should equal keep
+    End
+
+    It "stops before bootstrap selection if an SST PID path is a directory"
+      mkdir "$DATA_DIR/wsrep_sst.pid"
+      When run start_with_sst_locks
+      The status should eq 1
+      The stderr should include "wsrep_sst.pid"
+      The path "$DATA_DIR/wsrep_sst.pid" should be directory
+      The path "$DATA_DIR/checked" should not be exist
+      The path "$DATA_DIR/started" should not be exist
+    End
+  End
+
   It "clears stale probe markers before shutdown evidence capture fails"
     touch "$DATA_DIR/.galera-role" "$DATA_DIR/.galera-synced" "$DATA_DIR/.galera-shutting-down"
     When run "$BASH" -c '

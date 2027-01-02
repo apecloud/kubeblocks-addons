@@ -21,3 +21,6 @@
 .idea/
 *.tmproj
 .vscode/
+hack/
+scripts-ut-spec/
+tests/

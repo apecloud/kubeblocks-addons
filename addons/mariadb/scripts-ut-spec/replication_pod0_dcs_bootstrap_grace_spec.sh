@@ -29,7 +29,6 @@ Describe "MariaDB replication pod-0 DCS bootstrap grace"
     }
 
     setup_dcs_probe() {
-      eval "$(entrypoint_function syncer_dcs_leader_status)"
       eval "$(entrypoint_function syncer_dcs_leader_configmap_absent)"
       SYNCERCTL_BIN="$DATA_DIR/syncerctl"
       cat > "$SYNCERCTL_BIN" <<'EOF'
