@@ -11,6 +11,7 @@ Describe "replication-member-join.sh"
     export CLUSTER_NAME="mdb"
     export COMPONENT_NAME="mariadb"
     export CLUSTER_NAMESPACE="demo"
+    unset MARIADB_INTERNAL_ROOT_USER MARIADB_REPL_USER
     export MARIADB_ROOT_USER="root"
     export MARIADB_ROOT_PASSWORD="secret"
     export MARIADB_CLI="mariadb"
@@ -26,11 +27,46 @@ Describe "replication-member-join.sh"
     unset PRIMARY_SAMPLE_RETRIES PRIMARY_SAMPLE_SLEEP_SECONDS
     unset MYSQL_CLIENT_DIR
     unset CLUSTER_NAME COMPONENT_NAME CLUSTER_NAMESPACE
-    unset MARIADB_ROOT_USER MARIADB_ROOT_PASSWORD
+    unset MARIADB_ROOT_USER MARIADB_ROOT_PASSWORD MARIADB_INTERNAL_ROOT_USER MARIADB_REPL_USER
   }
   AfterEach "cleanup"
 
   Include ../scripts/replication-member-join.sh
+
+  Describe "memberJoin SQL accounts"
+    mariadb() {
+      local user host arg
+      for arg in "$@"; do
+        case "$arg" in
+          -u*) user=${arg#-u} ;;
+          -h*) host=${arg#-h} ;;
+        esac
+      done
+      printf '%s@%s\n' "$user" "$host"
+    }
+
+    check_accounts() {
+      __SOURCED__=1 . ../scripts/replication-member-join.sh
+      local_sql -e "STOP SLAVE;"
+      query_slave_status_verbose
+      primary_sql -e "SELECT @@server_id;"
+    }
+
+    It "uses the internal account only for local administration and status"
+      When call check_accounts
+      The line 1 should eq "kb_internal_root@127.0.0.1"
+      The line 2 should eq "kb_internal_root@127.0.0.1"
+      The line 3 should eq "root@${PRIMARY_HOST}"
+    End
+
+    It "honors a custom internal account without changing primary queries"
+      MARIADB_INTERNAL_ROOT_USER=custom_admin
+      When call check_accounts
+      The line 1 should eq "custom_admin@127.0.0.1"
+      The line 2 should eq "custom_admin@127.0.0.1"
+      The line 3 should eq "root@${PRIMARY_HOST}"
+    End
+  End
 
   Describe "is_self_primary()"
     Context "when primary service routes to this pod (same server_id)"
@@ -150,7 +186,9 @@ Describe "replication-member-join.sh"
   Describe "setup_replication()"
     Context "when pod has empty gtid_slave_pos (fresh pod)"
       It "does NOT set gtid_slave_pos (fresh pod replicates from binlog start)"
+        MARIADB_REPL_USER=replicator
         GTID_SET_CALLED=""
+        MASTER_USER_OK=""
         primary_sql() {
           case "$*" in
             *"gtid_binlog_pos"*) echo "0-1-100" ;;
@@ -158,6 +196,7 @@ Describe "replication-member-join.sh"
         }
         local_sql() {
           case "$*" in
+            *"MASTER_USER='replicator'"*) MASTER_USER_OK=yes ;;
             *"gtid_slave_pos;"*)  echo "" ;;
             *"gtid_slave_pos='"*) GTID_SET_CALLED="yes" ;;
             *"SHOW SLAVE STATUS"*) echo "some-slave-status-row" ;;
@@ -174,11 +213,12 @@ EOF
         }
         touch "${TEST_DIR}/.replication-pending"
         When call setup_replication
+        The variable MASTER_USER_OK should eq yes
         The variable GTID_SET_CALLED should eq ""
         The output should include "Replication started"
       End
 
-      It "prepares an empty local KubeBlocks health check table after starting IO and before starting SQL"
+      It "starts IO then SQL without creating or clearing the local health check table"
         : > "${TEST_DIR}/call-log"
         primary_sql() {
           case "$*" in
@@ -187,8 +227,13 @@ EOF
         }
         local_sql() {
           case "$*" in
+            *"CREATE TABLE"*"kubeblocks.kb_health_check"*) echo "create" >> "${TEST_DIR}/call-log" ;;
+          esac
+          case "$*" in
+            *"DELETE FROM kubeblocks.kb_health_check"*) echo "delete" >> "${TEST_DIR}/call-log" ;;
+          esac
+          case "$*" in
             *"START SLAVE IO_THREAD"*) echo "change-master" >> "${TEST_DIR}/call-log"; echo "start-io" >> "${TEST_DIR}/call-log" ;;
-            *"CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check"*) echo "cleanup" >> "${TEST_DIR}/call-log" ;;
             *"START SLAVE SQL_THREAD"*) echo "start-sql" >> "${TEST_DIR}/call-log" ;;
             *"gtid_slave_pos;"*) echo "" ;;
             *"SHOW SLAVE STATUS"*) echo "some-slave-status-row" ;;
@@ -206,10 +251,8 @@ EOF
         When call setup_replication
         The contents of file "${TEST_DIR}/call-log" should eq "change-master
 start-io
-cleanup
 start-sql"
-        The file "${TEST_DIR}/log/fresh-replica-health-check-cleanup.log" should be file
-        The output should include "Prepared local kubeblocks health check table"
+        The output should include "Replication started"
       End
 
       It "repairs a local health check duplicate and restarts the SQL thread once"
@@ -362,6 +405,7 @@ EOF
     Context "when pod has existing gtid_slave_pos (rejoining pod)"
       It "keeps the local gtid_slave_pos and does not align to primary"
         GTID_SET_CALLED=""
+        MASTER_USER_OK=""
         primary_sql() {
           case "$*" in
             *"gtid_binlog_pos"*) echo "0-1-200" ;;
@@ -369,6 +413,7 @@ EOF
         }
         local_sql() {
           case "$*" in
+            *"MASTER_USER='root'"*) MASTER_USER_OK=yes ;;
             *"gtid_slave_pos;"*) echo "0-1-150" ;;
             *"gtid_slave_pos='"*) GTID_SET_CALLED="yes" ;;
             *"SHOW SLAVE STATUS"*) echo "some-slave-status-row" ;;
@@ -384,6 +429,7 @@ Last_SQL_Errno: 0
 EOF
         }
         When call setup_replication
+        The variable MASTER_USER_OK should eq yes
         The variable GTID_SET_CALLED should eq ""
         The output should include "Replication started"
       End
@@ -797,7 +843,7 @@ EOF
         local_sql() {
           case "$*" in
             *"gtid_slave_pos;"*) echo "" ;;
-            *"STOP SLAVE"*) return 1 ;;
+            *"CHANGE MASTER TO"*) echo "ERROR 1198: $*" >&2; return 1 ;;
             *) : ;;
           esac
         }
@@ -806,6 +852,7 @@ EOF
         The output should be present
         The path "${TEST_DIR}/.replication-pending" should be exist
         The stderr should include "phase: change-master-or-start-io-failed"
+        The stderr should not include "${MARIADB_ROOT_PASSWORD}"
       End
     End
 
@@ -819,7 +866,7 @@ EOF
         local_sql() {
           case "$*" in
             *"gtid_slave_pos;"*) echo "0-1-150" ;;
-            *"STOP SLAVE"*) return 1 ;;
+            *"CHANGE MASTER TO"*) echo "ERROR 1198: $*" >&2; return 1 ;;
             *) : ;;
           esac
         }
@@ -828,6 +875,7 @@ EOF
         The output should be present
         The path "${TEST_DIR}/.replication-pending" should be exist
         The stderr should include "phase: change-master-failed"
+        The stderr should not include "${MARIADB_ROOT_PASSWORD}"
       End
     End
 

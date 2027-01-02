@@ -34,8 +34,9 @@ resolve_mariadb_cli() {
 }
 
 MARIADB_CLI="${MARIADB_CLI:-$(resolve_mariadb_cli || true)}"
+MARIADB_INTERNAL_ROOT_USER="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}"
 
-local_sql()   { "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 --connect-timeout=5 -N -s "$@"; }
+local_sql()   { "${MARIADB_CLI}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 --connect-timeout=5 -N -s "$@"; }
 host_sql()    { local host="$1"; shift; "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 "-h${host}" --connect-timeout=5 -N -s "$@"; }
 primary_sql() { host_sql "${ACTIVE_PRIMARY_HOST}" "$@"; }
 
@@ -356,23 +357,10 @@ WHERE TABLE_SCHEMA = 'kubeblocks'
   return 1
 }
 
-prepare_fresh_replica_for_sql_thread_start() {
-  local local_gtid="$1"
-  [ -z "${local_gtid}" ] || return 0
-
-  if clear_local_kb_health_check_table "cleared-local-kb-health-check-before-fresh-sql-thread"; then
-    return 0
-  fi
-
-  mark_replication_pending
-  echo "WARNING: failed to clear local kubeblocks health check table before fresh SQL thread starts; keeping roleProbe pending."
-  return 1
-}
-
 query_slave_status_verbose() {
   local mariadb_cli
   mariadb_cli=$(resolve_mariadb_cli) || return 1
-  "${mariadb_cli}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
+  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
     -P3306 -h127.0.0.1 -e "SHOW SLAVE STATUS\\G" 2>/dev/null || true
 }
 
@@ -509,21 +497,13 @@ CHANGE MASTER TO
   MASTER_USE_GTID=slave_pos,
   MASTER_CONNECT_RETRY=10;
 START SLAVE IO_THREAD;
-"; then
+" 2>/dev/null; then
       echo "CHANGE MASTER TO or START SLAVE IO_THREAD failed. Keeping roleProbe pending."
       mark_replication_pending
       replication_member_join_diagnose_not_ready \
         "change-master-or-start-io-failed" \
         "  branch: fresh-pod (empty gtid_slave_pos)
   master_host: ${PRIMARY_HOST}" \
-        "no"
-      return 1
-    fi
-    if ! prepare_fresh_replica_for_sql_thread_start "${local_gtid}"; then
-      replication_member_join_diagnose_not_ready \
-        "fresh-replica-prepare-failed" \
-        "  branch: fresh-pod
-  reason: failed to clear local kb_health_check table" \
         "no"
       return 1
     fi
@@ -547,7 +527,7 @@ CHANGE MASTER TO
   MASTER_USE_GTID=slave_pos,
   MASTER_CONNECT_RETRY=10;
 START SLAVE;
-"; then
+" 2>/dev/null; then
       echo "CHANGE MASTER TO failed. Keeping roleProbe pending."
       mark_replication_pending
       replication_member_join_diagnose_not_ready \
