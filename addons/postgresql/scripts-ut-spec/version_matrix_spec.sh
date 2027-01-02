@@ -17,15 +17,19 @@ Describe "PostgreSQL version matrix contract"
       %w[12.22.0 13.23.0 14.23.0 15.18.0 16.14.0 17.10.0 18.4.0].each do |version|
         abort "missing existing #{version}" unless versions.include?(version)
       end
-      %w[14.24 15.19 16.15 17.11 18.6].each do |version|
+      defaults = %w[14.24 15.19 16.15 17.11 18.6]
+      defaults.each do |version|
+        service_version = "#{version}.0"
+        definition = documents.find { |doc| doc["kind"] == "ComponentDefinition" && doc.dig("spec", "serviceVersion") == service_version }
+        abort "missing default definition for #{service_version}" unless definition
+      end
+      (defaults + ["17.6"]).each do |version|
         service_version = "#{version}.0"
         release = releases.find { |entry| entry["serviceVersion"] == service_version }
         abort "missing #{service_version}" unless release
         %w[postgresql switchover accountProvision].each do |container|
           abort "wrong #{container} image" unless release.dig("images", container) == "docker.io/apecloud/spilo:#{version}"
         end
-        definition = documents.find { |doc| doc["kind"] == "ComponentDefinition" && doc.dig("spec", "serviceVersion") == service_version }
-        abort "missing default definition for #{service_version}" unless definition
         rule = component_version.dig("spec", "compatibilityRules").find { |entry| entry.fetch("releases").include?(service_version) }
         major = version.split(".").first
         backend_pattern = /\Apostgresql-(?:(?:direct|pooler)-)?#{major}-/
@@ -36,7 +40,7 @@ Describe "PostgreSQL version matrix contract"
     '
   }
 
-  It "publishes the latest PostgreSQL 14-18 minors and preserves existing versions"
+  It "publishes PostgreSQL 17.6 alongside the PostgreSQL 14-18 defaults and preserves existing versions"
     When call minor_versions_contract
     The status should eq 0
     The output should eq "ok"
