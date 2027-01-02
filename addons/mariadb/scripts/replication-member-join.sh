@@ -56,6 +56,9 @@ gtid_guard_sql() {
     -P3306 "-h${host}" -N -s "$@"
 }
 
+# The replica's user-facing root lacks REPLICATION SLAVE ADMIN.
+local_fence_sql() { MYSQL_PWD="${MARIADB_ROOT_PASSWORD}" timeout 2 "${MARIADB_CLI}" "-u${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}" -P3306 -h127.0.0.1 -N -s "$@"; }
+
 query_primary_sample_once() {
   local host="$1"
   gtid_guard_sql "${host}" -e "SELECT @@server_id, @@hostname, UPPER(CAST(@@global.read_only AS CHAR)), CONCAT_WS(',', NULLIF(@@global.gtid_binlog_state, ''), NULLIF(@@global.gtid_slave_pos, ''));" 2>/dev/null
@@ -338,7 +341,7 @@ fail_closed_for_gtid_divergence() {
     return 2
   fi
   local_syncer_allows_replica_reconfigure || return 2
-  gtid_guard_sql 127.0.0.1 -e "STOP SLAVE; SET GLOBAL read_only = 1;" 2>/dev/null || return 2
+  local_fence_sql -e "STOP SLAVE; SET GLOBAL read_only = 1;" 2>/dev/null || return 2
   mark_replication_divergence_pending
   persist_gtid_divergence_evidence "fail_closed_for_gtid_divergence" "${local_state}" "${primary_state}" "${slave_status}"
   echo "GTID divergence detected for existing datadir rejoin: local binlog state ${local_state}, primary binlog state ${primary_state}. Keeping replication pending for rebuild/resync."

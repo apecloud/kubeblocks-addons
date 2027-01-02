@@ -36,6 +36,7 @@ Describe "replication-member-join.sh"
   gtid_guard_sql() {
     if [ "$1" = 127.0.0.1 ]; then shift; local_sql "$@"; else host_sql "$@"; fi
   }
+  local_fence_sql() { local_sql "$@"; }
 
   Describe "is_self_primary()"
     Context "when primary service routes to this pod (same server_id)"
@@ -1031,6 +1032,7 @@ case "$*" in
     if [ "$SCENARIO" = cold-present ]; then echo 1; else echo 0; fi
     [ "$SCENARIO" != cold-error ] ;;
   *"SELECT @@server_id, @@hostname,"*CONCAT_WS*gtid_binlog_state*gtid_slave_pos*)
+    [ "$1" = "-u${MARIADB_ROOT_USER}" ] || exit 1
     [ "$MYSQL_PWD" = "$MARIADB_ROOT_PASSWORD" ] || exit 93
     case "$*" in *-p*) exit 94 ;; esac
     echo sample >> "$actions"
@@ -1062,7 +1064,11 @@ case "$*" in
     esac ;;
   *"SHOW SLAVE STATUS"*) if grep -q change "$actions"; then echo configured; fi ;;
   *"CHANGE MASTER TO"*) echo change >> "$actions" ;;
-  *"STOP SLAVE"*) echo fence >> "$actions" ;;
+  *" -h127.0.0.1 "*"STOP SLAVE; SET GLOBAL read_only = 1;"*)
+    [ "$1" = "-u${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}" ] || exit 1
+    [ "$MYSQL_PWD" = "$MARIADB_ROOT_PASSWORD" ] || exit 93
+    case "$*" in *-p*) exit 94 ;; esac
+    echo fence >> "$actions" ;;
   *"SET GLOBAL read_only = 0"*) echo unlock >> "$actions" ;;
 esac
 EOF
@@ -1135,6 +1141,7 @@ sample"
         The contents of file "$TEST_DIR/actions" should include fence
         The contents of file "$TEST_DIR/.replication-divergence-pending" should include decision=divergence-pending
         The contents of file "$TEST_DIR/err" should include "$2"
+        The contents of file "$TEST_DIR/err" should include "next-retry-safe: no"
       End
     End
 
