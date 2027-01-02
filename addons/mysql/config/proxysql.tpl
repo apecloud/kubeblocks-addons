@@ -56,7 +56,7 @@ mysql_query_rules=
 		apply=1
 		rule_id=1
 		destination_hostgroup=1
-		match_digest="^SELECT.*FOR UPDATE$"
+		match_digest="^SELECT.*[[:space:]](FOR (UPDATE|SHARE)|LOCK IN SHARE MODE)([[:space:]]|$)"
 		negate_match_pattern=0
 		active=1
 	},
