@@ -13,6 +13,9 @@ spec:
   topology: distribution
   componentSpecs:
   - name: oceanbase
+    {{- with .Values.componentDef }}
+    componentDef: {{ . | quote }}
+    {{- end }}
     serviceVersion: {{ .Values.version }}
     replicas: {{ .Values.replicas}}
     disableExporter: {{ .Values.extra.disableExporter }}

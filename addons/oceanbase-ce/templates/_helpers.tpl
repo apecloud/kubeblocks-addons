@@ -124,6 +124,10 @@ oceanbase-ce-bpt
 
 
 {{- define "oceanbase-ce.cm.config" -}}
+oceanbase-ce-config-{{ .Chart.Version }}
+{{- end -}}
+
+{{- define "oceanbase-ce.cm.legacyConfig" -}}
 oceanbase-ce-config
 {{- end -}}
 
