@@ -218,7 +218,7 @@ EOF
         The output should include "Replication started"
       End
 
-      It "prepares an empty local KubeBlocks health check table after starting IO and before starting SQL"
+      It "starts IO then SQL without creating or clearing the local health check table"
         : > "${TEST_DIR}/call-log"
         primary_sql() {
           case "$*" in
@@ -227,8 +227,13 @@ EOF
         }
         local_sql() {
           case "$*" in
+            *"CREATE TABLE"*"kubeblocks.kb_health_check"*) echo "create" >> "${TEST_DIR}/call-log" ;;
+          esac
+          case "$*" in
+            *"DELETE FROM kubeblocks.kb_health_check"*) echo "delete" >> "${TEST_DIR}/call-log" ;;
+          esac
+          case "$*" in
             *"START SLAVE IO_THREAD"*) echo "change-master" >> "${TEST_DIR}/call-log"; echo "start-io" >> "${TEST_DIR}/call-log" ;;
-            *"CREATE TABLE IF NOT EXISTS kubeblocks.kb_health_check"*) echo "cleanup" >> "${TEST_DIR}/call-log" ;;
             *"START SLAVE SQL_THREAD"*) echo "start-sql" >> "${TEST_DIR}/call-log" ;;
             *"gtid_slave_pos;"*) echo "" ;;
             *"SHOW SLAVE STATUS"*) echo "some-slave-status-row" ;;
@@ -246,10 +251,8 @@ EOF
         When call setup_replication
         The contents of file "${TEST_DIR}/call-log" should eq "change-master
 start-io
-cleanup
 start-sql"
-        The file "${TEST_DIR}/log/fresh-replica-health-check-cleanup.log" should be file
-        The output should include "Prepared local kubeblocks health check table"
+        The output should include "Replication started"
       End
 
       It "repairs a local health check duplicate and restarts the SQL thread once"
@@ -840,7 +843,7 @@ EOF
         local_sql() {
           case "$*" in
             *"gtid_slave_pos;"*) echo "" ;;
-            *"STOP SLAVE"*) return 1 ;;
+            *"CHANGE MASTER TO"*) echo "ERROR 1198: $*" >&2; return 1 ;;
             *) : ;;
           esac
         }
@@ -849,6 +852,7 @@ EOF
         The output should be present
         The path "${TEST_DIR}/.replication-pending" should be exist
         The stderr should include "phase: change-master-or-start-io-failed"
+        The stderr should not include "${MARIADB_ROOT_PASSWORD}"
       End
     End
 
@@ -862,7 +866,7 @@ EOF
         local_sql() {
           case "$*" in
             *"gtid_slave_pos;"*) echo "0-1-150" ;;
-            *"STOP SLAVE"*) return 1 ;;
+            *"CHANGE MASTER TO"*) echo "ERROR 1198: $*" >&2; return 1 ;;
             *) : ;;
           esac
         }
@@ -871,6 +875,7 @@ EOF
         The output should be present
         The path "${TEST_DIR}/.replication-pending" should be exist
         The stderr should include "phase: change-master-failed"
+        The stderr should not include "${MARIADB_ROOT_PASSWORD}"
       End
     End
 
