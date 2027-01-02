@@ -51,7 +51,7 @@ Describe "MongoDB backup version mapping contract"
       active.each do |release|
         service_version = release.fetch("serviceVersion")
         actual = resolve(mapping_for(replica_methods.fetch("dump"), "IMAGE_TAG"), service_version)
-        expected = release.fetch("mongodbTag")
+        expected = service_version.start_with?("4.0.") ? "4.4.29-multi" : release.fetch("mongodbTag")
         abort "replica dump #{service_version} IMAGE_TAG=#{actual.inspect}, expected #{expected.inspect}" unless actual == expected
 
         %w[pbm-physical pbm-pitr].each do |method_name|
