@@ -43,6 +43,7 @@ cluster_data_operation_timeout=${CLUSTER_DATA_OPERATION_TIMEOUT:-1800}
 if ! command -v timeout >/dev/null 2>&1; then
   timeout() {
     # drop the timeout value and run the command as is
+    [ "${1:-}" = "--foreground" ] && shift
     shift
     "$@"
   }
@@ -525,55 +526,52 @@ check_redis_server_ready_with_retry() {
   return 0
 }
 
-# check redis cluster all slots are covered
+# Return 0 for healthy slots, 2 for repairable open slots, or 1 if repair is unsafe.
 check_slots_covered() {
   # cluster_node_endpoint_wth_port is the target node endpoint with port, for example 172.0.0.1:6379
   local node_endpoint_wth_port="$1"
   local cluster_service_port="$2"
+  local check check_rc=0
   unset_xtrace_when_ut_mode_false
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    check=$(redis-cli $REDIS_CLI_TLS_CMD --cluster check "$node_endpoint_wth_port" -p "$cluster_service_port")
+    check=$(redis-cli $REDIS_CLI_TLS_CMD --cluster check "$node_endpoint_wth_port" -p "$cluster_service_port" 2>&1) || check_rc=$?
   else
-    check=$(redis-cli $REDIS_CLI_TLS_CMD --cluster check "$node_endpoint_wth_port" -p "$cluster_service_port" -a "$REDIS_DEFAULT_PASSWORD")
+    check=$(redis-cli $REDIS_CLI_TLS_CMD --cluster check "$node_endpoint_wth_port" -p "$cluster_service_port" -a "$REDIS_DEFAULT_PASSWORD" 2>&1) || check_rc=$?
   fi
   set_xtrace_when_ut_mode_false
-  if contains "$check" "All 16384 slots covered"; then
-    if contains "$check" "[ERR]" || \
-       contains "$check" "[WARNING] The following slots are open" || \
-       contains "$check" "has slots in importing state" || \
-       contains "$check" "has slots in migrating state"; then
-      echo "Redis Cluster slots are covered but cluster check is not stable:" >&2
-      echo "$check" >&2
-      return 1
-    fi
-    return 0
+  # redis-cli can exit 1 for open slots even when all slots are covered.
+  if ! contains "$check" "All 16384 slots covered" || contains "$check" "[ERR]" || [ "$check_rc" -gt 1 ]; then
+    echo "Redis Cluster slot check failed (exit $check_rc):" >&2
+    echo "$check" >&2
+    return 1
   fi
-  echo "Redis Cluster slots are not fully covered:" >&2
-  echo "$check" >&2
-  return 1
+  if contains "$check" "[WARNING] The following slots are open" || \
+     contains "$check" "has slots in importing state" || \
+     contains "$check" "has slots in migrating state"; then
+    echo "Redis Cluster slots are covered but cluster check is not stable:" >&2
+    echo "$check" >&2
+    return 2
+  fi
+  if [ "$check_rc" -ne 0 ]; then
+    echo "$check" >&2
+    return 1
+  fi
+  return 0
 }
 
 fix_cluster_slots() {
   local node_endpoint_with_port="$1"
   local cluster_service_port="$2"
-  local fix_yes_input
-  local fix_yes_count
   unset_xtrace_when_ut_mode_false
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    fix_command="redis-cli $REDIS_CLI_TLS_CMD --cluster fix $node_endpoint_with_port -p $cluster_service_port --cluster-yes"
+    fix_command="redis-cli $REDIS_CLI_TLS_CMD --cluster fix $node_endpoint_with_port -p $cluster_service_port"
     logging_mask_fix_command="$fix_command"
   else
-    fix_command="redis-cli $REDIS_CLI_TLS_CMD --cluster fix $node_endpoint_with_port -p $cluster_service_port --cluster-yes -a $REDIS_DEFAULT_PASSWORD"
+    fix_command="redis-cli $REDIS_CLI_TLS_CMD --cluster fix $node_endpoint_with_port -p $cluster_service_port -a $REDIS_DEFAULT_PASSWORD"
     logging_mask_fix_command="${fix_command/$REDIS_DEFAULT_PASSWORD/********}"
   fi
-  fix_yes_input=""
-  fix_yes_count=0
-  while [ "$fix_yes_count" -lt 128 ]; do
-    fix_yes_input="${fix_yes_input}yes\n"
-    fix_yes_count=$((fix_yes_count + 1))
-  done
-  echo "fix Redis Cluster slots command: printf yes... | $logging_mask_fix_command" >&2
-  if ! printf "%b" "$fix_yes_input" | $fix_command; then
+  echo "fix Redis Cluster slots command: $logging_mask_fix_command" >&2
+  if ! $fix_command </dev/null; then
     set_xtrace_when_ut_mode_false
     echo "Failed to fix Redis Cluster slots for $node_endpoint_with_port" >&2
     return 1
@@ -720,10 +718,10 @@ build_rebalance_to_zero_command() {
   local node_cluster_id="$2"
   unset_xtrace_when_ut_mode_false
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    rebalance_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster rebalance $node_with_port --cluster-weight $node_cluster_id=0 --cluster-yes "
+    rebalance_command="timeout --foreground ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster rebalance $node_with_port --cluster-weight $node_cluster_id=0 --cluster-yes "
     logging_mask_rebalance_command="$rebalance_command"
   else
-    rebalance_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster rebalance $node_with_port --cluster-weight $node_cluster_id=0 --cluster-yes -a $REDIS_DEFAULT_PASSWORD"
+    rebalance_command="timeout --foreground ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster rebalance $node_with_port --cluster-weight $node_cluster_id=0 --cluster-yes -a $REDIS_DEFAULT_PASSWORD"
     logging_mask_rebalance_command="${rebalance_command/$REDIS_DEFAULT_PASSWORD/********}"
   fi
   echo "set current component slot to 0 by rebalance command: $logging_mask_rebalance_command" >&2

@@ -26,6 +26,61 @@ Describe "Redis Cluster6 Manage Script Tests"
   }
   AfterAll 'cleanup'
 
+  Describe "scale_in_redis_cluster_shard()"
+    setup() {
+      KB_CLUSTER_COMPONENT_IS_SCALING_IN="true"
+      CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-a"
+      KB_CLUSTER_COMPONENT_LIST="redis-shard-a,redis-shard-b,redis-shard-c,redis-shard-d"
+      KB_CLUSTER_COMPONENT_UNDELETED_LIST="redis-shard-b,redis-shard-c,redis-shard-d"
+      KB_CLUSTER_POD_NAME_LIST="redis-shard-a-0,redis-shard-b-0,redis-shard-c-0,redis-shard-d-0"
+      KB_CLUSTER_POD_HOST_IP_LIST="10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4"
+      KB_CLUSTER_COMPONENT_POD_NAME_LIST="redis-shard-a-0"
+      KB_CLUSTER_COMPONENT_POD_HOST_IP_LIST="10.0.0.1"
+      KB_CLUSTER_POD_IP_LIST="172.16.0.1,172.16.0.2,172.16.0.3,172.16.0.4"
+      SERVICE_PORT="6379"
+      CURRENT_SHARD_COMPONENT_NAME="redis-shard-a"
+    }
+    Before "setup"
+
+    forget_fail_node_when_cluster_is_ok() { return 0; }
+    find_exist_available_node() { echo "172.16.0.2:6379"; }
+    get_current_comp_nodes_for_scale_in() { echo "selected $1 $2"; }
+    fix_cluster_slots() {
+      fix_calls=$((fix_calls + 1))
+      echo "fix $1 $2"
+    }
+
+    It "repairs open slots via the first undeleted peer and defers scale-in"
+      check_slots_covered() { return 2; }
+      fix_calls=0
+
+      When call scale_in_redis_cluster_shard
+      The status should equal 1
+      The variable fix_calls should equal 1
+      The stdout should include "fix 172.16.0.2:6379 6379"
+      The stderr should include "Redis Cluster fix completed; defer current lifecycle action"
+    End
+
+    It "defers unsafe scale-in without fixing slots or selecting a node"
+      check_slots_covered() { return 1; }
+      find_exist_available_node() { echo "unexpected node selection" >&2; }
+
+      When call scale_in_redis_cluster_shard
+      The status should equal 1
+      The stdout should not include "fix "
+      The stderr should equal ""
+    End
+
+    It "continues scale-in without fixing a healthy cluster"
+      check_slots_covered() { return 0; }
+
+      When call scale_in_redis_cluster_shard
+      The status should equal 0
+      The stdout should not include "fix "
+      The stdout should include "selected 172.16.0.2 6379"
+    End
+  End
+
   Describe "scale_out_redis_cluster_shard() secondary membership detection"
     # mock init_other_components_and_pods_info as it is not the focus of these tests
     init_other_components_and_pods_info() {
