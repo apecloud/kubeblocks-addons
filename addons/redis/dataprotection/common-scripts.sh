@@ -2,14 +2,16 @@
 # log info file
 function DP_log() {
   msg=$1
-  local curr_date=$(date -u '+%Y-%m-%d %H:%M:%S')
+  local curr_date
+  curr_date=$(date -u '+%Y-%m-%d %H:%M:%S')
   echo "${curr_date} INFO: $msg"
 }
 
 # log error info
 function DP_error_log() {
   msg=$1
-  local curr_date=$(date -u '+%Y-%m-%d %H:%M:%S')
+  local curr_date
+  curr_date=$(date -u '+%Y-%m-%d %H:%M:%S')
   echo "${curr_date} ERROR: $msg"
 }
 
@@ -17,16 +19,16 @@ function DP_error_log() {
 function DP_get_file_name_without_ext() {
   local fileName=$1
   local file_without_ext=${fileName%.*}
-  echo $(basename ${file_without_ext})
+  basename "${file_without_ext}"
 }
 
 # Save backup status info file for syncing progress.
 # timeFormat: %Y-%m-%dT%H:%M:%SZ
 # receive timestamp
 function DP_save_backup_status_info() {
-  local totalSize=$1
-  local startTime=$(date -u -d @$2 +%Y-%m-%dT%H:%M:%SZ)
-  local stopTime=$(date -u -d @$3 +%Y-%m-%dT%H:%M:%SZ)
+  local totalSize=$1 startTime="" stopTime=""
+  if [ -n "$2" ]; then startTime=$(date -u -d "@$2" +%Y-%m-%dT%H:%M:%SZ); fi
+  if [ -n "$3" ]; then stopTime=$(date -u -d "@$3" +%Y-%m-%dT%H:%M:%SZ); fi
   local timeZone=$4
   local extras=$5
   local timeZoneStr=""
@@ -46,12 +48,20 @@ function DP_pull_directory() {
   local dir_path="$1"
   local local_path="$2"
 
+  local files filename
+  # Verify the entire list before downloading. A process substitution would
+  # lose the producer status when the repository returns a partial list.
+  if ! files=$(datasafed list -r -f "$dir_path") || [ -z "$files" ]; then
+    DP_error_log "Failed to list PITR directory: $dir_path" >&2
+    return 1
+  fi
+
   # Report downloaded paths relative to the restore directory, as tar -xvf does.
-  local filename
   while IFS= read -r filename; do
+    [ -n "$filename" ] || continue
     datasafed pull "$filename" "${local_path}/${filename#*/}" >&2 || return 1
     printf '%s\n' "${filename#*/}"
-  done < <(datasafed list -r -f "$dir_path")
+  done <<< "$files"
 }
 
 # Clean up expired logfiles.

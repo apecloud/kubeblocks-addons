@@ -6,7 +6,7 @@ Describe "Redis PITR AOF truncation"
   setup() {
     work=$(mktemp -d)
     DATA_DIR="$work/data"
-    DP_RESTORE_TIME="@110"
+    export DP_RESTORE_TIME="@110"
     backup="100.1.dir/"
     dir="$work/appendonlydir"
     mkdir -p "$dir"
@@ -136,6 +136,15 @@ Describe "Redis PITR AOF truncation"
       When run restore
       The status should be failure
       The output should not include "Restore complete."
+    End
+
+    It "propagates final manifest validation failure even in a conditional restore"
+      printf '#TS:100\r\n*1\r\n$4\r\nx' > "$dir/appendonly.aof.1.base.aof"
+      When run check_bytes
+      The status should be failure
+      The output should not include "Restore complete."
+      The file "$DATA_DIR/.kb-data-protection" should be exist
+      Assert cmp "$work/expected" "$DATA_DIR/appendonlydir/appendonly.aof.1.incr.aof"
     End
 
     It "does not report success when the manifest omits the truncated file"
