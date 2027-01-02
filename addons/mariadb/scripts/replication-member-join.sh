@@ -34,8 +34,9 @@ resolve_mariadb_cli() {
 }
 
 MARIADB_CLI="${MARIADB_CLI:-$(resolve_mariadb_cli || true)}"
+MARIADB_INTERNAL_ROOT_USER="${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}"
 
-local_sql()   { "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 --connect-timeout=5 -N -s "$@"; }
+local_sql()   { "${MARIADB_CLI}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 -h127.0.0.1 --connect-timeout=5 -N -s "$@"; }
 host_sql()    { local host="$1"; shift; "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" -P3306 "-h${host}" --connect-timeout=5 -N -s "$@"; }
 primary_sql() { host_sql "${ACTIVE_PRIMARY_HOST}" "$@"; }
 
@@ -372,7 +373,7 @@ prepare_fresh_replica_for_sql_thread_start() {
 query_slave_status_verbose() {
   local mariadb_cli
   mariadb_cli=$(resolve_mariadb_cli) || return 1
-  "${mariadb_cli}" "-u${MARIADB_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
+  "${mariadb_cli}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
     -P3306 -h127.0.0.1 -e "SHOW SLAVE STATUS\\G" 2>/dev/null || true
 }
 

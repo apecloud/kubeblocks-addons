@@ -11,6 +11,7 @@ Describe "replication-member-join.sh"
     export CLUSTER_NAME="mdb"
     export COMPONENT_NAME="mariadb"
     export CLUSTER_NAMESPACE="demo"
+    unset MARIADB_INTERNAL_ROOT_USER MARIADB_REPL_USER
     export MARIADB_ROOT_USER="root"
     export MARIADB_ROOT_PASSWORD="secret"
     export MARIADB_CLI="mariadb"
@@ -26,11 +27,46 @@ Describe "replication-member-join.sh"
     unset PRIMARY_SAMPLE_RETRIES PRIMARY_SAMPLE_SLEEP_SECONDS
     unset MYSQL_CLIENT_DIR
     unset CLUSTER_NAME COMPONENT_NAME CLUSTER_NAMESPACE
-    unset MARIADB_ROOT_USER MARIADB_ROOT_PASSWORD
+    unset MARIADB_ROOT_USER MARIADB_ROOT_PASSWORD MARIADB_INTERNAL_ROOT_USER MARIADB_REPL_USER
   }
   AfterEach "cleanup"
 
   Include ../scripts/replication-member-join.sh
+
+  Describe "memberJoin SQL accounts"
+    mariadb() {
+      local user host arg
+      for arg in "$@"; do
+        case "$arg" in
+          -u*) user=${arg#-u} ;;
+          -h*) host=${arg#-h} ;;
+        esac
+      done
+      printf '%s@%s\n' "$user" "$host"
+    }
+
+    check_accounts() {
+      __SOURCED__=1 . ../scripts/replication-member-join.sh
+      local_sql -e "STOP SLAVE;"
+      query_slave_status_verbose
+      primary_sql -e "SELECT @@server_id;"
+    }
+
+    It "uses the internal account only for local administration and status"
+      When call check_accounts
+      The line 1 should eq "kb_internal_root@127.0.0.1"
+      The line 2 should eq "kb_internal_root@127.0.0.1"
+      The line 3 should eq "root@${PRIMARY_HOST}"
+    End
+
+    It "honors a custom internal account without changing primary queries"
+      MARIADB_INTERNAL_ROOT_USER=custom_admin
+      When call check_accounts
+      The line 1 should eq "custom_admin@127.0.0.1"
+      The line 2 should eq "custom_admin@127.0.0.1"
+      The line 3 should eq "root@${PRIMARY_HOST}"
+    End
+  End
 
   Describe "is_self_primary()"
     Context "when primary service routes to this pod (same server_id)"
@@ -150,7 +186,9 @@ Describe "replication-member-join.sh"
   Describe "setup_replication()"
     Context "when pod has empty gtid_slave_pos (fresh pod)"
       It "does NOT set gtid_slave_pos (fresh pod replicates from binlog start)"
+        MARIADB_REPL_USER=replicator
         GTID_SET_CALLED=""
+        MASTER_USER_OK=""
         primary_sql() {
           case "$*" in
             *"gtid_binlog_pos"*) echo "0-1-100" ;;
@@ -158,6 +196,7 @@ Describe "replication-member-join.sh"
         }
         local_sql() {
           case "$*" in
+            *"MASTER_USER='replicator'"*) MASTER_USER_OK=yes ;;
             *"gtid_slave_pos;"*)  echo "" ;;
             *"gtid_slave_pos='"*) GTID_SET_CALLED="yes" ;;
             *"SHOW SLAVE STATUS"*) echo "some-slave-status-row" ;;
@@ -174,6 +213,7 @@ EOF
         }
         touch "${TEST_DIR}/.replication-pending"
         When call setup_replication
+        The variable MASTER_USER_OK should eq yes
         The variable GTID_SET_CALLED should eq ""
         The output should include "Replication started"
       End
@@ -362,6 +402,7 @@ EOF
     Context "when pod has existing gtid_slave_pos (rejoining pod)"
       It "keeps the local gtid_slave_pos and does not align to primary"
         GTID_SET_CALLED=""
+        MASTER_USER_OK=""
         primary_sql() {
           case "$*" in
             *"gtid_binlog_pos"*) echo "0-1-200" ;;
@@ -369,6 +410,7 @@ EOF
         }
         local_sql() {
           case "$*" in
+            *"MASTER_USER='root'"*) MASTER_USER_OK=yes ;;
             *"gtid_slave_pos;"*) echo "0-1-150" ;;
             *"gtid_slave_pos='"*) GTID_SET_CALLED="yes" ;;
             *"SHOW SLAVE STATUS"*) echo "some-slave-status-row" ;;
@@ -384,6 +426,7 @@ Last_SQL_Errno: 0
 EOF
         }
         When call setup_replication
+        The variable MASTER_USER_OK should eq yes
         The variable GTID_SET_CALLED should eq ""
         The output should include "Replication started"
       End
