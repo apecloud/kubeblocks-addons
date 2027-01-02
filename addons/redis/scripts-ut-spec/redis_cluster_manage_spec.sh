@@ -1275,9 +1275,7 @@ Describe "Redis Cluster Manage Bash Script Tests"
         return 1
       }
 
-      fix_unstable_cluster_and_defer() {
-        return 0
-      }
+      fix_unstable_cluster_and_defer() { echo "unexpected fix on $1" >&2; }
 
       count_node_slots() {
         echo "0"
@@ -1328,10 +1326,20 @@ Describe "Redis Cluster Manage Bash Script Tests"
       }
       After "un_setup"
 
+      It "returns 1 without fix or reshard when target slots are reached but coverage fails"
+        count_node_slots() { echo 8192; }
+        scale_out_shard_reshard() { echo "unexpected reshard" >&2; }
+        When call scale_out_redis_cluster_shard
+        The status should equal 1
+        The stdout should include "other_component_nodes: redis-shard-7hy-0"
+        The stderr should equal "Redis Cluster is not stable, deferring scale out for retry."
+      End
+
       It "returns error when failed to scale out shard reshard"
         When call scale_out_redis_cluster_shard
         The status should be failure
         The error should include "Failed to scale out shard reshard"
+        The error should not include "unexpected fix"
         The error should not include "unexpected check_node_in_cluster port"
         The stdout should include "Redis cluster scale out shard secondary node redis-shard-98x-1 successfully"
       End
