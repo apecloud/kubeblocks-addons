@@ -487,6 +487,7 @@ main() {
   _clear_stale_markers_on_start || return 1
   _capture_prior_graceful_shutdown_evidence
   rm -f "${DATA_DIR}/sst_in_progress" 2>/dev/null || true
+  rm -f -- "${DATA_DIR:?}"/{wsrep_sst.pid,rsync_sst.pid,stunnel.pid} || return 1
 
   local cluster_address
   cluster_address=$(build_cluster_address)
