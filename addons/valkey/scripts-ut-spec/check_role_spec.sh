@@ -11,22 +11,10 @@ source ./utils.sh
 common_library_file="./common.sh"
 generate_common_library $common_library_file
 
-# Contract under test (roleProbe stdout): exactly ONE role token, `primary` or
-# `secondary`, or NOTHING when no Sentinel answered at all.  The controller
-# looks the whole stdout up in the ComponentDefinition's roles[] map; a match
-# sets the pod's role label, anything else (an extra version token, a sentence,
-# an empty string) makes it DELETE the label.
-#
-# Role resolution order — majority vote over the whole Sentinel fleet:
-#   1. `SENTINEL GET-MASTER-ADDR-BY-NAME <VALKEY_COMPONENT_NAME>` on every
-#      Sentinel: the address (two lines: host + port) reported by the most
-#      Sentinels is the cluster master.  This pod is primary iff that address is
-#      its own announced address, else secondary.
-#   2. Every Sentinel query failed (unreachable / credentials refused) → print
-#      nothing.
-#   3. At least one Sentinel answered but none knows a master → local
-#      `INFO replication` decides (master → primary, slave → secondary, anything
-#      else → non-zero exit so the sample is skipped).
+# Successful probes emit one role token. A strict Sentinel majority and a
+# local master are both required for a voted primary. Without a majority,
+# a slave reports secondary and other roles skip the sample. If all queries
+# fail, report secondary. Replies without a master allow local bootstrap.
 Describe "Valkey Check-Role Bash Script Tests"
   Include $common_library_file
   Include ../scripts/check-role.sh
@@ -122,25 +110,31 @@ Describe "Valkey Check-Role Bash Script Tests"
     End
   End
 
-  Describe "collect_sentinel_targets() — headless service first, pods after"
-    It "asks the Sentinel headless service before the individual pods"
+  Describe "collect_sentinel_targets()"
+    It "asks only the individual pods when both sources are configured"
       export SENTINEL_HEADLESS_SVC_HOST="sentinel-headless.ns.svc"
       export SENTINEL_POD_FQDN_LIST="s-0.h.ns.svc,s-1.h.ns.svc"
       When call collect_sentinel_targets
       The status should be success
-      The line 1 of stdout should eq "sentinel-headless.ns.svc"
-      The line 2 of stdout should eq "s-0.h.ns.svc"
-      The line 3 of stdout should eq "s-1.h.ns.svc"
+      The line 1 of stdout should eq "s-0.h.ns.svc"
+      The line 2 of stdout should eq "s-1.h.ns.svc"
+      The lines of stdout should eq 2
     End
 
     It "drops empty entries and duplicates"
       export SENTINEL_HEADLESS_SVC_HOST="sentinel-headless.ns.svc"
-      export SENTINEL_POD_FQDN_LIST=",s-0.h.ns.svc,,sentinel-headless.ns.svc"
+      export SENTINEL_POD_FQDN_LIST=",s-0.h.ns.svc,,s-0.h.ns.svc"
       When call collect_sentinel_targets
       The status should be success
-      The line 1 of stdout should eq "sentinel-headless.ns.svc"
-      The line 2 of stdout should eq "s-0.h.ns.svc"
-      The lines of stdout should eq 2
+      The stdout should eq "s-0.h.ns.svc"
+    End
+
+    It "falls back to headless when all pod entries are empty"
+      export SENTINEL_HEADLESS_SVC_HOST="sentinel-headless.ns.svc"
+      export SENTINEL_POD_FQDN_LIST=",,"
+      When call collect_sentinel_targets
+      The status should be success
+      The stdout should eq "sentinel-headless.ns.svc"
     End
 
     It "uses only the pod list when the headless service is not rendered"
@@ -217,26 +211,29 @@ Describe "Valkey Check-Role Bash Script Tests"
     End
   End
 
-  Describe "vote_master_addr() — most reported address wins"
+  Describe "vote_master_addr() — strict majority of targets"
     It "picks the address the majority reported"
-      votes() { vote_master_addr "${1}"; }
-      When call votes $'10.0.0.9:31281\n10.0.0.123:6379\n10.0.0.9:31281\n'
+      When call vote_master_addr $'10.0.0.9:31281\n10.0.0.123:6379\n10.0.0.9:31281\n' 3
       The status should be success
       The stdout should eq "10.0.0.9:31281"
     End
 
     It "returns nothing when no Sentinel answered with an address"
-      votes() { vote_master_addr "${1}"; }
-      When call votes ""
+      When call vote_master_addr "" 3
       The status should be success
       The stdout should eq ""
     End
 
-    It "breaks a tie deterministically (lexicographically smallest)"
-      votes() { vote_master_addr "${1}"; }
-      When call votes $'10.0.0.9:31281\n10.0.0.123:6379\n'
+    It "returns no winner on a tie"
+      When call vote_master_addr $'10.0.0.9:31281\n10.0.0.123:6379\n' 2
       The status should be success
-      The stdout should eq "10.0.0.123:6379"
+      The stdout should eq ""
+    End
+
+    It "rejects a vote without a target count"
+      When call vote_master_addr "10.0.0.9:31281" ""
+      The status should be success
+      The stdout should eq ""
     End
   End
 
@@ -341,14 +338,28 @@ Describe "Valkey Check-Role Bash Script Tests"
   End
 
   Describe "decide_role() — vote result vs local fallback"
-    It "is primary when the voted address is this pod's own"
+    It "reports secondary when the vote names this demoted slave"
       CURRENT_POD_NAME="mycluster-valkey-1"
       KB_POD_FQDN="mycluster-valkey-1.mycluster-valkey-headless.default.svc.cluster.local"
       voted_host="mycluster-valkey-1.mycluster-valkey-headless.default.svc.cluster.local"
       voted_port="6379"
       When call decide_role "role:slave" "voted" "vote"
       The status should be success
-      The stdout should eq "primary"
+      The stdout should eq "secondary"
+    End
+
+    Context "when the vote names this pod"
+      Parameters:value "" "role:loading"
+
+      It "skips the sample for unknown local role '$1'"
+        voted_host="mycluster-valkey-1.h.ns.svc"
+        KB_POD_FQDN="${voted_host}"
+        voted_port="6379"
+        When run decide_role "$1" "voted" "vote"
+        The status should eq 1
+        The stdout should eq ""
+        The stderr should include "unknown role"
+      End
     End
 
     It "is secondary when the voted address belongs to another pod"
@@ -483,6 +494,8 @@ Describe "Valkey Check-Role Bash Script Tests"
           *"info replication"*) printf '%s\n' "${KP_LOCAL_ROLE}" ;;
           *"get-master-addr-by-name"*)
             case "$*" in
+              *"sentinel-timeout"*) return 124 ;;
+              *"sentinel-0"*|*"sentinel-headless"*) printf 'mycluster-valkey-1.h.ns.svc\n6379\n' ;;
               *"sentinel-down"*) return 1 ;;
               *"sentinel-nil"*)  return 0 ;;
               *"sentinel-mine"*) printf '%s\n%s\n' "${KP_OWN_HOST}" "${KP_OWN_PORT}" ;;
@@ -511,6 +524,28 @@ Describe "Valkey Check-Role Bash Script Tests"
       The stdout should eq "primary"
     End
 
+    It "is secondary when a majority still votes for this demoted slave"
+      export KP_LOCAL_ROLE="role:slave"
+      export SENTINEL_POD_FQDN_LIST="sentinel-mine,sentinel-mine-2,sentinel-other"
+      When call __check_role_main
+      The status should be success
+      The stdout should eq "secondary"
+    End
+
+    It "is secondary when demoted during the vote despite winning it"
+      export SENTINEL_POD_FQDN_LIST="sentinel-mine,sentinel-mine-2,sentinel-mine-3"
+      sentinel_query_master_addr() {
+        if [ "$1" = "sentinel-mine-3" ]; then
+          KP_LOCAL_ROLE="role:slave"
+        fi
+        SENTINEL_ADDR_HOST="${KP_OWN_HOST}"
+        SENTINEL_ADDR_PORT="${KP_OWN_PORT}"
+      }
+      When call __check_role_main
+      The status should be success
+      The stdout should eq "secondary"
+    End
+
     It "is secondary when the fleet reports another pod's address"
       # The regression this rewrite targets: a never-rolled pod whose engine
       # still says master must not claim primary while the fleet elected the
@@ -526,6 +561,56 @@ Describe "Valkey Check-Role Bash Script Tests"
       When call __check_role_main
       The status should be success
       The stdout should eq "secondary"
+    End
+
+    It "does not count the stale Sentinel twice via headless during failover"
+      export CURRENT_POD_NAME="mycluster-valkey-2"
+      export KB_POD_FQDN="mycluster-valkey-2.h.ns.svc"
+      export SENTINEL_HEADLESS_SVC_HOST="sentinel-headless"
+      export SENTINEL_POD_FQDN_LIST="sentinel-0,sentinel-fqdn-1,sentinel-fqdn-2"
+      When call __check_role_main
+      The status should be success
+      The stdout should eq "primary"
+    End
+
+    It "uses a single headless vote when the pod list is empty"
+      export SENTINEL_HEADLESS_SVC_HOST="sentinel-mine"
+      export SENTINEL_POD_FQDN_LIST=""
+      When call __check_role_main
+      The status should be success
+      The stdout should eq "primary"
+    End
+
+    Context "without a strict majority"
+      Parameters
+        "sentinel-mine,sentinel-other,sentinel-timeout"
+        "sentinel-mine,sentinel-timeout,sentinel-timeout-2"
+      End
+
+      It "skips a local master without a majority from $1"
+        export SENTINEL_POD_FQDN_LIST="$1"
+        When run __check_role_main
+        The status should eq 1
+        The stdout should eq ""
+        The stderr should include "no strict majority"
+      End
+
+      It "reports a local slave as secondary without a majority from $1"
+        export SENTINEL_POD_FQDN_LIST="$1"
+        export KP_LOCAL_ROLE="role:slave"
+        When call __check_role_main
+        The status should be success
+        The stdout should eq "secondary"
+      End
+    End
+
+    It "skips an unknown role when only one Sentinel knows a master"
+      export SENTINEL_POD_FQDN_LIST="sentinel-mine,sentinel-nil,sentinel-down"
+      export KP_LOCAL_ROLE=""
+      When run __check_role_main
+      The status should eq 1
+      The stdout should eq ""
+      The stderr should include "no strict majority"
     End
 
     It "recognises this pod when the fleet reports its FQDN"
@@ -591,20 +676,21 @@ Describe "Valkey Check-Role Bash Script Tests"
       The stdout should eq "primary"
     End
 
-    It "honours the SENTINEL_MAX_ATTEMPTS cap"
-      # 1 is enough to test the cap: only the headless service is asked, and it
-      # is the unreachable one, so the vote never sees the reachable pod.
-      export SENTINEL_HEADLESS_SVC_HOST="sentinel-down.h.ns.svc"
-      export SENTINEL_POD_FQDN_LIST="sentinel-mine.h.ns.svc"
+    It "counts only the first pod when SENTINEL_MAX_ATTEMPTS is one"
+      export SENTINEL_POD_FQDN_LIST="sentinel-mine,sentinel-other-a,sentinel-other-b"
       sentinel_max_attempts="1"
-      capped() {
-        local out
-        out=$(__check_role_main 2>/dev/null)
-        printf 'token=[%s]' "${out}"
-      }
-      When call capped
+      When call __check_role_main
       The status should be success
-      The stdout should eq "token=[secondary]"
+      The stdout should eq "primary"
+    End
+
+    It "counts a timeout among the two attempted targets"
+      export SENTINEL_POD_FQDN_LIST="sentinel-mine,sentinel-timeout,sentinel-mine-2"
+      sentinel_max_attempts="2"
+      When run __check_role_main
+      The status should eq 1
+      The stdout should eq ""
+      The stderr should include "no strict majority"
     End
   End
 
@@ -615,7 +701,7 @@ Describe "Valkey Check-Role Bash Script Tests"
       The stdout should include "get-master-addr-by-name"
     End
 
-    It "uses the Sentinel headless service as the first query target"
+    It "supports the Sentinel headless service fallback"
       When call grep -F 'SENTINEL_HEADLESS_SVC_HOST' "${check_role_script}"
       The status should be success
       The stdout should include "SENTINEL_HEADLESS_SVC_HOST"
@@ -651,9 +737,10 @@ Describe "Valkey Check-Role Bash Script Tests"
       The stdout should include "vote_master_addr"
     End
 
-    It "keeps no strict-majority quorum logic from the previous design"
-      When call grep -E 'min_valid|quorum_keys|split_view' "${check_role_script}"
-      The status should be failure
+    It "requires a strict majority of attempted targets"
+      When call grep -F 'best_count * 2 > total_targets' "${check_role_script}"
+      The status should be success
+      The stdout should include "best_count"
     End
 
     It "never emits a second (version) token"
