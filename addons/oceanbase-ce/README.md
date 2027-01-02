@@ -42,6 +42,41 @@ When upgrading the addon manually, use `helm upgrade --reset-then-reuse-values`.
 Grant write access to BackupPolicy and Restore resources and Cluster environment variables only to principals trusted with database and backup credentials, or use an admission policy to restrict Job image sources.
 Before upgrading the addon, check BackupPolicy objects annotated with `dataprotection.kubeblocks.io/disable-sync-from-template: "true"`. They keep their existing backup methods, including any custom `env`, and do not receive the new `OB_IMAGE` mapping.
 
+### Data file sizing and upgrades
+
+`oceanbase-ce-1.0.3` uses `oceanbase-ce-config-1.0.3` to reserve space for slog
+and filesystem overhead. For a `data-file` volume of D whole GiB (rounded down),
+`datafile_size` is `max(1, min(round(0.85 * D), floor(0.92 * D) - 4))` GiB.
+A 20 GiB volume yields `14G`, and a 50 GiB volume yields `42G`.
+Use at least **6 GiB** for `data-file`. The separate `data-log` volume still uses 85%.
+
+Keep the default `extra.keepResource: true` when upgrading the addon. Existing
+clusters need their original `ComponentDefinition`, `ParamConfigRenderer` and
+`oceanbase-ce-config` ConfigMap to keep the original size (`43G` for 50 GiB).
+If you previously disabled retention, arrange to preserve these resources before upgrading.
+
+Prefer an `OpsRequest` for changes to an existing cluster. Reapplying a complete
+Cluster manifest or upgrading the cluster chart can replace `componentSpecs`
+and drop the original definition. OceanBase cannot shrink an existing data file.
+Before either operation, look up the running cluster's definition.
+
+```sh
+kubectl get cluster <name> -n <ns> -o jsonpath='{.spec.componentSpecs[0].componentDef}'
+```
+
+Set `spec.componentSpecs[0].componentDef` to that exact name in the manifest.
+For `oceanbase-ce-cluster` 1.0.2 or later, pass `--set componentDef=<original-definition>`
+on each upgrade and preserve the original values (`-f <original-values.yaml>` or
+`--reuse-values`). Otherwise, values that are not set again, such as `replicas`,
+return to the chart defaults. In both cases, preserve the original `serviceVersion`
+(chart value `version`), storage sizes and current CPU and memory settings.
+Do not roll a pinned cluster back to chart 1.0.1 because it drops `componentDef`.
+
+After upgrading the `oceanbase-ce` addon release, **do not use `helm rollback`
+to return to 1.0.2**. Helm can fail when it tries to recreate the 1.0.2
+`ComponentDefinition` and `ParamConfigRenderer` retained by `keep`.
+Upgrade to a newer patch release instead.
+
 ## Prerequisites
 
 - Kubernetes cluster >= v1.21
@@ -264,6 +299,8 @@ kubectl apply -f examples/oceanbase-ce/scale-in.yaml
 #### Scale-in/out using Cluster API
 
 Alternatively, you can update the `replicas` field in the `spec.componentSpecs.replicas` section to your desired non-zero number.
+Keep the existing `componentDef` and `serviceVersion` in this and all subsequent
+Cluster API examples, and whenever you reapply a complete Cluster manifest.
 
 ```yaml
 # snippet of cluster.yaml
@@ -272,7 +309,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
-      serviceVersion: "4.3.0"
+      componentDef: oceanbase-ce-1.0.2 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.0" # Use the exact serviceVersion from your running cluster.
       disableExporter: false
       replicas: 3 # increase `replicas` for scaling in, and decrease for scaling out
 ```
@@ -323,6 +361,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.0.2 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.0" # Use the exact serviceVersion from your running cluster.
       replicas: 1
       resources:
         requests:
@@ -392,6 +432,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.0.2 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.0" # Use the exact serviceVersion from your running cluster.
       stop: true  # set stop `true` to stop the component
       replicas: 1
 ```
@@ -429,6 +471,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.0.2 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.0" # Use the exact serviceVersion from your running cluster.
       stop: false  # set to `false` (or remove this field) to start the component
       replicas: 1
 ```
@@ -705,6 +749,11 @@ kubectl apply -f examples/oceanbase-ce/expose-disable.yaml
 #### Expose SVC using Cluster API
 
 Alternatively, you may expose service by updating `spec.services`
+
+Prefer the Expose OpsRequest above for an existing cluster. Reapplying the
+complete `cluster.yaml` replaces `componentSpecs` even if you only add a
+service, so keep the existing `componentDef` and `serviceVersion` in the
+manifest.
 
 ```yaml
 # snippet of cluster.yaml

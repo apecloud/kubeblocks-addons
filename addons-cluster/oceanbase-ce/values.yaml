@@ -2,6 +2,7 @@ nameOverride: ""
 fullnameOverride: ""
 
 version: "4.3.0"
+componentDef: ""
 
 zoneCount: 1
 replicas: 3

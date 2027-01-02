@@ -4,9 +4,27 @@ metadata:
   name: {{ include "oceanbase-ce.cm.config" . }}
   labels:
     {{- include "oceanbase-ce.labels" . | nindent 4 }}
+  {{- with (include "kblib.helm.resourcePolicy" . | trim) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 data:
   oceanbase.conf: |-
     {{- .Files.Get "config/oceanbase-config.tpl" | nindent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "oceanbase-ce.cm.legacyConfig" . }}
+  labels:
+    {{- include "oceanbase-ce.labels" . | nindent 4 }}
+  {{- with (include "kblib.helm.resourcePolicy" . | trim) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+data:
+  oceanbase.conf: |-
+    {{- .Files.Get "config/oceanbase-config-legacy.tpl" | nindent 4 }}
 ---
 apiVersion: v1
 kind: ConfigMap
