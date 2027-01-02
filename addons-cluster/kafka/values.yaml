@@ -106,8 +106,8 @@ monitor:
     cpu: 0.5
     memory: 1
 
-## kafka broker's jvm heap setting
-brokerHeap: -XshowSettings:vm -XX:MaxRAMPercentage=100 -Ddepth=64
+## Leave empty to set broker -Xmx to half the container memory limit, capped at 6Gi. Set JVM heap options to override.
+brokerHeap: ""
 
 ## kafka broker's jvm heap setting
 ## only effective when clusterMode='separated'

@@ -122,8 +122,10 @@ will deprecated:
 
 {{- define "kafka-cluster.brokerCommonEnv" -}}
 {{- include "kafka-cluster.basicEnv" . }}
+{{- if .Values.brokerHeap }}
 - name: KB_KAFKA_BROKER_HEAP
   value: "{{ .Values.brokerHeap }}"
+{{- end }}
 - name: KB_KAFKA_CONTROLLER_HEAP
   value: "{{ .Values.controllerHeap }}"
 - name: KB_BROKER_DIRECT_POD_ACCESS
