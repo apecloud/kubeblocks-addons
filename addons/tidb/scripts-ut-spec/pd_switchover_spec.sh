@@ -36,6 +36,9 @@ Describe "PD switchover"
                 ;;
             *" member leader transfer "*|*" member leader resign")
                 echo "$*" >> "$actions"
+                if [[ "$*" == *" member leader transfer ${unreachable:-}" ]]; then
+                    action_error="MoveLeader timed out"
+                fi
                 if [[ -n ${action_error:-} ]]; then
                     echo "$action_error" >&2
                     return 7
@@ -89,9 +92,40 @@ Describe "PD switchover"
         The contents of file "$actions" should include "$tls member leader transfer pd-1"
     End
 
-    It "transfers to the first registered retained pod in FQDN order on scale-in"
+    It "indexes only registered retained pods by seed in FQDN order"
         KB_SWITCHOVER_CANDIDATE_NAME=""
         PD_POD_FQDN_LIST="pd-3.peer,,pd-2.peer,pd-1.peer"
+        When call read_pd_leader 3
+        The status should be success
+        The output should equal $'pd-0\tpd-1'
+    End
+
+    retry_scale_in() {
+        # Unsetting RANDOM removes its special Bash behavior for this example.
+        unset RANDOM SECONDS
+        SECONDS=0
+        RANDOM=0
+        run_pd_switchover && return 1
+        RANDOM=1
+        run_pd_switchover
+    }
+
+    It "can switch to a healthy retained pod on a later call while pd-0 stays unreachable"
+        KB_SWITCHOVER_CANDIDATE_NAME=""
+        unreachable=pd-0
+        HOSTNAME=pd-3
+        current=pd-3
+        member_list='[{"name":"pd-0"},{"name":"pd-1"},{"name":"pd-2"},{"name":"pd-3"}]'
+        When call retry_scale_in
+        The status should be success
+        The stderr should include "MoveLeader timed out"
+        The contents of file "$actions" should include "member leader transfer pd-0"
+        The contents of file "$actions" should include "member leader transfer pd-1"
+    End
+
+    It "transfers to the only registered retained pod on scale-in"
+        KB_SWITCHOVER_CANDIDATE_NAME=""
+        PD_POD_FQDN_LIST="pd-3.peer,,pd-2.peer"
         When call run_pd_switchover
         The status should be success
         The contents of file "$query" should equal "-u http://127.0.0.1:2379 member"

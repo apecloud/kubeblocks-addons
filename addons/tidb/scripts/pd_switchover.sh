@@ -12,11 +12,12 @@ read_pd_leader() {
     # pd-ctl can print errors to stdout and exit zero. A valid election gap yields no name.
     if ! members=$(pd_ctl member) ||
         ! state=$(jq -r --arg pods "${PD_POD_FQDN_LIST:-}" --arg self "$HOSTNAME" \
-            --arg candidate "${KB_SWITCHOVER_CANDIDATE_NAME:-}" '
+            --argjson seed "$1" --arg candidate "${KB_SWITCHOVER_CANDIDATE_NAME:-}" '
             (.leader.name | select(type == "string" and length > 0)) as $leader |
             ($pods | split(",") | map(split(".")[0] | select(length > 0))) as $retained |
             if $candidate == "" and $leader == $self and all($retained[]; . != $self) then
-                (first($retained[] as $pod | select(any(.members[]?; .name == $pod)) | $pod) // "") as $target |
+                [$retained[] as $pod | select(any(.members[]?; .name == $pod)) | $pod] as $targets |
+                (if ($targets | length) > 0 then $targets[$seed % ($targets | length)] else "" end) as $target |
                 [$leader, $target] | @tsv
             else $leader end' <<< "$members" 2>/dev/null); then
         [[ -z $members ]] || printf '%s\n' "$members" >&2
@@ -43,7 +44,7 @@ run_pd_switchover() {
     . "${TIDB_SCRIPTS_DIR:-/scripts}/common.sh"
     set_component_tls_variables
 
-    local action=(resign) target
+    local action=(resign) target seed
 
     # Controllers do not retry failed switchovers. Switchover OpsRequests fail
     # immediately, while scale-in and rolling updates log the error and continue.
@@ -51,7 +52,8 @@ run_pd_switchover() {
     # Without an explicit candidate, only act while this pod is the known leader.
     local deadline=$((SECONDS + 6)) result="" rc="" leader
     while :; do
-        read -r leader target <<< "$(read_pd_leader)"
+        seed=$RANDOM
+        read -r leader target <<< "$(read_pd_leader "$seed")"
         switchover_complete "$leader" && return 0
         (( SECONDS < deadline )) || break
 
@@ -68,7 +70,7 @@ run_pd_switchover() {
                 return 0
             fi
 
-            read -r leader target <<< "$(read_pd_leader)"
+            read -r leader target <<< "$(read_pd_leader "$seed")"
             switchover_complete "$leader" && return 0
         elif [[ -z $rc ]]; then
             # Only wait out an election if we already attempted a switchover.
