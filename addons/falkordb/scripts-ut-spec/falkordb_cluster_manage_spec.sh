@@ -183,31 +183,37 @@ Describe "FalkorDB Cluster Manage Bash Script Tests"
   End
 
   Describe "find_exist_available_node()"
-    It "finds an available node from other undeleted components"
-      check_slots_covered() { %text
-        if [ "$1" = "node1:6379" ]; then
-          return 0
-        else
-          return 1
-        fi
-      }
-      get_cluster_nodes_info() { %text
-        echo "node1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460"
-      }
-      export other_undeleted_component_nodes=("node1:6379" "node2:6379")
-      export SERVICE_PORT="6379"
+    get_cluster_info() {
+      case "$1" in
+        isolated) printf 'cluster_state:fail\ncluster_known_nodes:1\ncluster_slots_assigned:0\n' ;;
+        broken) return 1 ;;
+        healthy) printf 'cluster_state:ok\ncluster_known_nodes:8\ncluster_slots_assigned:16384\n' ;;
+        *) printf 'cluster_state:fail\ncluster_known_nodes:8\ncluster_slots_assigned:%s\n' "$2" ;;
+      esac
+    }
+    get_cluster_nodes_info() {
+      [[ "$1" != unreadable ]] || return 1
+      echo "a $1:31001@41001,pod.svc myself,master - 0 0 1 connected 0-4095 [160->-b]"
+    }
+
+    It "uses the best assigned fail node with open slots and its advertised address"
+      other_undeleted_component_nodes=(isolated:1 a:100 b:16384)
       When call find_exist_available_node
       The status should be success
-      The output should eq "10.0.0.1:6379"
+      The output should eq "b:31001"
     End
 
-    It "returns empty string when no available node found"
-      check_slots_covered() { return 1; }
-      get_cluster_nodes_info() { return 1; }
-      export other_undeleted_component_nodes=("node1:6379" "node2:6379")
-      export SERVICE_PORT="6379"
+    It "prefers a healthy member"
+      other_undeleted_component_nodes=(a:16384 healthy:6379)
       When call find_exist_available_node
+      The output should eq "healthy:31001"
       The status should be success
+    End
+
+    It "rejects isolated nodes and failed queries"
+      other_undeleted_component_nodes=(broken:1 isolated:2 unreadable:3)
+      When call find_exist_available_node
+      The status should eq 1
       The output should be blank
     End
   End
@@ -244,93 +250,45 @@ Describe "FalkorDB Cluster Manage Bash Script Tests"
     End
   End
 
-  Describe "get_current_comp_nodes_for_scale_in()"
-    Context "when cluster nodes info contains only one line"
-      get_cluster_nodes_info() {
-        cluster_nodes_info="4958e6dca033cd1b321922508553fab869a29d 10.42.0.227:6379@16379,falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc master - 0 1711958289570 4 connected 0-1364 5461-6826 10923-12287"
-        echo "$cluster_nodes_info"
-      }
-      It "returns early when cluster nodes info contains only one line"
-        When call get_current_comp_nodes_for_scale_in "falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc" "6379"
-        The status should be success
-        The stdout should include "Cluster nodes info contains only one line, returning..."
-      End
+  Describe "get_scaling_nodes()"
+    get_cluster_nodes_info() { echo "$snapshot"; return "${rc:-0}"; }
+    snapshot=$'a a:1@2,a.svc myself,master - 0 0 1 connected 0-100\nb b:1@2,b.svc slave a 0 0 1 disconnected'
+
+    It "keeps disconnected replicas in a valid snapshot"
+      When call get_scaling_nodes a:1
+      The status should be success
+      The output should eq "$snapshot"
     End
 
-    Context "when using advertised ports"
-      get_cluster_nodes_info() {
-        cluster_nodes_info="4958e6dca033cd1b321922508553fab869a29d 10.42.0.227:31000@32000,falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc master - 0 1711958289570 4 connected 0-1364 5461-6826 10923-12287"$'\n'"7381c6dca033cd1b321922508553fab869a29e 10.42.0.228:31001@32001,falkordb-shard-sxj-1.falkordb-shard-sxj-headless.default.svc slave 4958e6dca033cd1b321922508553fab869a29d 0 1711958289570 4 connected"
-        echo "$cluster_nodes_info"
-      }
-
-      setup() {
-        export CURRENT_SHARD_ADVERTISED_PORT="falkordb-shard-sxj-0:31000,falkordb-shard-sxj-1:31001"
-        export CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-sxj"
-        export current_comp_primary_node=()
-        export current_comp_other_nodes=()
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_ADVERTISED_PORT
-        unset CURRENT_SHARD_COMPONENT_NAME
-        unset cluster_nodes_info
-      }
-      After "un_setup"
-
-      It "parses current component nodes correctly when using advertised ports"
-        When call get_current_comp_nodes_for_scale_in "falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc" "6379"
-        The status should be success
-        The variable current_comp_primary_node should equal "10.42.0.227:31000"
-        The variable current_comp_other_nodes should equal "10.42.0.228:31001"
-        The stdout should include "current_comp_primary_node: 10.42.0.227:31000"
-      End
+    It "rejects failed reads even with partial output"
+      rc=1
+      When call get_scaling_nodes a:1
+      The status should eq 1
     End
 
-    Context "when not using advertised ports"
-      get_cluster_nodes_info() {
-        cluster_nodes_info="4958e6dca033cd1b321922508553fab869a29d 10.42.0.227:6379@16379,falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc master - 0 1711958289570 4 connected 0-1364 5461-6826 10923-12287"$'\n'"7381c6dca033cd1b321922508553fab869a29e 10.42.0.228:6379@16379,falkordb-shard-sxj-1.falkordb-shard-sxj-headless.default.svc slave 4958e6dca033cd1b321922508553fab869a29d 0 1711958289570 4 connected"
-        echo "$cluster_nodes_info"
-      }
-      setup() {
-        unset CURRENT_SHARD_ADVERTISED_PORT
-        export CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-sxj"
-        export SERVICE_PORT="6379"
-        export current_comp_primary_node=()
-        export current_comp_other_nodes=()
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_NAME
-        unset SERVICE_PORT
-        unset cluster_nodes_info
-      }
-      After "un_setup"
-
-      It "parses current component nodes correctly when not using advertised ports"
-        When call get_current_comp_nodes_for_scale_in "falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc" "6379"
-        The status should be success
-        The variable current_comp_primary_node should equal "falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc:6379"
-        The variable current_comp_other_nodes should equal "falkordb-shard-sxj-1.falkordb-shard-sxj-headless.default.svc:6379"
-        The stdout should include "current_comp_primary_node: falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc:6379"
-      End
-    End
-
-    Context "when failed to get cluster nodes info"
-      get_cluster_nodes_info() {
-        return 1
-      }
-
-      It "returns error when failed to get cluster nodes info"
-        When call get_current_comp_nodes_for_scale_in "falkordb-shard-sxj-0.falkordb-shard-sxj-headless.default.svc" "6379"
-        The status should be failure
-        The stderr should include "Failed to get cluster nodes info in get_current_comp_nodes_for_scale_in"
-      End
+    It "rejects malformed links"
+      snapshot=${snapshot/disconnected/unknown}
+      When call get_scaling_nodes a:1
+      The status should eq 1
+      The output should not include disconnected
     End
   End
 
   Describe "init_current_comp_default_nodes_for_scale_out()"
+    It "uses the configured host network port and announced IP"
+      CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE=falkordb-shard-sxj-0
+      CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE=falkordb-shard-sxj-0.svc
+      REDIS_CLUSTER_HOST_NETWORK_PORT=1050
+      REDIS_CLUSTER_ALL_SHARDS_HOST_NETWORK_PORT=shard-sxj:1050
+      redis_config_get() {
+        [[ "$#" == 4 && "$2" == 1050 && "$4" == "config get cluster-announce-ip" ]] || return 1
+        printf 'cluster-announce-ip\n10.42.0.1\n'
+      }
+      When call init_current_comp_default_nodes_for_scale_out
+      The status should be success
+      The variable scale_out_shard_default_primary_node['falkordb-shard-sxj-0'] should eq "10.42.0.1:1050"
+    End
+
     Context "when using advertised ports"
       min_lexicographical_order_pod() {
         echo "falkordb-shard-sxj-0"
@@ -1135,877 +1093,346 @@ d-98x-redis-advertised-1:31318.shard-7hy@falkordb-shard-7hy-redis-advertised-0:3
     End
   End
 
-  Describe "scale_out_redis_cluster_shard()"
-    Context "when required environment variables are not set"
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME=""
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED=""
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED=""
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE=""
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE=""
-      }
-      Before "setup"
+  Describe "resumable shard scaling"
+    CURRENT_SHARD_COMPONENT_NAME=db-shard-x
+    CURRENT_SHARD_COMPONENT_SHORT_NAME=shard-x
+    CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE=db-shard-x-0,db-shard-x-1
+    CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE=db-shard-x-0.svc,db-shard-x-1.svc
+    ALL_SHARDS_POD_FQDN_LIST_COMBINED=seed.svc,db-shard-x-0.svc,db-shard-x-1.svc
+    ALL_SHARDS_POD_NAME_LIST_COMBINED=seed,db-shard-x-0,db-shard-x-1
+    ALL_SHARDS_COMPONENT_LIST=shard-a,shard-b,shard-c,shard-x
+    SERVICE_PORT=6379
+    actions=""
+    slots=3775
+    open=11967
+    master=yes
+    replica=yes
+    init_other_components_and_pods_info() { :; }
+    find_exist_available_node() { echo seed:6379; }
+    sync_acl_for_redis_cluster_shard() { :; }
+    sleep_when_ut_mode_false() { actions+=" wait-$1"; }
 
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-      }
-      After "un_setup"
+    # The seed remains reachable even after del-node has shut down a pod.
+    get_cluster_nodes_info() {
+      [[ "$1:$2" == seed:6379 ]] || return 1
+      echo "a a:1@2,db-shard-a-0.svc myself,master - 0 0 1 connected 4096-8191"
+      echo "b b:1@2,db-shard-b-0.svc master - 0 0 1 connected 8192-12287"
+      echo "c c:1@2,db-shard-c-0.svc ${third_role:-master} - 0 0 1 connected 12288-16383 ${spare:-}"
+      if [[ "$master" == yes ]]; then
+        local range=""
+        if (( slots > 0 )); then range="0-$((slots-1))"; fi
+        echo "x x:1@2,db-shard-x-${primary_ordinal:-0}.svc master - 0 0 1 connected $range"
+      fi
+      if [[ "$replica" == yes ]]; then
+        echo "r r:1@2,db-shard-x-${replica_ordinal:-1}.svc slave x 0 0 1 ${link:-connected}"
+      fi
+    }
+    check_slots_stable() {
+      actions+=" check"
+      open_slots_signature="$open"
+      [[ -z "$open" ]]
+    }
+    fix_cluster_slots() {
+      actions+=" fix-$open"
+      open=${after_fix:-}
+      slots=${fixed_slots:-$slots}
+    }
 
-      It "returns error when required environment variables are not set"
-        When call scale_out_redis_cluster_shard
-        The status should be failure
-        The error should include "Error: Required environment variable CURRENT_SHARD_COMPONENT_SHORT_NAME, ALL_SHARDS_POD_NAME_LIST_COMBINED, ALL_SHARDS_POD_FQDN_LIST_COMBINED, CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE and CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE are not set when scale out redis cluster shard"
-      End
+    It "does not repair a changing signature"
+      sleep_when_ut_mode_false() { open=11968; }
+      When call ensure_cluster_slots_stable seed:6379
+      The status should eq 1
+      The variable actions should eq " check check"
     End
 
-    Context "when failed to initialize the default primary and secondary nodes for scale out"
-      init_current_comp_default_nodes_for_scale_out() {
-        return 1
-      }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="falkordb-shard-98x-0.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-98x-1.falkordb-shard-98x-headless.kb-system.svc.cluster.local"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="falkordb-shard-98x-0.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-98x-1.falkordb-shard-98x-headless.kb-system.svc.cluster.local"
-        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-      }
-      After "un_setup"
-
-      It "returns error when failed to initialize the default primary and secondary nodes for scale out"
-        When call scale_out_redis_cluster_shard
-        The status should be failure
-        The error should include "Failed to initialize the default primary and secondary nodes for scale out"
-        The stdout should include "skip the pod falkordb-shard-98x-1 as it belongs the component shard-98x"
-      End
+    It "rechecks the fix and refuses a persistent open slot"
+      after_fix=11967
+      When call ensure_cluster_slots_stable seed:6379
+      The status should eq 1
+      The variable actions should eq " check wait-3 check fix-11967 check"
     End
 
-    Context "when failed to generate primary nodes when scaling out"
-      init_current_comp_default_nodes_for_scale_out() {
-        declare -gA scale_out_shard_default_primary_node
-        scale_out_shard_default_primary_node=()
-      }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-      }
-      After "un_setup"
-
-      It "returns error when failed to generate primary nodes when scaling out"
-        When call scale_out_redis_cluster_shard
-        The status should be failure
-        The error should include "Failed to generate primary nodes when scaling out"
-        The stdout should include "FalkorDB cluster scale out shard default primary and secondary nodes successfully"
-      End
-    End
-
-    Context "when the current component shard is already scaled out"
-      init_current_comp_default_nodes_for_scale_out() {
-        declare -gA scale_out_shard_default_primary_node
-        scale_out_shard_default_primary_node["falkordb-shard-98x-0"]="10.42.0.1:6379"
-      }
-
-      get_cluster_id() {
-        echo "cluster_id_123"
-      }
-
-      check_slots_covered() {
-        return 0
-      }
-
-      check_current_shard_other_nodes_are_joined() {
-        return 0
-      }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns success when the current component shard is already scaled out"
-        When call scale_out_redis_cluster_shard
-        The status should be success
-        The output should include "The current component shard is already scaled out, no need to scale out again."
-      End
-    End
-
-    Context "when reentry only needs to repair the current shard secondary"
-      init_current_comp_default_nodes_for_scale_out() {
-        declare -gA scale_out_shard_default_primary_node
-        scale_out_shard_default_primary_node["falkordb-shard-98x-0"]="10.42.0.1:6379"
-        declare -gA scale_out_shard_default_other_nodes
-        scale_out_shard_default_other_nodes["falkordb-shard-98x-1"]="10.42.0.2:6379"
-      }
-
-      get_cluster_id() {
-        echo "cluster_id_123"
-      }
-
-      check_slots_covered() {
-        return 0
-      }
-
-      check_current_shard_other_nodes_are_joined() {
-        return 1
-      }
-
-      find_exist_available_node() {
-        echo "10.42.0.3:6379"
-      }
-
-      check_node_in_cluster() {
-        return 1
-      }
-
-      secondary_replicated_to_primary() {
-        return 0
-      }
-
+    Describe "scale_out_redis_cluster_shard()"
+      scale_out_shard_primary_join_cluster() { actions+=" join"; master=yes; }
+      secondary_replicated_to_primary() { actions+=" add-$1-$3"; replica=yes; }
       scale_out_shard_reshard() {
-        echo "reshard should not run during secondary-only reentry repair" >&2
-        return 1
+        actions+=" move-${4:-all}-$2-$3"
+        [[ "${move_error:-}" != yes ]] || return 1
+        slots=$((slots+$3))
+        open=${after_move:-}
+        if [[ -n "${round_down:-}" && "${4:-all}" == all ]]; then
+          slots=$((slots-1))
+          spare=4095
+        fi
       }
 
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1,falkordb-shard-7hy-0,falkordb-shard-7hy-1"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2,10.42.0.3,10.42.0.4"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_COMPONENT_LIST="shard-98x,shard-7hy"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="shard-98x,shard-7hy"
-        export CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-98x"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-        unset CURRENT_SHARD_COMPONENT_NAME
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "repairs the missing secondary and skips reshard"
+      It "repairs slot 11967 before resuming a joined master from 3775 slots"
         When call scale_out_redis_cluster_shard
         The status should be success
-        The output should include "FalkorDB cluster scale out shard secondary node falkordb-shard-98x-1 successfully"
-        The error should not include "reshard should not run during secondary-only reentry repair"
+        The variable actions should eq " check wait-3 check fix-11967 check move-all-x-321 check"
       End
-    End
 
-    Context "when no exist available node found or cluster status is not ok"
-      init_current_comp_default_nodes_for_scale_out() {
-        declare -gA scale_out_shard_default_primary_node
-        scale_out_shard_default_primary_node["falkordb-shard-98x-0"]="10.42.0.1:6379"
-      }
-
-      get_cluster_id() {
-        echo "cluster_id_123"
-      }
-
-      check_slots_covered() {
-        return 1
-      }
-
-      find_exist_available_node() {
-        echo ""
-      }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns error when no exist available node found or cluster status is not ok"
+      It "recounts after repair and tops up a rounded move from a donor"
+        fixed_slots=3776
+        round_down=yes
         When call scale_out_redis_cluster_shard
-        The status should be failure
-        The error should include "No exist available node found or cluster status is not ok"
-        The stdout should include "FalkorDB cluster scale out shard default primary and secondary nodes successfully"
+        The status should be success
+        The variable actions should eq " check wait-3 check fix-11967 check move-all-x-320 move-c-x-1 check"
       End
-    End
 
-    Context "when failed to scale out shard primary node"
-      init_current_comp_default_nodes_for_scale_out() {
-        declare -gA scale_out_shard_default_primary_node
-        scale_out_shard_default_primary_node["falkordb-shard-98x-0"]="10.42.0.1:6379"
-      }
-
-      get_cluster_id() {
-        echo "cluster_id_123"
-      }
-
-      check_slots_covered() {
-        return 1
-      }
-
-      find_exist_available_node() {
-        echo "10.42.0.2:6379"
-      }
-
-      scale_out_shard_primary_join_cluster() {
-        return 1
-      }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns error when failed to scale out shard primary node"
+      It "rejects a successful CLI exit with too few slots"
+        scale_out_shard_reshard() { actions+=" short"; }
         When call scale_out_redis_cluster_shard
-        The status should be failure
-        The error should include "Failed to scale out shard primary node falkordb-shard-98x-0"
-        The stdout should include "FalkorDB cluster scale out shard default primary and secondary nodes successfully"
+        The status should eq 1
+        The variable actions should include "short"
       End
-    End
 
-    Context "when failed to scale out shard secondary node"
-      init_current_comp_default_nodes_for_scale_out() {
-        declare -gA scale_out_shard_default_primary_node
-        scale_out_shard_default_primary_node["falkordb-shard-98x-0"]="10.42.0.1:6379"
-        declare -gA scale_out_shard_default_other_nodes
-        scale_out_shard_default_other_nodes["falkordb-shard-98x-1"]="10.42.0.2:6379"
-      }
-
-      get_cluster_id() {
-        echo "cluster_id_123"
-      }
-
-      check_slots_covered() {
-        return 1
-      }
-
-      find_exist_available_node() {
-        echo "10.42.0.3:6379"
-      }
-
-      scale_out_shard_primary_join_cluster() {
-        return 0
-      }
-
-      check_node_in_cluster() {
-        echo "check_node_in_cluster args: $1 $2 $3"
-        return 1
-      }
-
-      secondary_replicated_to_primary() {
-        return 1
-      }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns error when failed to scale out shard secondary node"
+      It "fails if a move leaves an open slot"
+        after_move=110
         When call scale_out_redis_cluster_shard
-        The status should be failure
-        The error should include "Failed to scale out shard secondary node falkordb-shard-98x-1"
-        The stdout should include "FalkorDB cluster scale out shard primary node falkordb-shard-98x-0 successfully"
-        The stdout should include "primary_node_with_port: 10.42.0.1:6379, primary_node_fqdn: 10.42.0.1, mapping_primary_cluster_id: cluster_id_123"
-        The stdout should include "check_node_in_cluster args: 10.42.0.1 6379 falkordb-shard-98x-1"
+        The status should eq 1
+        The variable actions should include "move-all-x-321 check"
       End
-    End
 
-    Context "when failed to scale out shard reshard"
-      init_current_comp_default_nodes_for_scale_out() {
-        declare -gA scale_out_shard_default_primary_node
-        scale_out_shard_default_primary_node["falkordb-shard-98x-0"]="10.42.0.1:6379"
-        declare -gA scale_out_shard_default_other_nodes
-        scale_out_shard_default_other_nodes["falkordb-shard-98x-1"]="10.42.0.2:6379"
-      }
-
-      get_cluster_id() {
-        echo "cluster_id_123"
-      }
-
-      check_slots_covered() {
-        return 1
-      }
-
-      find_exist_available_node() {
-        echo "10.42.0.3:6379"
-      }
-
-      scale_out_shard_primary_join_cluster() {
-        return 0
-      }
-
-      secondary_replicated_to_primary() {
-        return 0
-      }
-
-      scale_out_shard_reshard() {
-        return 1
-      }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="falkordb-shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1,falkordb-shard-7hy-0,falkordb-shard-7hy-1"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2,10.42.0.3,10.42.0.4"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2,10.42.0.3,10.42.0.4"
-        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy"
-        export CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-98x"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-        unset CURRENT_SHARD_COMPONENT_NAME
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns error when failed to scale out shard reshard"
+      It "waits only after adding a new primary and adds missing members"
+        open=""
+        master=no
+        replica=no
+        slots=0
         When call scale_out_redis_cluster_shard
-        The status should be failure
-        The error should include "Failed to scale out shard reshard"
-        The stdout should include "FalkorDB cluster scale out shard secondary node falkordb-shard-98x-1 successfully"
+        The status should be success
+        The variable actions should eq " check join wait-5 add-db-shard-x-1.svc:6379-x move-all-x-4096 check"
       End
-    End
-  End
 
-  Describe "scale_in_redis_cluster_shard()"
-    Context "when required environment variables are not set"
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME=""
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED=""
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED=""
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE=""
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE=""
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-      }
-      After "un_setup"
-
-      It "returns 1 when required environment variables are not set"
-        When call scale_in_redis_cluster_shard
-        The status should be failure
-        The error should include "Error: Required environment variable CURRENT_SHARD_COMPONENT_SHORT_NAME, ALL_SHARDS_POD_NAME_LIST_COMBINED, ALL_SHARDS_POD_FQDN_LIST_COMBINED, CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE and CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE are not set when scale in redis cluster shard"
+      It "repairs a missing replica without moving slots at target"
+        open=""
+        replica=no
+        slots=4096
+        When call scale_out_redis_cluster_shard
+        The status should be success
+        The variable actions should eq " check add-db-shard-x-1.svc:6379-x check"
       End
-    End
 
-    Context "when the number of shards in the cluster is less than 3 after scaling down"
-      find_exist_available_node() {
-        echo "falkordb-shard-98x-0.namespace.svc.cluster.local:6379"
-      }
+      It "uses a promoted master and rejoins pod zero as a replica before resuming"
+        open=""
+        primary_ordinal=1
+        replica_ordinal=0
+        replica=no
+        When call scale_out_redis_cluster_shard
+        The status should be success
+        The variable actions should eq " check add-db-shard-x-0.svc:6379-x move-all-x-321 check"
+      End
 
-      get_current_comp_nodes_for_scale_in() {
-        current_comp_primary_node=("falkordb-shard-98x-0.namespace.svc.cluster.local:6379")
-        current_comp_other_nodes=("falkordb-shard-98x-1.namespace.svc.cluster.local:6379")
-      }
+      It "rejects a replica still missing from the final snapshot"
+        secondary_replicated_to_primary() { :; }
+        replica=no
+        slots=4096
+        When call scale_out_redis_cluster_shard
+        The status should eq 1
+      End
 
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1,falkordb-shard-7hy-0,falkordb-shard-7hy-1,falkordb-shard-jwl-0"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="falkordb-shard-98x-0.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-98x-1.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-7hy-0.falkordb-shard-7hy-headless.kb-system.svc.cluster.local,falkordb-shard-7hy-1.falkordb-shard-7hy-headless.kb-system.svc.cluster.local,falkordb-shard-jwl-0.falkordb-shard-jwl-headless.kb-system.svc.cluster.local"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="falkordb-shard-98x-0.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-98x-1.falkordb-shard-98x-headless.kb-system.svc.cluster.local"
-        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy,falkordb-shard-jwl"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy,falkordb-shard-jwl"
-        export CLUSTER_NAMESPACE="kb-system"
-        export CLUSTER_DOMAIN="cluster.local"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
+      It "stops before joining if ACL synchronization fails"
+        sync_acl_for_redis_cluster_shard() { return 1; }
+        When call scale_out_redis_cluster_shard
+        The status should eq 1
+        The variable actions should be blank
+      End
 
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-      }
-      After "un_setup"
+      It "stops when the primary cannot join"
+        master=no
+        scale_out_shard_primary_join_cluster() { return 1; }
+        When call scale_out_redis_cluster_shard
+        The status should eq 1
+        The variable actions should not include move
+      End
 
-      It "returns 1 when the number of shards in the cluster is less than 3 after scaling down"
-        When call scale_in_redis_cluster_shard
-        The status should be failure
-        The error should include "The number of shards in the cluster is less than 3 after scaling in, please check."
-        The stdout should include "other_undeleted_component_nodes: falkordb-shard-7hy-0.falkordb-shard-7hy-headless.kb-system.svc.cluster.local:6379 falkordb-shard-7hy-1.falkordb-shard-7hy-headless.kb-system.svc.cluster.local:6379 falkordb-shard-jwl-0.falkordb-shard-jwl-headless.kb-system.svc.cluster.local:6379"
+      It "stops when a replica cannot join"
+        replica=no
+        secondary_replicated_to_primary() { return 1; }
+        When call scale_out_redis_cluster_shard
+        The status should eq 1
+        The variable actions should not include move
+      End
+
+      It "propagates failed migrations"
+        move_error=yes
+        When call scale_out_redis_cluster_shard
+        The status should eq 1
       End
     End
 
-    Context "when scaling in redis cluster shard successfully"
-      find_exist_available_node() {
-        echo "falkordb-shard-98x-0.namespace.svc.cluster.local:6379"
-      }
-
-      get_current_comp_nodes_for_scale_in() {
-        current_comp_primary_node=("falkordb-shard-98x-0.namespace.svc.cluster.local:6379")
-        current_comp_other_nodes=("falkordb-shard-98x-1.namespace.svc.cluster.local:6379")
-      }
-
-      get_cluster_id() {
-        echo "cluster_id_123"
-      }
-
+    Describe "scale_in_redis_cluster_shard()"
+      open=160
+      slots=3936
+      link=disconnected
       scale_in_shard_rebalance_to_zero() {
-        return 0
+        actions+=" drain-$2-$slots"
+        slots=${left:-0}
+        open=${after_drain:-}
       }
-
       scale_in_shard_del_node() {
-        return 0
+        actions+=" del-$2"
+        if [[ "$2" == r ]]; then replica=no; else master=no; fi
       }
 
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1,falkordb-shard-7hy-0,falkordb-shard-7hy-1,falkordb-shard-jwl-0,falkordb-shard-jwl-1,falkordb-shard-kpl-0,falkordb-shard-kpl-1"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="falkordb-shard-98x-0.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-98x-1.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-7hy-0.falkordb-shard-7hy-headless.kb-system.svc.cluster.local,falkordb-shard-7hy-1.falkordb-shard-7hy-headless.kb-system.svc.cluster.local,falkordb-shard-jwl-0.falkordb-shard-jwl-headless.kb-system.svc.cluster.local,falkordb-shard-jwl-1.falkordb-shard-jwl-headless.kb-system.svc.cluster.local,falkordb-shard-kpl-0.falkordb-shard-kpl-headless.kb-system.svc.cluster.local,falkordb-shard-kpl-1.falkordb-shard-kpl-headless.kb-system.svc.cluster.local"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="falkordb-shard-98x-0.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-98x-1.falkordb-shard-98x-headless.kb-system.svc.cluster.local"
-        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy,falkordb-shard-jwl,falkordb-shard-kpl"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy,falkordb-shard-jwl,falkordb-shard-kpl"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-      }
-      After "un_setup"
-
-      It "returns 0 when scaling in redis cluster shard successfully"
+      It "repairs slot 160, drains 3936 slots and removes the replica first"
         When call scale_in_redis_cluster_shard
         The status should be success
-        The output should include "FalkorDB cluster scale in shard rebalance to zero successfully"
-        The output should include "FalkorDB cluster scale in shard delete node falkordb-shard-98x-0.namespace.svc.cluster.local:6379 successfully"
-        The output should include "FalkorDB cluster scale in shard delete node falkordb-shard-98x-1.namespace.svc.cluster.local:6379 successfully"
+        The variable actions should eq " check wait-3 check fix-160 check drain-x-3936 check del-r del-x check"
       End
-    End
 
-    Context "when failed to rebalance the cluster for the current component when scaling in"
-      find_exist_available_node() {
-        echo "falkordb-shard-98x-0.namespace.svc.cluster.local:6379"
-      }
-
-      get_current_comp_nodes_for_scale_in() {
-        current_comp_primary_node=("falkordb-shard-98x-0.namespace.svc.cluster.local:6379")
-        current_comp_other_nodes=("falkordb-shard-98x-1.namespace.svc.cluster.local:6379")
-      }
-
-      get_cluster_id() {
-        echo "cluster_id_123"
-      }
-
-      scale_in_shard_rebalance_to_zero() {
-        return 1
-      }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1,falkordb-shard-7hy-0,falkordb-shard-7hy-1,falkordb-shard-jwl-0,falkordb-shard-jwl-1,falkordb-shard-kpl-0,falkordb-shard-kpl-1"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="falkordb-shard-98x-0.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-98x-1.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-7hy-0.falkordb-shard-7hy-headless.kb-system.svc.cluster.local,falkordb-shard-7hy-1.falkordb-shard-7hy-headless.kb-system.svc.cluster.local,falkordb-shard-jwl-0.falkordb-shard-jwl-headless.kb-system.svc.cluster.local,falkordb-shard-jwl-1.falkordb-shard-jwl-headless.kb-system.svc.cluster.local,falkordb-shard-kpl-0.falkordb-shard-kpl-headless.kb-system.svc.cluster.local,falkordb-shard-kpl-1.falkordb-shard-kpl-headless.kb-system.svc.cluster.local"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="falkordb-shard-98x-0.falkordb-shard-98x-headless.kb-system.svc.cluster.local,falkordb-shard-98x-1.falkordb-shard-98x-headless.kb-system.svc.cluster.local"
-        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy,falkordb-shard-jwl,falkordb-shard-kpl"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy,falkordb-shard-jwl,falkordb-shard-kpl"
-        export CLUSTER_NAMESPACE="kb-system"
-        export CLUSTER_DOMAIN="cluster.local"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-      }
-      After "un_setup"
-
-      It "returns 1 when failed to rebalance the cluster for the current component when scaling in"
+      It "does not remove a master that still owns slots"
+        left=1
         When call scale_in_redis_cluster_shard
-        The status should be failure
-        The error should include "Failed to rebalance the cluster for the current component when scaling in"
-        The stdout should include "other_undeleted_component_nodes: falkordb-shard-7hy-0.falkordb-shard-7hy-headless.kb-system.svc.cluster.local:6379 falkordb-shard-7hy-1.falkordb-shard-7hy-headless.kb-system.svc.cluster.local:6379 falkordb-shard-jwl-0.falkordb-shard-jwl-headless.kb-system.svc.cluster.local:6379 falkordb-shard-jwl-1.falkordb-shard-jwl-headless.kb-system.svc.cluster.local:6379 falkordb-shard-kpl-0.falkordb-shard-kpl-headless.kb-system.svc.cluster.local:6379 falkordb-shard-kpl-1.falkordb-shard-kpl-headless.kb-system.svc.cluster.local:6379"
+        The status should eq 1
+        The variable actions should not include del
       End
-    End
 
-    Context "when failed to delete the node from the cluster when scaling in"
-      find_exist_available_node() {
-        echo "falkordb-shard-98x-0.namespace.svc.cluster.local:6379"
-      }
-
-      get_current_comp_nodes_for_scale_in() {
-        current_comp_primary_node=("falkordb-shard-98x-0.namespace.svc.cluster.local:6379")
-        current_comp_other_nodes=("falkordb-shard-98x-1.namespace.svc.cluster.local:6379")
-      }
-
-      get_cluster_id() {
-        echo "cluster_id_123"
-      }
-
-      scale_in_shard_rebalance_to_zero() {
-        return 0
-      }
-
-      scale_in_shard_del_node() {
-        return 1
-      }
-
-      setup() {
-        export CURRENT_SHARD_COMPONENT_SHORT_NAME="shard-98x"
-        export CURRENT_SHARD_COMPONENT_NAME="falkordb-shard-98x"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1,falkordb-shard-7hy-0,falkordb-shard-7hy-1,falkordb-shard-jwl-0,falkordb-shard-jwl-1,falkordb-shard-kpl-0,falkordb-shard-kpl-1"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="10.42.0.1,10.42.0.2,10.42.0.3,10.42.0.4,10.42.0.5,10.42.0.6,10.42.0.7,10.42.0.8"
-        export CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE="falkordb-shard-98x-0,falkordb-shard-98x-1"
-        export CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE="10.42.0.1,10.42.0.2"
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="172.42.0.1,172.42.0.2,172.42.0.3,172.42.0.4,172.42.0.5,172.42.0.6,172.42.0.7,172.42.0.8"
-        export ALL_SHARDS_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy,falkordb-shard-jwl,falkordb-shard-kpl"
-        export ALL_SHARDS_DELETING_COMPONENT_LIST=""
-        export ALL_SHARDS_UNDELETED_COMPONENT_LIST="falkordb-shard-98x,falkordb-shard-7hy,falkordb-shard-jwl,falkordb-shard-kpl"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset CURRENT_SHARD_COMPONENT_SHORT_NAME
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset CURRENT_SHARD_POD_NAME_LIST_EFFECTIVE
-        unset CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_COMPONENT_LIST
-        unset ALL_SHARDS_DELETING_COMPONENT_LIST
-        unset ALL_SHARDS_UNDELETED_COMPONENT_LIST
-      }
-      After "un_setup"
-
-      It "returns 1 when failed to delete the node from the cluster when scaling in"
+      It "does not delete with open slots after draining"
+        after_drain=200
         When call scale_in_redis_cluster_shard
-        The status should be failure
-        The error should include "Failed to delete the node falkordb-shard-98x-0.namespace.svc.cluster.local:6379 from the cluster when scaling in"
-        The stdout should include "FalkorDB cluster scale in shard rebalance to zero successfully"
+        The status should eq 1
+        The variable actions should not include del
+      End
+
+      It "skips an already removed replica and an already drained master"
+        open=""
+        slots=0
+        replica=no
+        When call scale_in_redis_cluster_shard
+        The status should be success
+        The variable actions should eq " check del-x check"
+      End
+
+      It "still checks stability when every member is gone"
+        master=no
+        replica=no
+        When call scale_in_redis_cluster_shard
+        The status should be success
+        The variable actions should eq " check wait-3 check fix-160 check"
+      End
+
+      It "protects three remaining healthy slot owners"
+        third_role=master,fail?
+        When call scale_in_redis_cluster_shard
+        The status should eq 1
+        The variable actions should not include drain
+        The variable actions should not include del
+      End
+
+      It "rejects a failed read after draining instead of treating it as zero"
+        scale_in_shard_rebalance_to_zero() { get_cluster_nodes_info() { return 1; }; }
+        When call scale_in_redis_cluster_shard
+        The status should eq 1
+        The variable actions should not include del
+      End
+
+      It "rejects missing seeds"
+        find_exist_available_node() { echo ""; }
+        When call scale_in_redis_cluster_shard
+        The status should eq 1
+        The variable actions should be blank
+      End
+
+      It "propagates rebalance errors in a conditional"
+        scale_in_shard_rebalance_to_zero() { return 1; }
+        When call scale_in_redis_cluster_shard
+        The status should eq 1
+        The variable actions should not include del
+      End
+
+      It "stops when replica deletion fails"
+        scale_in_shard_del_node() { actions+=" failed-$2"; return 1; }
+        When call scale_in_redis_cluster_shard
+        The status should eq 1
+        The variable actions should include failed-r
+        The variable actions should not include failed-x
+      End
+
+      It "verifies disappearance after del-node returns success"
+        scale_in_shard_del_node() { :; }
+        When call scale_in_redis_cluster_shard
+        The status should eq 1
       End
     End
   End
 
   Describe "initialize_or_scale_out_redis_cluster()"
-    Context "when required environment variables are not set"
-      setup() {
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED=""
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED=""
-      }
-      Before "setup"
+    ALL_SHARDS_POD_FQDN_LIST_COMBINED=seed.svc
+    ALL_SHARDS_POD_NAME_LIST_COMBINED=seed
+    actions=""
+    initialize_redis_cluster() { actions+=" create"; }
+    scale_out_redis_cluster_shard() { actions+=" scale"; }
+    sleep_random_second_when_ut_mode_false() { actions+=" wait-$1-$2"; }
+    check_cluster_initialized() { actions+=" probe"; return "${state:-0}"; }
 
-      un_setup() {
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-      }
-      After "un_setup"
-
-      It "exits with status 1 when required environment variables are not set"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be failure
-        The stderr should include "Error: Required environment variable ALL_SHARDS_POD_FQDN_LIST_COMBINED and ALL_SHARDS_POD_NAME_LIST_COMBINED and SERVICE_PORT is not set."
-      End
+    It "avoids random sleep on reentry"
+      When call initialize_or_scale_out_redis_cluster
+      The status should be success
+      The variable actions should eq " probe scale"
     End
 
-    Context "when FalkorDB Cluster is not initialized"
-      check_cluster_initialized() {
-        return 1
-      }
-
-      initialize_redis_cluster() {
-        return 0
-      }
-
-      setup() {
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="172.42.0.1,172.42.0.2,172.42.0.3,172.42.0.4,172.42.0.5,172.42.0.6"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1,falkordb-shard-7hy-0,falkordb-shard-7hy-1,falkordb-shard-jwl-0,falkordb-shard-jwl-1"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-      }
-      After "un_setup"
-
-      It "initializes FalkorDB Cluster successfully"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be success
-        The output should include "FalkorDB Cluster not initialized, initializing..."
-        The output should include "FalkorDB Cluster initialized successfully"
-      End
+    It "preserves jitter and checks again before creation"
+      state=1
+      When call initialize_or_scale_out_redis_cluster
+      The status should be success
+      The variable actions should eq " probe wait-10-1 probe create"
     End
 
-    Context "when FalkorDB Cluster is already initialized"
-      check_cluster_initialized() {
-        return 0
-      }
-
-      scale_out_redis_cluster_shard() {
-        return 0
-      }
-
-      sync_acl_for_redis_cluster_shard() {
-        return 0
-      }
-
-      setup() {
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="172.42.0.1,172.42.0.2,172.42.0.3,172.42.0.4,172.42.0.5,172.42.0.6"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1,falkordb-shard-7hy-0,falkordb-shard-7hy-1,falkordb-shard-jwl-0,falkordb-shard-jwl-1"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-      }
-      After "un_setup"
-
-      It "scales out FalkorDB Cluster shard successfully"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be success
-        The output should include "FalkorDB Cluster already initialized, scaling out the shard..."
-        The output should include "FalkorDB Cluster scale out shard successfully"
-      End
+    It "detects initialization by another component during jitter"
+      state=1
+      sleep_random_second_when_ut_mode_false() { state=0; }
+      When call initialize_or_scale_out_redis_cluster
+      The status should be success
+      The variable actions should eq " probe probe scale"
     End
 
-    Context "when failed to initialize FalkorDB Cluster"
-      check_cluster_initialized() {
-        return 1
-      }
-
-      initialize_redis_cluster() {
-        return 1
-      }
-
-      setup() {
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="172.42.0.1,172.42.0.2,172.42.0.3,172.42.0.4,172.42.0.5,172.42.0.6"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1,falkordb-shard-7hy-0,falkordb-shard-7hy-1,falkordb-shard-jwl-0,falkordb-shard-jwl-1"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-      }
-      After "un_setup"
-
-      It "exits with status 1 when failed to initialize FalkorDB Cluster"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be failure
-        The stderr should include "Failed to initialize FalkorDB Cluster"
-        The stdout should include "FalkorDB Cluster not initialized, initializing.."
-      End
+    It "propagates a failed initialization"
+      state=1
+      initialize_redis_cluster() { return 1; }
+      When call initialize_or_scale_out_redis_cluster
+      The status should eq 1
     End
 
-    Context "when failed to scale out FalkorDB Cluster shard"
-      check_cluster_initialized() {
-        return 0
-      }
+    It "propagates a failed scale-out"
+      scale_out_redis_cluster_shard() { return 1; }
+      When call initialize_or_scale_out_redis_cluster
+      The status should eq 1
+    End
 
-      scale_out_redis_cluster_shard() {
-        return 1
-      }
+    It "does not create after an inconclusive probe"
+      state=2
+      When call initialize_or_scale_out_redis_cluster
+      The status should eq 1
+      The variable actions should eq " probe"
+    End
+  End
 
-      setup() {
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="172.42.0.1,172.42.0.2,172.42.0.3,172.42.0.4,172.42.0.5,172.42.0.6"
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED="falkordb-shard-98x-0,falkordb-shard-98x-1,falkordb-shard-7hy-0,falkordb-shard-7hy-1,falkordb-shard-jwl-0,falkordb-shard-jwl-1"
-      }
-      Before "setup"
+  Describe "sync_acl_for_redis_cluster_shard()"
+    CURRENT_SHARD_POD_FQDN_LIST_EFFECTIVE=db-shard-x-0.svc
+    SERVICE_PORT=6379
+    redis-cli() {
+      case "$*" in
+        "-h seed -p 6379 ACL LIST") echo "user alice on #confidential +get" ;;
+        "-h db-shard-x-0.svc -p 6379 ACL SETUSER alice on #confidential +get") echo "${acl_reply:-OK}" ;;
+        "-h db-shard-x-0.svc -p 6379 ACL SAVE") echo OK ;;
+        *) return 1 ;;
+      esac
+    }
 
-      un_setup() {
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-      }
-      After "un_setup"
+    It "reads rules from the selected cluster seed"
+      When call sync_acl_for_redis_cluster_shard seed:6379
+      The status should be success
+      The output should be blank
+    End
 
-      It "exits with status 1 when failed to scale out FalkorDB Cluster shard"
-        When run initialize_or_scale_out_redis_cluster
-        The status should be failure
-        The stderr should include "Failed to scale out FalkorDB Cluster shard"
-        The stdout should include "FalkorDB Cluster already initialized, scaling out the shard..."
-      End
+    It "fails on ACL errors without tracing or logging the rejected rule"
+      traced_acl() ( set -x; sync_acl_for_redis_cluster_shard seed:6379; )
+      acl_reply="ERR confidential"
+      When call traced_acl
+      The status should eq 1
+      The output should be blank
+      The error should not include confidential
     End
   End
 End

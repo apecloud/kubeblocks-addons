@@ -197,74 +197,37 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
   End
 
   Describe "check_cluster_initialized()"
-    Context "returns 0 when cluster is initialized"
-      get_cluster_info() {
-        echo "cluster_state:ok"
-        return 0
-      }
+    get_cluster_info() { printf '%s\n' "$probe_reply"; return "${rc:-0}"; }
 
-      setup() {
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns 0 when cluster is initialized"
-        When call check_cluster_initialized "$ALL_SHARDS_POD_FQDN_LIST_COMBINED"
-        The status should be success
-        The output should include "FalkorDB Cluster already initialized"
-      End
+    It "recognizes an assigned cluster even when every node reports fail"
+      probe_reply=$'cluster_state:fail\r\ncluster_known_nodes:8\r\ncluster_slots_assigned:16384\r'
+      When call check_cluster_initialized a,b
+      The status should be success
     End
 
-    Context "returns 1 when cluster is not initialized"
-      get_cluster_info() {
-        echo "cluster_state:fail"
-        return 0
-      }
-
-      setup() {
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED="172.0.0.1,172.0.0.2"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "returns 1 when cluster is not initialized"
-        When call check_cluster_initialized "$ALL_SHARDS_POD_FQDN_LIST_COMBINED"
-        The status should be failure
-        The stderr should include "FalkorDB Cluster not initialized"
-      End
+    It "allows creation only when all nodes are isolated and empty"
+      probe_reply=$'cluster_state:fail\ncluster_known_nodes:1\ncluster_slots_assigned:0'
+      When call check_cluster_initialized a,b
+      The status should eq 1
     End
 
-    Context "returns 1 when cluster_pod_fqdn_list is empty"
-      setup() {
-        export ALL_SHARDS_POD_FQDN_LIST_COMBINED=""
-        export ALL_SHARDS_POD_NAME_LIST_COMBINED=""
-      }
-      Before "setup"
+    It "treats a partial response as unknown"
+      probe_reply="cluster_state:ok"
+      When call check_cluster_initialized a
+      The status should eq 2
+    End
 
-      un_setup() {
-        unset ALL_SHARDS_POD_FQDN_LIST_COMBINED
-        unset ALL_SHARDS_POD_NAME_LIST_COMBINED
-      }
-      After "un_setup"
+    It "does not create on an empty response"
+      probe_reply=""
+      When call check_cluster_initialized a,b
+      The status should eq 2
+    End
 
-      It "returns 1 when cluster_pod_fqdn_list is empty"
-        When run check_cluster_initialized "$ALL_SHARDS_POD_FQDN_LIST_COMBINED"
-        The status should be failure
-        The stderr should include "Error: Required environment variable cluster_pod_fqdn_list is not set."
-      End
+    It "does not create on failed queries"
+      probe_reply=""
+      rc=1
+      When call check_cluster_initialized a,b
+      The status should eq 2
     End
   End
 
@@ -300,189 +263,177 @@ Describe "FalkorDB Cluster Common Bash Script Tests"
     End
   End
 
-  Describe "build_secondary_replicated_command()"
-    Context "when REDIS_DEFAULT_PASSWORD is not set"
-      It "builds secondary replicated command without password"
-        secondary_endpoint_with_port="172.0.0.3:6379"
-        mapping_primary_endpoint_with_port="172.0.0.1:6379"
-        mapping_primary_cluster_id="node1"
+  Describe "scaling CLI"
+    redis-cli() {
+      [[ "$*" == "$expected" ]] || return 90
+      [[ "${REDISCLI_AUTH-unset}" == "${REDIS_DEFAULT_PASSWORD:-unset}" ]] || return 91
+      echo "sensitive diagnostic" >&2
+      return "${rc:-0}"
+    }
 
-        When call build_secondary_replicated_command "$secondary_endpoint_with_port" "$mapping_primary_endpoint_with_port" "$mapping_primary_cluster_id"
-        The output should eq "redis-cli  --cluster add-node 172.0.0.3:6379 172.0.0.1:6379 --cluster-slave --cluster-master-id node1"
-        The stderr should include "initialize cluster secondary add-node command: redis-cli  --cluster add-node 172.0.0.3:6379 172.0.0.1:6379 --cluster-slave --cluster-master-id node1"
-      End
+    It "preserves failed cluster info status"
+      expected="-h host -p 6379 cluster info"
+      rc=17
+      When call get_cluster_info host 6379
+      The status should eq 17
     End
 
-    Context "when REDIS_DEFAULT_PASSWORD is set"
-      setup() {
-        export REDIS_DEFAULT_PASSWORD="password"
-      }
-      Before "setup"
-
-      un_setup() {
-        unset REDIS_DEFAULT_PASSWORD
-      }
-      After "un_setup"
-
-      It "builds secondary replicated command with password"
-        secondary_endpoint_with_port="172.0.0.3:6379"
-        mapping_primary_endpoint_with_port="172.0.0.1:6379"
-        mapping_primary_cluster_id="node1"
-
-        When call build_secondary_replicated_command "$secondary_endpoint_with_port" "$mapping_primary_endpoint_with_port" "$mapping_primary_cluster_id"
-        The output should eq "redis-cli  --cluster add-node 172.0.0.3:6379 172.0.0.1:6379 --cluster-slave --cluster-master-id node1 -a password"
-        The stderr should include "initialize cluster secondary add-node command: redis-cli  --cluster add-node 172.0.0.3:6379 172.0.0.1:6379 --cluster-slave --cluster-master-id node1 -a ********"
-      End
-    End
-  End
-
-  Describe "build_scale_out_shard_primary_join_command()"
-    Context "when REDIS_DEFAULT_PASSWORD is not set"
-      It "builds scale out shard primary join command without password"
-        scale_out_shard_default_primary_endpoint_with_port="172.0.0.4:6379"
-        exist_available_node="172.0.0.2:6379"
-
-        When call build_scale_out_shard_primary_join_command "$scale_out_shard_default_primary_endpoint_with_port" "$exist_available_node"
-        The output should eq "redis-cli  --cluster add-node 172.0.0.4:6379 172.0.0.2:6379"
-        The stderr should include "scale out shard primary add-node command: redis-cli  --cluster add-node 172.0.0.4:6379 172.0.0.2:6379"
-      End
+    It "preserves failed cluster nodes status"
+      expected="-h host -p 6379 cluster nodes"
+      rc=18
+      When call get_cluster_nodes_info host 6379
+      The status should eq 18
     End
 
-    Context "when REDIS_DEFAULT_PASSWORD is set"
-      setup() {
-        export REDIS_DEFAULT_PASSWORD="password"
+    It "keeps the password out of CONFIG GET traces and arguments"
+      REDIS_DEFAULT_PASSWORD='secret * pass'
+      redis-cli() {
+        [[ "$*" == "-h pod -p 1050 config get cluster-announce-ip" && "$REDISCLI_AUTH" == "$REDIS_DEFAULT_PASSWORD" ]] || return 1
+        printf 'cluster-announce-ip\n10.0.0.1\n'
       }
-      Before "setup"
-
-      un_setup() {
-        unset REDIS_DEFAULT_PASSWORD
-      }
-      After "un_setup"
-
-      It "builds scale out shard primary join command with password"
-        scale_out_shard_default_primary_endpoint_with_port="172.0.0.4:6379"
-        exist_available_node="172.0.0.2:6379"
-
-        When call build_scale_out_shard_primary_join_command "$scale_out_shard_default_primary_endpoint_with_port" "$exist_available_node"
-        The output should eq "redis-cli  --cluster add-node 172.0.0.4:6379 172.0.0.2:6379 -a password"
-        The stderr should include "scale out shard primary add-node command: redis-cli  --cluster add-node 172.0.0.4:6379 172.0.0.2:6379 -a ********"
-      End
-    End
-  End
-
-  Describe "build_reshard_command()"
-    Context "when REDIS_DEFAULT_PASSWORD is not set"
-      It "builds reshard command without password"
-        primary_node_with_port="172.0.0.1:6379"
-        mapping_primary_cluster_id="node1"
-        slots_per_shard="5461"
-
-        When call build_reshard_command "$primary_node_with_port" "$mapping_primary_cluster_id" "$slots_per_shard"
-        The output should eq "redis-cli  --cluster reshard 172.0.0.1:6379 --cluster-from all --cluster-to node1 --cluster-slots 5461 --cluster-yes"
-        The stderr should include "scale out shard reshard command: redis-cli  --cluster reshard 172.0.0.1:6379 --cluster-from all --cluster-to node1 --cluster-slots 5461 --cluster-yes"
-      End
+      traced_config() ( set -x; get_config_announce_ip pod 1050; )
+      When call traced_config
+      The status should be success
+      The output should eq "10.0.0.1"
+      The stderr should not include secret
     End
 
-    Context "when REDIS_DEFAULT_PASSWORD is set"
-      setup() {
-        export REDIS_DEFAULT_PASSWORD="password"
-      }
-      Before "setup"
+    It "unsets inherited credentials for passwordless connections"
+      export REDISCLI_AUTH=stale
+      REDIS_DEFAULT_PASSWORD=""
+      expected="--cluster del-node seed:6379 id"
+      When call scale_in_shard_del_node seed:6379 id
+      The status should be success
+      The variable REDISCLI_AUTH should eq stale
+    End
 
-      un_setup() {
-        unset REDIS_DEFAULT_PASSWORD
-      }
-      After "un_setup"
+    Context "TLS with a password"
+      REDIS_CLI_TLS_CMD="--tls --cacert /ca.crt"
+      REDIS_DEFAULT_PASSWORD='secret * pass'
+      Parameters
+        "scale_out_shard_primary_join_cluster" "new:1 seed:2" "add-node new:1 seed:2"
+        "secondary_replicated_to_primary" "new:1 seed:2 id" "add-node new:1 seed:2 --cluster-slave --cluster-master-id id"
+        "scale_out_shard_reshard" "seed:2 id 321" "reshard seed:2 --cluster-from all --cluster-to id --cluster-slots 321 --cluster-yes"
+        "scale_out_shard_reshard" "seed:2 id 1 src" "reshard seed:2 --cluster-from src --cluster-to id --cluster-slots 1 --cluster-yes"
+        "scale_in_shard_rebalance_to_zero" "seed:2 id" "rebalance seed:2 --cluster-weight id=0 --cluster-yes"
+        "scale_in_shard_del_node" "seed:2 id" "del-node seed:2 id"
+        "fix_cluster_slots" "seed:2" "fix seed:2 --cluster-yes"
+      End
 
-      It "builds reshard command with password"
-        primary_node_with_port="172.0.0.1:6379"
-        mapping_primary_cluster_id="node1"
-        slots_per_shard="5461"
+      traced_call() (
+        local -a args
+        read -ra args <<< "$2"
+        set -x
+        "$1" "${args[@]}"
+      )
 
-        When call build_reshard_command "$primary_node_with_port" "$mapping_primary_cluster_id" "$slots_per_shard"
-        The output should eq "redis-cli  --cluster reshard 172.0.0.1:6379 --cluster-from all --cluster-to node1 --cluster-slots 5461 -a password --cluster-yes"
-        The stderr should include "scale out shard reshard command: redis-cli  --cluster reshard 172.0.0.1:6379 --cluster-from all --cluster-to node1 --cluster-slots 5461 -a ******** --cluster-yes"
+      It "runs $1 without exposing credentials in argv, diagnostics or xtrace"
+        expected="$REDIS_CLI_TLS_CMD --cluster $3"
+        rc=19
+        When call traced_call "$1" "$2"
+        The status should eq 19
+        The stderr should not include secret
+        The stderr should not include sensitive
+        The stdout should be blank
       End
     End
   End
 
-  Describe "build_rebalance_to_zero_command()"
-    Context "when REDIS_DEFAULT_PASSWORD is not set"
-      It "builds rebalance to zero command without password"
-        node_with_port="172.0.0.1:6379"
-        node_cluster_id="node1"
+  Describe "check_slots_stable()"
+    redis-cli() {
+      echo "[OK] All nodes agree about slots configuration."
+      echo ">>> Check for open slots..."
+      echo "$message"
+      echo "[OK] All 16384 slots covered."
+      return "${check_rc:-0}"
+    }
 
-        When call build_rebalance_to_zero_command "$node_with_port" "$node_cluster_id"
-        The output should eq "redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes "
-        The stderr should include "set current component slot to 0 by rebalance command: redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes"
-      End
+    It "ignores the progress line"
+      message=""
+      When call check_slots_stable seed:6379
+      The status should be success
     End
 
-    Context "when REDIS_DEFAULT_PASSWORD is set"
-      setup() {
-        export REDIS_DEFAULT_PASSWORD="password"
-      }
-      Before "setup"
+    It "extracts the open slot signature despite full coverage and exit 1"
+      message="[WARNING] The following slots are open: 11967."
+      check_rc=1
+      When call check_slots_stable seed:6379
+      The status should eq 1
+      The variable open_slots_signature should eq "$message"
+    End
 
-      un_setup() {
-        unset REDIS_DEFAULT_PASSWORD
-      }
-      After "un_setup"
+    It "does not trust healthy output on a failed command"
+      message=""
+      check_rc=1
+      When call check_slots_stable seed:6379
+      The status should eq 1
+      The variable open_slots_signature should be blank
+    End
 
-      It "builds rebalance to zero command with password"
-        node_with_port="172.0.0.1:6379"
-        node_cluster_id="node1"
+    It "rejects incomplete checks"
+      redis-cli() { echo "[OK] All 16384 slots covered."; }
+      When call check_slots_stable seed:6379
+      The status should eq 1
+      The variable open_slots_signature should be blank
+    End
 
-        When call build_rebalance_to_zero_command "$node_with_port" "$node_cluster_id"
-        The output should eq "redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes -a password"
-        The stderr should include "set current component slot to 0 by rebalance command: redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes -a ********"
+    Context "non-repairable errors"
+      Parameters
+        "[ERR] unreachable"
+        "[WARNING] missing slots"
+        "Node a replied with error: NOAUTH"
+        "Could not connect to Redis"
+        "SSL_connect failed"
+        "error:0A000086:SSL routines"
+        "Connection refused"
+      End
+      It "disallows repair on '$1' even with an open slot"
+        message="$1"$'\n'"[WARNING] Node a has slots in migrating state 160."
+        open_slots_signature=stale
+        When call check_slots_stable seed:6379
+        The status should eq 1
+        The variable open_slots_signature should be blank
       End
     End
   End
 
-  Describe "build_del_node_command()"
-    Context "when REDIS_DEFAULT_PASSWORD is not set"
-      setup() {
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
+  Describe "count_node_slots()"
+    nodes=$'id1 a:6379 master - 0 0 1 connected 0-4 [3->-id2] 10 20-25 [5-<-id2] 30\r\nid2 b:6379 master - 0 0 2 connected\r'
 
-      un_setup() {
-        unset SERVICE_PORT
-      }
-      After "un_setup"
-
-      It "builds del node command without password"
-        available_node="172.0.0.2:6379"
-        node_to_del_cluster_id="node1"
-
-        When call build_del_node_command "$available_node" "$node_to_del_cluster_id"
-        The output should eq "redis-cli  --cluster del-node 172.0.0.2:6379 node1 -p 6379"
-        The stderr should include "del node command: redis-cli  --cluster del-node 172.0.0.2:6379 node1 -p 6379"
-      End
+    It "counts ranges and single slots, ignoring open slot markers and CRLF"
+      When call count_node_slots "$nodes" id1
+      The output should eq 13
+      The status should be success
     End
 
-    Context "when REDIS_DEFAULT_PASSWORD is set"
-      setup() {
-        export REDIS_DEFAULT_PASSWORD="password"
-        export SERVICE_PORT="6379"
-      }
-      Before "setup"
+    It "recognizes a master without slots"
+      When call count_node_slots "$nodes" id2
+      The output should eq 0
+      The status should be success
+    End
 
-      un_setup() {
-        unset REDIS_DEFAULT_PASSWORD
-        unset SERVICE_PORT
-      }
-      After "un_setup"
+    It "does not confuse a missing ID with a zero slot count"
+      When call count_node_slots "$nodes" id
+      The status should eq 1
+    End
+  End
 
-      It "builds del node command with password"
-        available_node="172.0.0.2:6379"
-        node_to_del_cluster_id="node1"
+  Describe "slot parsing"
+    Parameters
+      "2-1"
+      "0-16384"
+      "bad"
+    End
+    It "rejects invalid ownership $1"
+      When call count_node_slots "a a:1 master - 0 0 0 connected $1" a
+      The status should eq 1
+    End
 
-        When call build_del_node_command "$available_node" "$node_to_del_cluster_id"
-        The output should eq "redis-cli  --cluster del-node 172.0.0.2:6379 node1 -p 6379 -a password"
-        The stderr should include "del node command: redis-cli  --cluster del-node 172.0.0.2:6379 node1 -p 6379 -a ********"
-      End
+    It "only selects healthy donors with surplus"
+      nodes=$'a a:1 master - 0 0 0 connected 1-5\nb b:1 master,fail? - 0 0 0 connected 6-15\nc c:1 master - 0 0 0 connected 16-22'
+      When call select_reshard_source "$nodes" a 5
+      The output should eq "c 2"
+      The status should be success
     End
   End
 End
