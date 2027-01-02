@@ -47,6 +47,10 @@ cluster:
   ## KB_EMBEDDED_WESQL
   kbWeSQLImage: "1"
 
+## @param proxyWriterProbe Check ProxySQL MGR writer readiness (not liveness).
+## Opt in on a new definition after reviewing docs/proxy-writer-probe.md.
+proxyWriterProbe: false
+
 ## MySQL Authentication parameters
 auth:
   ## MYSQL_ROOT_HOST

@@ -136,6 +136,14 @@ spec:
     containers:
       - name: proxysql
         imagePullPolicy: {{ include "mysql.imagePullPolicy" . }}
+        {{- if eq .Values.proxyWriterProbe true }}
+        readinessProbe:
+          exec:
+            command: ["/bin/bash", "/scripts/proxysql/writer-ready.sh"]
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        {{- end }}
         args:
           - /scripts/proxysql/proxysql-entry.sh
           - --reload

@@ -37,6 +37,10 @@ data:
     {{- .Files.Get "scripts/proxysql-entry.sh" | nindent 4 }}
   configure-proxysql.sh: |-
     {{- .Files.Get "scripts/configure-proxysql.sh" | nindent 4 }}
+  {{- if eq .Values.proxyWriterProbe true }}
+  writer-ready.sh: |-
+    {{- .Files.Get "scripts/writer-ready.sh" | nindent 4 }}
+  {{- end }}
 ---
 apiVersion: v1
 kind: ConfigMap
