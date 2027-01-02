@@ -26,8 +26,7 @@ function save_sentinel_acl() {
       if [ -n "$SENTINEL_PASSWORD" ]; then
           sentinel_cmd="$sentinel_cmd -a $SENTINEL_PASSWORD"
       fi
-      acl_list=$($sentinel_cmd ACL LIST)
-      if [ $? -eq 0 ]; then
+      if acl_list=$($sentinel_cmd ACL LIST); then
           break
       fi
   done
