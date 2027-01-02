@@ -21,8 +21,8 @@ test || __() {
   set -ex;
 }
 
-service_port=6379
-cluster_bus_port=16379
+service_port=${SERVICE_PORT:-6379}
+cluster_bus_port=${CLUSTER_BUS_PORT:-16379}
 redis_template_conf="/etc/conf/redis.conf"
 redis_real_conf="/etc/redis/redis.conf"
 redis_extra_conf="/etc/conf/extra/redis.conf"
@@ -667,14 +667,20 @@ start_redis_server() {
 }
 
 # build redis cluster configuration redis.conf
-build_redis_conf() {
+build_redis_conf() (
+  set -e
+  local target_conf="$redis_real_conf"
+  # Discard CONFIG REWRITE leftovers only after the new config is complete.
+  redis_real_conf=$(mktemp "$target_conf.XXXXXX")
+  trap 'rm -f "$redis_real_conf"' EXIT
   load_redis_template_conf
   build_redis_cluster_service_port
   build_announce_ip_and_port
   build_cluster_announce_info
   rebuild_redis_acl_file
   build_redis_default_accounts
-}
+  mv -f "$redis_real_conf" "$target_conf"
+)
 
 # This is magic for shellspec ut framework.
 # Sometime, functions are defined in a single shell script.
@@ -686,7 +692,9 @@ ${__SOURCED__:+false} : || return 0
 init_environment
 load_redis_cluster_common_utils
 parse_redis_cluster_shard_announce_addr
+set -e
 build_redis_conf
+set +e
 # TODO: move to memberJoin action in the future
 scale_redis_cluster_replica &
 start_redis_server
