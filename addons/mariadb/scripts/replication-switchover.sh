@@ -915,8 +915,8 @@ remote_root_primary_ready() {
   local read_only
   remote_root_host_is_local && return 0
   read_only=$(query_value "${host}" "SELECT @@global.read_only;")
-  case "${read_only}" in
-    0|OFF|off)
+  case "$(read_only_state "${read_only}")" in
+    writable)
       candidate_remote_root_has_explicit_primary_grant "${host}" "${label}" || return 1
       log_switchover_info "Switchover candidate remote root primary-readiness probe label=${label} host=${host} read_only=${read_only} rc=0"
       return 0
@@ -1171,11 +1171,20 @@ set_local_read_only() {
   run_local_maintenance_sql "SET GLOBAL read_only=${value};"
 }
 
+# MariaDB 12.0+ reports read_only as an enum instead of 0 or 1.
+read_only_state() {
+  case "$(printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '[:lower:]' '[:upper:]')" in
+    1|ON|NO_LOCK|NO_LOCK_NO_ADMIN) echo read_only ;;
+    0|OFF) echo writable ;;
+    *) echo unknown ;;
+  esac
+}
+
 local_read_only_is() {
   local expected="$1"
   local actual
   actual=$(query_value "127.0.0.1" "SELECT @@global.read_only;")
-  [ "${actual}" = "${expected}" ]
+  [ "$(read_only_state "${actual}")" = "${expected}" ]
 }
 
 rollback_current_primary_switchover_guard() {
@@ -1215,8 +1224,8 @@ rollback_current_primary_switchover_guard() {
       fi
     fi
   fi
-  if ! local_read_only_is "0"; then
-    log_switchover_error "Switchover rollback failed: current primary read_only did not return to 0"
+  if ! local_read_only_is writable; then
+    log_switchover_error "Switchover rollback failed: current primary read_only check expected writable (0|OFF)"
     failed=1
   fi
   [ "${failed}" -eq 0 ]
@@ -1253,12 +1262,12 @@ prepare_current_primary_for_switchover() {
   # marker / switchover_fence_active_marker_file) are now removed entirely.
   # The roleprobe.sh + cmpd-semisync.yaml consumer checks are also removed.
   # All pure dead-code cleanup, no runtime behavior change.
-  log_switchover_info "Switchover pre-DCS guard (alpha.79 v1 minimalist): skipping per-host root@'%' fence; relying on post-DCS read_only=1 + semisync ACK + alpha.61 admin-bypass priv contract"
+  log_switchover_info "Switchover pre-DCS guard (alpha.79 v1 minimalist): skipping per-host root@'%' fence; relying on post-DCS read-only state + semisync ACK + alpha.61 admin-bypass priv contract"
   return 0
 }
 
 revoke_user_facing_root_admin_privileges_for_secondary() {
-  # alpha.60 v2 hard contract (Jack 23:52 v2 blocker review):
+  # Only hosts with remaining bypass grants need REVOKEs and a second check.
   # Each bypass privilege MUST be revoked individually so 1141 on one cannot
   # mask the continued presence of others. After all per-privilege REVOKEs for
   # a host, we re-issue SHOW GRANTS and assert no bypass privilege remains;
@@ -1319,6 +1328,12 @@ revoke_user_facing_root_admin_privileges_for_secondary() {
           continue
           ;;
       esac
+    fi
+    # NO_LOCK_NO_ADMIN rejects even a redundant REVOKE on a fenced host.
+    if ! printf '%s\n' "${grants}" | grep -qE "$(root_read_only_bypass_pattern_for_host "${host}")"; then
+      log_switchover_info "Switchover post-DCS root revoke: reason=already_fenced ${root_user}@${host}"
+      total_already_fenced=$((total_already_fenced + 1))
+      continue
     fi
     # Per-privilege REVOKE. 1141 on one priv is local-skip, NEVER host-wide.
     local priv privs
@@ -1395,17 +1410,19 @@ EOF_HOSTS
   # FLUSH PRIVILEGES emit). kb_internal_root has BINLOG ADMIN per alpha.66+
   # so SET sql_log_bin=0 succeeds; FLUSH PRIVILEGES still executes against
   # local mysql.user but emit to binlog suppressed.
-  out=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
-    --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
-    -P3306 -h127.0.0.1 -N -s -e "
-      SET SESSION sql_log_bin=0;
-      FLUSH PRIVILEGES;
-      SET SESSION sql_log_bin=1;
-    " 2>&1)
-  rc=$?
-  if [ "${rc}" -ne 0 ]; then
-    log_switchover_error "Switchover failed: post-DCS root revoke: FLUSH PRIVILEGES failed rc=${rc} out=${out}; fail-closed"
-    return 1
+  if [ "${total_revoked}" -gt 0 ]; then
+    out=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
+      --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
+      -P3306 -h127.0.0.1 -N -s -e "
+        SET SESSION sql_log_bin=0;
+        FLUSH PRIVILEGES;
+        SET SESSION sql_log_bin=1;
+      " 2>&1)
+    rc=$?
+    if [ "${rc}" -ne 0 ]; then
+      log_switchover_error "Switchover failed: post-DCS root revoke: FLUSH PRIVILEGES failed rc=${rc} out=${out}; fail-closed"
+      return 1
+    fi
   fi
   snapshot=$("${MARIADB_CLIENT_BIN}" "-u${MARIADB_INTERNAL_ROOT_USER}" "-p${MARIADB_ROOT_PASSWORD}" \
     --connect-timeout="${MARIADB_CONNECT_TIMEOUT_SECONDS}" \
@@ -1534,22 +1551,22 @@ fence_current_primary_local_writes_after_dcs() {
   local syncer_race_hold=3
   while [ "${fence_attempt}" -le "${fence_max}" ]; do
     set_local_read_only "ON" 2>/dev/null || true
-    if local_read_only_is "1"; then
-      log_switchover_info "Switchover post-DCS read_only=ON set at attempt=${fence_attempt}, holding ${syncer_race_hold}s for syncer race window"
+    if local_read_only_is read_only; then
+      log_switchover_info "Switchover post-DCS read-only state observed at attempt=${fence_attempt}, holding ${syncer_race_hold}s for syncer race window"
       sleep "${syncer_race_hold}"
-      if local_read_only_is "1"; then
-        log_switchover_info "Switchover post-DCS read_only=ON stable after ${syncer_race_hold}s hold at attempt=${fence_attempt}"
+      if local_read_only_is read_only; then
+        log_switchover_info "Switchover post-DCS read-only state stable after ${syncer_race_hold}s hold at attempt=${fence_attempt}"
         break
       fi
       log_switchover_info "Switchover post-DCS read_only reverted during hold (syncer race), re-setting (attempt=${fence_attempt}/${fence_max})"
     else
-      log_switchover_info "Switchover post-DCS read_only=ON not yet confirmed, retrying (attempt=${fence_attempt}/${fence_max})"
+      log_switchover_info "Switchover post-DCS read-only state not yet confirmed, retrying (attempt=${fence_attempt}/${fence_max})"
     fi
     sleep 1
     fence_attempt=$((fence_attempt + 1))
   done
-  if ! local_read_only_is "1"; then
-    log_switchover_error "Switchover failed: current primary read_only=ON was not stable after ${fence_max} attempts"
+  if ! local_read_only_is read_only; then
+    log_switchover_error "Switchover failed: current primary read-only state was not stable after ${fence_max} attempts; expected read_only=1|ON|NO_LOCK|NO_LOCK_NO_ADMIN"
     return 1
   fi
   # alpha.60 + alpha.124: synchronously revoke user-facing root admin bypass
@@ -1565,7 +1582,7 @@ fence_current_primary_local_writes_after_dcs() {
   if ! verify_post_dcs_local_root_write_fenced; then
     return 1
   fi
-  log_switchover_info "Switchover post-DCS guard passed for current primary ${current_name}: read_only=1 + user-facing root admin bypass revoked + local INSERT fenced (1290)"
+  log_switchover_info "Switchover post-DCS guard passed for current primary ${current_name}: read-only state confirmed + user-facing root admin bypass revoked + local INSERT fenced (1290)"
   return 0
 }
 
@@ -1655,7 +1672,7 @@ candidate_is_primary() {
   read_only=$(query_value "${candidate_fqdn}" "SELECT @@global.read_only;")
   slave_status=$(query_slave_status "${candidate_fqdn}")
 
-  [ "${read_only}" = "0" ] || return 1
+  [ "$(read_only_state "${read_only}")" = writable ] || return 1
   [ -z "${slave_status}" ] || return 1
   # alpha.62 v1 (Jack 04:08 DRIFT B fold-out): legacy candidate full-access
   # grants check removed. After alpha.60 v2 unfence + alpha.61 v3 roleProbe
@@ -1663,7 +1680,7 @@ candidate_is_primary() {
   # the legacy `GRANT ALL PRIVILEGES` signature; the explicit-primary-grant
   # check now lives at the local-fence callsite (rollback verifier — see
   # remote_root_has_explicit_primary_grant). For candidate primary state, the remaining
-  # 4 signals (read_only=0 + no slave_status + remote_root_primary_ready +
+  # 4 signals (writable + no slave_status + remote_root_primary_ready +
   # syncer role=primary) are sufficient. alpha.127 makes the root check
   # non-mutating: repeated switchover retries must not create orphan GTIDs on
   # a temporary candidate.
@@ -1725,7 +1742,6 @@ repair_kb_health_check_replication_error() {
 current_follows_candidate() {
   local candidate_name="$1"
   local candidate_fqdn="$2"
-  local read_only
   local slave_status
 
   if ! has_mariadb_client; then
@@ -1733,8 +1749,7 @@ current_follows_candidate() {
     return $?
   fi
 
-  read_only=$(query_value "127.0.0.1" "SELECT @@global.read_only;")
-  [ "${read_only}" = "1" ] || return 1
+  local_read_only_is read_only || return 1
   syncer_role_is "127.0.0.1" "secondary" || return 1
 
   slave_status=$(query_slave_status "127.0.0.1")
@@ -1769,8 +1784,8 @@ switchover_final_state_already_reached() {
   fi
 
   read_only=$(query_value "127.0.0.1" "SELECT @@global.read_only;")
-  if [ "${read_only}" != "1" ]; then
-    log_switchover_info "Switchover idempotent closeout not satisfied: current ${current_name} read_only=${read_only:-<empty>} expected=1"
+  if [ "$(read_only_state "${read_only}")" != read_only ]; then
+    log_switchover_info "Switchover idempotent closeout not satisfied: current ${current_name} read_only=${read_only:-<empty>} expected=1|ON|NO_LOCK|NO_LOCK_NO_ADMIN"
     return 1
   fi
 
