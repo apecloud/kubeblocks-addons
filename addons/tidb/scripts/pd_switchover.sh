@@ -8,13 +8,22 @@ pd_ctl() {
 }
 
 read_pd_leader() {
-    local members
+    local members state
     # pd-ctl can print errors to stdout and exit zero. A valid election gap yields no name.
     if ! members=$(pd_ctl member) ||
-        ! jq -r '.leader.name | select(type == "string" and length > 0)' <<< "$members" 2>/dev/null; then
+        ! state=$(jq -r --arg pods "${PD_POD_FQDN_LIST:-}" --arg self "$HOSTNAME" \
+            --argjson seed "$1" --arg candidate "${KB_SWITCHOVER_CANDIDATE_NAME:-}" '
+            (.leader.name | select(type == "string" and length > 0)) as $leader |
+            ($pods | split(",") | map(split(".")[0] | select(length > 0))) as $retained |
+            if $candidate == "" and $leader == $self and all($retained[]; . != $self) then
+                [$retained[] as $pod | select(any(.members[]?; .name == $pod)) | $pod] as $targets |
+                (if ($targets | length) > 0 then $targets[$seed % ($targets | length)] else "" end) as $target |
+                [$leader, $target] | @tsv
+            else $leader end' <<< "$members" 2>/dev/null); then
         [[ -z $members ]] || printf '%s\n' "$members" >&2
         return 1
     fi
+    printf '%s\n' "$state"
 }
 
 switchover_complete() {
@@ -35,35 +44,36 @@ run_pd_switchover() {
     . "${TIDB_SCRIPTS_DIR:-/scripts}/common.sh"
     set_component_tls_variables
 
-    local action=(resign)
-    if [[ -n ${KB_SWITCHOVER_CANDIDATE_NAME:-} ]]; then
-        action=(transfer "$KB_SWITCHOVER_CANDIDATE_NAME")
-    fi
+    local action=(resign) target seed
 
     # Controllers do not retry failed switchovers. Switchover OpsRequests fail
     # immediately, while scale-in and rolling updates log the error and continue.
     # Backports to 1.1 and 1.0 also need this 6s budget for PD election gaps (503/EOF).
-    # With no known leader, fail before the first resign. Afterward, wait without
-    # reissuing resign until leadership is known.
-    # Once controllers retry, drop this loop but keep idempotency and the resign guard.
+    # Without an explicit candidate, only act while this pod is the known leader.
     local deadline=$((SECONDS + 6)) result="" rc="" leader
     while :; do
-        leader=$(read_pd_leader) || leader=""
+        seed=$RANDOM
+        read -r leader target <<< "$(read_pd_leader "$seed")"
         switchover_complete "$leader" && return 0
         (( SECONDS < deadline )) || break
 
-        # Resign acts on the current leader. Never issue it while leadership is unknown.
-        if [[ ${action[0]} == transfer || ( -n $leader && $leader == "$HOSTNAME" ) ]]; then
+        if [[ -n ${KB_SWITCHOVER_CANDIDATE_NAME:-} || ( -n $leader && $leader == "$HOSTNAME" ) ]]; then
+            target=${KB_SWITCHOVER_CANDIDATE_NAME:-$target}
+            if [[ -n $target ]]; then
+                action=(transfer "$target")
+            else
+                action=(resign)
+            fi
             rc=0
             result=$(pd_ctl member leader "${action[@]}" 2>&1) || rc=$?
             if [[ $rc == 0 && $result == "Success!" ]]; then
                 return 0
             fi
 
-            leader=$(read_pd_leader) || leader=""
+            read -r leader target <<< "$(read_pd_leader "$seed")"
             switchover_complete "$leader" && return 0
         elif [[ -z $rc ]]; then
-            # Only wait out an election if we already tried to resign.
+            # Only wait out an election if we already attempted a switchover.
             break
         fi
 
