@@ -1465,13 +1465,6 @@ publish_replica_after_rejoin_ready() {
 # the iron-evidence reference. The addon now does not touch
 # kb_health_check at any lifecycle point; syncer owns
 # create/read/write per engines/mariadb/manager.go.
-mariadbd_pids() {
-  if command -v pidof >/dev/null 2>&1; then
-    pidof mariadbd 2>/dev/null || true
-    return
-  fi
-  ps 2>/dev/null | awk '$NF ~ /mariadbd$/ {print $1}'
-}
 pause_syncer_for_prestop() {
   local rc
   [ -x /tools/syncerctl ] || return 0
@@ -1593,27 +1586,15 @@ start_mariadbd_process() {
 }
 stop_mariadbd_process() {
   local label="$1"
-  local i pids
-  pids="$(mariadbd_pids | tr '\n' ' ')"
-  if [ -z "${pids}" ]; then
+  local mariadbd_pid="${MARIADB_PID:-}"
+  if [ -z "${mariadbd_pid}" ] || ! kill -0 "${mariadbd_pid}" 2>/dev/null; then
     prestop_watchdog_log "stop-mariadbd label=${label} pid-not-found"
     return 0
   fi
-  prestop_watchdog_log "stop-mariadbd label=${label} term pids=${pids}"
-  kill -TERM ${pids} 2>/dev/null || true
-  i=0
-  while [ "${i}" -lt 15 ]; do
-    pids="$(mariadbd_pids | tr '\n' ' ')"
-    [ -z "${pids}" ] && break
-    sleep 1
-    i=$((i + 1))
-  done
-  pids="$(mariadbd_pids | tr '\n' ' ')"
-  if [ -n "${pids}" ]; then
-    prestop_watchdog_log "stop-mariadbd label=${label} kill pids=${pids}"
-    kill -KILL ${pids} 2>/dev/null || true
-  fi
-  wait ${MARIADB_PID} 2>/dev/null || true
+  prestop_watchdog_log "stop-mariadbd label=${label} term pid=${mariadbd_pid}"
+  kill -TERM "${mariadbd_pid}" 2>/dev/null || true
+  wait "${mariadbd_pid}" 2>/dev/null || true
+  prestop_watchdog_log "mariadbd-shutdown-complete label=${label} pid=${mariadbd_pid}"
 }
 expose_sql_listener_for_safe_role() {
   # alpha.64 v2 (Jack 10:32 HOLD blocker 1): Tier B required path.
@@ -1636,6 +1617,11 @@ expose_sql_listener_for_safe_role() {
   mark_replication_pending
   prestop_watchdog_log "sql-listener-expose-begin label=${label}"
   stop_mariadbd_process "sql-listener-${label}"
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    prestop_watchdog_log "skip-sql-listener-expose label=${label} reason=prestop-fence-started"
+    mark_replication_pending
+    return 1
+  fi
   start_mariadbd_process "0.0.0.0" "sql-listener-${label}"
   if ! wait_for_mariadb_local; then
     wait ${MARIADB_PID}
@@ -1743,6 +1729,11 @@ expose_sql_listener_for_primary_role() {
   mark_replication_pending
   prestop_watchdog_log "sql-listener-primary-expose-begin label=${label}"
   stop_mariadbd_process "sql-listener-primary-${label}"
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    prestop_watchdog_log "skip-sql-listener-primary-expose label=${label} reason=prestop-fence-started"
+    mark_replication_pending
+    return 1
+  fi
   start_mariadbd_process "0.0.0.0" "sql-listener-primary-${label}"
   if ! wait_for_mariadb_local; then
     wait ${MARIADB_PID}

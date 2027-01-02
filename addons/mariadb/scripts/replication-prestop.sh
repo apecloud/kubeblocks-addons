@@ -77,6 +77,13 @@ mariadbd_pids() {
   fi
   ps 2>/dev/null | awk '$NF ~ /mariadbd$/ {print $1}'
 }
+running_mariadbd_pids() {
+  for pid in "$@"; do
+    if kill -0 "${pid}" 2>/dev/null; then
+      printf '%s ' "${pid}"
+    fi
+  done
+}
 wait_mariadbd_exit() {
   limit="$1"
   max_wait="${2:-${limit}}"
@@ -86,10 +93,6 @@ wait_mariadbd_exit() {
   deadline="${limit}"
   while [ "${i}" -lt "${deadline}" ]; do
     pids="$(mariadbd_pids | tr '\n' ' ')"
-    if [ -z "${pids}" ]; then
-      prestop_log "mariadbd exited after ${i}s"
-      return 0
-    fi
     if [ "${term_new}" = "1" ]; then
       new_pids=""
       for pid in ${pids}; do
@@ -109,6 +112,15 @@ wait_mariadbd_exit() {
           deadline="${max_wait}"
         fi
       fi
+    fi
+    # Keep polling for replacements after a sighting. A missed lookup
+    # does not mean a tracked process has finished shutting down.
+    if [ -z "${pids}" ]; then
+      pids="$(running_mariadbd_pids ${termed_pids})"
+    fi
+    if [ -z "${pids}" ]; then
+      prestop_log "mariadbd exited after ${i}s"
+      return 0
     fi
     sleep 1
     i=$((i + 1))
@@ -177,12 +189,12 @@ else
 fi
 
 if ! wait_mariadbd_exit 15 30 1 "${termed_pids}"; then
-  pids="$(mariadbd_pids | tr '\n' ' ')"
+  pids="$(running_mariadbd_pids ${termed_pids})"
   if [ -n "${pids}" ]; then
     prestop_log "kill mariadbd pids=${pids}"
     kill -KILL ${pids} 2>/dev/null || true
   fi
-  if ! wait_mariadbd_exit 5; then
+  if ! wait_mariadbd_exit 5 5 0 "${pids}"; then
     touch "${DATA_DIR}/.prestop-fence-failed" 2>/dev/null || true
     prestop_log "end status=failed"
     exit 0
