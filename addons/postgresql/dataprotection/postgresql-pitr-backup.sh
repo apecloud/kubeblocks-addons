@@ -12,6 +12,8 @@ global_last_purge_time=$(date +%s)
 global_switch_wal_interval=300
 global_stop_time=
 global_old_size=0
+# whether the backup repository may have changed since the last saved status
+global_repo_changed=true
 
 if [[ ${SWITCH_WAL_INTERVAL_SECONDS} =~ ^[0-9]+$ ]];then
   global_switch_wal_interval=${SWITCH_WAL_INTERVAL_SECONDS}
@@ -33,6 +35,11 @@ function purge_expired_files() {
        DP_log "cleanup expired wal-log files: ${info}"
        local TOTAL_SIZE=$(datasafed stat / | grep TotalSize | awk '{print $2}')
        DP_save_backup_status_info "${TOTAL_SIZE}"
+       global_repo_changed=true
+    fi
+    # without expired files, wait for the next interval as well
+    if [[ $((currentUnix-global_last_purge_time)) -ge 600 ]]; then
+       global_last_purge_time=${currentUnix}
     fi
 }
 
@@ -75,6 +82,7 @@ function upload_wal_log() {
         # never reached the repository, leaving a hole in the PITR chain.
         if datasafed push -z zstd ${wal_name} "/${TODAY_INCR_LOG}/${wal_name}.zst"; then
           mv -f ./archive_status/${i} ./archive_status/${wal_name}.done;
+          global_repo_changed=true
         else
           DP_error_log "failed to upload ${wal_name}, keeping ${i} for retry"
         fi
@@ -111,7 +119,14 @@ function get_start_time_for_range() {
 
 # save backup status info to sync file
 function save_backup_status() {
+    # "datasafed stat" lists the whole repository, skip it if nothing was uploaded or purged
+    if [[ "${global_repo_changed}" == "false" ]]; then
+       return
+    fi
     local TOTAL_SIZE=$(datasafed stat / | grep TotalSize | awk '{print $2}')
+    if [[ -n ${TOTAL_SIZE} ]]; then
+       global_repo_changed=false
+    fi
     # if no size changes, return
     if [[ -z ${TOTAL_SIZE} || ${TOTAL_SIZE} -eq 0 || ${TOTAL_SIZE} == ${global_old_size} ]];then
        return
