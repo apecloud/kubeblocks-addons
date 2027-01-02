@@ -81,8 +81,8 @@ spec:
   componentSpecs:
     - name: kafka-combine
       env:
-        - name: KB_KAFKA_BROKER_HEAP # use this ENV to set BROKER HEAP
-          value: "-XshowSettings:vm -XX:MaxRAMPercentage=100 -Ddepth=64"
+        # - name: KB_KAFKA_BROKER_HEAP # Optional override for automatic heap sizing
+        #   value: "-Xmx256m"
         - name: KB_KAFKA_CONTROLLER_HEAP # use this ENV to set CONTOLLER_HEAP
           value: "-XshowSettings:vm -XX:MaxRAMPercentage=100 -Ddepth=64"
           # Whether to enable direct Pod IP address access mode.
@@ -186,8 +186,8 @@ spec:
           cpu: "0.5"
           memory: "0.5Gi"
       env:
-        - name: KB_KAFKA_BROKER_HEAP # use this ENV to set BROKER HEAP
-          value: "-XshowSettings:vm -XX:MaxRAMPercentage=100 -Ddepth=64"
+        # - name: KB_KAFKA_BROKER_HEAP # Optional override for automatic heap sizing
+        #   value: "-Xmx256m"
         - name: KB_KAFKA_CONTROLLER_HEAP # use this ENV to set CONTOLLER_HEAP
           value: "-XshowSettings:vm -XX:MaxRAMPercentage=100 -Ddepth=64"
           # Whether to enable direct Pod IP address access mode.
@@ -687,8 +687,8 @@ spec:
           cpu: "0.5"
           memory: "0.5Gi"
       env:
-        - name: KB_KAFKA_BROKER_HEAP # use this ENV to set BROKER HEAP
-          value: "-XshowSettings:vm -XX:MaxRAMPercentage=100 -Ddepth=64"
+        # - name: KB_KAFKA_BROKER_HEAP # Optional override for automatic heap sizing
+        #   value: "-Xmx256m"
         - name: KB_KAFKA_CONTROLLER_HEAP # use this ENV to set CONTOLLER_HEAP
           value: "-XshowSettings:vm -XX:MaxRAMPercentage=100 -Ddepth=64"
           # Whether to enable direct Pod IP address access mode.
@@ -893,8 +893,8 @@ spec:
           podService: true
       replicas: 1
       env:
-        - name: KB_KAFKA_BROKER_HEAP
-          value: "-XshowSettings:vm -XX:MaxRAMPercentage=100 -Ddepth=64"
+        # - name: KB_KAFKA_BROKER_HEAP # Optional override for automatic heap sizing
+        #   value: "-Xmx256m"
         - name: KB_KAFKA_CONTROLLER_HEAP
           value: "-XshowSettings:vm -XX:MaxRAMPercentage=100 -Ddepth=64"
         - name: KB_BROKER_DIRECT_POD_ACCESS # set KB_BROKER_DIRECT_POD_ACCESS to FALSE to disable direct pod access
