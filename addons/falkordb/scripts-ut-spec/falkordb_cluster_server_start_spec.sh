@@ -40,6 +40,54 @@ Describe "FalkorDB Cluster Server Start Bash Script Tests"
   }
   AfterAll 'cleanup'
 
+  Describe "build_redis_conf()"
+    stub_cluster_dependencies() {
+      build_announce_ip_and_port() { :; }
+      build_cluster_announce_info() { :; }
+      rebuild_redis_acl_file() { :; }
+      build_redis_default_accounts() { :; }
+    }
+
+    It "clears stale CONFIG REWRITE directives before rebuilding redis.conf"
+      stub_cluster_dependencies
+
+      echo "loadmodule /var/lib/falkordb/bin/falkordb.so" > "$redis_real_conf"
+      echo "port 9999" >> "$redis_real_conf"
+
+      When call build_redis_conf
+      The status should be success
+      The contents of file "$redis_real_conf" should not include "loadmodule /var/lib/falkordb/bin/falkordb.so"
+      The contents of file "$redis_real_conf" should not include "port 9999"
+      The contents of file "$redis_real_conf" should include "include /etc/conf/redis.conf"
+    End
+
+    It "preserves the original config when a write fails during the build"
+      stub_cluster_dependencies
+      echo "port 9999" > "$redis_real_conf"
+      build_announce_ip_and_port() { echo "replica-announce-port 6380" >> "$redis_real_conf/missing"; }
+
+      When run build_redis_conf
+      The status should be failure
+      The stderr should include "/missing"
+      Assert cmp -s "$redis_real_conf" <(echo "port 9999")
+      Assert test -z "$(compgen -G "$redis_real_conf.??????")"
+    End
+
+    It "keeps custom ports available to the parent shell for replica scaling"
+      export SERVICE_PORT=6380 CLUSTER_BUS_PORT=16380
+      __SOURCED__=1 source ../falkordb-cluster-scripts/falkordb-cluster-server-start.sh
+      init
+      stub_cluster_dependencies
+
+      When call build_redis_conf
+      The status should be success
+      The variable service_port should eq 6380
+      The variable cluster_bus_port should eq 16380
+      The contents of file "$redis_real_conf" should include "port 6380"
+      The contents of file "$redis_real_conf" should include "cluster-port 16380"
+    End
+  End
+
   Describe "load_redis_template_conf()"
     setup() {
       echo "" > $redis_extra_conf

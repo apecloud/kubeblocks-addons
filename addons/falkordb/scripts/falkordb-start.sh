@@ -92,7 +92,7 @@ build_announce_ip_and_port() {
   elif [ "$FIXED_POD_IP_ENABLED" == "true" ]; then
       echo "" > /data/.fixed_pod_ip_enabled
       echo "redis use immutable pod ip $CURRENT_POD_IP to announce"
-      echo "replica-announce-ip $CURRENT_POD_IP" >> /etc/redis/redis.conf
+      echo "replica-announce-ip $CURRENT_POD_IP" >> "$redis_real_conf"
   else
     current_pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$REDIS_POD_FQDN_LIST" "$CURRENT_POD_NAME")
     if is_empty "$current_pod_fqdn"; then
@@ -114,6 +114,11 @@ build_redis_service_port() {
 
 build_replicaof_config() {
   init_or_get_primary_from_redis_sentinel
+  if [[ -z "$primary" || "$primary" == *[[:space:]\'\"]* ||
+        ! "$primary_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( primary_port > 65535 )); then
+    echo "Invalid primary target" >&2
+    return 1
+  fi
   if check_current_pod_is_primary; then
     return
   else
@@ -178,7 +183,6 @@ init_or_get_primary_from_redis_sentinel() {
     fi
   done
 
-  # if there is no primary node found, use the default primary node
   echo "get all primary info from redis sentinel master_count_map: ${master_count_map[*]}"
   if [ ${#master_count_map[@]} -eq 0 ]; then
     echo "no primary node found from all redis sentinels, use default primary node."
@@ -191,10 +195,16 @@ init_or_get_primary_from_redis_sentinel() {
   for host_port in "${!master_count_map[@]}"; do
     if (( ${master_count_map[$host_port]} > max_count )); then
       max_count=${master_count_map[$host_port]}
-      primary=$(echo $host_port | cut -d: -f1)
-      primary_port=$(echo $host_port | cut -d: -f2)
+      primary="${host_port%:*}"
+      primary_port="${host_port##*:}"
     fi
   done
+
+  # Only a majority of configured Sentinels can promote a restarting replica.
+  if [ -n "$previous_primary" ] && (( max_count * 2 <= ${#sentinel_pod_fqdn_list[@]} )) && check_current_pod_is_primary; then
+    primary="$previous_primary"
+    primary_port="$previous_primary_port"
+  fi
 }
 
 build_sentinel_get_master_addr_by_name_command() {
@@ -252,6 +262,12 @@ retry_get_master_addr_by_name_from_sentinel() {
 }
 
 get_default_initialize_primary_node() {
+  # A former primary may already be a replica after failover.
+  if [ -n "$previous_primary" ]; then
+    primary="$previous_primary"
+    primary_port="$previous_primary_port"
+    return
+  fi
   # TODO: if has advertise svc and port, we should use it as default primary node info instead of the fqdn
   min_lex_pod=$(min_lexicographical_order_pod "$REDIS_POD_NAME_LIST")
   min_lex_pod_fqdn=$(get_target_pod_fqdn_from_pod_fqdn_vars "$REDIS_POD_FQDN_LIST" "$min_lex_pod")
@@ -345,15 +361,42 @@ parse_redis_announce_addr() {
   fi
 }
 
-# build redis.conf
-build_redis_conf() {
+read_previous_replicaof() {
+  [ -e "$1" ] || return 0
+  awk '
+    function unquote(s) {
+      if (s ~ /^"[^"]*"$/ || s ~ /^\047[^\047]*\047$/) return substr(s, 2, length(s)-2)
+      return s
+    }
+    NF == 3 && tolower(unquote($1)) ~ /^(replicaof|slaveof)$/ {
+      host = unquote($2)
+      port = unquote($3)
+      if (tolower(host) == "no" && tolower(port) == "one")
+        target = ""
+      else if (host != "" && host !~ /["\047]/ && port ~ /^[0-9]+$/ && port+0 >= 1 && port+0 <= 65535)
+        target = host " " port
+    }
+    END { print target }
+  ' "$1"
+}
+
+build_redis_conf() (
+  set -e
+  local target_conf="$redis_real_conf" previous previous_primary previous_primary_port
+  previous=$(read_previous_replicaof "$target_conf")
+  read -r previous_primary previous_primary_port <<< "$previous"
+
+  # Discard CONFIG REWRITE leftovers, but keep the old file intact until startup config is complete.
+  redis_real_conf=$(mktemp "$target_conf.XXXXXX")
+  trap 'rm -f "$redis_real_conf"' EXIT
   load_redis_template_conf
   build_announce_ip_and_port
   build_redis_service_port
   build_replicaof_config
   rebuild_redis_acl_file
   build_redis_default_accounts
-}
+  mv -f "$redis_real_conf" "$target_conf"
+)
 
 # This is magic for shellspec ut framework.
 # Sometime, functions are defined in a single shell script.
@@ -365,5 +408,6 @@ ${__SOURCED__:+false} : || return 0
 # main
 load_common_library
 parse_redis_announce_addr "$CURRENT_POD_NAME"
+set -e
 build_redis_conf
 start_redis_server
