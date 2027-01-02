@@ -28,6 +28,7 @@ SERVICE_ID=1 PRIMARY_HOST=primary-svc MARIADB_ROOT_USER=root MARIADB_ROOT_PASSWO
 LOCAL=(fake_local)
 eval "$(sed -n '
   /^keep_replica_pending_until_healthy() {$/,/^}$/p
+  /^query_aligned_slave_pos() {$/,/^}$/p
   /^configure_replication_from_primary_service_once() {$/,/^}$/p
 ' "$1")"
 
@@ -35,7 +36,10 @@ record() { echo "$1" >> "$LOG"; }
 mark_replication_pending() { record pending; }
 set_replica_read_only() { record read_only; }
 query_primary_service_server_id() { echo 2; }
-local_has_user_tables() { return 1; }
+fail_closed_for_gtid_divergence() { return 1; }
+slave_status_is_healthy() { return 1; }
+local_syncer_allows_replica_reconfigure() { return 0; }
+query_local_gtid() { fake_local -e "$1"; echo "|"; }
 mariadb() { record mariadb; }
 prestop_watchdog_log() { :; }
 query_slave_status_verbose() { :; }
@@ -47,7 +51,7 @@ wait_for_replication_healthy() { record wait_for_replication_healthy; }
 fake_local() {
   record "$2"
   case "$scenario:$2" in
-    "query:SELECT @@global.gtid_slave_pos;"|io_sql:*"START SLAVE IO_THREAD;"*) touch "$fence" ;;
+    query:*gtid_slave_pos*gtid_binlog_pos*|io_sql:*"START SLAVE IO_THREAD;"*) touch "$fence" ;;
   esac
 }
 
@@ -85,8 +89,9 @@ BASH
 
   fenced_startup() {
     bash -s "$scripts/replication-entrypoint.sh" <<'BASH'
+eval "$(sed -n '/^query_aligned_slave_pos() {$/,/^}$/p' "$1")"
 loop_code=$(awk '
-  index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]; then") == 1 { replica = 1 }
+  index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]") == 1 { replica = 1 }
   replica && /^else$/ { exit }
   replica && /^  while true; do$/ { loop = 1 }
   loop { print }
@@ -104,14 +109,18 @@ timeout() {
   echo primary-query >> "$LOG"
   if [ "$scenario" != entry ]; then echo 2; fi
 }
+query_primary_service_server_id() { timeout 3 mariadb; }
 reconcile_sql_listener_for_syncer_primary_once() { return 0; }
 local_primary_role_published() { return 1; }
 fail_closed_for_gtid_divergence() { return 1; }
-mariadb() { echo 0-2-1; }
+query_slave_status_verbose() { :; }
+slave_status_is_healthy() { return 1; }
+local_syncer_allows_replica_reconfigure() { return 0; }
+query_local_gtid() { fake_local -e "$1"; echo "|"; }
 fake_local() {
   echo "$2" >> "$LOG"
   case "$2" in
-    "SELECT @@global.gtid_slave_pos;") if [ "$scenario" = query ]; then touch "$fence"; fi ;;
+    *gtid_slave_pos*gtid_binlog_pos*) if [ "$scenario" = query ]; then touch "$fence"; fi ;;
     *"START SLAVE IO_THREAD;"*) if [ "$scenario" = io_sql ]; then touch "$fence"; fi ;;
     "SHOW SLAVE STATUS;") echo configured ;;
   esac

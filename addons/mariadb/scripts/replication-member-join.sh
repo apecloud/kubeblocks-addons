@@ -48,14 +48,25 @@ $1"
   fi
 }
 
+# Bound the GTID guard within the memberJoin budget, including the 1950 recheck.
+gtid_guard_sql() {
+  local host="$1"
+  shift
+  MYSQL_PWD="${MARIADB_ROOT_PASSWORD}" timeout 2 "${MARIADB_CLI}" "-u${MARIADB_ROOT_USER}" \
+    -P3306 "-h${host}" -N -s "$@"
+}
+
+# The replica's user-facing root lacks REPLICATION SLAVE ADMIN.
+local_fence_sql() { MYSQL_PWD="${MARIADB_ROOT_PASSWORD}" timeout 2 "${MARIADB_CLI}" "-u${MARIADB_INTERNAL_ROOT_USER:-kb_internal_root}" -P3306 -h127.0.0.1 -N -s "$@"; }
+
 query_primary_sample_once() {
   local host="$1"
-  host_sql "${host}" -e "SELECT @@server_id, @@hostname, @@global.read_only, @@global.gtid_binlog_state;" 2>/dev/null
+  gtid_guard_sql "${host}" -e "SELECT @@server_id, @@hostname, UPPER(CAST(@@global.read_only AS CHAR)), CONCAT_WS(',', NULLIF(@@global.gtid_binlog_state, ''), NULLIF(@@global.gtid_slave_pos, ''));" 2>/dev/null
 }
 
 sample_primary_for_divergence() {
   local host="${ACTIVE_PRIMARY_HOST:-${PRIMARY_HOST}}" attempts="${PRIMARY_SAMPLE_RETRIES:-3}" sleep_seconds="${PRIMARY_SAMPLE_SLEEP_SECONDS:-1}"
-  local i sample sid endpoint read_only gtid identity prev_identity="" prev_gtid=""
+  local i sample local_sid sid endpoint read_only gtid identity prev_identity="" prev_gtid=""
 
   PRIMARY_SAMPLE_HOST="${host}"
   PRIMARY_SAMPLE_SERVER_ID=""
@@ -65,39 +76,29 @@ sample_primary_for_divergence() {
   PRIMARY_SAMPLE_STABLE="false"
   PRIMARY_SAMPLE_LOG=""
 
+  local_sid=$(gtid_guard_sql 127.0.0.1 -e "SELECT @@server_id;" 2>/dev/null) || return 1
+  [ -n "${local_sid}" ] || return 1
   i=1
   while [ "${i}" -le "${attempts}" ] 2>/dev/null; do
-    sample=$(query_primary_sample_once "${host}" || true)
-    sid=""
-    endpoint=""
-    read_only=""
-    gtid=""
-    if [ -n "${sample}" ]; then
-      old_ifs="${IFS}"
-      IFS="$(printf '\t')"
-      set -- ${sample}
-      IFS="${old_ifs}"
-      sid="$1"
-      endpoint="$2"
-      read_only="$3"
-      gtid="$4"
-    fi
+    sample=$(query_primary_sample_once "${host}") || return 1
+    IFS="$(printf '\t')" read -r sid endpoint read_only gtid <<EOF
+${sample}
+EOF
     append_primary_sample_log "attempt=${i} host=${host} server_id=${sid:-<empty>} resolved_endpoint=${endpoint:-<empty>} read_only=${read_only:-<empty>} gtid=${gtid:-<empty>}"
-    if [ -n "${sid}" ] && [ -n "${gtid}" ]; then
-      identity="${sid}/${endpoint:-unknown}"
-      if [ -n "${prev_identity}" ]; then
-        if [ "${identity}" != "${prev_identity}" ] || ! gtid_state_is_covered_by "${prev_gtid}" "${gtid}"; then
-          PRIMARY_SAMPLE_STABLE="false"
-          return 1
-        fi
-      fi
-      prev_identity="${identity}"
-      prev_gtid="${gtid}"
-      PRIMARY_SAMPLE_SERVER_ID="${sid}"
-      PRIMARY_SAMPLE_RESOLVED_ENDPOINT="${endpoint:-unknown}"
-      PRIMARY_SAMPLE_READ_ONLY="${read_only:-unknown}"
-      PRIMARY_SAMPLE_GTID="${gtid}"
+    [ -n "${sid}" ] && [ "${sid}" != "${local_sid}" ] && [ -n "${gtid}" ] || return 1
+    [ -n "${endpoint%%.*}" ] && [ "${endpoint%%.*}" != "${POD_NAME}" ] || return 1
+    [ "${read_only}" = 0 ] || [ "${read_only}" = OFF ] || return 1
+    identity="${sid}/${endpoint}"
+    if [ -n "${prev_identity}" ]; then
+      [ "${identity}" = "${prev_identity}" ] &&
+        gtid_state_is_covered_by "${prev_gtid}" "${gtid}" "${MARIADB_HEARTBEAT_GTID_DOMAIN:-4294967294}" || return 1
     fi
+    prev_identity="${identity}"
+    prev_gtid="${gtid}"
+    PRIMARY_SAMPLE_SERVER_ID="${sid}"
+    PRIMARY_SAMPLE_RESOLVED_ENDPOINT="${endpoint}"
+    PRIMARY_SAMPLE_READ_ONLY="${read_only}"
+    PRIMARY_SAMPLE_GTID="${gtid}"
     i=$((i + 1))
     if [ "${i}" -le "${attempts}" ] 2>/dev/null; then
       sleep "${sleep_seconds}"
@@ -249,74 +250,98 @@ has_existing_datadir() {
   [ -d "${DATA_DIR}/mysql" ] || ls "${DATA_DIR}"/binlog/*.bin* >/dev/null 2>&1
 }
 
-is_gtid_strict_mode_enabled() {
-  local strict_mode
-  strict_mode=$(local_sql -e "SELECT @@global.gtid_strict_mode;" 2>/dev/null | tr '[:lower:]' '[:upper:]')
-  [ "${strict_mode}" = "ON" ] || [ "${strict_mode}" = "1" ]
-}
-
 gtid_state_is_covered_by() {
-  local local_state="$1" primary_state="$2"
-  [ -z "${local_state}" ] && return 0
-  awk -v local_state="${local_state}" -v primary_state="${primary_state}" '
-    function load_state(state, arr,    count, i, token, parts, key) {
+  # Return 1 only for missing transactions and 2 for malformed samples.
+  # GTID sequences are unsigned 64-bit values. Force string comparison for
+  # equal lengths so awk does not round adjacent large sequence numbers.
+  awk -v local_state="$1" -v primary_state="$2" -v skip_domain="${3:-}" '
+    function greater(a, b) {
+      if (length(a) != length(b)) return length(a) > length(b)
+      return ("s" a) > ("s" b)
+    }
+    function load_state(state, sources, domains,    count, i, tokens, token, parts, domain, key, seq) {
       count = split(state, tokens, ",")
       for (i = 1; i <= count; i++) {
         token = tokens[i]
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", token)
-        if (token == "") {
-          continue
-        }
-        if (split(token, parts, "-") != 3) {
-          return 0
-        }
-        key = parts[1] "-" parts[2]
-        arr[key] = parts[3] + 0
+        if (token !~ /^[0-9]+-[0-9]+-[0-9]+$/) exit 2
+        split(token, parts, "-")
+        domain = parts[1]
+        if (domain == skip_domain) continue
+        key = domain SUBSEP parts[2]
+        seq = parts[3]
+        sub(/^0+/, "", seq)
+        if (seq == "") seq = "0"
+        if (!(key in sources) || greater(seq, sources[key])) sources[key] = seq
+        if (!(domain in domains) || greater(seq, domains[domain])) domains[domain] = seq
       }
-      return 1
     }
     BEGIN {
-      if (!load_state(primary_state, primary)) {
-        exit 1
-      }
-      count = split(local_state, locals, ",")
-      for (i = 1; i <= count; i++) {
-        token = locals[i]
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", token)
-        if (token == "") {
-          continue
-        }
-        if (split(token, parts, "-") != 3) {
-          exit 1
-        }
-        key = parts[1] "-" parts[2]
-        seq = parts[3] + 0
-        if (!(key in primary) || primary[key] < seq) {
-          exit 1
-        }
+      load_state(primary_state, peer, peer_max)
+      load_state(local_state, own, own_max)
+      for (key in own) {
+        split(key, parts, SUBSEP)
+        domain = parts[1]
+        if (!(domain in peer_max)) exit 1
+        # A newer writer in the same domain cannot cover a missing
+        # transaction from a source that the primary still tracks.
+        covered = (key in peer) ? peer[key] : peer_max[domain]
+        if (greater(own[key], covered)) exit 1
       }
       exit 0
     }
   '
 }
 
+# An empty successful result permits replica bootstrap only. It never
+# authorizes primary publication, which belongs to the entrypoint.
+query_local_syncer_role() {
+  local syncerctl="${SYNCERCTL_BIN:-/tools/syncerctl}" role count
+  [ -n "${SYNCERCTL_BIN:-}" ] || [ -e /tools/syncerctl ] || return 0
+  if role=$(timeout 2 "${syncerctl}" --host 127.0.0.1 --port 3601 getrole 2>&1); then
+    case "${role}" in
+      primary|secondary) printf '%s' "${role}" ;;
+      *) return 1 ;;
+    esac
+  else
+    case "${role}" in
+      *"database is not ready"*) ;;
+      *) return 1 ;;
+    esac
+    count=$(gtid_guard_sql 127.0.0.1 -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='kubeblocks' AND TABLE_NAME='kb_health_check';" 2>/dev/null) || return 1
+    [ "${count}" = 0 ]
+  fi
+}
+
+local_syncer_allows_replica_reconfigure() {
+  local role
+  role=$(query_local_syncer_role) && [ "${role}" != primary ]
+}
+
+# 0: divergence fenced, 1: clear to follow, 2: inconclusive, retry later.
 fail_closed_for_gtid_divergence() {
-  local primary_state local_state slave_status
+  local primary_state local_state slave_status strict_mode
   has_existing_datadir || return 1
-  is_gtid_strict_mode_enabled || return 1
-  local_state=$(local_sql -e "SELECT @@global.gtid_binlog_state;" 2>/dev/null)
-  [ -n "${local_state}" ] || return 1
-  slave_status=$(local_sql -e "SHOW SLAVE STATUS;" 2>/dev/null || true)
+  strict_mode=$(gtid_guard_sql 127.0.0.1 -e "SELECT @@global.gtid_strict_mode;" 2>/dev/null) || return 2
+  case "${strict_mode}" in
+    ON|1) ;;
+    OFF|0) return 1 ;;
+    *) return 2 ;;
+  esac
+  local_state=$(gtid_guard_sql 127.0.0.1 -e "SELECT CONCAT_WS(',', NULLIF(@@global.gtid_binlog_state, ''), NULLIF(@@global.gtid_slave_pos, ''));" 2>/dev/null) || return 2
+  slave_status=$(gtid_guard_sql 127.0.0.1 -e "SHOW SLAVE STATUS;" 2>/dev/null) || return 2
   if ! sample_primary_for_divergence; then
     persist_gtid_sampling_evidence "sample_primary_for_gtid_divergence" "${local_state}" "${slave_status}"
-    return 1
+    return 2
   fi
   primary_state="${PRIMARY_SAMPLE_GTID}"
-  [ -n "${primary_state}" ] || return 1
-  if gtid_state_is_covered_by "${local_state}" "${primary_state}"; then
+  if gtid_state_is_covered_by "${local_state}" "${primary_state}" "${MARIADB_HEARTBEAT_GTID_DOMAIN:-4294967294}"; then
     return 1
+  elif [ "$?" -ne 1 ]; then
+    return 2
   fi
-  local_sql -e "STOP SLAVE; SET GLOBAL read_only = 1;" 2>/dev/null || true
+  local_syncer_allows_replica_reconfigure || return 2
+  local_fence_sql -e "STOP SLAVE; SET GLOBAL read_only = 1;" 2>/dev/null || return 2
   mark_replication_divergence_pending
   persist_gtid_divergence_evidence "fail_closed_for_gtid_divergence" "${local_state}" "${primary_state}" "${slave_status}"
   echo "GTID divergence detected for existing datadir rejoin: local binlog state ${local_state}, primary binlog state ${primary_state}. Keeping replication pending for rebuild/resync."
@@ -480,7 +505,7 @@ setup_replication() {
   # For fresh pods (empty gtid_slave_pos), replicate from earliest available binlog
   # so they receive full schema+data. For rejoining pods with existing datadir,
   # keep the local gtid_slave_pos so missing transactions are replayed.
-  local master_gtid local_gtid
+  local master_gtid local_gtid divergence_rc=0
   master_gtid=$(primary_sql -e "SELECT @@global.gtid_binlog_pos;" 2>/dev/null)
   local_gtid=$(local_sql -e "SELECT @@global.gtid_slave_pos;" 2>/dev/null)
   echo "Primary GTID: ${master_gtid}, local GTID: ${local_gtid:-<empty>}"
@@ -488,7 +513,8 @@ setup_replication() {
   # Fresh pod: gtid_slave_pos stays empty → MariaDB replicates from earliest available binlog.
   # Rejoining pod: preserve local gtid_slave_pos and catch up from the local replay point.
 
-  if fail_closed_for_gtid_divergence; then
+  fail_closed_for_gtid_divergence || divergence_rc=$?
+  if [ "${divergence_rc}" -eq 0 ]; then
     # fail_closed_for_gtid_divergence already echoes the "GTID divergence
     # detected" line for operator visibility and writes the marker file;
     # add classified stderr for triage.
@@ -498,6 +524,10 @@ setup_replication() {
   primary_gtid_binlog_pos: ${master_gtid:-<empty>}
   marker: .replication-divergence-pending written; rebuild/resync required" \
       "no"
+    return 1
+  elif [ "${divergence_rc}" -ne 1 ] || ! local_syncer_allows_replica_reconfigure; then
+    replication_member_join_diagnose_not_ready "replica-reconfigure-deferred" \
+      "  reason: GTID samples or local replica role are uncertain" "yes"
     return 1
   fi
 
@@ -591,7 +621,9 @@ START SLAVE;
     fi
   fi
   if slave_status_has_gtid_out_of_order "${slave_status_verbose}"; then
-    if fail_closed_for_gtid_divergence; then
+    divergence_rc=0
+    fail_closed_for_gtid_divergence || divergence_rc=$?
+    if [ "${divergence_rc}" -eq 0 ]; then
       replication_member_join_diagnose_not_ready \
         "gtid-out-of-order-divergent" \
         "  symptom: Last_SQL_Errno=1950 (out-of-order) + GTID divergence confirmed
@@ -599,7 +631,7 @@ START SLAVE;
         "no"
       return 1
     fi
-    mark_replication_pending
+    [ "${divergence_rc}" -ne 1 ] || mark_replication_pending
     echo "WARNING: replication rejoin hit GTID out-of-order (1950) before primary truth stabilized; keeping roleProbe pending for retry"
     replication_member_join_diagnose_not_ready \
       "gtid-out-of-order-transient" \
@@ -627,17 +659,22 @@ main() {
   # running) or (b) defers with rc=1 + classified diagnose on stderr. No in-process
   # polling — kbagent caps every call to 60s and re-fires on rc=1 retry=yes.
   #
-  # roleProbe-marker contract for every rc=1 path in this function: write
-  # `.replication-pending` so roleProbe (`replication-roleprobe.sh`) has an
-  # explicit "pod still configuring" signal. Without the marker, roleProbe's
-  # `not_ready()` path returns rc=1 with stdout `initializing` for every
-  # invocation; controller ignores those events; pod label is never written;
-  # KB never advances Component to Running. The cluster stays Creating until
-  # a memberJoin invocation either reaches `mark_replication_ready` or a
-  # downstream marker write. If memberJoin keeps re-firing through this
-  # function's early rc=1 paths (MARIADB_CLI missing, probe defer) without
-  # writing `.replication-pending`, the pod stays in the no-marker limbo
-  # forever and Cluster never converges.
+  # A role change or inconclusive sample must preserve existing evidence.
+  local role
+  if ! role=$(query_local_syncer_role); then
+    replication_member_join_diagnose_not_ready "local-syncer-role-uncertain" "  reason: cannot confirm a replica role" "yes"
+    return 1
+  fi
+  if [ "${role}" = primary ]; then
+    if [ -f "${DATA_DIR}/.replication-ready" ] && [ -f "${DATA_DIR}/.primary-read-write-ready" ] &&
+       [ -f "${DATA_DIR}/.sql-listener-ready" ] && [ ! -f "${DATA_DIR}/master.info" ] &&
+       [ ! -f "${DATA_DIR}/.replication-pending" ] && [ ! -f "${DATA_DIR}/.replication-divergence-pending" ]; then
+      echo "Already primary. Skipping memberJoin."
+      return 0
+    fi
+    replication_member_join_diagnose_not_ready "local-syncer-primary-reconciling" "  reason: awaiting entrypoint publication" "yes"
+    return 1
+  fi
   if [ -z "${MARIADB_CLI}" ]; then
     echo "MariaDB client is unavailable in current memberJoin runtime."
     mark_replication_pending
@@ -667,13 +704,9 @@ main() {
     return 1
   fi
 
-  # Guard: if the primary service routes to this pod, this pod IS the primary.
-  # Do not configure replication — the startup command already handled it.
   if is_self_primary; then
-    echo "Primary service routes to this pod. Already primary. Skipping memberJoin."
-    local_sql -e "SET GLOBAL read_only = 0;" 2>/dev/null || true
-    mark_replication_ready
-    return 0
+    replication_member_join_diagnose_not_ready "primary-service-stale-self-route" "  reason: Service still routes to this replica" "yes"
+    return 1
   fi
 
   local slave_status

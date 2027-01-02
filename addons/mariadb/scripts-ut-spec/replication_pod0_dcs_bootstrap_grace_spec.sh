@@ -29,14 +29,20 @@ Describe "MariaDB replication pod-0 DCS bootstrap grace"
     }
 
     setup_dcs_probe() {
+      unset SYNCER_DCS_LEADER_CONFIGMAP_NAME KB_CLUSTER_COMP_NAME CLUSTER_COMPONENT_NAME
+      unset KB_CLUSTER_NAME KB_COMP_NAME KB_NAMESPACE POD_NAMESPACE
+      CLUSTER_NAME=db COMPONENT_NAME=mariadb CLUSTER_NAMESPACE=demo POD_INDEX=0
+      eval "$(entrypoint_function syncer_dcs_leader_status)"
+      eval "$(entrypoint_function query_dcs_leader)"
+      eval "$(entrypoint_function pod0_dcs_uninitialized_bootstrap_allowed)"
       eval "$(entrypoint_function syncer_dcs_leader_configmap_absent)"
       SYNCERCTL_BIN="$DATA_DIR/syncerctl"
       cat > "$SYNCERCTL_BIN" <<'EOF'
 #!/bin/sh
 [ "$1" = dcs-leader-status ] || exit 2
-: > "$0.called"
+echo "$*" > "$0.called"
 if [ "$STDERR_ONLY" = 1 ]; then exec >&2; fi
-echo "${DCS_MESSAGE:-Leader configmap is not found.}"
+echo "${DCS_MESSAGE:-syncer DCS leader configmap db-mariadb-leader is not found.}"
 exit "${DCS_RC:-1}"
 EOF
       chmod +x "$SYNCERCTL_BIN"
@@ -45,7 +51,7 @@ EOF
     check_dcs_probe() {
       setup_dcs_probe
       expect_rc 0 syncer_dcs_leader_configmap_absent &&
-        DCS_MESSAGE="Leader configmap exists but leader is empty." expect_rc 1 syncer_dcs_leader_configmap_absent &&
+        DCS_MESSAGE="syncer DCS leader configmap db-mariadb-leader exists but leader is empty." expect_rc 1 syncer_dcs_leader_configmap_absent &&
         DCS_RC=0 expect_rc 1 syncer_dcs_leader_configmap_absent &&
         DCS_RC=2 expect_rc 1 syncer_dcs_leader_configmap_absent &&
         DCS_RC=124 expect_rc 1 syncer_dcs_leader_configmap_absent &&
@@ -55,6 +61,49 @@ EOF
 
     It "requires rc=1 and an explicit missing ConfigMap on stdout or stderr"
       When call check_dcs_probe
+      The status should be success
+    End
+
+    check_leader() {
+      setup_dcs_probe
+      DCS_MESSAGE="syncer DCS leader configmap db-mariadb-leader exists with leader db-mariadb-1."
+      export DCS_MESSAGE
+      DCS_RC=0 query_dcs_leader || return 1
+      grep -qx 'dcs-leader-status --configmap db-mariadb-leader -n demo' "$SYNCERCTL_BIN.called" &&
+        DCS_RC=1 expect_rc 1 query_dcs_leader &&
+        DCS_RC=0 DCS_MESSAGE="syncer DCS leader configmap db-mariadb-leader exists but leader is empty." expect_rc 1 query_dcs_leader &&
+        DCS_RC=0 DCS_MESSAGE="incomplete" expect_rc 1 query_dcs_leader
+    }
+
+    It "extracts only a successful syncer 0.8.2 leader response with explicit DCS arguments"
+      When call check_leader
+      The status should be success
+      The output should equal db-mariadb-1
+    End
+
+    check_arguments() {
+      setup_dcs_probe
+      CLUSTER_NAME="" expect_rc 1 pod0_dcs_uninitialized_bootstrap_allowed &&
+        COMPONENT_NAME="" expect_rc 1 pod0_dcs_uninitialized_bootstrap_allowed &&
+        CLUSTER_NAMESPACE="" expect_rc 1 pod0_dcs_uninitialized_bootstrap_allowed &&
+        POD_INDEX=1 expect_rc 1 pod0_dcs_uninitialized_bootstrap_allowed || return 1
+      touch "$DATA_DIR/.prestop-fence-started"
+      expect_rc 1 pod0_dcs_uninitialized_bootstrap_allowed && [ ! -e "$SYNCERCTL_BIN.called" ] || return 1
+      rm "$DATA_DIR/.prestop-fence-started"
+      CLUSTER_COMPONENT_NAME=alt POD_NAMESPACE=pod
+      pod0_dcs_uninitialized_bootstrap_allowed &&
+        grep -qx 'dcs-leader-status --configmap alt-leader -n pod' "$SYNCERCTL_BIN.called" || return 1
+      KB_CLUSTER_COMP_NAME=kb KB_NAMESPACE=ns
+      pod0_dcs_uninitialized_bootstrap_allowed &&
+        grep -qx 'dcs-leader-status --configmap kb-leader -n ns' "$SYNCERCTL_BIN.called" &&
+        SYNCER_DCS_LEADER_CONFIGMAP_NAME=custom pod0_dcs_uninitialized_bootstrap_allowed &&
+        grep -qx 'dcs-leader-status --configmap custom -n ns' "$SYNCERCTL_BIN.called" || return 1
+      chmod -x "$SYNCERCTL_BIN"
+      expect_rc 1 pod0_dcs_uninitialized_bootstrap_allowed
+    }
+
+    It "honors name and namespace precedence and never probes with missing arguments"
+      When call check_arguments
       The status should be success
     End
 
@@ -147,7 +196,7 @@ EOF
       [ ! -f "$SYNCERCTL_BIN.called" ] || return 1
 
       DCS_RC=0 DCS_MESSAGE="Leader is pod-0" expect_replica_lock &&
-        DCS_MESSAGE="Leader configmap exists but leader is empty." expect_replica_lock &&
+        DCS_MESSAGE="syncer DCS leader configmap db-mariadb-leader exists but leader is empty." expect_replica_lock &&
         DCS_RC=2 expect_replica_lock &&
         DCS_RC=124 expect_replica_lock &&
         SYNCERCTL_BIN="$DATA_DIR/missing" expect_replica_lock
