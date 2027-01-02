@@ -18,6 +18,20 @@ Describe "MariaDB replication shutdown"
     The output should not include "kill -KILL"
   End
 
+  managed_stop() {
+    sed -n '/^stop_mariadbd_process() {$/,/^}$/p' "$scripts/replication-entrypoint.sh"
+  }
+
+  It "signals and waits for the managed child without name lookup or forced kill"
+    When call managed_stop
+    The output should include "local mariadbd_pid=\"\${MARIADB_PID:-}\""
+    The output should include "kill -0 \"\${mariadbd_pid}\""
+    The output should include "kill -TERM \"\${mariadbd_pid}\""
+    The output should include "wait \"\${mariadbd_pid}\""
+    The output should not include "mariadbd_pids"
+    The output should not include "kill -KILL"
+  End
+
   fenced_rejoin() {
     bash -s "$scripts/replication-entrypoint.sh" <<'BASH'
 DATA_DIR=$(mktemp -d) || exit 1
@@ -220,6 +234,38 @@ SH
       PATH="$TEST_DIR/bin:$PATH" MARIADB_DATADIR="$TEST_DIR" FAIL_SQL="$1" \
         /bin/sh "$scripts/replication-prestop.sh"
     }
+
+    wait_with_pidof_gap() {
+      /bin/sh -s -- "$scripts/replication-prestop.sh" "$server" "$1" <<'SH'
+eval "$(sed -n '/^mariadbd_pids() {$/,/^$/p' "$1")"
+prestop_log() { echo "$*"; }
+sleep() { :; }
+if [ "$3" = missed ]; then
+  pidof() { return 1; }
+  wait_mariadbd_exit 1 1 1 "$2"
+else
+  # The sampled PID exited before the liveness check. Its replacement
+  # only becomes visible in the next poll.
+  (exit 0) & old=$!
+  wait "$old"
+  replacement="$2"
+  pidof() { if [ "$i" = 0 ]; then echo "$old"; else echo "$replacement"; fi; }
+  wait_mariadbd_exit 2 2 1 "$old"
+fi
+SH
+    }
+
+    It "keeps waiting when pidof misses a live PID already sent TERM"
+      When call wait_with_pidof_gap missed
+      The status should be failure
+      The output should include "mariadbd still running after 1s pids=$server"
+    End
+
+    It "checks for a replacement after the sampled PID exits"
+      When call wait_with_pidof_gap replaced
+      The status should be failure
+      The output should include "term mariadbd pids=$server"
+    End
 
     # Reap each child immediately so pidof never reports a zombie after KILL.
     mock_mariadbd() {
