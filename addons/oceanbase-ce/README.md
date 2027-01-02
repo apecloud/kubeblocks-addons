@@ -316,7 +316,7 @@ spec:
   componentSpecs:
     - name: oceanbase
       componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
-      serviceVersion: "4.3.5"
+      serviceVersion: "4.3.5" # Use the exact serviceVersion from your running cluster.
       disableExporter: false
       replicas: 3 # increase `replicas` for scaling in, and decrease for scaling out
 ```
@@ -367,6 +367,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.5" # Use the exact serviceVersion from your running cluster.
       replicas: 1
       resources:
         requests:
@@ -436,6 +438,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.5" # Use the exact serviceVersion from your running cluster.
       stop: true  # set stop `true` to stop the component
       replicas: 1
 ```
@@ -473,6 +477,8 @@ kind: Cluster
 spec:
   componentSpecs:
     - name: oceanbase
+      componentDef: oceanbase-ce-1.2.0-alpha.1 # Use the exact name from your running cluster.
+      serviceVersion: "4.3.5" # Use the exact serviceVersion from your running cluster.
       stop: false  # set to `false` (or remove this field) to start the component
       replicas: 1
 ```
