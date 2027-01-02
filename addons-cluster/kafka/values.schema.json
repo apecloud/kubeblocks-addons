@@ -176,9 +176,9 @@
     },
     "brokerHeap": {
       "title": "BrokerHeap",
-      "description": "Kafka broker's jvm heap setting.",
+      "description": "Leave empty to set broker -Xmx to half the container memory limit, capped at 6Gi. Set JVM heap options to override.",
       "type": "string",
-      "default": "-XshowSettings:vm -XX:MaxRAMPercentage=100 -Ddepth=64"
+      "default": ""
     },
     "controllerHeap": {
       "title": "ControllerHeap",

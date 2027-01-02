@@ -132,6 +132,15 @@ set_jvm_configuration() {
   if [[ -n "$KB_KAFKA_BROKER_HEAP" ]]; then
     export KAFKA_HEAP_OPTS=${KB_KAFKA_BROKER_HEAP}
     echo "[jvm][KB_KAFKA_BROKER_HEAP]export KAFKA_HEAP_OPTS=${KB_KAFKA_BROKER_HEAP}"
+  elif [[ "${KB_KAFKA_BROKER_MEMORY_LIMIT_MIB:-}" =~ ^[0-9]+$ ]] && (( KB_KAFKA_BROKER_MEMORY_LIMIT_MIB > 0 )); then
+    local heap_mib=$(( KB_KAFKA_BROKER_MEMORY_LIMIT_MIB / 2 ))
+    if (( heap_mib > 6144 )); then
+      heap_mib=6144
+    fi
+    if (( heap_mib > 0 )); then
+      export KAFKA_HEAP_OPTS="-XshowSettings:vm -Xmx${heap_mib}m -Ddepth=64"
+      echo "[jvm][KB_KAFKA_BROKER_MEMORY_LIMIT_MIB]export KAFKA_HEAP_OPTS=${KAFKA_HEAP_OPTS}"
+    fi
   fi
 }
 
