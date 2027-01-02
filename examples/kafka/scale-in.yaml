@@ -1,18 +1,20 @@
 apiVersion: operations.kubeblocks.io/v1alpha1
 kind: OpsRequest
 metadata:
-  name: kafka-combined-scale-in
+  name: kafka-broker-scale-in
   namespace: demo
 spec:
   # Specifies the name of the Cluster resource that this operation is targeting.
-  clusterName: kafka-combined-cluster
+  # Neither kafka-combine nor kafka-controller supports online scaling with static KRaft voters.
+  # For kafka-combine, the request is accepted but scale-in stalls before Pod deletion.
+  clusterName: kafka-separated-cluster
   type: HorizontalScaling
   # Lists HorizontalScaling objects, each specifying scaling requirements for a Component, including desired total replica counts, configurations for new instances, modifications for existing instances, and instance downscaling options
   horizontalScaling:
     # Specifies the name of the Component.
-  - componentName: kafka-combine
+    # Scale only kafka-broker in a separated cluster.
+  - componentName: kafka-broker
     # Specifies the replica changes for scaling in components
     scaleIn:
       # Specifies the replica changes for the component.
-      # add one more replica to current component
       replicaChanges: 1

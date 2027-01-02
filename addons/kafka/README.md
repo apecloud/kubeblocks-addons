@@ -11,7 +11,8 @@ Apache Kafka is a distributed streaming platform designed to build real-time pip
 
 | Topology | Horizontal<br/>scaling | Vertical <br/>scaling | Expand<br/>volume | Restart   | Stop/Start | Configure | Expose | Switchover |
 |----------|------------------------|-----------------------|-------------------|-----------|------------|-----------|--------|------------|
-| Combined/Separated | Yes          | Yes                   | Yes               | Yes       | Yes        | Yes       | Yes    | N/A   |
+| Combined | No                     | Yes                   | Yes               | Yes       | Yes        | Yes       | Yes    | N/A   |
+| Separated | Broker only           | Yes                   | Yes               | Yes       | Yes        | Yes       | Yes    | N/A   |
 
 - Combine Mode: KRaft (Controller) and Broker components are combined in the same pod.
 - Separated Mode: KRaft (Controller) and Broker components are deployed in different pods.
@@ -259,28 +260,47 @@ When the cluster creation is done, refer to a secret named `$(CLUSTER_NAME)$-kaf
 ### Horizontal scaling
 
 > [!IMPORTANT]
-> As per the Kafka documentation, the number of KRaft replicas should be odd to avoid split-brain scenarios.
-> Make sure the number of KRaft replicas, i.e. Controller replicas,  is always odd after Horizontal Scaling, either in Separated or Combined mode.
+> This addon uses static KRaft voters. Neither `kafka-combine` nor `kafka-controller` supports
+> online horizontal scaling. Scale only `kafka-broker` in a separated cluster.
+
+Changing `kafka-combine` replicas through an OpsRequest or the Cluster API can change the voter
+configuration before the lifecycle hooks reject the change. Check the Component events:
+
+- On scale-out, a new Pod may already be running when `MemberJoinFailed` occurs. KubeBlocks 1.1
+  can report `Succeed` for the OpsRequest even if the new replica failed to join.
+- On scale-in, `MemberLeaveFailed` blocks deletion of the existing Pod.
+
+#### Recover from an accidental change to `kafka-combine` replicas
+
+- If the OpsRequest is `Running`, set `spec.cancel: true` on it. KubeBlocks restores
+  `replicas`, `instances` and `offlineInstances` together.
+- If the OpsRequest has ended, restore those three fields on the `kafka-combine` Cluster component
+  from `status.lastConfiguration.components.kafka-combine` on the OpsRequest. Clear any field
+  that was originally empty.
+- If you edited the Cluster directly, undo all changes to the component.
+
+Before restarting any combined Pod, verify that the configured voter set matches the original
+voter IDs. Restoring only the replica count can leave different Pod ordinals in use.
 
 #### Scale-out
 
-Horizontal scaling out `kafka-combine` component in cluster `kafka-combined-cluster` by adding ONE more replica:
+Add one broker to `kafka-separated-cluster`, which starts with one `kafka-broker` replica.
 
 ```yaml
 # cat examples/kafka/scale-out.yaml
 apiVersion: operations.kubeblocks.io/v1alpha1
 kind: OpsRequest
 metadata:
-  name: kafka-combined-scale-out
+  name: kafka-broker-scale-out
   namespace: demo
 spec:
   # Specifies the name of the Cluster resource that this operation is targeting.
-  clusterName: kafka-combined-cluster
+  clusterName: kafka-separated-cluster
   type: HorizontalScaling
   # Lists HorizontalScaling objects, each specifying scaling requirements for a Component, including desired total replica counts, configurations for new instances, modifications for existing instances, and instance downscaling options
   horizontalScaling:
     # Specifies the name of the Component.
-  - componentName: kafka-combine
+  - componentName: kafka-broker
     # Specifies the replica changes for scaling in components
     scaleOut:
       # Specifies the replica changes for the component.
@@ -293,35 +313,37 @@ spec:
 kubectl apply -f examples/kafka/scale-out.yaml
 ```
 
-After applying the operation, you will see a new pod created. You can check the progress of the scaling operation with following command:
+Check the progress of the operation:
 
 ```bash
-kubectl describe -n demo ops kafka-combined-scale-out
+kubectl describe -n demo ops kafka-broker-scale-out
 ```
 
 #### Scale-in
 
-Horizontal scaling in  `kafka-combine` component in cluster `kafka-combined-cluster` by deleting ONE replica:
+Wait for scale-out to complete before removing one broker. Keep at least one broker running.
 
 ```yaml
 # cat examples/kafka/scale-in.yaml
 apiVersion: operations.kubeblocks.io/v1alpha1
 kind: OpsRequest
 metadata:
-  name: kafka-combined-scale-in
+  name: kafka-broker-scale-in
   namespace: demo
 spec:
   # Specifies the name of the Cluster resource that this operation is targeting.
-  clusterName: kafka-combined-cluster
+  # Neither kafka-combine nor kafka-controller supports online scaling with static KRaft voters.
+  # For kafka-combine, the request is accepted but scale-in stalls before Pod deletion.
+  clusterName: kafka-separated-cluster
   type: HorizontalScaling
   # Lists HorizontalScaling objects, each specifying scaling requirements for a Component, including desired total replica counts, configurations for new instances, modifications for existing instances, and instance downscaling options
   horizontalScaling:
     # Specifies the name of the Component.
-  - componentName: kafka-combine
+    # Scale only kafka-broker in a separated cluster.
+  - componentName: kafka-broker
     # Specifies the replica changes for scaling in components
     scaleIn:
       # Specifies the replica changes for the component.
-      # add one more replica to current component
       replicaChanges: 1
 
 ```
@@ -332,7 +354,7 @@ kubectl apply -f examples/kafka/scale-in.yaml
 
 #### Scale-in/out using Cluster API
 
-Alternatively, you can update the `replicas` field in the `spec.componentSpecs.replicas` section to your desired non-zero number.
+Alternatively, set `replicas` to a positive number for `kafka-broker` in the separated Cluster.
 
 ```yaml
 # snippet of cluster.yaml
@@ -340,8 +362,8 @@ apiVersion: apps.kubeblocks.io/v1
 kind: Cluster
 spec:
   componentSpecs:
-    - name: kafka-combine
-      replicas: 1 # Set the number of replicas to your desired number
+    - name: kafka-broker
+      replicas: 2
 ```
 
 ### Vertical scaling
