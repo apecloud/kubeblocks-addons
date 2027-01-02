@@ -102,7 +102,7 @@ Describe "Kafka Server Setup Script Tests"
     Describe "fallback"
       Parameters:matrix
         kafka-server-setup.sh kafka-27-server-setup.sh
-        '' 0 1 invalid -1
+        0 1 invalid -1 ''
       End
 
       It "$1 keeps the fallback for limit '$2'"
