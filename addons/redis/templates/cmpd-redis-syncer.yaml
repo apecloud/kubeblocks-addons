@@ -156,6 +156,10 @@ spec:
     - name: IS_REDIS8
       value: "true"
   {{- end }}
+    - name: SERVICE_VERSION
+      valueFrom:
+        componentVarRef:
+          serviceVersion: Required
     ## the name of current cluster instance
     - name: CLUSTER_NAME
       valueFrom:
