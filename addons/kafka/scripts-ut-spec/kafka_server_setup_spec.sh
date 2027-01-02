@@ -58,12 +58,93 @@ Describe "Kafka Server Setup Script Tests"
     unset KB_HOST_IP
     unset BROKER_MIN_NODE_ID
     unset KAFKA_KRAFT_CLUSTER_ID
+    unset KB_KAFKA_BROKER_MEMORY_LIMIT_MIB KB_KAFKA_CONTAINER_MEMORY_LIMIT_MIB KAFKA_HEAP_OPTS
     unset KB_KAFKA_BROKER_HEAP
     unset KB_KAFKA_CONTROLLER_HEAP
     unset KAFKA_CFG_METADATA_LOG_DIR
   }
 
   BeforeEach "un_setup"
+
+  Describe "set_jvm_configuration()"
+    check_heap() {
+      local __SOURCED__="../scripts/$1"
+      source "$__SOURCED__"
+      set_jvm_configuration
+      printenv KAFKA_HEAP_OPTS
+    }
+
+    Describe "automatic heap"
+      Parameters:dynamic
+        for script in kafka-server-setup.sh kafka-27-server-setup.sh; do
+          %data "$script" 477 238
+          %data "$script" 512 256
+          %data "$script" 954 477
+          %data "$script" 1024 512
+          %data "$script" 2048 1024
+          %data "$script" 4096 2048
+          %data "$script" 8192 4096
+          %data "$script" 12288 6144
+          %data "$script" 16384 6144
+          %data "$script" 32768 6144
+        done
+      End
+
+      It "$1 sets Xmx to ${3}m for a $2 MiB limit"
+        KB_KAFKA_BROKER_MEMORY_LIMIT_MIB=$2
+        expected="-XshowSettings:vm -Xmx${3}m -Ddepth=64"
+        When run check_heap "$1"
+        The line 1 should equal "[jvm][KB_KAFKA_BROKER_MEMORY_LIMIT_MIB]export KAFKA_HEAP_OPTS=$expected"
+        The line 2 should equal "$expected"
+      End
+    End
+
+    Describe "fallback"
+      Parameters:matrix
+        kafka-server-setup.sh kafka-27-server-setup.sh
+        0 1 invalid -1 ''
+      End
+
+      It "$1 keeps the fallback for limit '$2'"
+        KB_KAFKA_BROKER_MEMORY_LIMIT_MIB=$2
+        export KAFKA_HEAP_OPTS="-XX:MaxRAMPercentage=50"
+        When run check_heap "$1"
+        The output should equal "-XX:MaxRAMPercentage=50"
+      End
+    End
+
+    Describe "existing heap options"
+      Parameters:value kafka-server-setup.sh kafka-27-server-setup.sh
+
+      It "$1 respects explicit broker heap options"
+        KB_KAFKA_BROKER_HEAP="-Xms2g -Xmx2g"
+        KB_KAFKA_BROKER_MEMORY_LIMIT_MIB=1024
+        When run check_heap "$1"
+        The line 2 should equal "$KB_KAFKA_BROKER_HEAP"
+      End
+
+      It "$1 preserves the existing heap without a memory limit"
+        export KAFKA_HEAP_OPTS="-XX:MaxRAMPercentage=100"
+        When run check_heap "$1"
+        The output should equal "-XX:MaxRAMPercentage=100"
+      End
+
+      It "$1 ignores the legacy memory variable"
+        KB_KAFKA_CONTAINER_MEMORY_LIMIT_MIB=1024
+        export KAFKA_HEAP_OPTS="-XX:MaxRAMPercentage=75"
+        When run check_heap "$1"
+        The output should equal "-XX:MaxRAMPercentage=75"
+      End
+    End
+  End
+
+  It "keeps the controller heap without a broker memory limit"
+    KAFKA_CFG_PROCESS_ROLES="controller"
+    KAFKA_HEAP_OPTS="-XX:MaxRAMPercentage=100"
+    When call set_jvm_configuration
+    The variable KAFKA_HEAP_OPTS should equal "-XX:MaxRAMPercentage=100"
+    The output should be blank
+  End
 
   Describe "set_tls_configuration_if_needed()"
     It "skips TLS configuration if tls is not enabled"
@@ -168,6 +249,14 @@ Describe "Kafka Server Setup Script Tests"
   End
 
   Describe "set_cfg_metadata()"
+    It "applies explicit controller heap options"
+      KAFKA_CFG_PROCESS_ROLES="controller"
+      KB_KAFKA_CONTROLLER_HEAP="-Xmx384m"
+      When call set_cfg_metadata
+      The variable KAFKA_HEAP_OPTS should equal "$KB_KAFKA_CONTROLLER_HEAP"
+      The output should include "[jvm][KB_KAFKA_CONTROLLER_HEAP]"
+    End
+
     It "removes quorum-state file when broker restarts"
       KAFKA_CFG_PROCESS_ROLES="broker"
       KAFKA_CFG_METADATA_LOG_DIR="$kafka_cfg_dir/log"
