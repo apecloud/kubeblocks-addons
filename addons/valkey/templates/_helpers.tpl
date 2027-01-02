@@ -81,10 +81,8 @@ Used as a fallback in ActionSet; BackupPolicyTemplate overrides per serviceVersi
 {{- end }}
 
 {{/*
-Reconfigure action — called by KubeBlocks when config parameters change.
-Reads the mounted ConfigMap config file and applies each parameter via
-CONFIG SET through reload-parameter.sh.  Includes a freshness gate to
-handle the Kubernetes ConfigMap projection race condition.
+KubeBlocks passes one key per reconfigure action, with a value for SET
+or just the key for removal. Apply the change directly to the live server.
 */}}
 {{- define "valkey.reconfigureAction" -}}
 reconfigure:
@@ -93,7 +91,7 @@ reconfigure:
     container: valkey
     targetPodSelector: All
     command:
-      - /scripts/reload-config.sh
+      - /scripts/reload-parameter.sh
   retryPolicy:
     maxRetries: 10
 {{- end -}}
