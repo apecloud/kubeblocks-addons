@@ -1,10 +1,13 @@
+{{- $currentName := include "mariadb.replication.scriptConfigMapName" . }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "mariadb.replication.scriptConfigMapName" . }}
+  name: {{ $currentName }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "mariadb.labels" . | nindent 4 }}
+  annotations:
+    {{- include "mariadb.annotations" . | nindent 4 }}
 data:
   replication-roleprobe.sh: |-
     {{- .Files.Get "scripts/replication-roleprobe.sh" | nindent 4 }}
@@ -58,3 +61,21 @@ data:
     {{- .Files.Get "scripts/replication-entrypoint.sh" | nindent 4 }}
   replication-prestop.sh: |-
     {{- .Files.Get "scripts/replication-prestop.sh" | nindent 4 }}
+
+{{/* alpha.26 shipped without keep. Preserve its scripts for existing ComponentDefinitions. */}}
+{{- $legacyName := "mariadb-replication-scripts-1-2-0-alpha-26" }}
+{{- if and .Release.IsUpgrade (ne $currentName $legacyName) }}
+{{- with lookup "v1" "ConfigMap" .Release.Namespace $legacyName }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $legacyName }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "mariadb.labels" $ | nindent 4 }}
+  annotations:
+    {{- include "mariadb.annotations" $ | nindent 4 }}
+data: {{ .data | default dict | toJson }}
+{{- end }}
+{{- end }}
