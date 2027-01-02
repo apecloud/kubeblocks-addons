@@ -50,7 +50,6 @@ immutableParameters:
   - ssl_cert_file
   - ssl_ciphers
   - ssl_key_file
-  - stats_temp_directory
   - unix_socket_directories
   - unix_socket_group
   - unix_socket_permissions

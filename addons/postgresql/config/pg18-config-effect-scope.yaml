@@ -27,7 +27,6 @@ immutableParameters:
   - config_file
   - cron.use_background_workers
   - data_directory
-  - db_user_namespace
   - exit_on_error
   - fsync
   - full_page_writes
@@ -50,7 +49,6 @@ immutableParameters:
   - ssl_cert_file
   - ssl_ciphers
   - ssl_key_file
-  - stats_temp_directory
   - unix_socket_directories
   - unix_socket_group
   - unix_socket_permissions

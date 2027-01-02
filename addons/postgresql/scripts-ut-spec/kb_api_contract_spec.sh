@@ -196,6 +196,34 @@ EOF
     fi
   }
 
+  removed_parameter_contract() {
+    # parameter:first major without it
+    for removed in \
+      min_parallel_relation_size:10 \
+      stats_temp_directory:15 \
+      db_user_namespace:17
+    do
+      parameter="${removed%%:*}"
+      removed_in="${removed##*:}"
+      for major in 12 13 14 15 16 17 18; do
+        config="$(chart_dir)/config/pg${major}-config.tpl"
+        schema="$(chart_dir)/config/pg${major}-config-constraint.cue"
+        effect_scope="$(chart_dir)/config/pg${major}-config-effect-scope.yaml"
+        if [ "$major" -lt "$removed_in" ]; then
+          grep -q "^[[:space:]]*${parameter}[?:]" "$schema" && continue
+          echo "pg${major} schema should keep ${parameter}"
+          return 1
+        fi
+        if grep -q "^${parameter} =" "$config" ||
+          grep -q "^[[:space:]]*${parameter}[?:]" "$schema" ||
+          grep -q "^[[:space:]]*- ${parameter}$" "$effect_scope"; then
+          echo "pg${major} still accepts ${parameter}"
+          return 1
+        fi
+      done
+    done
+  }
+
   It "declares the KB 1.2 floor required by the rendered API fields"
     When call kubeblocks_floor
     The status should eq 0
@@ -317,6 +345,11 @@ EOF
 
   It "uses PostgreSQL 13-compatible statistics views"
     When call pg13_metrics_contract
+    The status should eq 0
+  End
+
+  It "does not accept parameters removed from a PostgreSQL major"
+    When call removed_parameter_contract
     The status should eq 0
   End
 End
