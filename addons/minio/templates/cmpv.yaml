@@ -21,5 +21,5 @@ spec:
       images:
         minio: {{ $.Values.image.registry | default "docker.io" }}/{{ $.Values.image.repository }}:{{ .tag }}
         roleProbe: {{ $.Values.image.registry | default "docker.io" }}/{{ $.Values.image.repository }}:{{ .tag }}
-        init: {{ $.Values.image.registry | default "docker.io" }}/apecloud/kubeblocks-tools:1.0.0
+        init: {{ $.Values.image.registry | default "docker.io" }}/{{ $.Values.image.kubectl.repository }}:{{ $.Values.image.kubectl.tag }}
   {{- end }}
