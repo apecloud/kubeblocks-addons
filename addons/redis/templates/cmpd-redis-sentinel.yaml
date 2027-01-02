@@ -360,17 +360,6 @@ spec:
           exec:
             command: [ "/scripts/redis-sentinel-post-start.sh" ]
 {{- end }}
-      livenessProbe:
-        initialDelaySeconds: 10
-        periodSeconds: 5
-        timeoutSeconds: 5
-        successThreshold: 1
-        failureThreshold: 5
-        exec:
-          command:
-            - sh
-            - -c
-            - /scripts/redis-sentinel-ping.sh
       readinessProbe:
         initialDelaySeconds: 10
         periodSeconds: 5

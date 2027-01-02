@@ -6,189 +6,105 @@ if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
   exit 0
 fi
 
+# shellcheck source=/dev/null
 source ./utils.sh
+common_library_file=$(mktemp)
+generate_common_library "$common_library_file"
 
-common_library_file="./common.sh"
-generate_common_library $common_library_file
-
-Describe "Redis Ping Script Tests"
+Describe "Redis readiness probe"
   Include ../scripts/redis-ping.sh
-  Include $common_library_file
+  Include "$common_library_file"
 
-  init() {
+  setup() {
     ut_mode="true"
+    unset REDISCLI_AUTH REDIS_DEFAULT_PASSWORD SERVICE_PORT REDIS_CLI_TLS_CMD
+    expected_args=(--no-auth-warning -h localhost -p 6379 ping)
+    cli_reply=PONG
+    cli_status=0
+    # Command substitution runs the mocks in a subshell.
+    calls=$(mktemp)
   }
-  BeforeAll "init"
+  BeforeEach 'setup'
 
-  cleanup() {
-    rm -f $common_library_file
+  cleanup() { rm -f "$calls"; }
+  AfterEach 'cleanup'
+  cleanup_library() { rm -f "$common_library_file"; }
+  AfterAll 'cleanup_library'
+
+  timeout() {
+    [[ $1 == -k && $2 == 1 && $3 == 2 ]] || return 2
+    shift 3
+    printf 'timeout ' >> "$calls"
+    "$@"
   }
-  AfterAll 'cleanup'
 
-  Describe "check_redis_ok()"
-    setup_env() {
-      export SERVICE_PORT="6379"
-      export REDIS_DEFAULT_PASSWORD="testpass"
-      export REDIS_CLI_TLS_CMD=""
-    }
+  redis-cli() {
+    printf 'redis-cli' >> "$calls"
+    local arg
+    for arg in "${expected_args[@]}"; do
+      [[ $1 == "$arg" ]] || return 2
+      shift
+    done
+    [[ $# -eq 0 ]] || return 2
+    if [[ -n ${REDIS_DEFAULT_PASSWORD:-} ]]; then
+      [[ ${REDISCLI_AUTH:-} == "$REDIS_DEFAULT_PASSWORD" ]] || return 2
+    else
+      [[ -z ${REDISCLI_AUTH+x} ]] || return 2
+    fi
+    echo "$cli_reply"
+    return "$cli_status"
+  }
 
-    cleanup_env() {
-      unset SERVICE_PORT REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD
-    }
+  sleep() { printf 'sleep' >> "$calls"; }
 
-    Context "when redis returns PONG with password"
-      BeforeEach 'setup_env'
-      AfterEach 'cleanup_env'
-
-      redis-cli() {
-        echo "PONG"
-        return 0
-      }
-
-      It "returns success"
-        When call check_redis_ok
-        The status should be success
-        The output should include "Redis is ok"
-      End
-    End
-
-    Context "when redis returns PONG without password"
-      BeforeEach 'setup_env'
-      AfterEach 'cleanup_env'
-
-      setup_no_password() {
-        unset REDIS_DEFAULT_PASSWORD
-      }
-      BeforeEach 'setup_no_password'
-
-      redis-cli() {
-        echo "PONG"
-        return 0
-      }
-
-      It "returns success"
-        When call check_redis_ok
-        The status should be success
-        The output should include "Redis is ok"
-      End
-    End
-
-    Context "when redis returns non-PONG response"
-      BeforeEach 'setup_env'
-      AfterEach 'cleanup_env'
-
-      redis-cli() {
-        echo "NOAUTH Authentication required."
-        return 0
-      }
-
-      It "returns failure with error"
-        When call check_redis_ok
-        The status should be failure
-        The stderr should include "redis ping failed"
-        The stderr should include "NOAUTH"
-      End
-    End
-
-    Context "when redis-cli times out (exit 124)"
-      BeforeEach 'setup_env'
-      AfterEach 'cleanup_env'
-
-      redis-cli() {
-        return 124
-      }
-
-      It "returns failure with timeout message"
-        When call check_redis_ok
-        The status should be failure
-        The stderr should include "Timed out"
-      End
-    End
-
-    Context "when using custom port"
-      BeforeEach 'setup_env'
-      AfterEach 'cleanup_env'
-
-      setup_custom_port() {
-        export SERVICE_PORT="6380"
-      }
-      BeforeEach 'setup_custom_port'
-
-      redis-cli() {
-        echo "PONG"
-        return 0
-      }
-
-      It "returns success"
-        When call check_redis_ok
-        The status should be success
-        The output should include "Redis is ok"
-      End
-    End
-
-    Context "when TLS is enabled"
-      BeforeEach 'setup_env'
-      AfterEach 'cleanup_env'
-
-      setup_tls() {
-        export REDIS_CLI_TLS_CMD="--tls --insecure"
-      }
-      BeforeEach 'setup_tls'
-
-      redis-cli() {
-        echo "PONG"
-        return 0
-      }
-
-      It "returns success"
-        When call check_redis_ok
-        The status should be success
-        The output should include "Redis is ok"
-      End
-    End
+  It "pings port 6379 without setting credentials when no password is configured"
+    When call check_redis_ok
+    The status should be success
+    The output should equal "Redis is ok"
+    The stderr should be blank
+    The contents of file "$calls" should equal "timeout redis-cli"
   End
 
-  Describe "retry_check_redis_ok()"
-    setup_env() {
-      export SERVICE_PORT="6379"
-      export REDIS_DEFAULT_PASSWORD="testpass"
-      export REDIS_CLI_TLS_CMD=""
-    }
+  It "passes TLS arguments and a custom port with an empty password"
+    REDIS_DEFAULT_PASSWORD=""
+    SERVICE_PORT=6380
+    REDIS_CLI_TLS_CMD="--tls --cacert /certs/ca.crt"
+    expected_args=(--no-auth-warning --tls --cacert /certs/ca.crt -h localhost -p 6380 ping)
+    When call check_redis_ok
+    The status should be success
+    The output should equal "Redis is ok"
+    The stderr should be blank
+    The contents of file "$calls" should equal "timeout redis-cli"
+  End
 
-    cleanup_env() {
-      unset SERVICE_PORT REDIS_DEFAULT_PASSWORD REDIS_CLI_TLS_CMD
-    }
+  It "passes the password only through the command environment"
+    REDIS_DEFAULT_PASSWORD="test password *"
+    When call check_redis_ok
+    The status should be success
+    The output should equal "Redis is ok"
+    The stderr should be blank
+    The variable REDISCLI_AUTH should be undefined
+    The contents of file "$calls" should equal "timeout redis-cli"
+  End
 
-    Context "when redis is healthy"
-      BeforeEach 'setup_env'
-      AfterEach 'cleanup_env'
+  It "reports a non-PONG reply without exposing the password or retrying"
+    REDIS_DEFAULT_PASSWORD="test password *"
+    cli_reply="LOADING"
+    When call check_redis_ok
+    The status should eq 1
+    The output should be blank
+    The stderr should equal "redis ping failed, response: LOADING"
+    The variable REDISCLI_AUTH should be undefined
+    The contents of file "$calls" should equal "timeout redis-cli"
+  End
 
-      redis-cli() {
-        echo "PONG"
-        return 0
-      }
-
-      It "returns success"
-        When call retry_check_redis_ok
-        The status should be success
-        The output should include "Redis is ok"
-      End
-    End
-
-    Context "when redis is permanently down"
-      BeforeEach 'setup_env'
-      AfterEach 'cleanup_env'
-
-      redis-cli() {
-        echo "Could not connect" >&2
-        return 1
-      }
-
-      It "returns failure after retries"
-        When call retry_check_redis_ok
-        The status should be failure
-        The stderr should include "Redis is not running"
-      End
-    End
+  Parameters:value 124 137
+  It "reports timeout status $1 without retrying or sleeping"
+    cli_status=$1
+    When call check_redis_ok
+    The status should eq 1
+    The output should be blank
+    The stderr should equal "Timed out"
+    The contents of file "$calls" should equal "timeout redis-cli"
   End
 End

@@ -26,32 +26,32 @@ load_common_library() {
   source "${common_library_file}"
 }
 
+run_with_probe_timeout() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 1 2 "$@"
+  else
+    "$@"
+  fi
+}
+
 check_redis_sentinel_ok() {
   unset_xtrace_when_ut_mode_false
-  sentinel_service_port=${SENTINEL_SERVICE_PORT:-26379}
-  if ! is_empty "$SENTINEL_PASSWORD"; then
-    cmd="redis-cli $REDIS_CLI_TLS_CMD -h localhost -p $sentinel_service_port -a $SENTINEL_PASSWORD ping"
+  local port="${SENTINEL_SERVICE_PORT:-26379}" response status
+  if is_empty "$SENTINEL_PASSWORD"; then
+    # shellcheck disable=SC2086
+    response=$(run_with_probe_timeout redis-cli --no-auth-warning $REDIS_CLI_TLS_CMD -h localhost -p "$port" ping)
   else
-    cmd="redis-cli $REDIS_CLI_TLS_CMD -h localhost -p $sentinel_service_port ping"
+    # shellcheck disable=SC2086
+    response=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" run_with_probe_timeout redis-cli --no-auth-warning $REDIS_CLI_TLS_CMD -h localhost -p "$port" ping)
   fi
-  response=$($cmd)
   status=$?
   set_xtrace_when_ut_mode_false
-  if [ $status -eq 124 ]; then
+  if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
     echo "redis sentinel ping timed out" >&2
     return 1
   fi
   if [ "$response" != "PONG" ]; then
     echo "redis sentinel ping failed, response: $response" >&2
-    return 1
-  fi
-}
-
-retry_check_redis_sentinel_ok() {
-  if call_func_with_retry 5 3 check_redis_sentinel_ok; then
-    return 0
-  else
-    echo "Redis sentinel is not running." >&2
     return 1
   fi
 }
@@ -65,4 +65,4 @@ ${__SOURCED__:+false} : || return 0
 
 # main
 load_common_library
-retry_check_redis_sentinel_ok || exit 1
+check_redis_sentinel_ok || exit 1

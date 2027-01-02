@@ -1,223 +1,110 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034
-# shellcheck disable=SC2154
-# shellcheck disable=SC2168
 
 if ! validate_shell_type_and_version "bash" 4 &>/dev/null; then
   echo "redis_sentinel_ping_spec.sh skip all cases because dependency bash version 4 or higher is not installed."
   exit 0
 fi
 
+# shellcheck source=/dev/null
 source ./utils.sh
+common_library_file=$(mktemp)
+generate_common_library "$common_library_file"
 
-common_library_file="./common.sh"
-generate_common_library $common_library_file
-
-Describe "Redis Sentinel Ping Script Tests"
-
+Describe "Redis Sentinel readiness probe"
   Include ../scripts/redis-sentinel-ping.sh
-  Include $common_library_file
+  Include "$common_library_file"
 
-  init() {
+  setup() {
     ut_mode="true"
+    unset REDISCLI_AUTH SENTINEL_PASSWORD SENTINEL_SERVICE_PORT REDIS_CLI_TLS_CMD
+    expected_args=(--no-auth-warning -h localhost -p 26379 ping)
+    cli_reply=PONG
+    cli_status=0
+    # Command substitution runs the mocks in a subshell.
+    calls=$(mktemp)
   }
-  BeforeAll "init"
+  BeforeEach 'setup'
 
-  cleanup() {
-    rm -f $common_library_file;
+  cleanup() { rm -f "$calls"; }
+  AfterEach 'cleanup'
+  cleanup_library() { rm -f "$common_library_file"; }
+  AfterAll 'cleanup_library'
+
+  timeout() {
+    [[ $1 == -k && $2 == 1 && $3 == 2 ]] || return 2
+    shift 3
+    printf 'timeout ' >> "$calls"
+    "$@"
   }
-  AfterAll 'cleanup'
 
-  Describe "check_redis_sentinel_ok()"
-    Context "when ping succeeds without password"
-      setup() {
-        unset SENTINEL_PASSWORD
-        unset SENTINEL_SERVICE_PORT
-        unset REDIS_CLI_TLS_CMD
-      }
-      Before 'setup'
+  redis-cli() {
+    printf 'redis-cli' >> "$calls"
+    local arg
+    for arg in "${expected_args[@]}"; do
+      [[ $1 == "$arg" ]] || return 2
+      shift
+    done
+    [[ $# -eq 0 ]] || return 2
+    if [[ -n ${SENTINEL_PASSWORD:-} ]]; then
+      [[ ${REDISCLI_AUTH:-} == "$SENTINEL_PASSWORD" ]] || return 2
+    else
+      [[ -z ${REDISCLI_AUTH+x} ]] || return 2
+    fi
+    echo "$cli_reply"
+    return "$cli_status"
+  }
 
-      It "returns success when redis-cli returns PONG"
-        redis-cli() {
-          echo "PONG"
-          return 0
-        }
-        When call check_redis_sentinel_ok
-        The status should be success
-      End
-    End
+  sleep() { printf 'sleep' >> "$calls"; }
 
-    Context "when ping succeeds with password"
-      setup() {
-        SENTINEL_PASSWORD="mypassword"
-        unset SENTINEL_SERVICE_PORT
-        unset REDIS_CLI_TLS_CMD
-      }
-      Before 'setup'
-
-      After 'unset SENTINEL_PASSWORD'
-
-      It "returns success and uses -a flag"
-        redis-cli() {
-          if [[ " $* " == *" -a mypassword "* ]]; then
-            echo "PONG"
-            return 0
-          fi
-          echo "ERR"
-          return 1
-        }
-        When call check_redis_sentinel_ok
-        The status should be success
-      End
-    End
-
-    Context "when ping returns non-PONG response"
-      setup() {
-        unset SENTINEL_PASSWORD
-        unset SENTINEL_SERVICE_PORT
-        unset REDIS_CLI_TLS_CMD
-      }
-      Before 'setup'
-
-      It "returns failure with error message"
-        redis-cli() {
-          echo "LOADING Redis is loading the dataset in memory"
-          return 0
-        }
-        When call check_redis_sentinel_ok
-        The status should be failure
-        The stderr should include "redis sentinel ping failed"
-      End
-    End
-
-    Context "when ping times out with exit code 124"
-      setup() {
-        unset SENTINEL_PASSWORD
-        unset SENTINEL_SERVICE_PORT
-        unset REDIS_CLI_TLS_CMD
-      }
-      Before 'setup'
-
-      It "returns failure with timeout message"
-        redis-cli() {
-          return 124
-        }
-        When call check_redis_sentinel_ok
-        The status should be failure
-        The stderr should include "redis sentinel ping timed out"
-      End
-    End
-
-    Context "when custom port is set"
-      setup() {
-        unset SENTINEL_PASSWORD
-        SENTINEL_SERVICE_PORT="36379"
-        unset REDIS_CLI_TLS_CMD
-      }
-      Before 'setup'
-
-      After 'unset SENTINEL_SERVICE_PORT'
-
-      It "uses the custom port"
-        redis-cli() {
-          if [[ " $* " == *" -p 36379 "* ]]; then
-            echo "PONG"
-            return 0
-          fi
-          echo "ERR wrong port"
-          return 1
-        }
-        When call check_redis_sentinel_ok
-        The status should be success
-      End
-    End
-
-    Context "when default port is used"
-      setup() {
-        unset SENTINEL_PASSWORD
-        unset SENTINEL_SERVICE_PORT
-        unset REDIS_CLI_TLS_CMD
-      }
-      Before 'setup'
-
-      It "uses port 26379"
-        redis-cli() {
-          if [[ " $* " == *" -p 26379 "* ]]; then
-            echo "PONG"
-            return 0
-          fi
-          echo "ERR wrong port"
-          return 1
-        }
-        When call check_redis_sentinel_ok
-        The status should be success
-      End
-    End
-
-    Context "when TLS flags are set"
-      setup() {
-        unset SENTINEL_PASSWORD
-        unset SENTINEL_SERVICE_PORT
-        REDIS_CLI_TLS_CMD="--tls --cert /certs/tls.crt --key /certs/tls.key --cacert /certs/ca.crt"
-      }
-      Before 'setup'
-
-      After 'unset REDIS_CLI_TLS_CMD'
-
-      It "includes TLS flags in the command"
-        redis-cli() {
-          if [[ " $* " == *" --tls "* ]]; then
-            echo "PONG"
-            return 0
-          fi
-          echo "ERR no tls"
-          return 1
-        }
-        When call check_redis_sentinel_ok
-        The status should be success
-      End
-    End
+  It "pings port 26379 without setting credentials when no password is configured"
+    When call check_redis_sentinel_ok
+    The status should be success
+    The output should be blank
+    The stderr should be blank
+    The contents of file "$calls" should equal "timeout redis-cli"
   End
 
-  Describe "retry_check_redis_sentinel_ok()"
-    # call_func_with_retry uses real sleep; mock it to avoid 12s delay
-    sleep() { :; }
+  It "passes TLS arguments and a custom port with an empty password"
+    SENTINEL_PASSWORD=""
+    SENTINEL_SERVICE_PORT=36379
+    REDIS_CLI_TLS_CMD="--tls --cacert /certs/ca.crt"
+    expected_args=(--no-auth-warning --tls --cacert /certs/ca.crt -h localhost -p 36379 ping)
+    When call check_redis_sentinel_ok
+    The status should be success
+    The output should be blank
+    The stderr should be blank
+    The contents of file "$calls" should equal "timeout redis-cli"
+  End
 
-    Context "when check succeeds on first try"
-      setup() {
-        unset SENTINEL_PASSWORD
-        unset SENTINEL_SERVICE_PORT
-        unset REDIS_CLI_TLS_CMD
-      }
-      Before 'setup'
+  It "passes the password only through the command environment"
+    SENTINEL_PASSWORD="test password *"
+    When call check_redis_sentinel_ok
+    The status should be success
+    The output should be blank
+    The stderr should be blank
+    The variable REDISCLI_AUTH should be undefined
+    The contents of file "$calls" should equal "timeout redis-cli"
+  End
 
-      It "returns success"
-        redis-cli() {
-          echo "PONG"
-          return 0
-        }
-        When call retry_check_redis_sentinel_ok
-        The status should be success
-      End
-    End
+  It "reports a non-PONG reply without exposing the password or retrying"
+    SENTINEL_PASSWORD="test password *"
+    cli_reply="LOADING"
+    When call check_redis_sentinel_ok
+    The status should eq 1
+    The output should be blank
+    The stderr should equal "redis sentinel ping failed, response: LOADING"
+    The variable REDISCLI_AUTH should be undefined
+    The contents of file "$calls" should equal "timeout redis-cli"
+  End
 
-    Context "when all retries fail"
-      setup() {
-        unset SENTINEL_PASSWORD
-        unset SENTINEL_SERVICE_PORT
-        unset REDIS_CLI_TLS_CMD
-      }
-      Before 'setup'
-
-      It "returns failure with not running message"
-        redis-cli() {
-          echo "ERR"
-          return 1
-        }
-        When call retry_check_redis_sentinel_ok
-        The status should be failure
-        The stderr should include "Redis sentinel is not running."
-      End
-    End
+  Parameters:value 124 137
+  It "reports timeout status $1 without retrying or sleeping"
+    cli_status=$1
+    When call check_redis_sentinel_ok
+    The status should eq 1
+    The output should be blank
+    The stderr should equal "redis sentinel ping timed out"
+    The contents of file "$calls" should equal "timeout redis-cli"
   End
 End

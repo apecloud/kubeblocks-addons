@@ -26,17 +26,27 @@ load_common_library() {
   source "${common_library_file}"
 }
 
+run_with_probe_timeout() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 1 2 "$@"
+  else
+    "$@"
+  fi
+}
+
 check_redis_ok() {
   unset_xtrace_when_ut_mode_false
-  if ! is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    cmd="redis-cli $REDIS_CLI_TLS_CMD -h localhost -p $SERVICE_PORT -a $REDIS_DEFAULT_PASSWORD ping"
+  local port="${SERVICE_PORT:-6379}" response status
+  if is_empty "$REDIS_DEFAULT_PASSWORD"; then
+    # shellcheck disable=SC2086
+    response=$(run_with_probe_timeout redis-cli --no-auth-warning $REDIS_CLI_TLS_CMD -h localhost -p "$port" ping)
   else
-    cmd="redis-cli $REDIS_CLI_TLS_CMD -h localhost -p $SERVICE_PORT ping"
+    # shellcheck disable=SC2086
+    response=$(REDISCLI_AUTH="$REDIS_DEFAULT_PASSWORD" run_with_probe_timeout redis-cli --no-auth-warning $REDIS_CLI_TLS_CMD -h localhost -p "$port" ping)
   fi
-  response=$($cmd)
   status=$?
   set_xtrace_when_ut_mode_false
-  if [ $status -eq 124 ]; then
+  if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
     echo "Timed out" >&2
     return 1
   fi
@@ -45,15 +55,6 @@ check_redis_ok() {
     return 1
   fi
   echo "Redis is ok"
-}
-
-retry_check_redis_ok() {
-  if call_func_with_retry 5 3 check_redis_ok; then
-    return 0
-  else
-    echo "Redis is not running." >&2
-    return 1
-  fi
 }
 
 # This is magic for shellspec ut framework.
@@ -65,4 +66,4 @@ ${__SOURCED__:+false} : || return 0
 
 # main
 load_common_library
-retry_check_redis_ok || exit 1
+check_redis_ok || exit 1
