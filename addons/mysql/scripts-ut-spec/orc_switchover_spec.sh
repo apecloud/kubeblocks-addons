@@ -7,6 +7,8 @@ Describe "MySQL ORC switchover"
     export TEST_BASH="$BASH"
     export KB_SWITCHOVER_ROLE=primary KB_SWITCHOVER_CURRENT_NAME=mysql-0
     export KB_SWITCHOVER_CANDIDATE_NAME=mysql-1 CLUSTER_NAME=business
+    export MYSQL_ROOT_USER=root MYSQL_ROOT_PASSWORD=switchoverCanary
+    unset MYSQL_PWD
     unset ORC_CLIENT_REQUEST_TIMEOUT ORC_SWITCHOVER_BUDGET_SECONDS
     unset ORC_CLIENT_EXPECTED_CLUSTER MYSQL_POD_FQDN_LIST
     unset ORCHESTRATOR_AUTH_USER ORCHESTRATOR_AUTH_PASSWORD ORCHESTRATOR_AUTH_USER_HEADER
@@ -15,6 +17,8 @@ Describe "MySQL ORC switchover"
     : > "$fixture/calls"
     : > "$fixture/http"
     : > "$fixture/sleeps"
+    : > "$fixture/mysql-args"
+    : > "$fixture/sql"
     # Every subshell and client process reads the same simulated clock.
     for script in orc-switchover orchestrator-client; do
       # Expand fixture and read the clock when the copy runs.
@@ -55,16 +59,53 @@ case "$*" in
     echo "probe diagnostic" >&2
     echo "${master-mysql-0:3306}"
     exit "${master_rc:-0}" ;;
+  '-c which-cluster-master -i '*)
+    echo "$((now + ${peer_seconds:-0}))" > "$fixture/clock"
+    case "$4" in
+      mysql-2) exit 75 ;;
+      mysql-3) echo mysql-0:3306 ;;
+      *) echo "${peer_master-mysql-0:3306}" ;;
+    esac ;;
   '-c graceful-master-takeover-auto -i mysql-0'|'-c graceful-master-takeover-auto -i mysql-0 -d mysql-1')
+    [[ $takeover_rc == 1 ]] && echo 'invalid connection' >&2
     exit "${takeover_rc:-0}" ;;
+  '-c discover -i mysql-0')
+    grep -qx START "$fixture/executed" && rm -f "$fixture/broken"
+    exit "${discover_rc:-0}" ;;
   '-c api -path cluster/instance/mysql-0/3306')
     [[ $retry == yes && $now == 1 ]] && exit 75
-    echo "$topology" ;;
+    if [[ -f $fixture/broken ]]; then cat "$fixture/broken"; else echo "$topology"; fi ;;
   '-c set-cluster-alias -i mysql-0 -alias business')
     [[ -n $alias_rc ]] && exit "$alias_rc"
     echo REPAIRED ;;
   *) exit 99 ;;
 esac
+SH
+    cat > "$fixture/mysql" <<'SH'
+#!/bin/bash
+echo "${MYSQL_PWD+set} $*" >> "$fixture/mysql-args"
+[[ $MYSQL_PWD == "$MYSQL_ROOT_PASSWORD" ]] || exit 98
+if [[ $* == *'SELECT @@global.read_only, @@global.version;' ]]; then
+  echo "$(( $(<"$fixture/clock") + ${read_seconds:-0} ))" > "$fixture/clock"
+  printf '%s\t%s\n' "${read_only-1}" "${version-8.0.46}"
+  [[ $read_rc != 1 ]] || { echo "read failed: $MYSQL_PWD" >&2; exit 1; }
+  exit 0
+fi
+# Keep the entire redacted batch separate from what the client executes.
+sql=$(cat)
+printf '%s\n' "${sql//"$MYSQL_ROOT_PASSWORD"/REDACTED}" >> "$fixture/sql"
+while IFS= read -r -d ';' statement; do
+  case "$statement" in
+    *'STOP SLAVE'*) echo STOP ;;
+    *'CHANGE MASTER TO'*)
+      echo CHANGE
+      if [[ $change_error == yes && " $* " != *' --force '* && " $* " != *' -f '* ]]; then
+        echo "syntax error near $MYSQL_PWD" >&2
+        exit 1
+      fi ;;
+    *'START SLAVE'*) echo START ;;
+  esac
+done <<< "$sql" >> "$fixture/executed"
 SH
     cat > "$fixture/curl" <<'SH'
 #!/bin/bash
@@ -170,7 +211,7 @@ case "$path" in
 esac
 if [[ $write_out == '\n%{http_code}' ]]; then printf '\n200'; fi
 SH
-    chmod +x "$fixture/client" "$fixture/curl" "$fixture/date" "$fixture/sleep" "$fixture/orchestrator-client"
+    chmod +x "$fixture/client" "$fixture/curl" "$fixture/date" "$fixture/sleep" "$fixture/mysql" "$fixture/orchestrator-client"
   }
   cleanup_orc() {
     rm -rf "$fixture"
@@ -191,10 +232,30 @@ SH
     The status should equal 0
     The stdout should include REPAIRED
     The stderr should include "rc=0"
+    The contents of file "$fixture/mysql-args" should be blank
     The contents of file "$fixture/calls" should equal "0 3 -c which-cluster-master -i mysql-0
 0 46 -c graceful-master-takeover-auto -i mysql-0 -d mysql-1
 0 3 -c api -path cluster/instance/mysql-0/3306
 0 4 -c set-cluster-alias -i mysql-0 -alias business"
+  End
+
+  Describe "healthy replica sets"
+    Parameters
+      1 ""
+      2 ""
+      2 mysql-1
+    End
+    It "keeps healthy takeover with $1 replicas and candidate '$2' free of local SQL"
+      KB_SWITCHOVER_CANDIDATE_NAME=$2
+      if [[ $1 == 2 ]]; then
+        topology=$(jq -c '. + [.[0] | .Key.Hostname="mysql-2"]' <<< "$topology")
+      fi
+      When call switchover
+      The status should equal 0
+      The stdout should include REPAIRED
+      The stderr should include "rc=0"
+      The contents of file "$fixture/mysql-args" should be blank
+    End
   End
 
   It "retries a transient precheck and a failed topology read without repeating takeover"
@@ -203,6 +264,7 @@ SH
     The status should equal 0
     The stdout should include REPAIRED
     The stderr should include "rc=75"
+    The contents of file "$fixture/mysql-args" should be blank
     The contents of file "$fixture/calls" should include "1 45 -c graceful-master-takeover-auto"
     The contents of file "$fixture/calls" should include "3 3 -c api -path cluster/instance/mysql-0/3306"
     The value "$(grep -c graceful-master "$fixture/calls")" should equal 1
@@ -258,6 +320,7 @@ SH
 8 1"
       The contents of file "$fixture/clock" should equal 8
       The contents of file "$fixture/calls" should not include set-cluster-alias
+      The contents of file "$fixture/mysql-args" should be blank
     End
   End
 
@@ -319,11 +382,174 @@ SH
     The contents of file "$fixture/calls" should not include set-cluster-alias
   End
 
+  Describe "local reattachment"
+    failed_tail() {
+      export takeover_rc=1 peer_master=mysql-1:3306
+      # The SQL thread is still running after error 1593.
+      jq '.[0].ReplicationIOThreadRuning=false | .[0].LastIOError="Error 1593"' <<< "$topology" > "$fixture/broken"
+    }
+    BeforeEach 'failed_tail'
+
+    Describe "failed takeover tails"
+      Parameters
+        detached 5.7.44 'MASTER_AUTO_POSITION=1'
+        detached 8.0.45 'SOURCE_AUTO_POSITION=1, SOURCE_SSL=1'
+        1593     5.7.44 'MASTER_AUTO_POSITION=1'
+        1593     8.0.46 'SOURCE_AUTO_POSITION=1, SOURCE_SSL=1'
+      End
+      It "repairs a $1 old primary on $2 and verifies the refreshed topology"
+        export version="$2"
+        if [[ $1 == detached ]]; then
+          jq '.[:1] | .[0].MasterKey.Hostname=""' <<< "$topology" > "$fixture/broken"
+        fi
+        When call switchover
+        The status should equal 0
+        The stdout should equal REPAIRED
+        The stderr should include "rc=1"
+        The stderr should not include "$MYSQL_ROOT_PASSWORD"
+        The contents of file "$fixture/mysql-args" should equal "set --host=127.0.0.1 --port=3306 --user=root --connect-timeout=5 -Nse SELECT @@global.read_only, @@global.version;
+set --host=127.0.0.1 --port=3306 --user=root --connect-timeout=5"
+        The contents of file "$fixture/sql" should equal "STOP SLAVE;
+CHANGE MASTER TO $3,
+  MASTER_CONNECT_RETRY=1, MASTER_RETRY_COUNT=86400,
+  MASTER_HOST='mysql-1', MASTER_PORT=3306,
+  MASTER_USER='root', MASTER_PASSWORD='REDACTED';
+START SLAVE;"
+        The contents of file "$fixture/executed" should equal $'STOP\nCHANGE\nSTART'
+        The contents of file "$fixture/calls" should equal "0 3 -c which-cluster-master -i mysql-0
+0 46 -c graceful-master-takeover-auto -i mysql-0 -d mysql-1
+0 3 -c which-cluster-master -i mysql-1
+0 3 -c discover -i mysql-0
+0 3 -c api -path cluster/instance/mysql-0/3306
+0 4 -c set-cluster-alias -i mysql-0 -alias business"
+      End
+    End
+
+    It "uses the first valid peer result after an unreachable peer and a stale one"
+      export KB_SWITCHOVER_CANDIDATE_NAME="" read_only=ON peer_master=mysql-1:3307
+      export MYSQL_POD_FQDN_LIST=' , mysql-0.headless. , , mysql-2.svc. , mysql-3. , mysql-4.ns.svc. , mysql-1 '
+      topology=$(jq '.[1].Key.Port=3307' <<< "$topology")
+      When call switchover
+      The status should equal 0
+      The stderr should include "rc=1"
+      The stdout should equal REPAIRED
+      The value "$(grep which-cluster-master "$fixture/calls" | cut -d' ' -f6)" should equal $'mysql-0\nmysql-2\nmysql-3\nmysql-4'
+      The contents of file "$fixture/sql" should include "MASTER_HOST='mysql-1', MASTER_PORT=3307"
+    End
+
+    It "confirms a repaired retry even when the discover response is lost"
+      export master=mysql-1:3306 discover_rc=75
+      When call switchover
+      The status should equal 0
+      The stdout should equal REPAIRED
+      The stderr should include "probe diagnostic"
+      The contents of file "$fixture/calls" should equal "0 3 -c which-cluster-master -i mysql-0
+0 3 -c api -path cluster/instance/mysql-0/3306
+0 3 -c which-cluster-master -i mysql-1
+0 3 -c discover -i mysql-0
+0 3 -c api -path cluster/instance/mysql-0/3306
+0 4 -c set-cluster-alias -i mysql-0 -alias business"
+    End
+
+    It "still requires a writable successor after successful local SQL"
+      export ORC_SWITCHOVER_BUDGET_SECONDS=13
+      topology=$(jq '.[1].ReadOnly=true' <<< "$topology")
+      When call switchover
+      The status should equal 1
+      The stderr should include "ERROR[unconfirmed]"
+      The contents of file "$fixture/executed" should equal $'STOP\nCHANGE\nSTART'
+      The contents of file "$fixture/calls" should not include set-cluster-alias
+    End
+
+    Describe "candidate identity"
+      Parameters
+        self      mysql-0:3306
+        mismatch  mysql-4:3306
+        null      null
+        empty     ""
+        zero      mysql-1:0
+        malformed mysql-1:bad
+        multiline $'mysql-1:3306\nmysql-1:3306'
+        trailing  $'mysql-1:3306\n'
+      End
+      It "rejects a $1 reply without trying other peers or connecting locally"
+        export peer_master="$2" MYSQL_POD_FQDN_LIST=mysql-0,mysql-4,mysql-1
+        When call switchover
+        The status should equal 1
+        The stderr should include "ERROR[orc-explicit]: takeover failed (rc=1) invalid connection"
+        The value "$(grep which-cluster-master "$fixture/calls" | cut -d' ' -f6)" should equal $'mysql-0\nmysql-1'
+        The contents of file "$fixture/mysql-args" should be blank
+      End
+    End
+
+    Describe "local read-only check"
+      Parameters
+        MYSQL_ROOT_USER ""
+        read_only 0
+        read_only ""
+        version ""
+        read_rc 1
+      End
+      It "does not write locally when $1='$2'"
+        export "$1=$2"
+        When call switchover
+        The status should equal 1
+        The stderr should include "ERROR[orc-explicit]"
+        The stdout should not include "$MYSQL_ROOT_PASSWORD"
+        The stderr should not include "$MYSQL_ROOT_PASSWORD"
+        The contents of file "$fixture/sql" should be blank
+        The contents of file "$fixture/calls" should not include discover
+      End
+    End
+
+    It "stops at a failed CHANGE and keeps the server diagnostic out of the action log"
+      export change_error=yes
+      When run "$BASH" -x "$fixture/orc-switchover"
+      The status should equal 1
+      The stderr should include "ERROR[orc-explicit]: takeover failed (rc=1)"
+      The stderr should not include "$MYSQL_ROOT_PASSWORD"
+      The stdout should not include "$MYSQL_ROOT_PASSWORD"
+      The contents of file "$fixture/mysql-args" should not include "$MYSQL_ROOT_PASSWORD"
+      The contents of file "$fixture/sql" should include "START SLAVE;"
+      The contents of file "$fixture/executed" should equal $'STOP\nCHANGE'
+      The contents of file "$fixture/calls" should not include discover
+    End
+
+    Describe "time exhausted before reattachment"
+      Parameters
+        peer_seconds 0
+        read_seconds 1
+      End
+      It "stops before a local write when $1 consumes the remaining budget"
+        export master=mysql-1:3306 ORC_SWITCHOVER_BUDGET_SECONDS=2 "$1=2"
+        When call switchover
+        The status should equal 1
+        The stderr should include "ERROR[unconfirmed]"
+        The contents of file "$fixture/calls" should include "0 2 -c api -path cluster/instance/mysql-0/3306"
+        The contents of file "$fixture/calls" should include "0 2 -c which-cluster-master -i mysql-1"
+        The value "$(grep -c -- --connect-timeout=2 "$fixture/mysql-args")" should equal "$2"
+        The contents of file "$fixture/sql" should be blank
+      End
+    End
+
+    It "recomputes connection and discovery limits and still requires confirmation"
+      export master=mysql-1:3306 ORC_SWITCHOVER_BUDGET_SECONDS=4 peer_seconds=1 read_seconds=2
+      When call switchover
+      The status should equal 1
+      The stderr should include "ERROR[unconfirmed]"
+      The contents of file "$fixture/mysql-args" should include "--connect-timeout=3 -Nse"
+      The contents of file "$fixture/mysql-args" should include "--connect-timeout=1"
+      The contents of file "$fixture/calls" should include "3 1 -c discover -i mysql-0"
+      The contents of file "$fixture/calls" should not include set-cluster-alias
+    End
+  End
+
   It "checks topology after an unexpected client exit without resending takeover"
     export takeover_rc=5
     When call switchover
     The status should equal 0
     The stderr should include "rc=5"
+    The contents of file "$fixture/mysql-args" should be blank
     The stderr should not include "ERROR[orc-explicit]"
     The stdout should include REPAIRED
     The value "$(grep -c graceful-master "$fixture/calls")" should equal 1
@@ -430,6 +656,7 @@ SH
     The status should equal 0
     The stdout should include REPAIRED
     The stderr should include "probe diagnostic"
+    The contents of file "$fixture/mysql-args" should be blank
     The contents of file "$fixture/calls" should equal "0 3 -c which-cluster-master -i mysql-0
 0 3 -c api -path cluster/instance/mysql-0/3306
 0 4 -c set-cluster-alias -i mysql-0 -alias business"
@@ -887,6 +1114,7 @@ $4${auth}<-s><-w><\n%{http_code}><http://one/api/graceful-master-takeover-auto/m
 50 3 cluster-info/mysql-0
 51 2 set-cluster-alias/mysql-1%3A3306?alias=business"
     The contents of file "$fixture/clock" should equal 53
+    The contents of file "$fixture/mysql-args" should be blank
   End
 
   verify_chart_client() {

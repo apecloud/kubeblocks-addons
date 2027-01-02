@@ -11,8 +11,6 @@
   "MySQLTopologySSLCAFile": "",
   "MySQLTopologySSLSkipVerify": true,
   "MySQLTopologyUseMutualTLS": false,
-  "MySQLTopologyReadTimeoutSeconds": 3,
-  "MySQLDiscoveryReadTimeoutSeconds": 3,
   "MySQLConnectTimeoutSeconds": 1,
 
 
