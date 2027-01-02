@@ -78,7 +78,7 @@ Describe "MariaDB replication HA startup gate"
 
   replica_gate_order() {
     awk '
-      index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]; then") == 1 { replica = 1 }
+      index($0, "elif [ -n \"${PRIMARY_SID}\" ] || [ \"${POD_INDEX}\" -gt 0 ]") == 1 { replica = 1 }
       replica && /^else$/ { done = 1; exit }
       !replica || /^[[:space:]]*#/ { next }
       /open_ha_startup_gate/ { opened = 1 }

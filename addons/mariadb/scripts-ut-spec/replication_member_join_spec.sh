@@ -32,6 +32,11 @@ Describe "replication-member-join.sh"
 
   Include ../scripts/replication-member-join.sh
 
+  # Use the same SQL fixtures for the GTID guard and regular join statements.
+  gtid_guard_sql() {
+    if [ "$1" = 127.0.0.1 ]; then shift; local_sql "$@"; else host_sql "$@"; fi
+  }
+
   Describe "is_self_primary()"
     Context "when primary service routes to this pod (same server_id)"
       It "returns success (we are the primary)"
@@ -102,12 +107,13 @@ Describe "replication-member-join.sh"
   End
 
   Describe "sample_primary_for_divergence()"
+    local_sql() { echo 1; }
     It "queries primary sample as tabular columns and stores parsed fields separately"
       PRIMARY_SAMPLE_RETRIES=1
       ACTIVE_PRIMARY_HOST="mdb-mariadb.demo.svc.cluster.local"
       host_sql() {
         case "$*" in
-          *"SELECT @@server_id, @@hostname, @@global.read_only, @@global.gtid_binlog_state;"*) ;;
+          *"SELECT @@server_id, @@hostname, UPPER(CAST(@@global.read_only AS CHAR)), CONCAT_WS"*gtid_binlog_state*"gtid_slave_pos"*) ;;
           *) return 1 ;;
         esac
         printf '2\tmdb-mariadb-1\t0\t0-1-8550,0-2-8689\n'
@@ -127,7 +133,7 @@ Describe "replication-member-join.sh"
       echo 0 > "${TEST_DIR}/sample-count"
       host_sql() {
         case "$*" in
-          *"SELECT @@server_id, @@hostname, @@global.read_only, @@global.gtid_binlog_state;"*) ;;
+          *"SELECT @@server_id, @@hostname, UPPER(CAST(@@global.read_only AS CHAR)), CONCAT_WS"*gtid_binlog_state*"gtid_slave_pos"*) ;;
           *) return 1 ;;
         esac
         sample_count=$(cat "${TEST_DIR}/sample-count")
@@ -434,6 +440,7 @@ EOF
         }
         local_sql() {
           case "$*" in
+            *"@@server_id"*) echo 1 ;;
             *"gtid_strict_mode"*)  echo "ON" ;;
             *"gtid_binlog_state"*) echo "0-1-8551" ;;
             *"gtid_slave_pos;"*)   echo "0-1-8283" ;;
@@ -468,6 +475,7 @@ EOF
         }
         local_sql() {
           case "$*" in
+            *"@@server_id"*) echo 1 ;;
             *"gtid_strict_mode"*)  echo "ON" ;;
             *"gtid_binlog_state"*) echo "0-1-8551" ;;
             *"gtid_slave_pos;"*)   echo "0-1-8283" ;;
@@ -518,6 +526,7 @@ EOF
         }
         local_sql() {
           case "$*" in
+            *"@@server_id"*) echo 1 ;;
             *"gtid_strict_mode"*)  echo "ON" ;;
             *"gtid_binlog_state"*) echo "0-1-8551" ;;
             *"SHOW SLAVE STATUS"*) echo "Master_Host	primary	Slave_IO_Running	Yes" ;;
@@ -525,7 +534,7 @@ EOF
           esac
         }
         When call fail_closed_for_gtid_divergence
-        The status should be failure
+        The status should equal 2
         The path "${TEST_DIR}/.replication-divergence-pending" should not be exist
         The file "${TEST_DIR}/log/replication-divergence.log" should be file
         The contents of file "${TEST_DIR}/log/replication-divergence.log" should include "decision=sampling-instability"
@@ -547,7 +556,7 @@ EOF
         }
         host_sql() {
           case "$*" in
-            *"SELECT @@server_id, @@hostname, @@global.read_only, @@global.gtid_binlog_state;"*)
+            *"SELECT @@server_id, @@hostname, UPPER(CAST(@@global.read_only AS CHAR)), CONCAT_WS"*gtid_binlog_state*"gtid_slave_pos"*)
               sample_count=$(cat "${TEST_DIR}/sample-count")
               sample_count=$((sample_count + 1))
               echo "${sample_count}" > "${TEST_DIR}/sample-count"
@@ -563,6 +572,7 @@ EOF
         }
         local_sql() {
           case "$*" in
+            *"@@server_id"*) echo 1 ;;
             *"gtid_strict_mode"*)  echo "ON" ;;
             *"gtid_binlog_state"*) echo "0-1-382,0-2-469" ;;
             *"gtid_slave_pos;"*)   echo "0-1-300" ;;
@@ -743,9 +753,8 @@ EOF
   Describe "main() self-primary guard"
     Context "when this pod is the primary"
       It "skips replication setup and exits 0"
-        local_sql()         { echo "100"; }
-        primary_sql()       { echo "100"; }
-        probe_primary_or_defer() { return 0; }
+        query_local_syncer_role() { echo primary; }
+        touch "$TEST_DIR/.replication-ready" "$TEST_DIR/.sql-listener-ready" "$TEST_DIR/.primary-read-write-ready"
         When call main
         The status should be success
         The output should include "Already primary"
@@ -931,5 +940,203 @@ EOF
         The output should eq "${TEST_DIR}/mysql-client/bin/mariadb"
       End
     End
+  End
+
+  Describe "business GTID coverage"
+    It "keeps the greatest same-source sequence and falls back only when that source is absent"
+      When call gtid_state_is_covered_by "1-2-8,2-3-09" "1-2-8,1-2-3,2-4-10,2-5-2"
+      The status should be success
+    End
+
+    It "rejects a missing transaction even if another server advanced the domain"
+      When call gtid_state_is_covered_by "1-2-18446744073709551614" "1-2-18446744073709551613,1-3-18446744073709551615"
+      The status should equal 1
+    End
+
+    invalid_gtids() {
+      for bad in "x-2-3" "1-x-3" "4294967294-x-3" "1--4" "-2-3" "1-2-3-4" "1-2-+4" "4294967294-1-x"; do
+        if gtid_state_is_covered_by "$bad" "1-2-10" 4294967294 || [ "$?" -ne 2 ]; then return 1; fi
+        if gtid_state_is_covered_by "1-2-9" "1-2-10,$bad" 4294967294 || [ "$?" -ne 2 ]; then return 1; fi
+      done
+    }
+    It "validates both sides before skipping the heartbeat domain"
+      When call invalid_gtids
+      The status should be success
+    End
+
+    It "uses the same lossless comparison in both replication scripts"
+      compare_gtid_functions() {
+        for script in entrypoint member-join; do
+          sed -n '/^gtid_state_is_covered_by() {$/,/^}$/p' \
+            "$SHELLSPEC_CWD/addons/mariadb/scripts/replication-$script.sh" > "$TEST_DIR/$script"
+        done
+        cmp "$TEST_DIR/entrypoint" "$TEST_DIR/member-join"
+      }
+      When call compare_gtid_functions
+      The status should be success
+    End
+
+    It "ignores isolated heartbeat writes in successive samples and in the final comparison"
+      mkdir "$TEST_DIR/mysql"
+      local_sql() {
+        case "$*" in
+          *gtid_strict_mode*) echo ON ;;
+          *CONCAT_WS*gtid_binlog_state*gtid_slave_pos*) echo "1-2-10,4294967294-1-2041" ;;
+          *server_id*) echo 2 ;;
+          *"STOP SLAVE"*) touch "$TEST_DIR/stopped" ;;
+        esac
+      }
+      host_sql() {
+        case "$*" in
+          *CONCAT_WS*gtid_binlog_state*gtid_slave_pos*) ;;
+          *) return 1 ;;
+        esac
+        seq=2040
+        [ ! -f "$TEST_DIR/sample" ] || seq=1493
+        touch "$TEST_DIR/sample"
+        printf '1\tmdb-mariadb-0\tOFF\t1-2-10,4294967294-1-%s,4294967294-2-2038\n' "$seq"
+      }
+      PRIMARY_SAMPLE_RETRIES=2
+      When call fail_closed_for_gtid_divergence
+      The status should equal 1
+      The variable PRIMARY_SAMPLE_STABLE should equal true
+      The variable PRIMARY_SAMPLE_GTID should equal "1-2-10,4294967294-1-1493,4294967294-2-2038"
+      The path "$TEST_DIR/stopped" should not be exist
+    End
+  End
+
+  Describe "memberJoin under /bin/sh -e"
+    install_join_stubs() {
+      export POD_NAME=mdb-mariadb-1 PRIMARY_SAMPLE_RETRIES=1
+      export SYNCERCTL_BIN="$TEST_DIR/syncerctl" MARIADB_CLI="$TEST_DIR/mariadb" PATH="$TEST_DIR:$PATH"
+      export SCENARIO=normal
+      mkdir "$TEST_DIR/mysql"
+      echo evidence > "$TEST_DIR/.replication-divergence-pending"
+      touch "$TEST_DIR/.replication-ready" "$TEST_DIR/actions"
+      cat > "$SYNCERCTL_BIN" <<'EOF'
+#!/bin/sh
+[ "$*" = "--host 127.0.0.1 --port 3601 getrole" ] || exit 99
+case "$SCENARIO" in
+  primary|primary-error) echo primary; [ "$SCENARIO" = primary ]; exit $? ;;
+  cold*) echo "database is not ready" >&2; exit 1 ;;
+  promote-*) if grep -q sample "$MARIADB_DATADIR/actions"; then echo primary; exit 0; fi ;;
+esac
+echo secondary
+EOF
+      cat > "$MARIADB_CLI" <<'EOF'
+#!/bin/sh
+actions="$MARIADB_DATADIR/actions"
+case "$*" in
+  *"SELECT COUNT("*kb_health_check*)
+    if [ "$SCENARIO" = cold-present ]; then echo 1; else echo 0; fi
+    [ "$SCENARIO" != cold-error ] ;;
+  *"SELECT @@server_id, @@hostname,"*CONCAT_WS*gtid_binlog_state*gtid_slave_pos*)
+    [ "$MYSQL_PWD" = "$MARIADB_ROOT_PASSWORD" ] || exit 93
+    case "$*" in *-p*) exit 94 ;; esac
+    echo sample >> "$actions"
+    sid=1 endpoint=mdb-mariadb-0 ro=OFF
+    case "$SCENARIO" in
+      read-only) ro=ON ;;
+      self-id) sid=2 ;;
+      self-host) endpoint="$POD_NAME" ;;
+      malformed) printf '1\tmdb-mariadb-0\t0\t4294967294-x-1\n'; exit 0 ;;
+      defer1950) if grep -q change "$actions"; then ro=1; fi ;;
+    esac
+    printf '%s\t%s\t%s\t1-2-10\n' "$sid" "$endpoint" "$ro"
+    [ "$SCENARIO" != partial-peer ] ;;
+  *"SELECT @@server_id;"*)
+    case "$*:${SCENARIO}" in *-h127.0.0.1*|*:self-route) echo 2 ;; *) echo 1 ;; esac ;;
+  *gtid_strict_mode*) echo ON; [ "$SCENARIO" != strict-error ] ;;
+  *CONCAT_WS*gtid_binlog_state*gtid_slave_pos*)
+    case "$SCENARIO" in
+      fork|promote-fence) echo 1-2-11 ;;
+      fork1950) if grep -q change "$actions"; then echo 1-2-11; else echo 1-2-10; fi ;;
+      local-error) echo 1-2-10; exit 1 ;;
+      *) echo 1-2-10,4294967294-1-2041 ;;
+    esac ;;
+  *gtid_binlog_pos*|*gtid_slave_pos*) echo 1-2-10 ;;
+  *"SHOW SLAVE STATUS"*"G"*)
+    case "$SCENARIO" in
+      *1950) printf 'Last_SQL_Errno: 1950\nLast_SQL_Error: out-of-order\n' ;;
+      *) printf 'Slave_IO_Running: Yes\nSlave_SQL_Running: Yes\nLast_IO_Errno: 0\nLast_SQL_Errno: 0\n' ;;
+    esac ;;
+  *"SHOW SLAVE STATUS"*) if grep -q change "$actions"; then echo configured; fi ;;
+  *"CHANGE MASTER TO"*) echo change >> "$actions" ;;
+  *"STOP SLAVE"*) echo fence >> "$actions" ;;
+  *"SET GLOBAL read_only = 0"*) echo unlock >> "$actions" ;;
+esac
+EOF
+      chmod +x "$SYNCERCTL_BIN" "$MARIADB_CLI"
+    }
+    BeforeEach "install_join_stubs"
+    run_join() {
+      ( unset __SOURCED__; /bin/sh -e "$SHELLSPEC_CWD/addons/mariadb/scripts/replication-member-join.sh" ) \
+        > "$TEST_DIR/out" 2> "$TEST_DIR/err"
+    }
+
+    Context "uncertain roles and GTIDs"
+      Parameters
+        primary
+        primary-error
+        self-route
+        self-id
+        self-host
+        read-only
+        partial-peer
+        malformed
+        local-error
+        strict-error
+        promote-fence
+        promote-change
+        cold-present
+        cold-error
+      End
+      It "preserves evidence and defers all replication changes on $1"
+        SCENARIO="$1"
+        When call run_join
+        The status should equal 1
+        The contents of file "$TEST_DIR/err" should include "next-retry-safe: yes"
+        The contents of file "$TEST_DIR/.replication-divergence-pending" should equal evidence
+        The file "$TEST_DIR/.replication-ready" should be exist
+        The contents of file "$TEST_DIR/actions" should not include change
+        The contents of file "$TEST_DIR/actions" should not include fence
+        The contents of file "$TEST_DIR/actions" should not include unlock
+      End
+    End
+
+    It "replays cold only when the successful table count is zero"
+      SCENARIO=cold
+      When call run_join
+      The status should be success
+      The contents of file "$TEST_DIR/actions" should include change
+    End
+
+    It "keeps the divergence marker on an inconclusive 1950 recheck"
+      SCENARIO=defer1950
+      When call run_join
+      The status should equal 1
+      The contents of file "$TEST_DIR/actions" should equal "sample
+change
+sample"
+      The contents of file "$TEST_DIR/.replication-divergence-pending" should equal evidence
+      The file "$TEST_DIR/.replication-ready" should be exist
+      The contents of file "$TEST_DIR/err" should include "gtid-out-of-order-transient"
+    End
+
+    Context "confirmed divergence"
+      Parameters
+        fork gtid-divergence-fail-closed
+        fork1950 gtid-out-of-order-divergent
+      End
+      It "fences a confirmed $1 and fails the action"
+        SCENARIO="$1"
+        When call run_join
+        The status should equal 1
+        The contents of file "$TEST_DIR/actions" should include fence
+        The contents of file "$TEST_DIR/.replication-divergence-pending" should include decision=divergence-pending
+        The contents of file "$TEST_DIR/err" should include "$2"
+      End
+    End
+
   End
 End
