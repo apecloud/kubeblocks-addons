@@ -43,6 +43,7 @@ cluster_data_operation_timeout=${CLUSTER_DATA_OPERATION_TIMEOUT:-1800}
 if ! command -v timeout >/dev/null 2>&1; then
   timeout() {
     # drop the timeout value and run the command as is
+    [ "${1:-}" = "--foreground" ] && shift
     shift
     "$@"
   }
@@ -561,24 +562,16 @@ check_slots_covered() {
 fix_cluster_slots() {
   local node_endpoint_with_port="$1"
   local cluster_service_port="$2"
-  local fix_yes_input
-  local fix_yes_count
   unset_xtrace_when_ut_mode_false
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    fix_command="redis-cli $REDIS_CLI_TLS_CMD --cluster fix $node_endpoint_with_port -p $cluster_service_port --cluster-yes"
+    fix_command="redis-cli $REDIS_CLI_TLS_CMD --cluster fix $node_endpoint_with_port -p $cluster_service_port"
     logging_mask_fix_command="$fix_command"
   else
-    fix_command="redis-cli $REDIS_CLI_TLS_CMD --cluster fix $node_endpoint_with_port -p $cluster_service_port --cluster-yes -a $REDIS_DEFAULT_PASSWORD"
+    fix_command="redis-cli $REDIS_CLI_TLS_CMD --cluster fix $node_endpoint_with_port -p $cluster_service_port -a $REDIS_DEFAULT_PASSWORD"
     logging_mask_fix_command="${fix_command/$REDIS_DEFAULT_PASSWORD/********}"
   fi
-  fix_yes_input=""
-  fix_yes_count=0
-  while [ "$fix_yes_count" -lt 128 ]; do
-    fix_yes_input="${fix_yes_input}yes\n"
-    fix_yes_count=$((fix_yes_count + 1))
-  done
-  echo "fix Redis Cluster slots command: printf yes... | $logging_mask_fix_command" >&2
-  if ! printf "%b" "$fix_yes_input" | $fix_command; then
+  echo "fix Redis Cluster slots command: $logging_mask_fix_command" >&2
+  if ! $fix_command </dev/null; then
     set_xtrace_when_ut_mode_false
     echo "Failed to fix Redis Cluster slots for $node_endpoint_with_port" >&2
     return 1
@@ -725,10 +718,10 @@ build_rebalance_to_zero_command() {
   local node_cluster_id="$2"
   unset_xtrace_when_ut_mode_false
   if is_empty "$REDIS_DEFAULT_PASSWORD"; then
-    rebalance_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster rebalance $node_with_port --cluster-weight $node_cluster_id=0 --cluster-yes "
+    rebalance_command="timeout --foreground ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster rebalance $node_with_port --cluster-weight $node_cluster_id=0 --cluster-yes "
     logging_mask_rebalance_command="$rebalance_command"
   else
-    rebalance_command="timeout ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster rebalance $node_with_port --cluster-weight $node_cluster_id=0 --cluster-yes -a $REDIS_DEFAULT_PASSWORD"
+    rebalance_command="timeout --foreground ${cluster_data_operation_timeout} redis-cli $REDIS_CLI_TLS_CMD --cluster rebalance $node_with_port --cluster-weight $node_cluster_id=0 --cluster-yes -a $REDIS_DEFAULT_PASSWORD"
     logging_mask_rebalance_command="${rebalance_command/$REDIS_DEFAULT_PASSWORD/********}"
   fi
   echo "set current component slot to 0 by rebalance command: $logging_mask_rebalance_command" >&2

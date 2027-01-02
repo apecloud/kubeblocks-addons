@@ -299,16 +299,34 @@ Describe "Redis Cluster Common Bash Script Tests"
       }
       After "un_setup"
 
-      It "answers redis-cli cluster fix confirmation non-interactively"
-        redis-cli() {
-          local answer=""
-          read -r answer || true
-          [ "$answer" = "yes" ]
-        }
+      redis-cli() {
+        echo "$*"
+        if ! read -r answer; then
+          echo "EOF"
+        fi
+        return "${fix_status:-0}"
+      }
 
+      It "repairs open slots without automatic confirmation"
+        Data "yes"
         When call fix_cluster_slots "redis-0:6379" "6379"
         The status should be success
-        The error should include "printf yes... | redis-cli"
+        The line 1 of stdout should eq "--cluster fix redis-0:6379 -p 6379"
+        The line 2 of stdout should eq "EOF"
+        The stderr should include "fix Redis Cluster slots command: redis-cli"
+      End
+
+      It "propagates authenticated fix failure without automatic confirmation"
+        REDIS_DEFAULT_PASSWORD="password"
+        fix_status=1
+        Data "yes"
+        When call fix_cluster_slots "redis-0:6379" "6379"
+        The status should equal 1
+        The line 1 of stdout should eq "--cluster fix redis-0:6379 -p 6379 -a password"
+        The line 2 of stdout should eq "EOF"
+        The stderr should include "-a ********"
+        The stderr should not include "password"
+        The stderr should include "Failed to fix Redis Cluster slots"
       End
     End
 
@@ -579,6 +597,26 @@ Describe "Redis Cluster Common Bash Script Tests"
     End
   End
 
+  Describe "timeout fallback"
+    run_without_timeout() {
+      unset -f timeout
+      PATH=/nonexistent source ../redis-cluster-scripts/redis-cluster-common.sh
+      timeout "$@"
+    }
+
+    It "skips the foreground flag and duration"
+      When call run_without_timeout --foreground 1800 echo rebalance
+      The status should be success
+      The output should eq "rebalance"
+    End
+
+    It "still skips a duration alone"
+      When call run_without_timeout 120 echo create
+      The status should be success
+      The output should eq "create"
+    End
+  End
+
   Describe "build_rebalance_to_zero_command()"
     Context "when REDIS_DEFAULT_PASSWORD is not set"
       It "builds rebalance to zero command without password"
@@ -586,8 +624,8 @@ Describe "Redis Cluster Common Bash Script Tests"
         node_cluster_id="node1"
 
         When call build_rebalance_to_zero_command "$node_with_port" "$node_cluster_id"
-        The output should eq "timeout 1800 redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes "
-        The stderr should include "set current component slot to 0 by rebalance command: timeout 1800 redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes"
+        The output should eq "timeout --foreground 1800 redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes "
+        The stderr should include "set current component slot to 0 by rebalance command: timeout --foreground 1800 redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes"
       End
     End
 
@@ -607,8 +645,8 @@ Describe "Redis Cluster Common Bash Script Tests"
         node_cluster_id="node1"
 
         When call build_rebalance_to_zero_command "$node_with_port" "$node_cluster_id"
-        The output should eq "timeout 1800 redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes -a password"
-        The stderr should include "set current component slot to 0 by rebalance command: timeout 1800 redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes -a ********"
+        The output should eq "timeout --foreground 1800 redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes -a password"
+        The stderr should include "set current component slot to 0 by rebalance command: timeout --foreground 1800 redis-cli  --cluster rebalance 172.0.0.1:6379 --cluster-weight node1=0 --cluster-yes -a ********"
       End
     End
   End
