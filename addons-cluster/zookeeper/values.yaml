@@ -4,7 +4,7 @@
 
 ## @param version cluster version
 ##
-version: 3.9.2
+version: 3.9.7
 
 extra:
   terminationPolicy: Delete

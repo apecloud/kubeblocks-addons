@@ -78,7 +78,7 @@ set_jvm_configuration() {
 start() {
   set_zookeeper_server_id
   set_jvm_configuration
-  exec "/entrypoint.sh" "/run.sh"
+  exec zkServer.sh start-foreground
 }
 
 # This is magic for shellspec ut framework.

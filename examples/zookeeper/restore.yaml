@@ -17,7 +17,7 @@ spec:
   componentSpecs:
     - name: zookeeper
       componentDef: zookeeper
-      serviceVersion: "3.9.2"
+      serviceVersion: "3.9.7"
       replicas: 3
       resources:
         limits:
