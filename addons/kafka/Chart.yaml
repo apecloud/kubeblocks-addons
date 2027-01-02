@@ -5,7 +5,7 @@ description: Apache Kafka is a distributed streaming platform designed to build 
 
 type: application
 
-version: 1.2.0-alpha.1.test.1
+version: 1.2.0-alpha.1.test.2
 
 appVersion: 3.3.2
 

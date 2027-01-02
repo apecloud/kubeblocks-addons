@@ -211,8 +211,12 @@ spec:
           - name: KAFKA_LOG_DIR
             value: "/bitnami/kafka/data"
           - name: KAFKA_HEAP_OPTS
-            #value: "-Xmx1024m -Xms1024m"
-            value: "-XshowSettings:vm -XX:MaxRAMPercentage=100 -Ddepth=64"
+            value: "-XshowSettings:vm -XX:MaxRAMPercentage=50 -Ddepth=64"
+          - name: KB_KAFKA_BROKER_MEMORY_LIMIT_MIB
+            valueFrom:
+              resourceFieldRef:
+                resource: limits.memory
+                divisor: 1Mi
           - name: SERVER_PROP_FILE
             value: /scripts/server.properties
           - name: KAFKA_KRAFT_CLUSTER_ID
