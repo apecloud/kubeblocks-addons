@@ -32,6 +32,57 @@ Describe "MariaDB replication shutdown"
     The output should not include "kill -KILL"
   End
 
+  fence_during_listener_stop() {
+    bash -s "$scripts/replication-entrypoint.sh" "$1" <<'BASH'
+DATA_DIR=$(mktemp -d) || exit 1
+trap 'rm -rf "$DATA_DIR"' EXIT
+LOCAL=(true)
+eval "$(sed -n '/^expose_sql_listener_for_.*_role() {$/,/^}$/p' "$1")"
+
+prestop_watchdog_log() { echo "$*"; }
+mark_replication_pending() { echo pending; }
+open_ha_startup_gate() { :; }
+stop_mariadbd_process() {
+  echo stop
+  # Simulate the old child exiting after preStop has raised the fence.
+  touch "$DATA_DIR/.prestop-fence-started" &
+  wait "$!"
+}
+start_mariadbd_process() { echo start; }
+wait_for_mariadb_local() { :; }
+set_fail_closed_read_only() { :; }
+lock_local_root_writes() { :; }
+reset_semisync_master_ack_receiver_if_enabled() { :; }
+ensure_semisync_primary_role() { :; }
+set_primary_read_write() { :; }
+
+"expose_sql_listener_for_${2}_role" test
+rc=$?
+if [ -f "$DATA_DIR/.sql-listener-ready" ]; then echo ready; fi
+exit "$rc"
+BASH
+  }
+
+  It "does not restart the replica when preStop begins during listener stop"
+    When call fence_during_listener_stop safe
+    The status should equal 1
+    The output should equal "pending
+sql-listener-expose-begin label=test
+stop
+skip-sql-listener-expose label=test reason=prestop-fence-started
+pending"
+  End
+
+  It "does not restart the primary when preStop begins during listener stop"
+    When call fence_during_listener_stop primary
+    The status should equal 1
+    The output should equal "pending
+sql-listener-primary-expose-begin label=test
+stop
+skip-sql-listener-primary-expose label=test reason=prestop-fence-started
+pending"
+  End
+
   fenced_rejoin() {
     bash -s "$scripts/replication-entrypoint.sh" <<'BASH'
 DATA_DIR=$(mktemp -d) || exit 1
@@ -244,11 +295,16 @@ if [ "$3" = missed ]; then
   pidof() { return 1; }
   wait_mariadbd_exit 1 1 1 "$2"
 else
-  # The sampled PID exited before the liveness check. Its replacement
-  # only becomes visible in the next poll.
   (exit 0) & old=$!
   wait "$old"
   replacement="$2"
+  if [ "$3" = after_kill ]; then
+    pidof() { echo "$replacement"; }
+    wait_mariadbd_exit 5 5 0 "$old"
+    exit $?
+  fi
+  # The sampled PID exited before the liveness check. Its replacement
+  # only becomes visible in the next poll.
   pidof() { if [ "$i" = 0 ]; then echo "$old"; else echo "$replacement"; fi; }
   wait_mariadbd_exit 2 2 1 "$old"
 fi
@@ -265,6 +321,14 @@ SH
       When call wait_with_pidof_gap replaced
       The status should be failure
       The output should include "term mariadbd pids=$server"
+    End
+
+    It "reports an untracked mariadbd after KILL without sending it TERM"
+      When call wait_with_pidof_gap after_kill
+      The status should equal 1
+      The output should include "mariadbd still running after 5s pids=$server"
+      The output should not include "mariadbd exited"
+      The output should not include "term mariadbd"
     End
 
     # Reap each child immediately so pidof never reports a zombie after KILL.

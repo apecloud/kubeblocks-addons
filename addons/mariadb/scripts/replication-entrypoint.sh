@@ -1617,6 +1617,11 @@ expose_sql_listener_for_safe_role() {
   mark_replication_pending
   prestop_watchdog_log "sql-listener-expose-begin label=${label}"
   stop_mariadbd_process "sql-listener-${label}"
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    prestop_watchdog_log "skip-sql-listener-expose label=${label} reason=prestop-fence-started"
+    mark_replication_pending
+    return 1
+  fi
   start_mariadbd_process "0.0.0.0" "sql-listener-${label}"
   if ! wait_for_mariadb_local; then
     wait ${MARIADB_PID}
@@ -1724,6 +1729,11 @@ expose_sql_listener_for_primary_role() {
   mark_replication_pending
   prestop_watchdog_log "sql-listener-primary-expose-begin label=${label}"
   stop_mariadbd_process "sql-listener-primary-${label}"
+  if [ -f "${DATA_DIR}/.prestop-fence-started" ]; then
+    prestop_watchdog_log "skip-sql-listener-primary-expose label=${label} reason=prestop-fence-started"
+    mark_replication_pending
+    return 1
+  fi
   start_mariadbd_process "0.0.0.0" "sql-listener-primary-${label}"
   if ! wait_for_mariadb_local; then
     wait ${MARIADB_PID}

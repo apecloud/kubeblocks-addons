@@ -92,9 +92,8 @@ wait_mariadbd_exit() {
   i=0
   deadline="${limit}"
   while [ "${i}" -lt "${deadline}" ]; do
-    pids=""
+    pids="$(mariadbd_pids | tr '\n' ' ')"
     if [ "${term_new}" = "1" ]; then
-      pids="$(mariadbd_pids | tr '\n' ' ')"
       new_pids=""
       for pid in ${pids}; do
         case " ${termed_pids} " in
