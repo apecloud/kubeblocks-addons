@@ -10,6 +10,8 @@ Describe "PD switchover"
     KB_SWITCHOVER_ROLE=leader
     KB_SWITCHOVER_CANDIDATE_NAME=pd-1
     KB_ENABLE_TLS_BETWEEN_COMPONENTS=false
+    PD_POD_FQDN_LIST="pd-0.peer,pd-1.peer,pd-2.peer"
+    member_list='[{"name":"pd-0"},{"name":"pd-1"},{"name":"pd-2"}]'
     current=pd-0
     query="${SHELLSPEC_TMPBASE}/pd-query"
     actions="${SHELLSPEC_TMPBASE}/pd-actions"
@@ -22,15 +24,15 @@ Describe "PD switchover"
     /pd-ctl() {
         case "$*" in
             *" member")
-                echo "$*" > "$query"
+                echo "$*" >> "$query"
                 if [[ -n ${query_error:-} ]]; then
                     echo "$query_error"
-                    return 0
+                    return "${query_status:-0}"
                 fi
                 if [[ -s $actions ]]; then
                     current=${after_action-$current}
                 fi
-                printf '{"leader":{"name":"%s"}}\n' "$current"
+                printf '{"leader":{"name":"%s"},"members":%s}\n' "$current" "$member_list"
                 ;;
             *" member leader transfer "*|*" member leader resign")
                 echo "$*" >> "$actions"
@@ -78,6 +80,7 @@ Describe "PD switchover"
     End
 
     It "queries and transfers to the candidate using TLS"
+        PD_POD_FQDN_LIST="pd-2.peer,pd-1.peer"
         KB_ENABLE_TLS_BETWEEN_COMPONENTS=true
         tls="-u https://127.0.0.1:2379 --cacert /etc/pki/cluster-tls/ca.pem --cert /etc/pki/cluster-tls/cert.pem --key /etc/pki/cluster-tls/key.pem"
         When call run_pd_switchover
@@ -86,7 +89,62 @@ Describe "PD switchover"
         The contents of file "$actions" should include "$tls member leader transfer pd-1"
     End
 
-    It "resigns as local leader and confirms the next leader after an election gap"
+    It "transfers to the first registered retained pod in FQDN order on scale-in"
+        KB_SWITCHOVER_CANDIDATE_NAME=""
+        PD_POD_FQDN_LIST="pd-3.peer,,pd-2.peer,pd-1.peer"
+        When call run_pd_switchover
+        The status should be success
+        The contents of file "$query" should equal "-u http://127.0.0.1:2379 member"
+        The contents of file "$actions" should equal "-u http://127.0.0.1:2379 member leader transfer pd-2"
+        The variable KB_SWITCHOVER_CANDIDATE_NAME should equal ""
+    End
+
+    It "falls back to resign when no retained pod is registered"
+        KB_SWITCHOVER_CANDIDATE_NAME=""
+        PD_POD_FQDN_LIST="pd-2.peer"
+        member_list='[{"name":"pd-0"},{"name":"pd-20"}]'
+        When call run_pd_switchover
+        The status should be success
+        The contents of file "$actions" should equal "-u http://127.0.0.1:2379 member leader resign"
+    End
+
+    It "waits after EOF without repeating automatic transfer during a persistent election gap"
+        KB_SWITCHOVER_CANDIDATE_NAME=""
+        PD_POD_FQDN_LIST="pd-2.peer"
+        action_error=EOF
+        after_action=""
+        unset SECONDS
+        SECONDS=0
+        When call run_pd_switchover
+        The status should be failure
+        The stderr should equal "PD transfer failed: rc=7 result=EOF leader=unknown"
+        The contents of file "$actions" should equal "-u http://127.0.0.1:2379 member leader transfer pd-2"
+        The variable SECONDS should equal 6
+    End
+
+    It "does not transfer or wait when scale-in starts without a leader"
+        KB_SWITCHOVER_CANDIDATE_NAME=""
+        PD_POD_FQDN_LIST="pd-2.peer"
+        current=""
+        waited=false
+        When call run_pd_switchover
+        The status should be failure
+        The stderr should equal "PD resign failed: rc=n/a result=<empty> leader=unknown"
+        The contents of file "$actions" should be blank
+        The variable waited should equal false
+    End
+
+    It "preserves the output of a failed member query"
+        KB_SWITCHOVER_CANDIDATE_NAME=""
+        query_error="failed to initialize TLS"
+        query_status=1
+        When call run_pd_switchover
+        The status should be failure
+        The stderr should include "$query_error"
+        The contents of file "$actions" should be blank
+    End
+
+    It "still resigns when retained and confirms the next leader after an election gap"
         unset KB_SWITCHOVER_CANDIDATE_NAME
         action_error=EOF
         after_action=""

@@ -10,7 +10,8 @@ Describe "pd member leave"
     KB_ENABLE_TLS_BETWEEN_COMPONENTS="false"
     PD_POD_FQDN_LIST="tidb-pd-0.peer,tidb-pd-1.peer,tidb-pd-2.peer"
     unset PD_ADDRESS
-    PRESENT='{"members":[{"name":"tidb-pd-0"},{"name":"tidb-pd-1"}]}'
+    PRESENT='{"members":[{"name":"tidb-pd-0"},{"name":"tidb-pd-1"},{"name":"tidb-pd-2"}],
+              "leader":{"name":"tidb-pd-0"},"etcd_leader":{"name":"tidb-pd-2"}}'
     ABSENT='{"members":[{"name":"tidb-pd-0"}]}'
 
     mock_pd() {
@@ -42,7 +43,7 @@ Describe "pd member leave"
         }
     }
 
-    It "skips deletion when the member is already absent"
+    It "skips deletion when the member is already absent even without leaders"
         mock_pd "$ABSENT" "" ""
         When call run_pd_member_leave
         The status should be success
@@ -50,12 +51,41 @@ Describe "pd member leave"
         The contents of file "$MEMBER_CALLS" should equal "member"
     End
 
-    It "verifies absence after a successful deletion"
+    It "deletes and verifies absence when different retained pods hold leadership"
         mock_pd "$PRESENT" "$ABSENT" "Success!"
         When call run_pd_member_leave
         The status should be success
         The output should include "member delete: Success!"
         The output should include "member leave success"
+        The contents of file "$MEMBER_CALLS" should equal $'member\nmember delete name tidb-pd-1\nmember'
+    End
+
+    Describe "leader checks before deletion"
+        Parameters
+            'PD leader tidb-pd-1 is not retained' '.leader.name = "tidb-pd-1"'
+            'PD leader tidb-pd-3 is not retained' '.leader.name = "tidb-pd-3"'
+            'etcd leader tidb-pd-3 is not retained' '.etcd_leader.name = "tidb-pd-3"'
+            'missing PD leader' 'del(.leader)'
+            'missing etcd leader' 'del(.etcd_leader)'
+            'missing PD leader' '.leader.name = ""'
+            'missing etcd leader' '.etcd_leader.name = ""'
+        End
+        It "refuses deletion for $2"
+            PD_POD_FQDN_LIST="tidb-pd-0.peer,,tidb-pd-1.peer,tidb-pd-2.peer,tidb-pd-30.peer"
+            mock_pd "$(jq -c "$2" <<< "$PRESENT")" "" ""
+            When call run_pd_member_leave
+            The status should be failure
+            The stderr should include "$1"
+            The contents of file "$MEMBER_CALLS" should equal "member"
+        End
+    End
+
+    It "reports a still-present member even if both leaders disappear after delete"
+        mock_pd "$PRESENT" "$(jq 'del(.leader,.etcd_leader)' <<< "$PRESENT")" "Success!"
+        When call run_pd_member_leave
+        The status should be failure
+        The output should include "member delete: Success!"
+        The stderr should include "still present after delete"
     End
 
     It "succeeds after a 404 when the member is absent"
