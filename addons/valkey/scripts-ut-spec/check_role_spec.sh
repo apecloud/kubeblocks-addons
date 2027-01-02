@@ -348,13 +348,18 @@ Describe "Valkey Check-Role Bash Script Tests"
       The stdout should eq "secondary"
     End
 
-    It "does not claim primary when local INFO is unavailable"
-      voted_host="mycluster-valkey-1.h.ns.svc"
-      KB_POD_FQDN="${voted_host}"
-      voted_port="6379"
-      When call decide_role "" "voted" "vote"
-      The status should be success
-      The stdout should eq "secondary"
+    Context "when the vote names this pod"
+      Parameters:value "" "role:loading"
+
+      It "skips the sample for unknown local role '$1'"
+        voted_host="mycluster-valkey-1.h.ns.svc"
+        KB_POD_FQDN="${voted_host}"
+        voted_port="6379"
+        When run decide_role "$1" "voted" "vote"
+        The status should eq 1
+        The stdout should eq ""
+        The stderr should include "unknown role"
+      End
     End
 
     It "is secondary when the voted address belongs to another pod"
@@ -517,6 +522,28 @@ Describe "Valkey Check-Role Bash Script Tests"
       When call __check_role_main
       The status should be success
       The stdout should eq "primary"
+    End
+
+    It "is secondary when a majority still votes for this demoted slave"
+      export KP_LOCAL_ROLE="role:slave"
+      export SENTINEL_POD_FQDN_LIST="sentinel-mine,sentinel-mine-2,sentinel-other"
+      When call __check_role_main
+      The status should be success
+      The stdout should eq "secondary"
+    End
+
+    It "is secondary when demoted during the vote despite winning it"
+      export SENTINEL_POD_FQDN_LIST="sentinel-mine,sentinel-mine-2,sentinel-mine-3"
+      sentinel_query_master_addr() {
+        if [ "$1" = "sentinel-mine-3" ]; then
+          KP_LOCAL_ROLE="role:slave"
+        fi
+        SENTINEL_ADDR_HOST="${KP_OWN_HOST}"
+        SENTINEL_ADDR_PORT="${KP_OWN_PORT}"
+      }
+      When call __check_role_main
+      The status should be success
+      The stdout should eq "secondary"
     End
 
     It "is secondary when the fleet reports another pod's address"

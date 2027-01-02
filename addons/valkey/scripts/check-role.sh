@@ -15,8 +15,9 @@
 #   Role resolution order:
 #     1. Ask Sentinels for the master address of this component using
 #        `SENTINEL GET-MASTER-ADDR-BY-NAME <VALKEY_COMPONENT_NAME>`.
-#        An address must win a strict majority of attempted targets. Only
-#        the elected pod running as master reports `primary`; others report
+#        An address must win a strict majority of attempted targets. The
+#        elected pod reports `primary` as master, `secondary` as slave, and
+#        skips the sample if its role is unknown. Other pods report
 #        `secondary`. If addresses are reported but none wins, a local slave
 #        reports `secondary` and other roles skip the sample.
 #     2. Every Sentinel query failed → report `secondary` (see TLS below).
@@ -303,7 +304,8 @@ is_own_master_addr() {
 
 # decide_role <local role line> <mode> [detail] — print exactly one role token
 # or exit non-zero to make KubeBlocks skip the sample.
-#   voted          → primary only for the elected pod running as master.
+#   voted          → the elected pod uses its local role or skips if unknown.
+#                    Other pods report secondary.
 #   no_majority    → report a local slave as secondary, otherwise skip.
 #   local_authority → no Sentinel knows a master (bootstrap), so this pod's own
 #                    INFO replication is the only authority: `role:master` →
@@ -313,13 +315,6 @@ decide_role() {
   local role_line="$1" mode="$2" detail="${3:-unknown}"
 
   case "${mode}" in
-    voted)
-      if [ "${role_line}" = "role:master" ] && is_own_master_addr "${voted_host}" "${voted_port}"; then
-        printf '%s' "primary"
-      else
-        printf '%s' "secondary"
-      fi
-      ;;
     no_majority)
       if [ "${role_line}" != "role:slave" ]; then
         echo "Sentinel master vote has no strict majority; skipping role sample" >&2
@@ -331,6 +326,10 @@ decide_role() {
       printf '%s' "secondary"
       ;;
     *)
+      if [ "${mode}" = "voted" ] && ! is_own_master_addr "${voted_host}" "${voted_port}"; then
+        printf '%s' "secondary"
+        return 0
+      fi
       case "${role_line}" in
         "role:master") printf %s "primary" ;;
         "role:slave")  printf %s "secondary" ;;
@@ -348,15 +347,6 @@ __check_role_main() {
   build_cli_cmd
 
   unset_xtrace_when_ut_mode_false
-  # Capture INFO replication with one command substitution (one valkey-cli child)
-  # and parse it with bash builtins. Pipelines like `... | grep | tr` would spawn
-  # one child per stage; when kbagent SIGKILLs this script for exceeding probe
-  # timeoutSeconds those children are reparented to kbagent's PID 1 (a Go binary
-  # that does not reap unrelated children) and accumulate as zombies.
-  repl_info=$("${cli_cmd[@]}" info replication 2>/dev/null) || repl_info=""
-  # The parser is pure bash and short-lived, so this substitution spawns no
-  # blocking child.
-  role_line=$(parse_role_line "${repl_info}")
   # The pod's own announced address comes from the runtime conf (pure bash read).
   read_own_announce_addr
 
@@ -410,6 +400,17 @@ __check_role_main() {
       # Replies without any registered address keep local_authority.
     fi
   fi
+
+  # Read the local role after voting in case this pod was demoted during the vote.
+  # Capture INFO replication with one command substitution (one valkey-cli child)
+  # and parse it with bash builtins. Pipelines like `... | grep | tr` would spawn
+  # one child per stage; when kbagent SIGKILLs this script for exceeding probe
+  # timeoutSeconds those children are reparented to kbagent's PID 1 (a Go binary
+  # that does not reap unrelated children) and accumulate as zombies.
+  repl_info=$("${cli_cmd[@]}" info replication 2>/dev/null) || repl_info=""
+  # The parser is pure bash and short-lived, so this substitution spawns no
+  # blocking child.
+  role_line=$(parse_role_line "${repl_info}")
   set_xtrace_when_ut_mode_false
 
   # ── 2. Emit the token ──────────────────────────────────────────────────
